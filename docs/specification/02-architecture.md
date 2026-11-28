@@ -93,8 +93,8 @@ The only component on the internet route. It has these tasks:
 
 - It accepts `POST /webhook` and refuses a body larger than 25 MiB. GitHub caps payloads at 25 MB.
 - It checks the HMAC signature in `X-Hub-Signature-256` with a constant-time comparison.
-- It inserts the raw delivery into `webhook_inbox`, with `X-GitHub-Delivery` as a unique key. A repeated delivery does nothing.
-- It answers `202` immediately. It does not parse the JSON body.
+- It inserts the raw delivery into `webhook_inbox`, with `X-GitHub-Delivery` as a unique key. The row holds the event header and the body as bytes (ADR-029). A repeated delivery does nothing.
+- It answers `202` immediately. It does not parse the JSON body. It refuses a request only for a bad header, size or signature.
 
 It holds only the webhook secret. It has no Kubernetes rights. Its database role can only insert into `webhook_inbox` and read the column `delivery_id`, because `ON CONFLICT` needs that read (Section 2.3.5). [Section 4.5](04-discovery-scheduling.md) gives the intake rules.
 
@@ -113,14 +113,14 @@ It holds no App key, no Valkey admin password and no Kubernetes rights. It write
 
 ### 2.2.4 `plumbline-controller`
 
-The holder of the GitHub App key. The leader runs these tasks:
+The holder of the GitHub App key. Each replica runs the schema migrations at its start, before it competes for the lease. The migration lock lives only for the migration (U-39, [Section 3.7](03-data-model.md)). The leader runs these tasks:
 
-- Schema migrations at start, under a lock that lives only for the migration (U-39).
 - The leader lease and the cron fire records ([Section 3.4](03-data-model.md)).
 - App Sync and the start-up tasks.
 - The schedulers HOT, COLD, CAPPED and ALL.
 - The dispatcher with its gates and caps ([Section 4.9](04-discovery-scheduling.md)).
 - Token mint and revoke, Valkey ACL users, the job Secret and the job Pod.
+- The configuration check job of each pool ([Section 5.16](05-execution.md), ADR-025).
 - Pod watch and adoption, stdout capture as opaque bytes, status finalization.
 - Rate-limit snapshots and retention.
 
@@ -140,6 +140,8 @@ One bare Pod (`restartPolicy: Never`, `runtimeClassName: kata-ci`) for each repo
 6. It uploads the repository cache only after exit code 0 or a `Repository finished` line.
 
 The Pod has no ServiceAccount token (`automountServiceAccountToken: false`). [Section 5.1](05-execution.md) gives the lifecycle.
+
+The same image also runs the configuration check of a pool, with the wrapper mode `validate` (ADR-025). This Pod has the name `plumbline-validate-<first 16 hex characters of the pool checksum>`. It has no repository, no token and no egress. It is not a row of the table `job`. [Section 5.16](05-execution.md) gives its rules, and the table `pool_check` holds its result ([Section 3.2](03-data-model.md)).
 
 ### 2.2.6 Depot components
 
@@ -173,7 +175,7 @@ Each part of the adapter runs only in one role. The split keeps the trust bounda
 
 The binary contains all packages. The protection is the mount: only the controller Pod mounts the App key file (ADR-013).
 
-Sources: ADR-003, ADR-006, ADR-007, ADR-009, ADR-013, ADR-017, ADR-024; design.md Part B; P1 §2.2; P2 §2.1, §2.3; r3 §5.9; `terraform/layers/32-gitops/README.md:L50-L51`.
+Sources: ADR-003, ADR-006, ADR-007, ADR-009, ADR-013, ADR-017, ADR-024, ADR-025, ADR-029; design.md Part B; P1 §2.2; P2 §2.1, §2.3; r3 §5.9; `terraform/layers/32-gitops/README.md:L50-L51`.
 
 ## 2.3 Trust boundaries and the credential map
 
@@ -236,6 +238,7 @@ flowchart LR
 | Container stdout | Job VM | `plumbline-api` reads the JSON lines for the UI and the EE raw event stream | `plumbline-controller` (it stores opaque chunks) |
 | OSV data | Upstream through `depot-http` | `plumbline-api`, task `remediate-scan` | `plumbline-controller` |
 | Merge Confidence answers | Mend | Nobody in Plumbline. `depot-http` passes the bytes to the job. | All roles |
+| Termination message of a configuration check ([Section 5.16](05-execution.md)) | Job VM, through the Pod status | Nobody in Plumbline. The controller stores it as opaque text of at most 4096 bytes in `pool_check.message`. | All roles |
 | Pod status | Kubernetes API (trusted) | `plumbline-controller` | — |
 | `job_result` scalars | `plumbline-api` writes validated values | `plumbline-controller` reads columns | — |
 
@@ -287,12 +290,12 @@ A crash between the token mint and the Secret create leaves a token that nobody 
 | --- | --- | --- |
 | `plumbline_webhook` | `plumbline-webhook` | `INSERT` on `webhook_inbox` and the column-level `SELECT (delivery_id)`. `INSERT ... ON CONFLICT (delivery_id) DO NOTHING` needs `SELECT` on the columns of the conflict target (PostgreSQL INSERT documentation). It also reads `schema_migrations` for the readiness check. No other read ([Section 3.2.12](03-data-model.md)). |
 | `plumbline_api` | `plumbline-api` | It reads most tables. It writes the job queue (enqueue and cancel requests), tasks, `job_result`, reports and `repo_cache`. It writes `job_history` rows only for `pending` entries that a cancel or a purge removes (U-17). It also writes sessions, API keys, the event outbox and uploaded logs. Its inbox worker deletes `webhook_inbox` rows older than 7 days ([Section 3.6.2](03-data-model.md)). Its tasks `log-expire` and `session-expire` delete expired logs and sessions. No DDL. |
-| `plumbline_controller` | `plumbline-controller` | It writes queue states, history, the lease and fire records. It also writes organizations, repositories, rate-limit snapshots and log chunks. It deletes rows for retention, except the rows of `webhook_inbox`, `ui_session` and the log store. On `webhook_inbox`, it has only the column-level `SELECT (delivery_id)`, for the redelivery check of [Section 4.2.6](04-discovery-scheduling.md). It never reads a payload. It cannot read `ui_session` or `api_key`. No DDL. |
+| `plumbline_controller` | `plumbline-controller` | It writes queue states, history, the lease and fire records. It also writes organizations, repositories, rate-limit snapshots, log chunks and the results of the configuration checks. It inserts `job_cancel` rows for the system stops of ADR-026. It deletes rows for retention, except the rows of `webhook_inbox`, `ui_session` and the log store. On `webhook_inbox`, it has only the column-level `SELECT (delivery_id)`, for the redelivery check of [Section 4.2.6](04-discovery-scheduling.md). It never reads a payload. It cannot read `ui_session` or `api_key`. No DDL. |
 | `plumbline_migrate` | `plumbline-controller` at start | DDL |
 
 [Section 3.2](03-data-model.md) gives the writer role of each table. [Section 11.4](11-security.md) gives the full grants.
 
-Sources: ADR-008, ADR-009, ADR-010, ADR-012, ADR-013, ADR-020, ADR-023, ADR-024; design.md Part B, Part C.1; P1 §1.2 K5, §5.5, §9.2; P2 §2.3, §9.2, §9.3; r3 §5.6, §5.9, §6; J §3.2.
+Sources: ADR-008, ADR-009, ADR-010, ADR-012, ADR-013, ADR-020, ADR-023, ADR-024, ADR-025, ADR-026; design.md Part B, Part C.1; P1 §1.2 K5, §5.5, §9.2; P2 §2.3, §9.2, §9.3; r3 §5.6, §5.9, §6; J §3.2.
 
 ## 2.4 Runtime flows
 
@@ -338,10 +341,10 @@ sequenceDiagram
 
 | Step | Rule |
 | --- | --- |
-| 1 | The dispatcher claims only a job that passes all gates. The gates are time, repository, caps, start rate, rate-limit hold, `depot-http` ready and image version. [Section 4.9](04-discovery-scheduling.md) gives the order. |
+| 1 | The dispatcher claims only a job that passes all gates. The gates are time, repository, caps, start rate, rate-limit hold, `depot-http` ready, image version and the configuration check of the pool. [Section 4.9](04-discovery-scheduling.md) gives the full list and the order. |
 | 2 | The request body has `repositories: ["<repo>"]` and the permission list of ADR-008. If the mint fails, the outcome is `access-token-error` with one retry. |
 | 3 | The ACL user is read-only for a repository that a rule marks untrusted and for a pool that allows commands (ADR-009). [Section 6.9](06-depot.md) gives the behavior when `depot-kv` is down. |
-| 4 | The Secret has an ownerReference to the Pod. Both have the name `plumbline-job-<jobId>`. |
+| 4 | The Secret has an ownerReference to the Pod. Both have the name `plumbline-job-<jobId>`. If the quota refuses the create, or the Kubernetes API does not answer, the controller releases the claim. The row goes back to `pending` without a history row ([Section 3.3](03-data-model.md), ADR-026). An admission denial gives `infra-failure`. |
 | 5 | If the Pod does not start within `maxPending` (initial 300 s), the controller revokes the token, deletes the Pod and requeues the job. |
 | 6 | The controller stores stdout as opaque zstd chunks within approximately 1 s (ADR-023). The newest chunk sets `last_alive` (U-14). |
 | 7 | `404` means that the repository has no cache. |
@@ -349,7 +352,7 @@ sequenceDiagram
 | 9 | The wrapper uploads the repository cache only after exit code 0 or a `Repository finished` line. An empty or failed upload never replaces a stored copy. |
 | 10 | `plumbline-api` validates the report and writes only scalar values into `job_result` (I-08). |
 | 11 | If the reason is `Error` with exit code 137, the controller reads the final Pod status again after a short delay (ADR-022). |
-| 12, 13 | Revoke always comes before a requeue. |
+| 12, 13 | Revoke always comes before a requeue. Before a requeue, the controller also deletes the Pod and the Secret and waits until both are gone ([Section 5.10](05-execution.md), ADR-026). |
 | 14 | The status map of ADR-022 gives the outcome. If the ingest is not done 60 s after the Pod end (initial), the controller uses only the Kubernetes data and the exit code. |
 | 15 | The garbage collector of Kubernetes deletes the Secret through its ownerReference. |
 
@@ -404,10 +407,12 @@ sequenceDiagram
 | --- | --- | --- |
 | Body larger than 25 MiB | `413` | No row |
 | Signature absent or wrong | `401` | No row; metric |
+| Header `X-GitHub-Event` or `X-GitHub-Delivery` absent | `400` | No row |
 | Delivery ID seen before | `202` | No new row |
 | Database down | `503` | GitHub shows a failed delivery. The controller redelivers it later (Section 2.4.8). |
 | Valid delivery | `202` | One inbox row |
 
+- `plumbline-webhook` stores the body as bytes and does not parse it. The inbox worker of `plumbline-api` parses the body and reads `action`. A body that is not a JSON object gets the result `ignored` with the error `invalid-json` (ADR-029).
 - The 10 s delay (initial) merges a burst of events into one run (ADR-004).
 - If the repository has an active job, the enqueue makes one follow-up entry. More events change only that entry.
 - An event of a repository that is not in the database, or not enabled, makes no job (U-42).
@@ -469,6 +474,7 @@ sequenceDiagram
 
 - The controller revokes the GitHub token first. The job then cannot push. The job API token stays valid until the job ends plus the grace period, so the partial log can arrive (U-15).
 - The controller also deletes the Valkey job user.
+- The system uses the same path. App Sync writes a cancel request with the reason `suspend` or `removed` for each active job of a suspended or removed organization or repository (ADR-026).
 - The EE API shows the outcome `cancelled` as `purged`, with the extension field `plumblineOutcome: cancelled` (ADR-022).
 - [Section 5.10](05-execution.md) gives the full rules. [Section 7.4](07-api-reporting-events.md) gives the extension API.
 
@@ -521,9 +527,9 @@ sequenceDiagram
 ```
 
 - The lease row `controller` has a TTL of 15 s and a renewal each 5 s (initial). The failover time is the TTL plus one renewal. The target is below 30 s (not measured; test in M6).
-- A leader that cannot renew within the TTL stops all leader work. It cannot prove its lease.
+- A leader that cannot renew for 10 s stops all leader work. It cannot prove its lease. The step-down time is the TTL of 15 s minus one renewal interval ([Section 3.4](03-data-model.md)).
 - Adoption follows each live Pod again: status watch, and a log follow from the time of the last stored line (`sinceTime`, [Section 5.10](05-execution.md)). The new leader revokes the tokens of Pods that ended while no leader was active (r3 §5.13).
-- The first lease take after a process start runs the start-up tasks of `sync.onStartup` and `sync.enqueueOnStartup` (EE-016, EE-019; [Section 9.2](09-configuration.md)).
+- The first lease take of a process runs the start-up tasks of `sync.onStartup` and `sync.enqueueOnStartup`, but only if no other leader held the lease in the last TTL (EE-016, EE-019; [Section 9.2](09-configuration.md)). Thus, a leader change in a fleet that runs does not repeat them ([Section 3.4](03-data-model.md)).
 - The event publisher in `plumbline-api` uses its own lease row `events` with the same rules (ADR-005).
 - [Section 3.4](03-data-model.md) gives the SQL. [Section 10.1](10-operations.md) gives the HA table.
 
@@ -563,7 +569,7 @@ sequenceDiagram
 - The connection pool replaces each connection after 30 minutes and checks health each 30 s. Thus the pool does not keep sessions on a demoted primary (prototype:internal/store/store.go:L95-L99).
 - App Sync lists the App webhook deliveries (`GET /app/hook/deliveries`) and redelivers the failed ones (`POST /app/hook/deliveries/{delivery_id}/attempts`). Both calls need the App JWT (P1 §4.1, https://docs.github.com/en/rest/apps/webhooks, accessed 2026-11-28).
 
-Sources: ADR-004, ADR-005, ADR-006, ADR-008, ADR-009, ADR-013, ADR-021, ADR-022, ADR-023; design.md Part C; P1 §4.1, §5.2, §5.9, §8.1; P2 §3.4, §4.4, §5.2, §5.11, §8.1; r3 §5.1, §5.11, §5.13; U-14, U-15, U-42, U-44; OA:L142-L227; Renovate spec Section 10.4.
+Sources: ADR-004, ADR-005, ADR-006, ADR-008, ADR-009, ADR-013, ADR-021, ADR-022, ADR-023, ADR-026, ADR-029; design.md Part C; P1 §4.1, §5.2, §5.9, §8.1; P2 §3.4, §4.4, §5.2, §5.11, §8.1; r3 §5.1, §5.11, §5.13; U-14, U-15, U-42, U-44; OA:L142-L227; Renovate spec Section 10.4.
 
 ## 2.5 Interfaces
 
@@ -647,8 +653,20 @@ Sources: design.md Part C.1, Part C.2; ADR-009, ADR-010, ADR-012, ADR-013, ADR-0
 | ADR-022 | Closed `outcome` enum and its map to the EE statuses; one retry for infrastructure failures | — | [Section 5.9](05-execution.md) |
 | ADR-023 | stdout at `info` as live log; the uploaded debug file is the log of record | — | [Section 5.11](05-execution.md), [Section 3.5](03-data-model.md) |
 | ADR-024 | Merge Confidence pass-through in `depot-http`; the Mend key never enters a job VM | OD-4 | [Section 7.8](07-api-reporting-events.md), [Section 6.12](06-depot.md) |
+| ADR-025 | Configuration check job: one `validate` run for each pool decides the gate `config-check` | Review default | [Section 5.16](05-execution.md) |
+| ADR-026 | Dispatch refusals, system stops, retries and outcome flags | Review default | [Section 3.3](03-data-model.md), [Section 5.9](05-execution.md), [Section 5.10](05-execution.md) |
+| ADR-027 | Product chart, job-namespace objects and the CA of the job image | Review default | [Section 10.9](10-operations.md), [Section 5.3](05-execution.md) |
+| ADR-028 | Build inputs in the repository | Review default | Section 2.8 |
+| ADR-029 | Webhook intake stores the raw body | Review default | [Section 4.5](04-discovery-scheduling.md), [Section 3.2](03-data-model.md) |
+| ADR-030 | Listener timeouts and `depot-http` request rules | Review default | [Section 7.1](07-api-reporting-events.md), [Section 6.6](06-depot.md) |
+| ADR-031 | Acceptance rule and milestone corrections | Review default | [Section 13.3](13-testing-milestones.md), [Section 13.4](13-testing-milestones.md) |
+| ADR-032 | GitLab and Bitbucket Data Center: organizations, event maps and job credential | Review default | [Section 4.1](04-discovery-scheduling.md) |
+| ADR-033 | Parity corrections | Review default | [Section 9.9](09-configuration.md), [Appendix A](appendix-a-ee-parity.md) |
+| ADR-034 | Security and access corrections | Review default | [Section 11.3](11-security.md), [Section 8.4](08-auth-rbac-ui.md) |
 
-Sources: ADR-001 to ADR-024; OD-1 to OD-4; design.md Part A, Part F; owner-decisions.md.
+ADR-025 to ADR-034 record the defaults of the specification review of 2026-11-28. The owner can change each of them.
+
+Sources: ADR-001 to ADR-034; OD-1 to OD-4; design.md Part A, Part F; owner-decisions.md.
 
 ## 2.7 Technology stack
 
@@ -661,8 +679,8 @@ All libraries are pinned in `go.mod`. Renovate pull requests in the Plumbline re
 | PostgreSQL driver | `github.com/jackc/pgx/v5` (the prototype pins `v5.10.0`) | Pool settings of the prototype | prototype:go.mod:L5; prototype:internal/store/store.go:L86-L110 |
 | Kubernetes client | `client-go` informers for Pods and Secrets in `plumbline-jobs`, and for Nodes | No controller-runtime, because there are no CRDs | ADR-002 |
 | HTTP server | `net/http` with method patterns; a small router splits `orgRepo` at `/-/` | EE-108 | ADR-002 |
-| REST types | `oapi-codegen` types and a strict server from the MIT OpenAPI 3.1 file | Conformance test in M3 | ADR-002, ADR-011 |
-| GraphQL | `gqlgen`, schema-first from the MIT SDL files | Depth and cost limits | ADR-002 |
+| REST types | `oapi-codegen` types and a strict server from the MIT OpenAPI 3.1 file | The generator reads the copy in `third_party/mend/` (Section 2.8.7). Conformance test in M3. | ADR-002, ADR-011, ADR-028 |
+| GraphQL | `gqlgen`, schema-first from the MIT SDL files | The copies in `third_party/mend/`. Depth and cost limits. | ADR-002, ADR-028 |
 | Kafka | `franz-go` | Optional sink; no cgo | ADR-015 |
 | Valkey client | `valkey-go` | ACL administration only | ADR-009 |
 | Valkey server | Upstream Valkey image, pinned by index digest | `depot-kv` | ADR-009 |
@@ -671,16 +689,16 @@ All libraries are pinned in `go.mod`. Renovate pull requests in the Plumbline re
 | Compression | `klauspost/compress` (zstd) | Log chunks | ADR-023 |
 | Single flight | `golang.org/x/sync/singleflight` | `depot-http` mirror and Merge Confidence pass-through | ADR-009, ADR-024 |
 | App JWT | Standard library `crypto/rsa`, RS256 | No JWT library | prototype:internal/ghapp/ghapp.go:L77-L97 |
-| Outbound retry | `httpx.DoWithRetry`: retries `429`, `500`, `502`, `503`, `504` and network errors; honors `Retry-After` up to 60 s | Ported from the prototype | prototype:internal/httpx/httpx.go:L14-L63 |
+| Outbound retry | `httpx.DoWithRetry`: retries `429`, `500`, `502`, `503`, `504` and network errors; honors `Retry-After` up to 60 s | Ported from the prototype with one change: the context deadline bounds the total wait ([Section 6.13](06-depot.md)) | prototype:internal/httpx/httpx.go:L14-L63 |
 | Cron parser | Chosen in M0 by a conformance list; candidate `netresearch/go-cron` v0.19.0 | EE-029 is partial without `L`, `#`, `W` | ADR-002; P3 §4.2 |
-| Renovate configuration checks | The Renovate JSON schema as data; `renovate-config-validator` in a Kata job of mode `validate` | No Renovate code in the server | ADR-002, ADR-018 |
+| Renovate configuration checks | The Renovate JSON schema as data; `renovate-config-validator` in a Kata job of mode `validate` | No Renovate code in the server. [Section 5.16](05-execution.md) specifies the job. | ADR-002, ADR-018, ADR-025 |
 | Web UI | Go `html/template` and small TypeScript modules, compiled in CI and embedded | Strict CSP; no CDN | ADR-014 |
 | Job image | `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>` (slim), plus the CA and the wrapper | linux/amd64 only | ADR-007 |
 | Database | PostgreSQL 18.x through CNPG; PostgreSQL 19 is blocked | Two instances on Longhorn | ADR-003; ctx |
 | VM runtime | Kata Containers 4.4.0 (runtime-rs and QEMU), RuntimeClass `kata-ci` | Only on `h3xsrv01` to `h3xsrv03` | ADR-006; ctx |
 | Build | CI on the ARC Kata runners; images attested | The image uses the output of a test stage: `gofmt`, `go vet`, `go test -race` | ADR-007; prototype:Dockerfile:L14-L25, L32-L34 |
 
-Sources: ADR-002, ADR-003, ADR-006, ADR-007, ADR-009, ADR-011, ADR-012, ADR-014, ADR-015, ADR-018, ADR-023, ADR-024; r4 §7; P2 §2.1; P3 §4.2, §7.1; ctx; prototype:go.mod:L1-L13.
+Sources: ADR-002, ADR-003, ADR-006, ADR-007, ADR-009, ADR-011, ADR-012, ADR-014, ADR-015, ADR-018, ADR-023, ADR-024, ADR-025, ADR-028; r4 §7; P2 §2.1; P3 §4.2, §7.1; ctx; prototype:go.mod:L1-L13.
 
 ## 2.8 Code sources and the prototype port map
 
@@ -688,6 +706,7 @@ Sources: ADR-002, ADR-003, ADR-006, ADR-007, ADR-009, ADR-011, ADR-012, ADR-014,
 
 - On 2026-11-28 the owner decided to reuse the code of the prototype `h3xcat/renovate-orchestrator` in the new repository `coderpunch/plumbline` (OD-1).
 - The source is commit `9a1b608` of 2026-07-16: the Go module `renovate-orchestrator` with 24 `.go` files (prototype:go.mod:L1).
+- The port needs the prototype checkout of the owner. It is a build input of M0 (ADR-028, Section 2.8.7). The line numbers of this section point into that checkout.
 - The owner holds the copyright of the prototype. Thus the port needs no license step beyond the Plumbline license (OD-1). The prototype has no license file (r4 §3.1).
 - Copy each kept file without changes in one commit. Make the changes in later commits. The diff then shows each change. (Design decision.)
 - Name `h3xcat/renovate-orchestrator@9a1b608` in the message of the first port commit.
@@ -703,7 +722,7 @@ The module path is `github.com/coderpunch/plumbline`. The layout is a design dec
 | --- | --- | --- | --- |
 | `cmd/plumbline` | all | Role selection, server wiring, signals | prototype:cmd/renovate-orchestrator, changed |
 | `internal/config` | all | YAML and environment loader with one list of all problems | prototype:internal/config, changed |
-| `internal/httpx` | controller, api | Outbound retry and strict JSON helpers | prototype:internal/httpx, as is |
+| `internal/httpx` | controller, api | Outbound retry and strict JSON helpers | prototype:internal/httpx, with one change |
 | `internal/platform` | all | Adapter interfaces, split by role (Section 2.2.8) | New |
 | `internal/platform/github` | webhook (verify), api (event map, RBAC), controller (App, tokens, sync) | GitHub App client and GitHub event map | prototype:internal/ghapp, prototype:internal/hook, `VerifySignature` of prototype:internal/httpserver |
 | `internal/store` | all | pgx pool, migrations, migration lock | prototype:internal/store (pool and lock) |
@@ -739,7 +758,7 @@ The module path is `github.com/coderpunch/plumbline`. The layout is a design dec
 | `internal/hook` | 461 / 456 | Map from a GitHub event to jobs; bot loop guard | Reuse with changes. | `internal/platform/github`; `plumbline-api`, task `inbox-map` |
 | `internal/ghapp` | 254 / 0 | App JWT, installation tokens, installations, bot identity | Reuse with changes. | `internal/platform/github`; `plumbline-controller` |
 | `internal/httpserver` | 277 / 36 | `/webhook`, health, `/status`, trigger endpoints, `/api/jobs*` | Split. Keep the signature check and the health rules. Drop the other endpoints. | `internal/webhook`, `internal/platform/github`; `plumbline-webhook` |
-| `internal/httpx` | 107 / 107 | Retry helper, strict JSON | Reuse as is. | `internal/httpx`; `plumbline-controller`, `plumbline-api` |
+| `internal/httpx` | 107 / 107 | Retry helper, strict JSON | Reuse with a change. | `internal/httpx`; `plumbline-controller`, `plumbline-api` |
 | `internal/config` | 471 / 336 | Environment loader | Change. Keep the helpers and the fail-fast rule. | `internal/config`; all roles |
 | `internal/runner` | 263 / 96 | Starts the CLI as a child process | Drop the child-process model. Keep two functions. | `internal/jobconfig`; `plumbline-controller` |
 | `internal/registry` | 22 / 0 | Type `HostRule` | Reuse with changes. | `internal/jobconfig`, `internal/credprovider` |
@@ -793,8 +812,9 @@ Keep these parts:
 - The bot match by numeric user ID first, then by login (L230-L240).
 - The rule that a push with 2048 commits or more always triggers (L174-L191). This is the "safe over-trigger" of ADR-021.
 - The conclusions that count as passed: `success`, `neutral`, `skipped` (L73-L75).
-- The list of Renovate configuration file names (L79-L89). Compare it with `renovate/lib/config/app-strings.ts` at each CLI update.
-- The package file patterns (L100-L138), only as the fallback for a repository without a report.
+- The list of Renovate configuration file names (L79-L89), changed to the CLI list of [Section 4.5](04-discovery-scheduling.md). Compare it with `renovate/lib/config/app-strings.ts` at each CLI update.
+- The package file patterns (L100-L138) and their match rules. They add to the package files of the last report. Section 4.5 gives the list, and the port compares it with the prototype (ADR-028).
+- The push modes `config`, `package-files` and `any` as the key `webhook.pushTrigger`, and the check modes `renovate-branches` and `off` as the key `webhook.checkTrigger` (Section 4.5).
 
 Change these parts:
 
@@ -806,7 +826,7 @@ Change these parts:
 - `check_suite` and `status` give `automerge` only for a branch whose last report has `automerge: true`.
 - The base branches and the branch prefix also come from the last report (EE-039, EE-040).
 
-Drop the job kinds `installation` and `full`. App Sync and the schedulers replace them. Drop the push modes `config` and `any`.
+Drop the job kinds `installation` and `full`. App Sync and the schedulers replace them. Drop the value `none` for the branch prefixes. The port drops no other part of the package (Section 4.5).
 
 #### `internal/ghapp`
 
@@ -843,7 +863,7 @@ Drop `/status`, `/trigger/full`, `/trigger/repo/{owner}/{repo}`, `/api/jobs`, `/
 
 #### `internal/httpx`
 
-Reuse as is (prototype:internal/httpx/httpx.go:L14-L100). The GitHub clients of the controller and of `plumbline-api` use it. The `depot-http` mirror does not use it, because it has its own budgets (ADR-009). The Merge Confidence pass-through does not retry (ADR-024).
+Reuse with a change (prototype:internal/httpx/httpx.go:L14-L100). The change is that the context deadline bounds the total wait of the retries ([Section 6.13](06-depot.md)). The GitHub clients of the controller and of `plumbline-api` use it. The `depot-http` mirror does not use it, because it has its own budgets (ADR-009). The Merge Confidence pass-through does not retry (ADR-024).
 
 #### `internal/config`
 
@@ -855,13 +875,12 @@ Keep these parts:
 - The strict integer parse: a malformed number stops the start (L397-L408).
 - The strict JSON check of host rules. It now checks the host rules of the YAML file.
 
-Change the names to `PLUMBLINE_*`. Add the YAML file with its schema (ADR-016). Read the App key only from a file (EE-003).
+Change the names to `PLUMBLINE_*`. Add the YAML file with its schema (ADR-016). Read the App key only from a file (EE-003). `PUSH_TRIGGER`, `PUSH_TRIGGER_EXTRA_PATTERNS` and `CHECK_TRIGGER` become the keys `webhook.pushTrigger`, `webhook.pushExtraPatterns` and `webhook.checkTrigger` ([Section 9.2](09-configuration.md)).
 
 Drop these variables:
 
 - The Azure and ACR variables, unless the optional provider comes.
 - `REGISTRY_<N>_*`. Tenant host-rule Secrets replace them.
-- `PUSH_TRIGGER`, `PUSH_TRIGGER_EXTRA_PATTERNS` and `CHECK_TRIGGER`. The event map of ADR-021 replaces them.
 - `WORKER_CONCURRENCY`, `SCHEDULE_EVERY_MINUTES` and `RUN_FULL_ON_STARTUP`. The caps and the schedulers replace them.
 - `TRIGGER_TOKEN`, `RENOVATE_BINARY`, `RENOVATE_BASE_DIR` and `SHUTDOWN_GRACE_SECONDS`.
 - `JOB_TIMEOUT_MINUTES`. `PLUMBLINE_JOB_EXECUTION_TIMEOUT` (maximum 50) replaces it.
@@ -887,7 +906,7 @@ The scrub list (L115-L130) becomes an allowlist: the `env` file of I-01 contains
 - Port the fake GitHub API with its App JWT check (prototype:internal/app/e2e_test.go:L49-L123). Add fakes for the token body, `DELETE /installation/token`, `GET /rate_limit` and `installation/repositories`.
 - The stub `renovate` that records its environment (L203-L210) becomes the stub job image of M0. The stub records `config.json` and `env`, writes a fake report and exits with a chosen code.
 - Keep `internal/dbtest` as is. Change the database name prefix `renovate_test_` to `plumbline_test_` (prototype:internal/dbtest/dbtest.go:L34).
-- Keep the server timeouts of the prototype for the webhook role (prototype:cmd/renovate-orchestrator/main.go:L69-L75). They are `ReadHeaderTimeout` 10 s, `ReadTimeout` 60 s, `WriteTimeout` 30 s and `IdleTimeout` 90 s. The API role cannot use the `WriteTimeout`, because the live log stream is a long response.
+- Keep the server timeouts of the prototype for the webhook role (prototype:cmd/renovate-orchestrator/main.go:L69-L75). They are `ReadHeaderTimeout` 10 s, `ReadTimeout` 60 s, `WriteTimeout` 30 s and `IdleTimeout` 90 s. The API role keeps the header, read and idle values, but it has no server `WriteTimeout`, because the live log stream is a long response. Each API handler sets a write deadline of 30 s. The log download and the live log stream move the deadline forward at each write. `depot-http` has its own values. [Section 7.1](07-api-reporting-events.md) gives the timeouts of each role (ADR-030).
 - Drop the internal ticker (L85-L102) and the drain grace for jobs (L110-L138).
 
 ### 2.8.4 Prototype tests, chart, build files and documents
@@ -898,7 +917,7 @@ The scrub list (L115-L130) becomes an allowlist: the `env` file of I-01 contains
 | `internal/pgqueue/pgqueue_test.go` (6 tests) | Port the exclusivity cases | `TestCrossReplicaExclusivityAndRerun` checks that two concurrent claims never take one repository. |
 | `internal/hook/hook_test.go` (23 tests) | Port and change | Event map tests. The expected reasons change to the EE reasons. |
 | `internal/config/config_test.go` (15 tests) | Port the tests of kept functions | `TestDeriveGitHost`, `TestGheCloudEndpoint`, `TestMalformedIntegersFailFast`, `TestWebhookSecretRequired` |
-| `internal/httpx/httpx_test.go` (5 tests) | Port as is | — |
+| `internal/httpx/httpx_test.go` (5 tests) | Port as is | Add one case for the context deadline that bounds the total wait. |
 | `internal/httpserver/httpserver_test.go` (1 test) | Port as is | `TestVerifySignature` for the webhook role |
 | `internal/runner/runner_test.go` (5 tests) | Port 2 and change 1 | `TestMergeHostRulesAppendsToUserRules`, `TestStaticHostRulesUsernameLessBecomesToken`; `TestMergeHostRulesIgnoresInvalidUserJSON` becomes a refusal at the configuration load |
 | `internal/queue/queue_test.go` (7 tests) | Port as SQL test vectors | Section 2.8.3 |
@@ -950,11 +969,30 @@ The Plumbline repository must have a file `THIRD_PARTY_NOTICES.md` with these en
 | Entry | Content |
 | --- | --- |
 | mogenius/renovate-operator | The full MIT text with "Copyright (c) 2025 mogenius"; the commit `b8be46c`; the list of copied files and their Plumbline paths |
-| Mend Renovate CE/EE documentation | The MIT text of `renovate-ce-ee/LICENSE` with "Copyright 2020 Mend Ltd"; the files `docs/openapi-enterprise.yaml`, `docs/graphql/packages.graphql` and `docs/graphql/repository-packages.graphql` at commit `e0b0aba1cf7c`; the generated code that derives from them |
+| Mend Renovate CE/EE documentation | The MIT text of `renovate-ce-ee/LICENSE` with "Copyright 2020 Mend Ltd"; the files of `third_party/mend/` at commit `e0b0aba1cf7c` (Section 2.8.7); the generated code that derives from them |
 | Renovate CLI | No entry for the server. The job image redistributes the AGPL-3.0 CLI without changes. It keeps the upstream license files and points `org.opencontainers.image.source` to the upstream source. |
 | Owner prototype | No entry. The owner holds the copyright (OD-1). |
 | Go dependencies | The license texts of the modules in `go.mod`, from a tool in CI |
 
 This is a design rule, not legal advice.
 
-Sources: OD-1; ADR-001, ADR-018, ADR-019; r4 §3.1, §6.1, §6.2; P3 §2.3; prototype:go.mod:L1-L13; prototype:internal/store/store.go; prototype:internal/pgqueue/pgqueue.go; prototype:internal/hook/hook.go; prototype:internal/ghapp/ghapp.go; prototype:internal/httpserver/httpserver.go; prototype:internal/config/config.go; prototype:internal/runner/runner.go; prototype:internal/acr/acr.go:L38-L41; prototype:internal/app/e2e_test.go; prototype:Dockerfile; prototype:charts/renovate-orchestrator/; mog:LICENSE:L1-L3; mog:src/internal/renovate/jobDefinitions.go:L356-L450; mog:src/webhook/; renovate-ce-ee/LICENSE:L1-L3; renovate-ce-ee/docs/graphql/.
+### 2.8.7 Build inputs (ADR-028)
+
+The build of Plumbline needs two inputs that the text of this specification does not contain. Both are deliverables of M0.
+
+| Input | Place | Use |
+| --- | --- | --- |
+| The prototype `h3xcat/renovate-orchestrator` at commit `9a1b608` | The checkout of the owner. The owner gives it to the developers before the port starts. It does not become a part of the Plumbline repository. | The port of Section 2.8.3 and Section 2.8.4: the files to copy, the tests and the fakes. |
+| The Mend files of `renovate-ce-ee` at commit `e0b0aba1cf7c` (MIT) | The directory `third_party/mend/` of the Plumbline repository | The generators of Section 2.7 and the conformance tests of [Section 7.11](07-api-reporting-events.md) read only these copies. |
+
+The directory `third_party/mend/` holds these files:
+
+- `openapi-enterprise.yaml`.
+- `packages.graphql` and `repository-packages.graphql`.
+- `package-api.md` and `events.md`.
+- `LICENSE`, the MIT license text of Mend.
+- `SOURCE`, with the commit and the SHA-256 of each file.
+
+The SQL of [Section 3.3](03-data-model.md) and [Section 3.4](03-data-model.md) is complete without the prototype. The mogenius parts of Section 2.8.5 come from the mogenius repository at commit `b8be46c` (MIT).
+
+Sources: OD-1; ADR-001, ADR-018, ADR-019, ADR-028, ADR-030; r4 §3.1, §6.1, §6.2; P3 §2.3; prototype:go.mod:L1-L13; prototype:internal/store/store.go; prototype:internal/pgqueue/pgqueue.go; prototype:internal/hook/hook.go; prototype:internal/ghapp/ghapp.go; prototype:internal/httpserver/httpserver.go; prototype:internal/config/config.go; prototype:internal/runner/runner.go; prototype:internal/acr/acr.go:L38-L41; prototype:internal/app/e2e_test.go; prototype:Dockerfile; prototype:charts/renovate-orchestrator/; mog:LICENSE:L1-L3; mog:src/internal/renovate/jobDefinitions.go:L356-L450; mog:src/webhook/; renovate-ce-ee/LICENSE:L1-L3; renovate-ce-ee/docs/graphql/.

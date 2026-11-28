@@ -27,9 +27,9 @@ The trust split of ADR-013 also splits the adapter. Each role builds only the pa
 | Part | Role | Credentials of the part | GitHub (M1) | GitLab, Bitbucket DC (M7) |
 | --- | --- | --- | --- | --- |
 | `WebhookVerifier` | `plumbline-webhook` | Webhook secret | HMAC `X-Hub-Signature-256` | Token or HMAC header (Section 4.1.4, 4.1.5) |
-| `EventMapper` | `plumbline-api` | None | Map of Section 4.5.4 | Own map (U-03) |
-| `Discoverer` | `plumbline-controller` | GitHub App key | App installations | Bot account |
-| `CredentialIssuer` | `plumbline-controller` | GitHub App key | Token for one repository (ADR-008) | Not decided; M7 decides (ADR-017) |
+| `EventMapper` | `plumbline-api` | None | Map of Section 4.5.4 | Maps of Section 4.5.10 (U-03) |
+| `Discoverer` | `plumbline-controller` | GitHub App key | App installations | Bot account (Section 4.2.9) |
+| `CredentialIssuer` | `plumbline-controller` | GitHub App key | Token for one repository (ADR-008) | The bot user token of the platform connection (ADR-032, Section 4.1.7) |
 | `RateLimiter` | `plumbline-controller` | GitHub App key | `GET /rate_limit` | None (empty snapshot) |
 | `HookReconciler` | `plumbline-controller` | Admin token (M7) | No operation | List, compare, repair (EE-010) |
 | `RBACLookup` | `plumbline-api` | The token of the caller | GitHub RBAC (M3) | Bitbucket DC RBAC (M7) |
@@ -56,7 +56,8 @@ const (
 )
 
 // InstallationRef names one GitHub App installation. GitLab and Bitbucket DC
-// have one installation with ID 0: the scope of the bot account.
+// have one installation with ID 0: the scope of the bot account. Its
+// organizations are the groups or the projects of Section 4.1.7.
 type InstallationRef struct {
 	ID      int64
 	Account string // organization, user or group
@@ -75,6 +76,10 @@ type Repository struct {
 	Fork          bool
 	Archived      bool
 	Disabled      bool // the platform disabled the repository
+	Private       bool // platform field "private"; App Sync copies it to repo.private (ADR-034)
+	// Organization is the account of the installation on GitHub, the full group
+	// path on GitLab and the project key on Bitbucket DC (ADR-032).
+	Organization string
 }
 
 type Bot struct {
@@ -265,7 +270,8 @@ Rules for GHES:
 | Webhook check | The `X-Gitlab-Token` header must equal the webhook secret (constant-time comparison) | Renovate spec Section 6.5; mog:src/webhook/resolver.go:L170-L177 |
 | Automatic webhooks | `PLUMBLINE_WEBHOOK_URL` and `PLUMBLINE_ADMIN_TOKEN_FILE` (default: the bot token, which needs Maintainer). GitLab 17.1 or later. | EE-010; Renovate spec Section 6.5 |
 | `suspended` | Always `false` | OA:L2586-L2593 |
-| Job credential | The EE credential is a long-lived bot token. M7 must evaluate short-lived, project-scoped tokens before M7 ends. | ADR-017 |
+| Organization | The full group path of the project, for example `infrastructure/renovate` | ADR-032; Renovate spec Section 7.9; Section 4.1.7 |
+| Job credential | The bot user token of the platform connection, as in EE (Section 4.1.7). A token for one project is a later option. | ADR-032 |
 
 ### 4.1.5 Bitbucket Data Center (M7)
 
@@ -279,13 +285,47 @@ Rules for GHES:
 | Changed files | The payload has no list of changed files. Thus, every base-branch push gives `main-commit`. | Renovate spec Section 6.5, Renovate spec Section 6.8 |
 | Automatic webhooks | `PLUMBLINE_WEBHOOK_URL` and `PLUMBLINE_ADMIN_TOKEN_FILE` (necessary) | EE-010; Renovate spec Section 6.5 |
 | RBAC | Bitbucket DC permission map | EE-173; Section 8.4 |
-| Job credential | Same open item as GitLab | ADR-017 |
+| Organization | The project key, for example `INFRA` | ADR-032; Section 4.1.7 |
+| Job credential | The bot user token, as on GitLab (Section 4.1.7) | ADR-032 |
 
 ### 4.1.6 Platforms out of scope
 
 Plumbline supports only the five platforms of EE (EE-001; Renovate spec Section 6.5). Gitea, Forgejo, Bitbucket Cloud and Azure DevOps are out of scope (ADR-017). The mogenius code has handlers for Gitea and Forgejo (mog:src/webhook/gitea.go, mog:src/webhook/forgejo.go). Plumbline does not port them.
 
-Sources: ADR-002, ADR-008, ADR-011, ADR-013, ADR-017, ADR-019; OD-1, OD-2; r1 EE-001 to EE-011, EE-014, U-45, §4; r4 §6.1; Renovate spec Section 6.5, Renovate spec Section 6.6; renovate/lib/modules/platform/github/readme.md:L118-L134; renovate/docs/usage/getting-started/running.md:L249-L254; prototype:internal/ghapp/ghapp.go, prototype:internal/config/config.go:L152-L193, prototype:internal/app/app.go:L208-L219, prototype:internal/httpserver/httpserver.go:L34-L47; mog:src/webhook/resolver.go:L170-L177, mog:src/webhook/bitbucket.go:L13-L25; OA:L2579-L2595; https://confluence.atlassian.com/bitbucketserver/event-payload-938025882.html and https://confluence.atlassian.com/bitbucketserver/managing-webhooks-in-bitbucket-server-938025878.html (accessed 2026-11-28); https://docs.github.com/en/rest/apps/apps, https://docs.github.com/en/rest/apps/installations, https://docs.github.com/en/rest/apps/webhooks (accessed 2026-11-28).
+### 4.1.7 GitLab and Bitbucket Data Center: organizations and job credential (M7)
+
+GitLab and Bitbucket Data Center have no App installation. ADR-032 gives these rules for both platforms. (Design decision.)
+
+| Item | GitLab | Bitbucket Data Center |
+| --- | --- | --- |
+| Installation | One, with ID 0: the scope of the bot account | The same |
+| Organization (`org` row) | The full group path of the project (`namespace.full_path`) | The project key (`project.key`) |
+| `org.platform_key` | The namespace ID as text | The project ID as text |
+| `org.installation_id` | `NULL` | `NULL` |
+| `repo.full_name` | `path_with_namespace`, for example `infrastructure/renovate/api` | `<project key>/<repository slug>` |
+| `repo.platform_key` | The project ID | The repository ID |
+| Bot identity | `GET /user` with the bot token: `id` and `username` | The user `PLUMBLINE_BITBUCKET_USER`; `GET /rest/api/1.0/users/<name>` gives the `id` |
+| `suspended` | Always `false` | Always `false` |
+
+Rules for the organizations:
+
+- An entry of `tenants[].orgs` names a full group path or a project key. The rule of Section 4.2.2 for an organization without a tenant applies.
+- The EE API paths get the organization in the `{org}` value. [Section 7.2](07-api-reporting-events.md) gives the path rule for a value with `/`.
+- A personal project of Bitbucket Data Center has a key that starts with `~`. App Sync skips its repositories and logs their count. (Design decision.)
+- No suspend state exists. The suspend steps of Section 4.3.4 never run on these platforms.
+
+The job credential is the bot user token of the platform connection, as in EE (ADR-032):
+
+- `MintJobToken` returns the bot token with an `ExpiresAt` of zero. `RevokeJobToken` does nothing. Thus, no revoke step of [Section 5.5](05-execution.md) has an effect on these platforms.
+- The token is in `config.json` of the job Secret and in the `redact` list (Section 5.2).
+- On GitLab, `JobPlatformConfig` gives `platform: gitlab` and the key `token`. On Bitbucket Data Center, it gives `platform: bitbucket-server`, `username` and the key `password` with the token.
+- The token is long-lived, and it covers each project of the bot account. A job VM thus holds more than one repository needs. [Section 11.7](11-security.md) records this residual risk.
+- A token for one project is a later option. It needs a new ADR.
+- The deadline rules of Section 5.6 stay the same on all platforms.
+
+(Inference: the API paths and the field names of this subsection come from the public REST documentation of the two platforms. No file of this repository gives them. The adapter suite of M7 checks each call against a real test instance, [Section 13.2](13-testing-milestones.md).)
+
+Sources: ADR-002, ADR-008, ADR-011, ADR-013, ADR-017, ADR-019, ADR-032, ADR-034; OD-1, OD-2; r1 EE-001 to EE-011, EE-014, U-45, §4; r4 §6.1; Renovate spec Section 6.5, Renovate spec Section 6.6, Renovate spec Section 7.9; renovate/lib/modules/platform/github/readme.md:L118-L134; renovate/docs/usage/getting-started/running.md:L249-L254; prototype:internal/ghapp/ghapp.go, prototype:internal/config/config.go:L152-L193, prototype:internal/app/app.go:L208-L219, prototype:internal/httpserver/httpserver.go:L34-L47; mog:src/webhook/resolver.go:L170-L177, mog:src/webhook/bitbucket.go:L13-L25; OA:L2579-L2595; https://confluence.atlassian.com/bitbucketserver/event-payload-938025882.html and https://confluence.atlassian.com/bitbucketserver/managing-webhooks-in-bitbucket-server-938025878.html (accessed 2026-11-28); https://docs.github.com/en/rest/apps/apps, https://docs.github.com/en/rest/apps/installations, https://docs.github.com/en/rest/apps/webhooks (accessed 2026-11-28).
 
 ## 4.2 App Sync and start-up tasks
 
@@ -308,16 +348,27 @@ GitHub sends `installation` events, so a slow periodic sync is enough on GitHub 
 One `app-sync` task does these steps. Steps 1 to 3 cover all installations. Steps 4 to 8 apply to each installation of the list, one after the other.
 
 1. Call `GET /app/installations` with the App JWT. Read all pages.
-2. For each installation that the database does not have, insert an `org` row. Mark the installation as new for step 7.
+2. For each installation that the database does not have, insert an `org` row with the tenant whose `tenants[].orgs` list names the account. Mark the installation as new for step 7. If no tenant names the account, insert no row and skip steps 4 to 8 for this installation (rule below).
 3. Find each `org` row whose installation is not in the list. Set its `removed_at`. Then do the removal steps of Section 4.3.5 for its repositories.
 4. If the installation has a `suspended_at` value, do the suspend steps of Section 4.3.4. Do not mint a token for it. Go to the next installation.
 5. If the installation has no `suspended_at` value and its `org` row is suspended, do the unsuspend steps of Section 4.3.4.
 6. Mint an installation token with `permissions: {"metadata": "read"}`. Read all pages of `GET /installation/repositories`.
-7. Upsert each repository by its platform ID (`repo.platform_key`). Apply the repository filter and the repository rules (Section 4.3). A repository that the database does not have is new. Enqueue each new, enabled repository with the reason of Section 4.2.4.
+7. Upsert each repository by its platform ID (`repo.platform_key`). Copy the GitHub field `private` into `repo.private` (ADR-034). Apply the repository filter and the repository rules (Section 4.3). A repository that the database does not have is new. Enqueue each new, enabled repository with the reason of Section 4.2.4.
 8. Mark each `repo` row of the installation that is not in the list as removed (Section 4.3.5).
 9. Write `scheduler_state.last_scheduling` of `sync` (EE-031).
 
 Data-safety rule: a page of step 1 or step 6 can fail. Then the task must not do step 3 or step 8 for the installations of that page. The task fails and retries (Section 4.10.3). A failed list must never remove repositories. (Design decision.)
+
+Installation without a tenant (ADR-026): the account of an installation can be in no `tenants[].orgs` list. Then these rules apply. (Design decision.)
+
+- App Sync inserts no `org` row and no `repo` row for the installation. It continues with the other installations.
+- App Sync logs one warning for each sync. The warning names each such account.
+- App Sync sets the gauge `plumbline_appsync_unassigned_installations` to the number of these installations ([Section 10.4](10-operations.md)).
+- The inbox map ignores each webhook of such an installation (Section 4.5.7).
+- When a later configuration names the account in a tenant, the next App Sync treats the installation as new (`installed`).
+- An account can leave all tenant lists while its `org` row exists. Then App Sync does the removal steps of Section 4.3.5 for this organization, as for an installation that is not in the list.
+
+A scoped task (`app-sync:<installation ID>`) also does steps 1 to 3. Then it does steps 4 to 8 only for its installation. Thus, it finds a removed installation. (Design decision.)
 
 The upsert key is the platform repository ID (`repo.platform_key`), not the name. Thus, a rename or a transfer changes `full_name` and keeps the history, the queue assignment and the repository cache of the repository. (Design decision.)
 
@@ -347,6 +398,8 @@ App Sync writes these fields. The EE field is the name in the API ([Section 7.3]
 | `installedAt`, `removedAt` | As for the organization | EE-021 |
 | `queueName` | Repository assignment, then organization assignment, then `main` | EE-054 |
 
+App Sync also writes `repo.private` from the platform field `private` at each run (ADR-034). No EE field shows it. The RBAC rules of [Section 8.4](08-auth-rbac-ui.md) read the column.
+
 ### 4.2.4 Discovery reasons (U-12)
 
 | Case | Reason | Priority |
@@ -373,15 +426,24 @@ New repositories get `not_before = now + random(0, schedulers.spread)` (Section 
 
 A webhook outage loses events. Each periodic App Sync on GitHub does these steps after step 9 (P1 §4.1):
 
-1. Call `GET /app/hook/deliveries` with `per_page=100`. Follow the `cursor` of the `Link` header to the next page. Stop at the first delivery that is older than the previous periodic App Sync. (Inference: the list is newest first. No GitHub page states the order. M0 checks it.)
-2. For each delivery whose `status` is not `OK` and whose ID is not in `webhook_inbox`, call `POST /app/hook/deliveries/{id}/attempts`. The GitHub example script uses the same `status` rule. The filter `status=failure` is not enough, because it matches only the HTTP codes 400 to 599, and a timeout has no such code. (Inference.)
-3. Stop after 100 redeliveries (initial). The next App Sync continues.
+1. Call `GET /app/hook/deliveries` with `per_page=100`. Follow the `cursor` of the `Link` header to the next page. Stop at the first delivery whose `delivered_at` is not later than `platform.redelivery_after` ([Section 3.2](03-data-model.md)). If the column is empty, stop at the first delivery that is older than 3 days. (Inference: the list is newest first. No GitHub page states the order. M0 checks it.)
+2. Group the listed deliveries by their field `guid`. The `guid` is the `X-GitHub-Delivery` value, and `webhook_inbox.delivery_id` holds the same value. The field `id` is a different, numeric value.
+3. A GUID is complete if one of its deliveries has the `status` `OK`, or if the GUID is in `webhook_inbox`. The GitHub example script uses the same `status` rule. The filter `status=failure` is not enough, because it matches only the HTTP codes 400 to 599, and a timeout has no such code. (Inference.)
+4. Sort the GUIDs by the `delivered_at` of their oldest delivery, the oldest first. For each GUID that is not complete, call `POST /app/hook/deliveries/{id}/attempts` one time, with the numeric `id` of its newest delivery.
+5. Stop after 100 redeliveries (initial). Write the `delivered_at` of the last GUID of step 4 that the task examined into `platform.redelivery_after`. Thus, the next App Sync continues after it.
+
+A redelivery that fails again is a new delivery with the same `guid` and a later `delivered_at`. Thus, the next App Sync lists it again and redelivers the GUID one more time. The rule gives at most one redelivery of a GUID for each sync (ADR-026).
 
 GitHub gives a redelivery the same `X-GitHub-Delivery` value (P1 §4.3; GitHub webhook best practices page). Thus, the inbox removes duplicates (Section 4.5.1). GitHub does not redeliver a failed delivery itself, and it can redeliver only deliveries of the past 3 days. The default App Sync cron runs each 4 hours, so a short outage stays inside that window. An outage of more than 3 days loses events, and the schedulers cover them. `sync.redeliverFailed` (default `true`) turns this off. The controller reads only the delivery IDs of `webhook_inbox`. It never reads a payload (ADR-013).
 
 ### 4.2.7 Start-up tasks (EE-016, EE-019)
 
-"Start-up" means the first time that a process takes the leader lease after its process start. A leader change in a fleet that runs does not repeat the start-up tasks (ADR-005). Thus, both switches are safe with more than one controller replica. EE tells you to turn them off with more than one Server (Renovate spec Section 7.4).
+The start-up tasks run when both of these conditions are true (ADR-005, ADR-026):
+
+- The lease take is the first lease take of the process after its process start. The flag is in process memory.
+- No other process held the lease in the last TTL before the take. This means: the lease of another holder did not end less than one TTL (15 s, [Section 3.4](03-data-model.md)) before the take.
+
+Thus, a start of the fleet after a stop runs the start-up tasks one time. A leader change to a standby replica in a fleet that runs takes the lease inside one TTL, so it does not run them. This applies also to the first lease take of that standby replica. Both switches are thus safe with more than one controller replica. EE tells you to turn them off with more than one Server (Renovate spec Section 7.4).
 
 | YAML key | Environment variable | Values | Default |
 | --- | --- | --- | --- |
@@ -392,7 +454,7 @@ GitHub gives a redelivery the same `X-GitHub-Delivery` value (P1 §4.3; GitHub w
 | --- | --- |
 | `enabled` | The start-up App Sync enqueues new repositories as usual. Then the leader enqueues each enabled repository with reason `schedule-all` and the spread of Section 4.4.5. |
 | `discovered` | The start-up App Sync enqueues only new repositories (Section 4.2.4). |
-| `disabled` | The start-up App Sync enqueues no job. The HOT scheduler selects the new repositories later, because their status is `new`. |
+| `disabled` | The start-up App Sync enqueues no job. The HOT scheduler selects the new repositories later, because their status is `new`. If HOT has the value `always`, the start rule of Section 4.4.2 enqueues them. |
 
 The leader does the start-up steps in this order. The order follows the inference of Renovate spec Section 6.6.
 
@@ -411,7 +473,43 @@ Step C writes the declared objects of Section 4.8.4. If the start-up App Sync fa
 
 On GitLab and Bitbucket DC with `PLUMBLINE_WEBHOOK_URL`, each App Sync inserts one `webhook-reconcile` task for each enabled repository. The task lists the hooks of the repository and compares the URL and the events with the Plumbline hook. Then it adds or repairs the hook. A removed repository gets a remove call. EE adds hooks only to repositories that are not in its database (issue #762). Plumbline also covers repositories that are already in the database (EE-010).
 
-Sources: ADR-003, ADR-005, ADR-013, ADR-017; r1 EE-014 to EE-021, EE-054, U-07, U-12, U-19, U-41; P2 §4.1, §4.2; P1 §4.1; P3 §4.1; https://docs.github.com/en/rest/apps/webhooks, https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries, https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/redelivering-webhooks, https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks (accessed 2026-11-28); Renovate spec Section 6.6, Renovate spec Section 7.4; OA:L2574-L2606, OA:L2976-L3012, OA:L3152-L3157; prototype:internal/hook/hook.go:L59-L69, prototype:internal/ghapp/ghapp.go:L43-L46.
+### 4.2.9 Discovery on GitLab and Bitbucket Data Center (M7)
+
+On these platforms, one `app-sync` task covers the full scope of the bot account (installation ID 0, Section 4.1.7). The task does these steps (ADR-032):
+
+1. Get the bot identity (Section 4.1.7). Write it into the `platform` row.
+2. List the repositories of the bot account. Read all pages.
+3. Group the repositories by their organization (Section 4.1.7). For each organization that the database does not have, insert an `org` row. The tenant rule of Section 4.2.2 applies.
+4. Upsert each repository by its platform ID. Apply the repository filter and the repository rules (Section 4.3).
+5. Enqueue each new, enabled repository with the reason of Section 4.2.4.
+6. Mark each `repo` row that is not in the list as removed (Section 4.3.5).
+7. Set `removed_at` of each `org` row that has no repository in the list.
+8. Insert the `webhook-reconcile` tasks, if `PLUMBLINE_WEBHOOK_URL` has a value (Section 4.2.8).
+9. Write `scheduler_state.last_scheduling` of `sync`.
+
+The data-safety rule of Section 4.2.2 applies: if one page of step 2 fails, the task must not do steps 6 and 7.
+
+| Item | GitLab | Bitbucket Data Center |
+| --- | --- | --- |
+| List call | `GET /projects?min_access_level=30&order_by=id&sort=asc&pagination=keyset&per_page=100`; follow the `Link` header | `GET /rest/api/1.0/repos?permission=REPO_WRITE&limit=100&start=<n>`; follow `nextPageStart` until `isLastPage` |
+| Scope | Projects where the bot has Developer access (level 30) or more (EE-014) | Repositories where the bot has write access (EE-014) |
+| Organization | `namespace.full_path` | `project.key` |
+| Full name | `path_with_namespace` | `<project.key>/<slug>` |
+| Default branch | `default_branch` | `GET /rest/api/1.0/projects/<key>/repos/<slug>/default-branch`, field `displayId` |
+| Fork | `forked_from_project` is present | `origin` is present |
+| Archived | `archived` | `archived` |
+| Private | `visibility` is not `public` | `public` is `false` |
+| `repositorySelection` of the organization | `selected` (design decision) | `selected` (design decision) |
+
+Rules:
+
+- The discovery reasons are those of Section 4.2.4. The first sync of a deployment gives `installed`. A later periodic, start-up or API sync gives `repositories-added-sync`. A sync from a webhook gives `repositories-added`.
+- No lifecycle webhook exists on these platforms, except `repo:modified` and `project:modified` of Bitbucket Data Center (Section 4.5.10). Thus, the periodic sync finds new and removed repositories.
+- The mode `batch` of Section 4.2.5 makes one child task for each group of `sync.batchSize` organizations.
+- `sync.forkProcessing: managed` gives `disabled` on these platforms (Section 4.3.3).
+- The redelivery of Section 4.2.6 does not apply. These platforms have no delivery list for the bot account.
+
+Sources: ADR-003, ADR-005, ADR-013, ADR-017, ADR-026, ADR-032, ADR-034; r1 EE-014 to EE-021, EE-054, U-07, U-12, U-19, U-41; P2 §4.1, §4.2; P1 §4.1; P3 §4.1; https://docs.github.com/en/rest/apps/webhooks, https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries, https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/redelivering-webhooks, https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks (accessed 2026-11-28); Renovate spec Section 6.6, Renovate spec Section 7.4; OA:L2574-L2606, OA:L2976-L3012, OA:L3152-L3157; prototype:internal/hook/hook.go:L59-L69, prototype:internal/ghapp/ghapp.go:L43-L46.
 
 ## 4.3 Repository filter, forks, suspend and unsuspend
 
@@ -476,22 +574,24 @@ GitHub shows a suspended installation with `suspended_at` (prototype:internal/gh
 
 | Event | Effect |
 | --- | --- |
-| Suspend | Set `org.suspended = true`. The API then shows the state `org-suspended` for its repositories. Move each `pending` job to the history with outcome `purged`. Stop each active job with outcome `cancelled` (Section 5.10). The schedulers skip the organization. The inbox map ignores its webhooks. |
+| Suspend | Set `org.suspended = true`. The API then shows the state `org-suspended` for its repositories. Move each `pending` job to the history with outcome `purged`. Insert a `job_cancel` row with the reason `suspend` for each active job (system stop, below). The schedulers skip the organization. The inbox map ignores its webhooks. |
 | Unsuspend | Set `org.suspended = false`. Enqueue one job with reason `unsuspend` for each enabled repository. |
 
 A suspended installation blocks the API access of the App. Thus, an active job can fail and retry with `access-token-error` (Section 5.9). The stop prevents that retry. (Inference.)
+
+System stop (ADR-026): App Sync stops an active job with a row in `job_cancel` ([Section 3.3](03-data-model.md)). The reason is `suspend` for a suspended organization. It is `removed` for a removed repository or organization (Section 4.3.5). `requested_by` is `system:app-sync`. The cancel steps of [Section 5.10](05-execution.md) then stop the job. The outcome is `cancelled`, and the job gets no retry. (Design decision.)
 
 ### 4.3.5 Archive, removal and platform-disabled repositories
 
 | Case | Effect |
 | --- | --- |
 | Archived or platform-disabled repository | `enabled = false`. Move the `pending` job to the history with outcome `purged`. No scheduled job. An unarchive gives `repositories-added`. |
-| Repository not in the list of its installation (removed from the installation, deleted, or transferred out) | `state = removed`, `removed_at = now`, `enabled = false`. Move the `pending` job to the history with outcome `purged`. Stop the active job with outcome `cancelled`. |
+| Repository not in the list of its installation (removed from the installation, deleted, or transferred out) | `state = removed`, `removed_at = now`, `enabled = false`. Move the `pending` job to the history with outcome `purged`. Insert a `job_cancel` row with the reason `removed` for the active job (system stop, Section 4.3.4). |
 | Installation not in the list | `org.removed_at = now`. Each repository of the organization gets the removal effect. |
 
 The history rows, the logs and the reports of a removed repository stay until their retention ends ([Section 3.6](03-data-model.md)).
 
-Sources: ADR-016; r1 EE-018, EE-022, EE-023, U-11, U-37; P2 §4.1; P3 §4.1; Renovate spec Section 6.6, Renovate spec Section 9.3; CO:L305-L311, CO:L432-L441; renovate/lib/util/string-match.ts:L11-L106; renovate/lib/workers/global/autodiscover.ts:L66-L114; renovate/lib/workers/global/config/parse/index.ts:L242-L246; renovate/lib/workers/repository/init/apis.ts:L61-L88; prototype:internal/ghapp/ghapp.go:L43-L46.
+Sources: ADR-016, ADR-026; r1 EE-018, EE-022, EE-023, U-11, U-37; P2 §4.1; P3 §4.1; Renovate spec Section 6.6, Renovate spec Section 9.3; CO:L305-L311, CO:L432-L441; renovate/lib/util/string-match.ts:L11-L106; renovate/lib/workers/global/autodiscover.ts:L66-L114; renovate/lib/workers/global/config/parse/index.ts:L242-L246; renovate/lib/workers/repository/init/apis.ts:L61-L88; prototype:internal/ghapp/ghapp.go:L43-L46.
 
 ## 4.4 Schedulers HOT, COLD, CAPPED and ALL
 
@@ -529,6 +629,7 @@ Rules for `always`:
 - The controller checks HOT, COLD, CAPPED and then ALL. The first scheduler with `always` whose status set contains the new status gives the reason.
 - A repository rule can set `always` for one repository (Section 4.4.7).
 - The enqueue is the normal upsert (Section 4.7.2). Thus, `always` adds at most one entry.
+- Start rule (ADR-026): a repository without a job end gets no entry from the rule above. Thus, the leader enqueues each repository that the scheduler selects one time in two cases. Case 1 is a change of the value to `always` (`scheduler_state.configured_at` changes). Case 2 is the start of the schedulers after a lease take (Section 4.2.7). These entries get the reason of the scheduler and `not_before = now + random(0, schedulers.spread)`. (Design decision.)
 
 ### 4.4.3 Cron syntax (EE-029)
 
@@ -644,7 +745,7 @@ Requirement R7 of Renovate spec Section 10.4 asks for one run each hour or more 
 
 The `automerge` event of Section 4.5.4 also starts a run after a `ci-ok` check passes. [Section 12.10](12-h3xinfra-deployment.md) holds the full coderpunch values.
 
-Sources: ADR-002, ADR-005, ADR-021, ADR-022; r1 EE-024 to EE-032, EE-035, U-04 to U-07, U-20; P2 §4.3; P1 §4.2; P3 §4.2; r2 §7.3; Renovate spec Section 6.7, Renovate spec Section 7.4, Renovate spec Section 10.3, Renovate spec Section 10.4; OA:L2503-L2527; https://github.com/netresearch/go-cron (README, accessed 2026-11-28, as read by P3 §4.2).
+Sources: ADR-002, ADR-005, ADR-021, ADR-022, ADR-026; r1 EE-024 to EE-032, EE-035, U-04 to U-07, U-20; P2 §4.3; P1 §4.2; P3 §4.2; r2 §7.3; Renovate spec Section 6.7, Renovate spec Section 7.4, Renovate spec Section 10.3, Renovate spec Section 10.4; OA:L2503-L2527; https://github.com/netresearch/go-cron (README, accessed 2026-11-28, as read by P3 §4.2).
 
 ## 4.5 Webhook intake and the event map
 
@@ -668,12 +769,12 @@ For each request, the role does these steps:
 
 1. Read the body up to 25 MiB. A larger body gets `413`. GitHub caps payloads at 25 MB (P2 §4.4; prototype:internal/httpserver/httpserver.go:L32).
 2. Check `X-Hub-Signature-256`: the prefix `sha256=` and the hex HMAC-SHA256 of the raw body, with a constant-time comparison. A bad or absent signature gets `401` (prototype:internal/httpserver/httpserver.go:L34-L47).
-3. Read `X-GitHub-Event` and `X-GitHub-Delivery`, and the top-level `action` of the body. If a header is absent or the body is not JSON, answer `400`.
-4. Insert one row: delivery ID, platform, event, action and the body as `jsonb`, with `ON CONFLICT (delivery_id) DO NOTHING`. Send `NOTIFY plumbline_inbox` in the same transaction (I-06). [Section 3.3](03-data-model.md) gives the statement.
+3. Read the headers `X-GitHub-Event` and `X-GitHub-Delivery`. If a header is absent or empty, answer `400`. Do not parse the body (ADR-029).
+4. Insert one row: delivery ID, platform, event and the raw body as bytes (`webhook_inbox.body`), with `ON CONFLICT (delivery_id) DO NOTHING`. The column `action` stays `NULL`. Send `NOTIFY plumbline_inbox` in the same transaction (I-06). [Section 3.3](03-data-model.md) gives the statement.
 5. Answer `202` with an empty JSON object. A duplicate delivery ID also gets `202`.
 6. If the insert fails, answer `503`. GitHub then shows the delivery as failed, and App Sync can ask for a redelivery (Section 4.2.6).
 
-The role reads no field of the body except `action`. GitHub wants a `2XX` answer within 10 seconds (P1 §4.3). The insert is the only work of the request, so the answer is fast. (Inference.)
+The role reads no field of the body. It refuses a request only for its size (`413`), its signature (`401`) or a header (`400`). A body that is not JSON still gets `202` and an inbox row. The inbox worker handles it (Section 4.5.2). GitHub wants a `2XX` answer within 10 seconds (P1 §4.3). The insert is the only work of the request, so the answer is fast. (Inference.)
 
 | Setting | Default | Rule | Source |
 | --- | --- | --- | --- |
@@ -686,13 +787,13 @@ EE has the public default secret `renovate` (EE-038). Plumbline has no default s
 
 The `inbox-map` workers of `plumbline-api` claim inbox rows with `FOR UPDATE SKIP LOCKED`, the oldest first. `LISTEN plumbline_inbox` wakes them. A poll each 5 s is the fallback (I-06). For each row, a worker does these steps:
 
-1. Parse the body with `EventMapper.Parse`.
+1. Parse the body with `EventMapper.Parse`. Write the top-level field `action` into the column `action`. If the body is not JSON, or its top level is not an object, write `result = ignored` with the error `invalid-json` and stop (ADR-029).
 2. Check each repository name with the prototype rule `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`, with no dot-only segment (prototype:internal/hook/hook.go:L193-L218). A bad name gives an `ActionIgnore`.
 3. Find the repository by its platform ID. Then build the `RepoView` (Section 4.5.3).
 4. Call `EventMapper.Map`. Run each action that it returns, in one transaction with the update of the row.
 5. Write `processed_at` and `result`: `mapped` if an enqueue or a task insert ran, else `ignored`. Set `platform.last_valid_webhook_at` to the `received_at` of the row if that is newer.
 
-A worker that stops in the middle leaves the row claimable. The next worker repeats it. The enqueue upsert and the task dedup key make a repeat safe (Section 4.7.2, 4.10.1). A parse or map error rolls back. After 3 attempts (initial), the row gets `result = failed` (Section 3.3). The gauge `plumbline_webhook_inbox_backlog` counts the open rows (Section 10.4).
+A worker that stops in the middle leaves the row claimable. The next worker repeats it. The enqueue upsert and the task dedup key make a repeat safe (Section 4.7.2, 4.10.1). Another parse error, a map error or a database error rolls back. After 3 attempts (initial), the row gets `result = failed` (Section 3.3). The gauge `plumbline_webhook_inbox_backlog` counts the open rows (Section 10.4).
 
 The map runs in `plumbline-api`, not in the controller. Thus, the holder of the App key never parses a webhook payload (ADR-013). The API role reads the bot identity from the `platform` row that the controller writes.
 
@@ -711,6 +812,7 @@ These terms have one meaning in this section:
 | Configuration file | A path in the configuration-file set (list B below) |
 | Package file | A path in the package-file set (list C below) |
 | Checkbox change | The new body has more checked boxes (`- [x]` or `- [X]`) than `changes.body.from`, and it has a Renovate marker (mog:src/webhook/renovateCheckbox.go:L9-L59) |
+| Renovate marker | A string of the marker list below (list D). The match is an exact substring match with the case as written. |
 | Check suite that passes | Conclusion `success`, `neutral` or `skipped` (prototype:internal/hook/hook.go:L71-L75) |
 
 List A, the base-branch set (EE-039):
@@ -729,10 +831,43 @@ List B, the configuration-file set:
 List C, the package-file set:
 
 - `repo.package_files` of the last report.
-- The paths that match the built-in patterns of the prototype (prototype:internal/hook/hook.go:L100-L138).
+- The paths that match the built-in patterns of the table below.
 - The paths that match `webhook.pushExtraPatterns`.
 
 The pattern rules for package files are those of the prototype (prototype:internal/hook/hook.go:L140-L150). A pattern with `/` matches the full path with Go `path.Match`, and `*` does not cross `/`. A pattern without `/` matches the base name at any depth. The loader refuses the pattern `**` at start (prototype:internal/config/config.go:L331-L339).
+
+The built-in patterns are these (initial, ADR-028). They come from the default `managerFilePatterns` of the CLI managers (Renovate spec Section B.3), changed to the glob form of the rule above.
+
+| Ecosystem | Built-in patterns |
+| --- | --- |
+| npm, Bun, Deno | `package.json`, `package-lock.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `yarn.lock`, `.yarnrc.yml`, `bun.lock`, `bun.lockb`, `deno.json`, `deno.jsonc`, `deno.lock`, `.nvmrc` |
+| Go | `go.mod`, `go.sum` |
+| Python | `requirements*.txt`, `*requirements.txt`, `requirements*.pip`, `pyproject.toml`, `poetry.lock`, `uv.lock`, `Pipfile`, `Pipfile.lock`, `setup.py`, `setup.cfg` |
+| Rust | `Cargo.toml`, `Cargo.lock` |
+| Ruby | `Gemfile`, `Gemfile.lock`, `*.gemspec` |
+| PHP | `composer.json`, `composer.lock` |
+| Java, Kotlin | `pom.xml`, `*.gradle`, `*.gradle.kts`, `gradle.properties`, `*.versions.toml`, `gradle-wrapper.properties`, `maven-wrapper.properties` |
+| .NET | `*.csproj`, `*.fsproj`, `*.vbproj`, `*.props`, `*.targets`, `global.json`, `dotnet-tools.json` |
+| Containers | `Dockerfile`, `Dockerfile.*`, `*.Dockerfile`, `Containerfile`, `docker-compose*.yml`, `docker-compose*.yaml`, `compose*.yml`, `compose*.yaml` |
+| Kubernetes and Helm | `Chart.yaml`, `Chart.lock`, `values.yaml`, `requirements.yaml`, `helmfile.yaml`, `kustomization.yaml`, `kustomization.yml` |
+| Terraform | `*.tf`, `*.tofu`, `.terraform-version`, `.terraform.lock.hcl`, `terragrunt.hcl` |
+| CI | `.github/workflows/*.yml`, `.github/workflows/*.yaml`, `action.yml`, `action.yaml`, `.gitlab-ci.yml`, `.gitlab-ci.yaml`, `.circleci/config.yml` |
+| Tool versions | `.tool-versions`, `mise.toml`, `.mise.toml`, `.pre-commit-config.yaml`, `galaxy.yml`, `.devcontainer.json`, `.devcontainer/devcontainer.json` |
+
+Rules for the table:
+
+- The table is a start value, not the full manager list of the CLI. The paths of the last report (first item of list C) cover each other manager that a repository uses.
+- The lock file names come from the lock file column of the same reference table, and from the usual names of each tool.
+- The port of `hook.go` in M0 compares the table with `packageFilePatterns` of the prototype (prototype:internal/hook/hook.go:L100-L138). An ADR records each difference and the pattern that Plumbline keeps (ADR-028).
+- A miss costs one delay until the next schedule. The mode `any` of `webhook.pushTrigger` removes the list from the decision.
+
+List D, the Renovate markers (Renovate spec Section 2.23, Section 3.17):
+
+- In a pull request body: `<!-- rebase-check -->`, or `<!--renovate-debug:`.
+- In an issue body: `<!-- approve-all-pending-prs -->`, `<!-- create-all-awaiting-schedule-prs -->`, `<!-- create-all-rate-limited-prs -->`, `<!-- rebase-all-open-prs -->` or `<!-- create-config-migration-pr -->`.
+- In an issue body: `<!-- <name>-branch=`, where `<name>` is `approve`, `approveGroup`, `unschedule`, `unlimit`, `retry`, `approvePr`, `rebase`, `unpend`, `other` or `recreate`.
+
+The CLI writes each marker as an HTML comment, for example ` - [ ] <!-- approve-branch=renovate/lodash-4.x -->` (Renovate spec Section 2.23). The port in M0 compares list D with the strings of the mogenius code and of the prototype tests. An ADR records each difference (ADR-028).
 
 The ingest of [Section 7.6](07-api-reporting-events.md) writes the report columns from the last CLI report of the repository ([Section 3.2](03-data-model.md)). The CLI report holds `branches`, `packageFiles`, `defaultBranch`, `dependencyDashboardIssue`, `configFileName` and `status` (renovate/lib/instrumentation/types.ts:L53-L84). A branch entry holds `branchName`, `baseBranch`, `prNo` and `automerge` (renovate/lib/util/cache/repository/types.ts:L68-L134). The paths of `repo.package_files` come from `packageFiles[*][].packageFile` and `lockFiles` (renovate/lib/modules/manager/types.ts:L138, L170-L171).
 
@@ -765,6 +900,7 @@ type MapConfig struct {
 	CheckTrigger          string   // "renovate-branches" (default), "off"
 	DisabledReposHandling string   // "minimal" (default), "full"
 	RemediateEnabled      bool
+	TenantOrgs            []string // all tenants[].orgs values (Section 4.5.7, rule no-tenant)
 }
 
 type ActionKind int
@@ -794,8 +930,9 @@ type Event struct {
 	Action         string
 	DeliveryID     string
 	InstallationID int64
+	Account        string // installation.account.login, else repository.owner.login; "" if absent
 	Sender         Actor
-	Repo           *RepoRef         // nil for installation, ping, security_advisory
+	Repo           *RepoRef         // nil for installation, installation_repositories, ping, security_advisory
 	Push           *PushEvent       // push
 	PullRequest    *PullRequestEvent // pull_request
 	Issue          *IssueEvent      // issues
@@ -931,7 +1068,7 @@ Notes on the table:
 | `webhook.disabledReposHandling` | `PLUMBLINE_WEBHOOK_DISABLED_REPOS_HANDLING` | `minimal` | EE-041 |
 | `webhook.debounce` | `PLUMBLINE_WEBHOOK_DEBOUNCE` | `10s` (initial) | ADR-004 |
 
-The GitLab and Bitbucket DC maps are M7 work (U-03). They use the same reasons and the same rules of Sections 4.5.5 to 4.5.7.
+Section 4.5.10 gives the GitLab and Bitbucket DC maps (M7, U-03, ADR-032). They use the same reasons and the same rules of Sections 4.5.5 to 4.5.7.
 
 ### 4.5.5 Debounce
 
@@ -961,7 +1098,8 @@ The map applies these rules before the table of Section 4.5.4. The first rule th
 
 | Case | Rule | Source |
 | --- | --- | --- |
-| Event without a repository (`installation`, `security_advisory`, `ping`) | Go to the table | — |
+| The event names an account (`Event.Account`), and no `tenants[].orgs` list has it | Ignore. The row gets the result `ignored` and the rule `no-tenant`. | ADR-026; Section 4.2.2 |
+| Event without a repository (`installation`, `installation_repositories`, `security_advisory`, `ping`) | Go to the table | — |
 | Repository not in the database; installation known | `app-sync` for the installation. No job. | Design decision |
 | Repository and installation not in the database | Ignore | U-42 |
 | Organization suspended or removed | Ignore, except rows 2 to 15 | U-11 |
@@ -1004,7 +1142,99 @@ OD-1 tells Plumbline to port the webhook map of the prototype. This table gives 
 
 The prototype answers `500` when an enqueue fails (prototype:internal/httpserver/httpserver.go:L180-L189). Plumbline answers `503` only when the inbox insert fails. The map runs later (Section 4.5.1).
 
-Sources: ADR-004, ADR-012, ADR-013, ADR-021; OD-1; r1 EE-004, EE-036 to EE-043, U-03, U-42, §4; P2 §4.4; P1 §4.3; P3 §4.3; J §3.3; Renovate spec Section 6.5, Renovate spec Section 6.8; OA:L2744-L2748; prototype:internal/hook/hook.go, prototype:internal/hook/hook_test.go, prototype:internal/httpserver/httpserver.go:L32-L47, L155-L190, prototype:internal/config/config.go:L312-L382; mog:src/webhook/renovateCheckbox.go:L9-L59; renovate/lib/config/app-strings.ts:L6-L15; renovate/lib/config/options/index.ts:L346-L353, L2471-L2476; renovate/lib/instrumentation/types.ts:L53-L84; renovate/lib/util/cache/repository/types.ts:L68-L134; renovate/lib/modules/manager/types.ts:L138, L170-L171; https://docs.github.com/en/webhooks/webhook-events-and-payloads (25 MB cap, default `installation` events, 2048 commits for `push`, 10 branches for `status`) and https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks (2XX within 10 seconds), accessed 2026-11-28.
+### 4.5.10 GitLab and Bitbucket Data Center event maps (M7, U-03)
+
+No EE source documents these maps (U-03). The EE sources give only the events that add a job (Renovate spec Section 6.8). The maps below are design decisions (ADR-032). They have the form of the GitHub map: the rules of Section 4.5.7 apply first, then the first row that matches decides. The terms are those of Section 4.5.3. The debounce and the bot loop guard are those of Sections 4.5.5 and 4.5.6.
+
+Intake on these platforms (`WebhookVerifier`, Section 4.5.1):
+
+| Item | GitLab | Bitbucket Data Center |
+| --- | --- | --- |
+| Signature check | `X-Gitlab-Token` equals the webhook secret | HMAC-SHA256 in `X-Hub-Signature` |
+| `Delivery.Event` | `X-Gitlab-Event`, for example `Push Hook` | `X-Event-Key`, for example `repo:refs_changed` |
+| `Delivery.ID` | `X-Gitlab-Event-UUID` | `X-Request-Id` |
+| A header is absent | `400` | `400` |
+
+Fields that the GitLab map reads:
+
+| Term | GitLab field |
+| --- | --- |
+| Repository ID, full name, default branch | `project.id`, `project.path_with_namespace`, `project.default_branch` |
+| Sender | Push: `user_id`, `user_username`. Other hooks: `user.id`, `user.username`. |
+| Push | `ref`, `after` (40 zeros for a deleted branch), `commits[].added`, `commits[].modified`, `commits[].removed`, `total_commits_count` |
+| Merge request | `object_attributes.iid`, `action`, `state`, `source_branch`, `author_id`, `description`; `changes.title`, `changes.description.previous`, `changes.labels.current` |
+| Issue | `object_attributes.iid`, `action`, `author_id`, `description`; `changes.description.previous` |
+
+GitLab map:
+
+| # | Hook and action | Condition | Plumbline result |
+| --- | --- | --- | --- |
+| G1 | `Push Hook` | `after` is 40 zeros (branch deleted) | No job |
+| G2 | `Push Hook` | Base branch; a changed path is a configuration file | `renovate-config-commit` (40) |
+| G3 | `Push Hook` | Base branch; a changed path is a package file; `pushTrigger` is not `config` | `main-commit` (40) |
+| G4 | `Push Hook` | Base branch; `total_commits_count` is larger than the number of `commits` entries, or a commit has no file lists | `main-commit` (40), fail open |
+| G5 | `Push Hook` | Base branch; other paths | No job; `main-commit` (40) in mode `any` |
+| G6 | `Push Hook` | Onboarding branch; sender is not the bot | `onboarding-update` (100) |
+| G7 | `Push Hook` | Bot branch; sender is not the bot | `pr-update` (90) |
+| G8 | `Push Hook` | Other branches; or a bot push to a branch that is not a base branch | No job |
+| G9 | `Merge Request Hook` `merge` | Bot merge request; sender is not the bot | `manual-pr-merge` (70) |
+| G10 | `Merge Request Hook` `merge` | Sender is the bot | `automerge` (30) |
+| G11 | `Merge Request Hook` `close` | Bot merge request; sender is not the bot | `manual-pr-close` (20) |
+| G12 | `Merge Request Hook` `update` | Onboarding merge request; sender is not the bot | `onboarding-update` (100) |
+| G13 | `Merge Request Hook` `update` | Open bot merge request; checkbox change in `description`; sender is not the bot | `rebase-request` (120) |
+| G14 | `Merge Request Hook` `update` | Open bot merge request; `changes.labels.current` has the rebase label and the previous list does not; sender is not the bot | `rebase-request` (120) |
+| G15 | `Merge Request Hook` `update` | Closed bot merge request (`state` is `closed`); `changes.title` is present; sender is not the bot | `closed-pr-rename` (80) |
+| G16 | `Merge Request Hook` `update`, `reopen` | Open bot merge request; other change; sender is not the bot | `pr-update` (90) |
+| G17 | `Merge Request Hook` any action | Not a bot merge request, or sender is the bot (except G10) | No job |
+| G18 | `Issue Hook` `update` | The issue is the Dependency Dashboard issue, or the bot is the author and the body has a Renovate marker; checkbox change; sender is not the bot | `dependency-dashboard` (110) |
+| G19 | `Issue Hook` other | Other issues, other actions, or sender is the bot | No job |
+| G20 | All other hooks | None | No job |
+
+Notes on the GitLab map:
+
+- A GitLab push payload holds at most 20 commits. `total_commits_count` gives the real number. Thus, row G4 is the fail-open rule of row 19 of the GitHub map.
+- The EE trigger list has no pipeline hook (Section 4.1.4). Thus, no GitLab event gives `automerge` after a pipeline that passes. The schedulers cover this case.
+- A project or group webhook sends no event for a new or a removed project. App Sync finds these changes (Section 4.2.9).
+- The EE trigger list has no tag push hook. A `Tag Push Hook` matches row G20.
+
+Fields that the Bitbucket Data Center map reads:
+
+| Term | Bitbucket Data Center field |
+| --- | --- |
+| Repository ID, full name | `repository.id`; `repository.project.key` and `repository.slug`. For `pr:modified`: `pullRequest.toRef.repository`. |
+| Sender | `actor.id`, `actor.name` |
+| Push | `changes[]`, each with `ref.displayId`, `ref.type` (`BRANCH` or `TAG`) and `type` (`ADD`, `UPDATE` or `DELETE`) |
+| Pull request | `pullRequest.id`, `state` (`OPEN`, `MERGED` or `DECLINED`), `fromRef.displayId`, `author.user`, `title`, `description`; `previousTitle`, `previousDescription` |
+
+Bitbucket Data Center map:
+
+| # | Event key | Condition | Plumbline result |
+| --- | --- | --- | --- |
+| B1 | `repo:refs_changed` | A change with `ref.type` `TAG`, or with `type` `DELETE` | No job for this change |
+| B2 | `repo:refs_changed` | A change of a base branch | `main-commit` (40). The payload has no file list (Section 4.1.5). |
+| B3 | `repo:refs_changed` | A change of the onboarding branch; sender is not the bot | `onboarding-update` (100) |
+| B4 | `repo:refs_changed` | A change of a bot branch; sender is not the bot | `pr-update` (90) |
+| B5 | `repo:refs_changed` | Other branches; or a bot push to a branch that is not a base branch | No job |
+| B6 | `pr:modified` | Onboarding pull request; sender is not the bot | `onboarding-update` (100) |
+| B7 | `pr:modified` | Open bot pull request; checkbox change between `previousDescription` and `description`; sender is not the bot | `rebase-request` (120) |
+| B8 | `pr:modified` | Bot pull request with the state `MERGED` or `DECLINED`; `title` is not equal to `previousTitle`; sender is not the bot | `closed-pr-rename` (80) |
+| B9 | `pr:modified` | Open bot pull request; other change; sender is not the bot | `pr-update` (90) |
+| B10 | `pr:modified` | Not a bot pull request, or sender is the bot | No job |
+| B11 | `repo:modified` | None | `app-sync`: record update. A new name gives `repositories-added` (60), as row 10 of the GitHub map. |
+| B12 | `project:modified` | None | `app-sync` only. No job. |
+| B13 | All other keys, for example `diagnostics:ping` | None | No job. The delivery counts for webhook health (Section 4.5.8). |
+
+Notes on the Bitbucket Data Center map:
+
+- One `repo:refs_changed` payload can hold more than one change. The map applies rows B1 to B5 to each change. The result with the highest priority wins.
+- Row B2 applies in each mode of `webhook.pushTrigger`, because the payload has no file list. With `disabledReposHandling: minimal`, it is the fail-open case of Section 4.5.7.
+- The EE event list has no key for a merge or a decline of a pull request (Section 4.1.5). A merge shows as a push to the base branch (row B2). Thus, no Bitbucket event gives `manual-pr-merge`, `manual-pr-close` or `automerge`. The schedulers cover a decline.
+- Bitbucket Data Center has no issues and no pull request labels. Thus, no event gives `dependency-dashboard`, and the rebase label rule does not apply.
+- `app-sync` on these platforms is the full sync with the dedup key `app-sync:0` (Section 4.2.9).
+
+(Inference: the header names and the payload fields of both maps come from the public webhook documentation of the two platforms. No file of this repository gives them. The adapter suite of M7 checks them against real payloads, [Section 13.2](13-testing-milestones.md).)
+
+Sources: ADR-004, ADR-012, ADR-013, ADR-021, ADR-026, ADR-028, ADR-029, ADR-032; OD-1; r1 EE-004, EE-036 to EE-043, U-03, U-42, §4; P2 §4.4; P1 §4.3; P3 §4.3; J §3.3; Renovate spec Section 2.23, Renovate spec Section 3.17, Renovate spec Section 6.5, Renovate spec Section 6.8, Renovate spec Section B.3; OA:L2744-L2748; prototype:internal/hook/hook.go, prototype:internal/hook/hook_test.go, prototype:internal/httpserver/httpserver.go:L32-L47, L155-L190, prototype:internal/config/config.go:L312-L382; mog:src/webhook/renovateCheckbox.go:L9-L59; renovate/lib/config/app-strings.ts:L6-L15; renovate/lib/config/options/index.ts:L346-L353, L2471-L2476; renovate/lib/instrumentation/types.ts:L53-L84; renovate/lib/util/cache/repository/types.ts:L68-L134; renovate/lib/modules/manager/types.ts:L138, L170-L171; https://docs.github.com/en/webhooks/webhook-events-and-payloads (25 MB cap, default `installation` events, 2048 commits for `push`, 10 branches for `status`) and https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks (2XX within 10 seconds), accessed 2026-11-28.
 
 ## 4.6 Job reasons and priorities
 
