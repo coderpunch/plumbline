@@ -152,7 +152,7 @@ The keys r1 to r4, P1 to P3, J, design.md, ctx, owner-decisions.md and reconcile
 | ctx | `context.md`: the request, the environment and the constraints |
 | owner-decisions.md | `owner-decisions.md`: the owner decisions of 2026-11-28 (OD-1 to OD-4, and the defaults of the other questions) |
 | reconcile.md | `reconcile.md`: the list of the canonical values that make the parts agree (2026-11-28) |
-| Renovate spec Section N.M | `/workspaces/h3xinfra-private/docs/renovate-specification/`. The design evidence (r1 to r4) uses the short form "Spec N.M" for the same sections. |
+| Renovate spec Section N.M | [`docs/reference/renovate-specification/`](../reference/renovate-specification/README.md) in this repository. The design evidence (r1 to r4) uses the short form "Spec N.M" for the same sections. |
 | `renovate/<path>:L<n>` | Renovate OSS clone at `317eb0752dd7` |
 | `renovate-ce-ee/<path>:L<n>` | Mend documentation clone at `e0b0aba1cf7c` |
 | OA | `renovate-ce-ee/docs/openapi-enterprise.yaml` |

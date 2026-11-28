@@ -68,7 +68,7 @@ Pool rules:
 ### 3.1.2 Database options that Plumbline does not use by default
 
 - **EE-091 SQLite: not covered.** This is the default of Q1, and the owner can change it. Plumbline runs only on Kubernetes with PostgreSQL. A developer uses a throwaway PostgreSQL through the test helper of Section 3.7.8.
-- **EE-093 Amazon RDS IAM authentication: partial.** On CNPG, the roles use passwords. M7 adds a password provider hook. An RDS IAM provider comes only if a user needs it. If the environment has `PGPASSWORD` and a provider, the process does not start. EE has the same rule ([Renovate spec Section 7.7](../renovate-specification/07-mend-renovate-ee.md)).
+- **EE-093 Amazon RDS IAM authentication: partial.** On CNPG, the roles use passwords. M7 adds a password provider hook. An RDS IAM provider comes only if a user needs it. If the environment has `PGPASSWORD` and a provider, the process does not start. EE has the same rule ([Renovate spec Section 7.7](../reference/renovate-specification/07-mend-renovate-ee.md)).
 
 ```go
 // PasswordProvider gives the password for one new connection.

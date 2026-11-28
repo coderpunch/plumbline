@@ -39,17 +39,23 @@ It lists the parts, the conventions and the decisions of the owner.
 | [appendix-a-ee-parity.md](docs/specification/appendix-a-ee-parity.md) | EE parity map |
 | [appendix-b-decisions.md](docs/specification/appendix-b-decisions.md) | Decision records |
 
+## Reference: the Renovate product family specification
+
+[docs/reference/renovate-specification/](docs/reference/renovate-specification/README.md)
+specifies the Renovate OSS CLI, Mend Renovate CE, Mend Renovate EE and
+Mend Renovate Cloud. It is the baseline that Plumbline must match. The
+Plumbline specification cites it as "Renovate spec Section N.M".
+
 ## Sources outside this repository
 
-The specification cites two sources that are not in this repository:
+The research evidence of both specifications is not in this repository. It
+is on the local disk of the `h3xinfra-private` checkout. Git ignores the
+`evidence/` directory there.
 
-- The Renovate product family specification. It is in
-  `docs/renovate-specification/` of the `h3xinfra-private` checkout. The
-  specification cites it as "Renovate spec Section N.M".
-- The design evidence: research, proposals, judge scores and
-  reconciliation records. It is in `evidence/2026-11-28-plumbline-design/` of the
-  `h3xinfra-private` checkout. Git ignores that directory, so it is only on
-  the local disk.
+| Evidence | Directory |
+| --- | --- |
+| Plumbline design: research, proposals, judge scores and reconciliation records | `evidence/2026-11-28-plumbline-design/` |
+| Renovate specification: saved pages, registry reads and scripts (the `spec/` paths) | `evidence/2026-11-28-renovate-specification/` |
 
 ## License
 
