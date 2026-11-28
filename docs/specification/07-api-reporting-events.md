@@ -43,14 +43,15 @@ Plumbline ports the server timeouts of the prototype for `plumbline-webhook` (OD
 | Role | `ReadHeaderTimeout` | `ReadTimeout` | `WriteTimeout` | `IdleTimeout` | Write deadline that the handler sets |
 | --- | --- | --- | --- | --- | --- |
 | `plumbline-webhook`, `plumbline-controller` | 10 s | 60 s | 30 s | 90 s | None |
-| `plumbline-api`, and the optional role `ui` | 10 s | 60 s | None | 90 s | 30 s for the full response. A log download and the live log stream are the exceptions: 30 s for each write. |
+| `plumbline-api`, and the optional role `ui` | 10 s | 60 s. The upload routes of the job API: a read deadline of 300 s (initial). | None | 90 s | 30 s for the full response. A log download and the live log stream are the exceptions: 30 s for each write. |
 | `depot-http` | 10 s | None | None | 90 s | 60 s (initial) for each write |
 
 These rules apply to the table:
 
 - A handler sets its write deadline through `http.ResponseController`. (Design decision.)
 - "For each write" means that the handler moves the deadline forward before each write. No deadline runs before the first write.
-- The `ReadTimeout` of `plumbline-api` and the body limits of Section 7.5 apply to the uploads of the job API.
+- The handler of each `PUT` route of the job API sets a read deadline of 300 s (initial) for the request body. The wrapper waits up to 300 s for one upload ([Section 5.3](05-execution.md)). The handler sets its write deadline of 30 s after it read the body. The body limits of Section 7.5 apply.
+- All other routes of `plumbline-api` keep the `ReadTimeout` of 60 s.
 - `depot-http` has no server limit for the time before the first write. Its request rules bound that time: the budget queue wait and the upstream timeouts (Section 6.6, [Section 6.8](06-depot.md)). Thus a queue wait and a long body are legal.
 - The values of `plumbline-controller` are a design decision. Its port 9090 has only short responses, thus it keeps the prototype values.
 
@@ -128,7 +129,11 @@ The path parameter `org` is one segment on GitHub. On GitLab it is the full grou
 2. A client can also send the literal form. The next table tells how the router finds `org` then.
 3. The router matches the fixed paths `/api/v1/orgs`, `/api/v1/orgs/-/libyears` and `/api/v1/orgs/-/rate-limit` before the paths with `{org}`.
 4. A segment of `org` must not be empty or `-`. Else the request gets `400` with `plumblineCode: invalid-org-repo`.
-5. An `org` value that matches no organization gets `404` with `org-not-found`. On GitHub, each value with `/` is such a value.
+5. An `org` value can match no organization. On GitHub, each value with `/` is such a value. The answer then depends on the caller and on the operation:
+   - A caller that has no scope on the value gets `403`. This is each caller with RBAC scopes only ([Section 8.4](08-auth-rbac-ui.md)).
+   - A caller with the server API secret or a `system` grant gets `404` with `org-not-found`, but only on an operation whose OA entry has a `404`. These are `assignOrgQueue`, `clearOrgQueue`, `orgLibYears`, `getOrgRateLimitSnapshot` and `getOrgStats`.
+   - Three operations have no `404` in OA (rows 23, 25 and 31 of Section 7.3.1). On them, the same caller gets the empty answer. `getOrgRepos` returns `200` with `[]`. `enqueueOrgPackageJobs` returns `202` with `{"matchedRepositories": 0}`. `orgPackagesGraphql` returns `200` with lists that have no nodes.
+   - Thus, this rule adds no difference from OA to the table of Section 7.11.
 
 | Path shape | `org` in the literal form |
 | --- | --- |
@@ -174,6 +179,7 @@ The `409` errors have one more rule. OA gives no example for its `ConflictError`
 | `413`, `415`, `422` | `ErrorResponse` | The HTTP reason phrase | Job API only: an upload that the API refuses (Section 7.5). |
 | `500` | `ErrorResponse` with message `internal error` | `Internal Server Error` | Any internal fault, for example a database that is not reachable. |
 | `502` | `ErrorResponse` with the list `replicas` | `Bad Gateway` | Extension API only: a `depot-http` replica did not answer (Section 7.4). |
+| `503` | `ErrorResponse`, with the header `Retry-After` | `Service Unavailable` | The platform does not answer the permission lookup of an RBAC caller (Section 8.4). OA has no `503`. Both modes send it (Section 7.11). |
 
 `url` is the URL of the request as the server received it: the scheme, the `Host` header and the escaped path. It has no query string. (Design decision.)
 
@@ -199,7 +205,8 @@ The `409` errors have one more rule. OA gives no example for its `ConflictError`
 | `invalid-org-repo` | `400` | `orgRepo` fails rule 5 of "Paths and the `orgRepo` parameter", or `org` has an empty segment or the segment `-`. |
 | `repo-not-installed` | `404` | The repository is not in the database, or its row has a `removed_at` time. |
 | `installation-suspended` | `404` | The installation of the organization is suspended. |
-| `org-not-found` | `404` | The organization is not in the database. |
+| `org-not-found` | `404` | The organization is not in the database. Only for a caller with the server API secret or a `system` grant, and only on an operation whose OA entry has a `404` (rule 5 of the `org` rules). |
+| `rbac-unavailable` | `503` | The platform does not answer the permission lookup of an RBAC caller (`429`, `5xx` or a timeout). The response has `Retry-After` (Section 8.4). |
 | `queue-not-found` | `404` | The worker queue does not exist. |
 | `reserved-queue-name` | `400` | The name is `main`, `all` or `null` where OA refuses it. |
 | `queue-exists` | `409` | A queue with this name exists. |
@@ -347,7 +354,7 @@ Seven request schemas set `additionalProperties: false`: `EnqueueJobOptions`, `A
 - `/plumbline/v1` has its own OpenAPI file (Section 7.4) and follows SemVer.
 - Plumbline implements OA at commit `e0b0aba1cf7c`. A new OA version needs a manual review and a new conformance run (Section 7.11). (Design decision.)
 
-Sources: OA:L1555-L1703, OA:L1705-L1868, OA:L2038-L2058, OA:L2148-L2215, OA:L2243-L2262, OA:L2489-L2502, OA:L3612-L3614; renovate-ce-ee/docs/api.md:L50-L54; PKG:L12-L20; r1 EE-096, EE-105 to EE-110, EE-145, EE-164, EE-166, U-21, §4; TM-23; ADR-011, ADR-012, ADR-016, ADR-018, ADR-027, ADR-032; J §4.2; prototype:internal/httpserver/httpserver.go:L88-L89; prototype:docs/components/http-api.md:L204-L209; OD-1, OD-3; requirements FR-API-005 to FR-API-012.
+Sources: OA:L1555-L1703, OA:L1705-L1868, OA:L2038-L2058, OA:L2148-L2215, OA:L2243-L2262, OA:L2489-L2502, OA:L3612-L3614; renovate-ce-ee/docs/api.md:L50-L54; PKG:L12-L20; r1 EE-096, EE-105 to EE-110, EE-145, EE-164, EE-166, U-21, §4; TM-23; ADR-011, ADR-012, ADR-016, ADR-018, ADR-027, ADR-032, ADR-034; J §4.2; prototype:internal/httpserver/httpserver.go:L88-L89; prototype:docs/components/http-api.md:L204-L209; OD-1, OD-3; requirements FR-API-005 to FR-API-012.
 
 ## 7.3 The 35 EE REST operations
 
@@ -760,17 +767,20 @@ A job of the repository that runs during a roll back or a delete can still uploa
 | `triggerRef` | string | `null` if absent | The webhook delivery ID or the scheduler fire |
 | `addedAt` | timestamp | Never `null` | Time of the enqueue |
 | `notBefore` | timestamp | `null` for a finished job | Earliest claim time |
-| `claimedAt`, `startedAt`, `lastAlive` | timestamp | `null` before the event | Times of the newest attempt |
+| `claimedAt` | timestamp | `null` in state `pending`, and for a job that ended in state `pending` | Time of the newest claim |
+| `startedAt` | timestamp | `null` before the state `running` | Start time of the container of the newest attempt |
+| `lastAlive` | timestamp | `null` before the controller stored the first stdout chunk of the newest attempt | Time of the newest stored log line |
 | `completedAt` | timestamp | `null` for an active job | Time of the history row |
 | `durationMs` | integer | `null` for an active job | Run time of the job |
 | `attempts` | integer | Never `null` | Count of the attempts |
-| `queueName` | string | Never `null` | The rule of `Job.queueName` (Section 7.3.2) |
-| `pool` | string | `null` in state `pending` | The pool that claimed the job |
-| `sizeClass` | string | `null` in state `pending` | `s`, `m` or `l` |
-| `imageDigest`, `renovateVersion` | string | `null` in state `pending` | The job image digest and its CLI version |
-| `podName`, `nodeName` | string | `null` in state `pending`; `null` for a caller without `system` | The Pod and the node of the newest attempt |
+| `queueName` | string | `null` only for a job that ended in state `pending` | The rule of `Job.queueName` (Section 7.3.2): the effective queue in state `pending`, else the column `queue_at_dequeue` |
+| `pool` | string | `null` in state `pending`, and for a job that ended in state `pending` | The pool that claimed the job. The claim writes it. |
+| `sizeClass` | string | `null` in the states `pending` and `claimed`, and for a job that ended before the state `starting` | `s`, `m` or `l`. The change to `starting` writes it. |
+| `imageDigest`, `renovateVersion` | string | `null` in the states `pending` and `claimed`, and for a job that ended before the state `starting` | The job image digest and its CLI version. The change to `starting` writes them. |
+| `podName` | string | `null` in the states `pending` and `claimed`; `null` if the newest attempt had no Pod; `null` for a caller without `system` | The Pod of the newest attempt. For a finished job, the source is the newest `job_attempt` row. |
+| `nodeName` | string | `null` before the state `running`; `null` if the newest attempt did not start; `null` for a caller without `system` | The node of the newest attempt. For a finished job, the source is the newest `job_attempt` row. |
 | `cancelRequested` | boolean | Never `null` | `true` if the job has a `job_cancel` row |
-| `logLocation` | string | `null` if no log exists | The log key of Section 7.3.4 |
+| `logLocation` | string | `null` in state `pending`, and for a job that ended in state `pending` | The log key of the newest attempt (Section 7.3.4). The claim writes it, thus it can name a log that does not exist yet. |
 | `exitCode` | integer | `null` if no container ended | The exit code that Kubernetes reported |
 | `k8sReason` | string | `null` if absent | The container reason, for example `OOMKilled` |
 | `error` | object | `null` if the job has no error | `name` and `message`, as in `JobReport.error` |
@@ -795,9 +805,11 @@ A job of the repository that runs during a roll back or a delete can still uploa
 | --- | --- | --- | --- |
 | `attempt` | integer | Never `null` | `attempt` |
 | `claimedAt` | timestamp | Never `null` | `claimed_at` |
-| `startedAt`, `endedAt` | timestamp | `null` before the event | `started_at`, `ended_at` |
+| `startedAt` | timestamp | `null` if the attempt did not reach the state `running` | `started_at` |
+| `endedAt` | timestamp | `null` while the attempt is active | `ended_at` |
 | `pool`, `queueName` | string | Never `null` | `pool`, `queue_name` |
-| `podName`, `nodeName` | string | `null` if absent; `null` for a caller without `system` | `pod_name`, `node_name` |
+| `podName` | string | `null` if the attempt did not reach the state `starting`; `null` for a caller without `system` | `pod_name` |
+| `nodeName` | string | `null` if the attempt did not reach the state `running`; `null` for a caller without `system` | `node_name` |
 | `outcome` | string | `null` while the attempt is active | `outcome` |
 | `flags` | array of string | Never `null`; `[]` if empty | `flags` (ADR-026) |
 | `exitCode` | integer | `null` if absent | `exit_code` |
@@ -854,7 +866,7 @@ A `from` or `to` value that is not a timestamp gets `400` with `plumblineCode: i
 | `result` | string | Never `null` | `ok`, `denied` or `failed` |
 | `details` | object | Never `null`; `{}` if empty | More data of the action |
 
-"Audit catalogue" in Section 8.3 gives the full list of the `action` names, the kinds of `target` and the keys of `details` for each action. For the results `denied` and `failed`, `details` also has `code`, the `plumblineCode` of the answer.
+"Audit catalogue" in Section 8.3 gives the full list of the `action` names, the kinds of `target` and the keys of `details` for each action. For the results `denied` and `failed`, `details` also has the key `code` with the `plumblineCode` of the answer. The key is present only when the answer has a `plumblineCode`. A `401` has no body and thus no `code`.
 
 ### API keys
 
@@ -913,7 +925,7 @@ The job Secret has the files `job-api` and `job-token` (I-01, [Section 5.2](05-e
 | `PUT /job/v1/report` | The CLI report of `reportType: file` | `limits.uploads.reportMaxBytes`, 16 MiB (initial) | `204` | `400`, `401`, `409`, `413`, `415` |
 | `PUT /job/v1/repo-cache` | The repository cache file of the `local` type | `depot.state.maxBytes` of [Section 6.2](06-depot.md), 32 MiB (initial) | `204` | `400`, `401`, `409`, `413`, `415`, `422` |
 
-The wrapper of [Section 5.3](05-execution.md) sends the uploads in the order of the table. It sends each body with `Content-Type: application/octet-stream` and `Content-Encoding: gzip`. The API also accepts `identity`. It answers `415` with `plumblineCode: unsupported-encoding` for other values of `Content-Encoding`. The limit applies to the decoded size, also as a guard against a compression bomb. A body above the limit gets `413` with `plumblineCode: upload-too-large`, except the debug log ("Upload rules"). A body that does not have the necessary format gets `400` with `plumblineCode: invalid-body`.
+The wrapper of [Section 5.3](05-execution.md) sends the uploads in the order of the table. It waits up to 300 s for each upload. Thus the handler of each `PUT` route sets a read deadline of 300 s (initial) for the body, in place of the `ReadTimeout` of 60 s (Section 7.1, ADR-030). It sends each body with `Content-Type: application/octet-stream` and `Content-Encoding: gzip`. The API also accepts `identity`. It answers `415` with `plumblineCode: unsupported-encoding` for other values of `Content-Encoding`. The limit applies to the decoded size, also as a guard against a compression bomb. A body above the limit gets `413` with `plumblineCode: upload-too-large`, except the debug log ("Upload rules"). A body that does not have the necessary format gets `400` with `plumblineCode: invalid-body`.
 
 The limits of this table are the job API limits of Plumbline ([Section 9.2](09-configuration.md) uses the same values). The controller writes the same values into the job `env` file as `PLUMBLINE_LOG_MAX_BYTES=134217728`, `PLUMBLINE_REPORT_MAX_BYTES=16777216` and `PLUMBLINE_CACHE_MAX_BYTES=33554432` ([Section 5.2](05-execution.md)). Thus the wrapper and the API apply the same caps. The three values are initial. No source gives the sizes (not measured). Test T10 (r3 §7) measures the sizes of logs and reports in M0. The pilot runs record the repository cache sizes (Section 6.2). The owner sets the final limits from these measurements ([Section 13.3](13-testing-milestones.md)).
 
@@ -1017,7 +1029,7 @@ type JobIdentity struct {
 
 The job API has no Merge Confidence path. Merge Confidence goes through `depot-http` (Section 7.8, OD-4).
 
-Sources: r1 EE-063, EE-068, EE-097, EE-112, EE-233, U-13, U-52; r3 §5.3, §7 (T10); renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate/lib/util/compress.ts:L8-L32; ADR-006, ADR-008, ADR-009, ADR-013, ADR-023; I-01, I-02, I-08; P3 §7.2; OD-4; Q14; reconcile.md (job API limits, token grace, attempt rule); Section 3.3, Section 3.8, Section 5.2, Section 5.3, Section 5.10; requirements FR-API-021, FR-API-022, FR-DEPOT-004, FR-DEPOT-005.
+Sources: r1 EE-063, EE-068, EE-097, EE-112, EE-233, U-13, U-52; r3 §5.3, §7 (T10); renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate/lib/util/compress.ts:L8-L32; ADR-006, ADR-008, ADR-009, ADR-013, ADR-023, ADR-030; I-01, I-02, I-08; P3 §7.2; OD-4; Q14; reconcile.md (job API limits, token grace, attempt rule); Section 3.3, Section 3.8, Section 5.2, Section 5.3, Section 5.10; requirements FR-API-021, FR-API-022, FR-DEPOT-004, FR-DEPOT-005.
 
 ## 7.6 Result ingest and the reporting model
 
@@ -1763,10 +1775,11 @@ In `ee` mode, each response must match OA except the differences that this table
 | `createWorkerQueue`, `deleteWorkerQueue` and the operations of the two rows above | The machine code in `reason` of a `409` (Section 7.2). The body still passes the `ErrorResponse` schema. | `strict` |
 | `getTaskQueue`, `getJobQueue`, `downloadJobLogs` | Extension query parameters and headers | Both |
 | `Status` | `license: {}` and the extension `build`. The test must show that `{}` passes the schema (ADR-011). | Both |
+| Each operation with an RBAC scheme (rows 19 to 35 of Section 7.3.1) | `503` with `rbac-unavailable` and `Retry-After`, when the platform does not answer the permission lookup ([Section 8.4](08-auth-rbac-ui.md)). OA documents no `503`. | Both; only for a caller that needs the lookup |
 
 A failure of the conformance test stops the merge of the pull request in `coderpunch/plumbline`.
 
-Sources: OA (all); GQL; RGQL; ADR-002, ADR-011, ADR-016, ADR-018, ADR-028, ADR-031; OD-3; TM-23; U-21; P2 §7.2; P3 §7.1; J §4.2; Section 13.2, Section 13.4 (M0, M3, M5); requirements FR-API-002.
+Sources: OA (all); GQL; RGQL; ADR-002, ADR-011, ADR-016, ADR-018, ADR-028, ADR-031, ADR-034; OD-3; TM-23; U-21; P2 §7.2; P3 §7.1; J §4.2; Section 13.2, Section 13.4 (M0, M3, M5); requirements FR-API-002.
 
 ## 7.12 Owned EE rows and U-items
 

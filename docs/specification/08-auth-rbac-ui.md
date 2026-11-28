@@ -213,7 +213,7 @@ On GitHub and Bitbucket Data Center, `org` has one segment. On GitLab (M7), `org
 | Revoke | `DELETE /plumbline/v1/api-keys/{id}`, or the screen. The effect is immediate on each replica, because each check reads the row. An `id` that has no row gets `404` with `plumblineCode: api-key-not-found` (Section 7.4). |
 | List | `GET /plumbline/v1/api-keys` returns all fields except `secret_hash`. |
 | First key | The owner creates it in the UI with the `admin` role, or with the server API secret. No command-line tool is necessary. |
-| Audit | Create, revoke and each failed check (key ID only, never the secret) go to the audit log (Section 3.2). The audit catalogue below gives the action names. |
+| Audit | Create, revoke and failed checks (key ID only, never the secret) go to the audit log (Section 3.2). Failed checks have the limit of the audit catalogue below. The catalogue gives the action names. |
 
 ### Audit catalogue
 
@@ -228,7 +228,7 @@ Rules for the columns:
 | `action` | One name of the action table. The form is `<object>.<verb>`, in lower case with hyphens. |
 | `target` | `<kind>:<name>`, or `NULL` if the action has no single object. The kinds are `api-key`, `session`, `queue`, `org`, `repo`, `package`, `depot-http` and `depot-kv`. |
 | `result` | `ok`: the action ran. `denied`: the authentication or the authorization refused it. `failed`: the action started and gave an error. |
-| `details` | One JSON object with only the keys of the action table. For `denied` and `failed`, it also has `code`, the `plumblineCode` of the answer. It never holds a token, a secret, a request body or a URL query. |
+| `details` | One JSON object with only the keys of the action table. For `denied` and `failed`, it also has the key `code`, but only when the answer has a `plumblineCode`. A `401` answer has no body and thus no `code`. It never holds a token, a secret, a request body or a URL query. |
 
 | Caller | `actor` |
 | --- | --- |
@@ -328,8 +328,9 @@ Answers of the GitHub calls that are not `200` (ADR-034):
 | `401` | Each call | The request gets `401`. The refused-token cache keeps the token (see "Caches"). |
 | `403` or `404` | Organization scope, repository scope | The scope is `none` for that organization or repository. This is not an error. The `rbac` cache keeps the scope. |
 | `403` or `404` | `GET /user` | The request gets `401`, because Plumbline cannot resolve the user. |
-| `429`, `5xx` or a timeout of 10 s (initial) | Each call | The request gets `503` with an `ErrorResponse` and `Retry-After`. The value is the `Retry-After` of GitHub, else `60` (initial). No cache keeps this answer. |
+| `429`, `5xx` or a timeout of 10 s (initial) | Each call | The request gets `503` with an `ErrorResponse`, `plumblineCode: rbac-unavailable` and `Retry-After`. The value is the `Retry-After` of GitHub, else `60` (initial). No cache keeps this answer. |
 
+- The status `503` is not in the MIT OpenAPI file. Plumbline uses it in the `strict` and the `ee` mode. The table of allowed differences in [Section 7.11](07-api-reporting-events.md) lists it.
 - A `403` with the header `Retry-After` or with `x-ratelimit-remaining: 0` is a rate limit. It counts as `429` (GitHub REST documentation "Rate limits for the REST API").
 - A list call can have more than one page. Plumbline follows the `Link` header for at most 10 pages (initial), thus 1,000 memberships. If more pages exist, Plumbline logs one warning and ignores the rest.
 - A list filter (see "List filters") that gets `429`, `5xx` or a timeout for one item returns `503` for the full request. It never returns a partial list without a mark.
@@ -387,6 +388,8 @@ The calls are "Search for repositories" and "Search for projects". For more than
 - A caller with `system` but without RBAC scopes gets empty lists from the `/api` operations. System access does not give RBAC scopes (EE-171).
 - `getOrgRepos` makes one permission call for each repository that is not in the cache. Not measured: the call count for a large organization. The coderpunch fleet has 8 repositories (context.md).
 - An operation that names one organization or repository returns `403` if the caller has no scope on it. This is also true for a name that does not exist. Thus, the answer does not show if a private repository exists. (Design decision.)
+- This rule is for an RBAC caller: a caller whose scope on the name comes from the platform or from a scope for one name. Such a caller never gets `404` `org-not-found`.
+- `404` `org-not-found` is only for a caller with the server API secret, or with the `system` grant on a System operation ([Section 7.2](07-api-reporting-events.md)). The same applies to a static grant on `*` of an API key or a UI role, because it passes the scope check for each name, as the server API secret does.
 
 ### Permission matrix
 
@@ -575,7 +578,8 @@ Role `ui` (ADR-034):
 | The `api` role | With `ui.separate: true`, the chart sets `PLUMBLINE_UI_SEPARATE=true` on `plumbline-api` ([Section 9.3](09-configuration.md)). The `api` role then serves no `/ui` and no `/oauth` path. These paths return `404` there. |
 | Ports | 8080 for `/ui`, `/oauth`, `/livez` and `/readyz`; 9090 for the metrics, with the label `role="ui"` |
 | Database | The database role `plumbline_api`, with its own `PGPASSFILE` mount of the same Secret. No new database role exists. |
-| Secret files | The files of the role `api` in Section 9.3, without the server API secret, the job API TLS files and the event sink keys |
+| Secret files | The files of the role `api` in Section 9.3, without the server API secret, the job API TLS files, the event sink keys and the `depot-http` admin token |
+| Depot actions | Port 8445 of `depot-http` accepts only `plumbline-api` ([Section 6.3](06-depot.md), rule I10). Thus the role `ui` sends the depot purge and the depot statistics to the extension API of `plumbline-api`, port 8080 (Section 7.4). The call is server-side and carries the identity of the session user. The table after this one gives the credential. |
 | Configuration | The sections of `plumbline-api`, without `events` (Section 9.1). `ui.signInModes` must have a mode. |
 | Tasks | None. The task `session-expire` and all other `api` tasks stay in the role `api`. |
 | Route | The UI route of Section 8.8 points to the Service `plumbline-ui`, port 8080. The paths and the authentication do not change. |
