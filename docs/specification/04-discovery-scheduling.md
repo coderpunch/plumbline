@@ -1745,7 +1745,7 @@ Q5 is a default ([Section B.3](appendix-b-decisions.md)). It applies because the
 
 The `remediate-scan` task runs in `plumbline-api`, because OSV data is untrusted input (ADR-013). The cron and a `security_advisory` webhook (row 43) insert it. The task does these steps:
 
-1. For each OSV ecosystem that the package index uses ([Section 7.7](07-api-reporting-events.md)), get the OSV export of the ecosystem through `depot-http` ([Section 6.6](06-depot.md)). The paragraph "Data source" below gives the URL and the record layout.
+1. For each OSV ecosystem that the package index uses ([Section 7.7](07-api-reporting-events.md)), get `GET /m/osv-vulnerabilities.storage.googleapis.com/<ECOSYSTEM>/all.zip` from port 8443 of `depot-http` ([Section 6.6](06-depot.md)). The URL is a candidate; SP-05 confirms it in M0. The paragraph "Data source" below gives the record layout.
 2. Read each advisory whose `modified` time is after the watermark `remediate_state.last_modified_seen`. Skip `withdrawn` advisories.
 3. Compute the severity of the advisory with the CLI rule (Section 4.11.5). Skip an advisory below the minimum severity of the organization of each match.
 4. Match `affected[].package.ecosystem` and `affected[].package.name` against the package index of the enabled repositories (Section 4.11.6).
@@ -1755,7 +1755,7 @@ The `remediate-scan` task runs in `plumbline-api`, because OSV data is untrusted
 Data source (ADR-021):
 
 - The source is the OSV export `https://osv-vulnerabilities.storage.googleapis.com/<ECOSYSTEM>/all.zip`. `<ECOSYSTEM>` is a name of the right column of Section 4.11.6, for example `npm` or `PyPI`. This URL is the candidate. The spike SP-05 confirms it in M0 ([Section 13.2](13-testing-milestones.md)).
-- `plumbline-api` gets the file only through `depot-http`. It never calls the OSV host direct.
+- `plumbline-api` gets the file only through the mirror path `/m/` of `depot-http`. It never calls the OSV host direct. The host is in the host list of the release (Section 6.6).
 - The file is a zip archive with one JSON file for each advisory. Each file is one record in the OSV schema.
 - The scan reads only these fields of a record: `id`, `modified`, `withdrawn`, `affected[].package.ecosystem`, `affected[].package.name`, `affected[].ranges`, `affected[].database_specific`, `severity` and `database_specific.severity`.
 - The scan does not use `affected[].ranges` for the match. It stores no range. The CLI compares the versions in the job.

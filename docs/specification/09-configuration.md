@@ -232,7 +232,7 @@ A tenant is one trust domain: one set of organizations with the same credentials
 | `maxConcurrentJobs` | `int` | `2` | Cap of active jobs of the tenant (Q16, [Section 4.9](04-discovery-scheduling.md)) |
 | `hostRulesFile` | `path` | `""` | JSON array of Renovate host rules with credentials, for example the read-only GHCR token (ADR-008, Q8; Renovate spec Section 10.4 R5) |
 | `renovateSecretsFile` | `path` | `""` | JSON object for the Renovate option `secrets` (Renovate spec Section 10.4) |
-| `presetRepositories` | `list<string>` | `[]` | At most 5 names of the form `<org>/<repo>`. Each `<org>` must be in `orgs` of the tenant. The controller mints a second token with `contents: read` for these repositories ([Section 5.5](05-execution.md), ADR-008). If test T13 fails, a list that is not empty stops the start. |
+| `presetRepositories` | `list<string>` | `[]` | At most 5 values of the form `<owner>/<repo>`. Each `<owner>` must be an organization in `orgs` of the tenant. The controller mints the preset token with read access for these repositories ([Section 5.5.8](05-execution.md), ADR-008). If test T13 fails, the configuration load refuses the key at start. |
 | `privateKeyFile` | `path` | `""` | `privateKey` for `encrypted` values (EE-237) |
 | `npmrcFile` | `path` | `""` | `npmrc` (EE-230) |
 | `jobEnvFile` | `path` | `""` | `KEY=VALUE` lines with secret values. Only the names `PIP_INDEX_URL` and `RENOVATE_X_*` (EE-231). |

@@ -131,7 +131,7 @@ Sources: ADR-008, ADR-010, ADR-012, ADR-013, ADR-014; Q15; r1 EE-177; P1 §9.2; 
 ### 11.3.2 Rules for secrets
 
 1. Each secret reaches a process as a file. The configuration names the file with a `*_FILE` variable ([Section 9.3](09-configuration.md)). No Pod spec has a secret in `env`.
-2. The job Pod spec has one `env` entry, `PLUMBLINE_JOB_DIR` (ADR-007). The job Secret is mounted read-only at `/plumbline/job` (I-01). The Pod of the configuration check job has the `env` entry `PLUMBLINE_MODE=validate`, which is not a secret ([Section 5.16](05-execution.md), ADR-025).
+2. The job Pod spec has one `env` entry, `PLUMBLINE_JOB_DIR` (ADR-007). The job Secret is mounted read-only at `/plumbline/job` (I-01). The Pod of the configuration check job has a second `env` entry, `PLUMBLINE_MODE=validate`, which is not a secret ([Section 5.16](05-execution.md), ADR-025).
 3. No secret is in a ConfigMap, in the YAML configuration file or in Helm values. PostgreSQL holds only hashes (API keys, job API tokens) and AES-GCM ciphertext (tokens of UI users).
 4. The job installation token is never in PostgreSQL (ADR-008).
 5. The token request always sends `repositories` and `permissions` (ADR-008). The prototype sends no request body (prototype:internal/ghapp/ghapp.go:L244-L246). Without `repositories` and `permissions`, the token gets all repositories and all permissions of the installation (GitHub documentation). The port must add the body (OD-1).
@@ -216,7 +216,7 @@ Table owners normally bypass row-level security, unless the table has `FORCE ROW
 
 | ServiceAccount | Namespace | Rights | Token mounted |
 | --- | --- | --- | --- |
-| `plumbline-controller` | `plumbline-system` | Role in `plumbline-jobs`: `pods` `create`, `get`, `list`, `watch`, `delete`; `secrets` the same and `patch`, for the ownerReference of step 7 of [Section 5.1](05-execution.md); `pods/log` `get`. ClusterRole: `nodes` `get`, `list`, `watch`, for the cluster cap and the node loss (ADR-006). Nothing else. [Section 5.8.3](05-execution.md) owns the Role. | Yes |
+| `plumbline-controller` | `plumbline-system` | Role in `plumbline-jobs`: `pods` `create`, `get`, `list`, `watch`, `delete`; `secrets` the same and `patch`, for the ownerReference of step 7 of [Section 5.1](05-execution.md); `pods/log` `get`; `resourcequotas` `get`, `list`, `watch`, for the gate `quota`. ClusterRole: `nodes` `get`, `list`, `watch`, for the cluster cap and the node loss (ADR-006); `namespaces` `get` for the one name `plumbline-jobs`, for the probe of the gate `kube-api` ([Section 4.9](04-discovery-scheduling.md), ADR-026). Nothing else. [Section 5.8.3](05-execution.md) owns the Role. | Yes |
 | `plumbline-api` | `plumbline` | None | No |
 | `plumbline-webhook` | `plumbline` | None | No |
 | `depot-kv`, `depot-http` | `plumbline` | None | No |
@@ -241,6 +241,9 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     verbs: [create, get, list, watch, delete, patch]
+  - apiGroups: [""]
+    resources: [resourcequotas]           # gate quota (Section 4.9)
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -250,18 +253,24 @@ rules:
   - apiGroups: [""]
     resources: [nodes]
     verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [namespaces]               # probe of the gate kube-api (Section 4.9)
+    resourceNames: [plumbline-jobs]
+    verbs: [get]
 ```
 
 The ValidatingAdmissionPolicy `plumbline-job-pods` applies to each Pod create and update in `plumbline-jobs` and to `pods/ephemeralcontainers`, from all clients, also from the controller (r3 §5.8). [Section 5.8](05-execution.md) gives its rules. They pin `runtimeClassName: kata-ci`, the digest pattern of the job image, the command, the single `env` entry and the volume list. They refuse ephemeral containers and `io.katacontainers.` annotations. `failurePolicy` is `Fail`.
 
-The policy has a second allowed shape, for the Pod of the configuration check job ([Section 5.16](05-execution.md), ADR-025). This Pod has the label `plumbline.h3x.cat/kind: validate`. A job Pod has the label `plumbline.h3x.cat/kind: job`. The second shape pins these items:
+The same policy object allows a second shape, for the Pod of the configuration check job ([Section 5.16](05-execution.md), ADR-025). No second policy object exists. This Pod has the label `plumbline.h3x.cat/kind: validate`. A job Pod has the label `plumbline.h3x.cat/kind: job`. The CEL variable `validate` of the policy selects the shape (Section 5.8.1). The second shape pins these items:
 
-- The same RuntimeClass, security context and image rule as a job Pod.
-- The exact command and the `env` entry `PLUMBLINE_MODE=validate`.
-- Only the Secret with the name of the Pod.
+- The same RuntimeClass, security contexts, image rule and commands as a job Pod.
+- The name `plumbline-validate-<16 hex characters>` and exactly four labels, with the class `s`.
+- Two `env` entries in this order: `PLUMBLINE_JOB_DIR`, then `PLUMBLINE_MODE=validate`.
+- A deadline of 300 s at most and the limits of class `s` at most.
+- The two work disks and only the Secret with the name of the Pod.
 - No ServiceAccount token.
 
-The policy refuses a Pod that has neither shape. The Secret of a validate Pod holds no secret value: each value is the fixed text `redacted`. A network policy for the label `kind: validate` denies all egress of this Pod. The Pod gets no token, no Valkey user and no host rules.
+The policy refuses a Pod that has neither shape. The Secret of a validate Pod holds no secret value: each value is the fixed text `redacted`. The NetworkPolicy `plumbline-jobs-validate` selects this Pod and has no rule. Thus, it denies all ingress and all egress of this Pod, also DNS ([Section 5.7](05-execution.md)). The Pod gets no token, no Valkey user and no host rule with a credential.
 
 The product repository ships the admission policy, the Role, the ResourceQuota, the PriorityClass and the network policies of the job namespace as the chart `plumbline-job-namespace` ([Section 10.9](10-operations.md), ADR-027). On h3xinfra, layer `35-plumbline` applies the rendered output of this chart ([Section 12.6](12-h3xinfra-deployment.md)).
 

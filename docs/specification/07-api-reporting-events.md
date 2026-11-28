@@ -122,7 +122,7 @@ The prototype lowercases repository keys, because GitHub resolves repository nam
 func SplitOrgRepo(escapedPath, prefix string) (orgRepo string, rest []string, err error)
 ```
 
-The path parameter `org` is one segment on GitHub. On GitLab it is the full group path of the project, for example `infrastructure/renovate`. On Bitbucket Data Center it is the project key (ADR-032, M7). Thus an `org` value can contain `/` on GitLab. The router applies these rules:
+The path parameter `org` is one segment on GitHub. On GitLab it is the full group path of the project, for example `infrastructure/renovate`. On Bitbucket Data Center it is the project key (ADR-032, [Section 4.1.7](04-discovery-scheduling.md), M7). Thus an `org` value can contain `/` on GitLab. The router applies these rules:
 
 1. A client can send `org` as one segment with `%2F` for each `/`, for example `/api/v1/orgs/infrastructure%2Frenovate/-/repos`. The router decodes the segment one time (rule 1 above). This form is correct for each path.
 2. A client can also send the literal form. The next table tells how the router finds `org` then.
@@ -824,8 +824,8 @@ The response never has these columns: `valkey_user`, `token_expires_at`, `claime
 | `activeJobs` | array of object | Never `null`; `[]` if empty | The active jobs that the pool claimed. Each entry has `jobId`, `repository`, `state`, `sizeClass` and `startedAt` (`null` before the start). |
 | `configCheck.state` | string | Never `null` | The state of the configuration check of the pool: `pending`, `running`, `passed`, `failed` or `error` ([Section 5.16](05-execution.md), ADR-025). It is `pending` if no `pool_check` row has the current checksum. |
 | `configCheck.configChecksum` | string | Never `null` | The current checksum of the pool configuration |
-| `configCheck.message` | string | `null` if absent | The end of the validator output |
-| `configCheck.finishedAt` | timestamp | `null` before the end of the check | The end time of the check |
+| `configCheck.message` | string | `null` if absent | The column `message` of the row: the end of the validator output, or the reason of an `error` |
+| `configCheck.finishedAt` | timestamp | `null` before the end of the check | The end time of the last attempt of the check |
 
 The dispatch gate `config-check` of a pool is open only if `configCheck.state` is `passed` (Section 5.16).
 
