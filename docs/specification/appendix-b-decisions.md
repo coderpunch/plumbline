@@ -834,7 +834,7 @@ Sources: review (Section 6.2, Section 6.6, Section 6.9, Section 7.1); ADR-009, A
   - Each requirement must have one or more tests that are due at its milestone or earlier. The check of Section 13.3 proves it.
   - The spikes SP-20 and SP-21 and the risk RISK-24 are new ([Section 13.2](13-testing-milestones.md), [Section 13.6](13-testing-milestones.md)).
   - If test T1 fails, a new ADR and a design task for a warm pool come before the exit of M1. The estimate does not contain this task.
-- **Alternatives.** A move of each requirement to the milestone of its last test: rejected, because most later tests are chaos tests and measurements of a function that works earlier.
+- **Alternatives.** A move of each requirement to the milestone of its last test: rejected. Most later tests are chaos tests and measurements of a function that works earlier.
 - **Consequences.** The count of accepted requirements of a milestone can go down at a later milestone.
 
 Sources: review (Section 13.3, Section 13.4); ADR-011; OD-3.
@@ -884,7 +884,7 @@ Sources: review (Appendix A); Renovate spec Section 6, Section 7, Section 9, App
   - The default CSP stopped the redirect of the sign-out to the identity provider.
 - **Decision.**
   - TM-28 and [Section 11.7](11-security.md) state the real limit of the ruleset. Spike SP-20 tests it in M0.
-  - The inbox worker counts a suspect push: a `push` event on the default branch from the bot whose commit is not the merge commit of a pull request of the bot. An alert fires on the first one ([Section 11.5](11-security.md)).
+  - The inbox worker counts a suspect push. This is a `push` event on the default branch from the bot. Its commit is not the merge commit of a pull request of the bot. An alert fires on the first one ([Section 11.5](11-security.md)).
   - The admin token file of `depot-http` can have two lines, so a token change has no gap.
   - The CI gate of `h3xinfra-private` verifies the attestation of the two image digests ([Section 12.2](12-h3xinfra-deployment.md)).
   - [Section 11.3](11-security.md) gives a change procedure for each secret.

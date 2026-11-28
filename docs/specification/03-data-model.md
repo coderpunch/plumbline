@@ -2181,7 +2181,7 @@ Sources: ADR-005, ADR-013, ADR-020, OD-1; P2 §3.6; P1 §3.4, §10.5; P3 §3.2; 
 
 1. Set `PLUMBLINE_DISPATCH_ENABLED=false`, and scale `plumbline-controller` to 0. This variable has no YAML key ([Section 9.3](09-configuration.md)).
 
-For the steps after it, obey Section 10.8. They make the new database with its login roles, restore the dump with `pg_restore` as `plumbline_migrate`, connect the roles and the backup target, and start the controller. This section adds only the data rules of a restore:
+For the steps after it, obey Section 10.8. They make the new database with its login roles. They restore the dump with `pg_restore` as `plumbline_migrate`. Then they connect the roles and the backup target and start the controller. This section adds only the data rules of a restore:
 
 - After the `pg_restore` and before the controller starts, mark the logs that the dump did not contain as deleted. Run this statement as `plumbline_migrate`. Section 10.8 has the same statement in its restore order:
 

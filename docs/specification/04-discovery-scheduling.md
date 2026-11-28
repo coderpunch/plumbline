@@ -795,7 +795,7 @@ The `inbox-map` workers of `plumbline-api` claim inbox rows with `FOR UPDATE SKI
 
 A worker that stops in the middle leaves the row claimable. The next worker repeats it. The enqueue upsert and the task dedup key make a repeat safe (Section 4.7.2, 4.10.1). Another parse error, a map error or a database error rolls back. After 3 attempts (initial), the row gets `result = failed` (Section 3.3). The gauge `plumbline_webhook_inbox_backlog` counts the open rows (Section 10.4).
 
-Suspect push (ADR-034, TM-28 of [Section 11.5](11-security.md)): a `push` event on the default branch with the Plumbline bot as the sender, whose `after` commit is not the merge commit of a merged pull request of the bot, is a suspect push. The worker counts it in the counter `plumbline_suspect_push_total` and logs the repository, the commit and the delivery ID ([Section 10.4](10-operations.md)). The count does not change the map result of the event. The worker decides in this way (design decision):
+Suspect push (ADR-034, TM-28 of [Section 11.5](11-security.md)): a suspect push is a `push` event on the default branch with the Plumbline bot as the sender. Its `after` commit is not the merge commit of a merged pull request of the bot. The worker counts it in the counter `plumbline_suspect_push_total` and logs the repository, the commit and the delivery ID ([Section 10.4](10-operations.md)). The count does not change the map result of the event. The worker decides in this way (design decision):
 
 - The push is not suspect if `webhook_inbox` has a `pull_request` `closed` delivery of the same repository with `merged: true`, a bot pull request, and a `pull_request.merge_commit_sha` equal to `after` of the push.
 - The inbox has no SQL access to body fields (ADR-029). Thus, the worker selects the rows with `event = 'pull_request'`, `action = 'closed'` and a `received_at` at most 10 minutes (initial) before or after the push. It parses the body of each row in memory and compares the fields.
@@ -1575,8 +1575,8 @@ Rules for the gate `quota` (ADR-026; values initial):
 
 - The gate closes when the ResourceQuota refuses a Secret or a Pod create. The create releases its claim (Section 5.1.5).
 - While the gate is closed, the dispatcher reads `status.hard` and `status.used` of the ResourceQuota `plumbline-jobs` from its watch. It computes the requests and the limits of one Pod of each size class, with the Pod overhead (Section 5.6).
-- A pool can claim an entry only if a Pod of the size class of the pool fits `hard - used` for each resource of the quota, `pods` also. An entry with a larger class from a repository rule can still get a refusal. That refusal releases the claim again.
-- The gate opens when the status shows room for a Pod of each size class in use, and at least 30 s passed after the last refusal.
+- A pool can claim an entry only if a Pod of its size class fits `hard - used`. This applies to each resource of the quota, also to `pods`. An entry with a larger class from a repository rule can still get a refusal. That refusal releases the claim again.
+- The gate opens when the status shows room for a Pod of each size class in use. At least 30 s must also pass after the last refusal.
 - A release takes one from `attempts`. Thus, a quota refusal or an API server failure never uses up the retry of Section 5.10. The statement is `Queue.Release` ([Section 3.3](03-data-model.md)). The counter `plumbline_dispatch_total` counts it with the result `released` ([Section 10.4](10-operations.md)).
 
 ### 4.9.3 Caps

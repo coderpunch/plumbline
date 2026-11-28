@@ -573,7 +573,7 @@ The script `coverage.py` checks this section against the requirements file and S
 6. Each test ID in the index of Section 13.2.15 exists in the catalogue.
 7. ST-01 to ST-19 are the "New" rows of the table of [Section 11.14](11-security.md), with the same names and in the same order.
 
-The repository has the structure check `tools/spec_check.py` (ADR-028). Run it with `python3 tools/spec_check.py` from the repository root. It checks the headings, the section references, the links, the ID families, the "Sources:" lines and the parity counts. For this section, it checks that each FR and NFR of Section 1 has a mention here, that no file cites a requirement that does not exist, and that each cited test ID has a row here. Thus, it does the work of checks 2 and 6 and a part of check 1. It does not do checks 3, 4, 5 and 7.
+The repository has the structure check `tools/spec_check.py` (ADR-028). Run it with `python3 tools/spec_check.py` from the repository root. It checks the headings, the section references, the links, the ID families, the "Sources:" lines and the parity counts. For this section, it makes three checks. Each FR and NFR of Section 1 has a mention here. No file cites a requirement that does not exist. Each cited test ID has a row here. Thus, it does the work of checks 2 and 6 and a part of check 1. It does not do checks 3, 4, 5 and 7.
 
 `coverage.py` is not in the repository. M0 adds `tools/coverage.py` with the checks that `tools/spec_check.py` does not do (Section 13.4.2): checks 1, 3, 4, 5 and 7, and check 8 below.
 

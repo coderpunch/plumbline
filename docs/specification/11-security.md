@@ -374,7 +374,7 @@ Section 11.14 maps the threats to the tests.
 Detection for TM-28 (design decision, ADR-034):
 
 - The audit source is the `push` events of GitHub in `webhook_inbox` ([Section 4.5](04-discovery-scheduling.md)). The App receives each push of an installed repository.
-- A suspect push is a `push` event on the default branch with the Plumbline bot as the sender, whose `after` commit is not the merge commit of a merged pull request of the bot.
+- A suspect push is a `push` event on the default branch with the Plumbline bot as the sender. Its `after` commit is not the merge commit of a merged pull request of the bot.
 - `plumbline-api` must count each suspect push in the counter `plumbline_suspect_push_total`. The alert `PlumblineSuspectPush` of [Section 10.5](10-operations.md) must fire on the first one.
 - A branch automerge (`automergeType: branch`) also gives this event. The owner then checks the commit.
 - The Activity view of the repository in GitHub shows the same pushes. The owner uses it for the review of step 4 of Section 11.3.3.
@@ -453,7 +453,7 @@ Sources: ADR-009, ADR-010; Q6, Q7, Q18; J §4.4; r3 §2.1, §2.2, §5.9, §6; Re
 
 ## 11.7 Residual risks accepted by the owner
 
-On 2026-11-28 the owner kept the recommended defaults of the open questions Q6 to Q18. The owner thus accepted these risks. The owner can change each default. The review defaults ADR-032 and ADR-034 of the same day add the row about the bot user token and change the row about the pushes of a job.
+On 2026-11-28 the owner kept the recommended defaults of the open questions Q6 to Q18. The owner thus accepted these risks. The owner can change each default. The review defaults ADR-032 and ADR-034 of the same day change two rows. They add the row about the bot user token. They change the row about the pushes of a job.
 
 | Risk | Why the design accepts it | Decision | Later reduction |
 | --- | --- | --- | --- |
