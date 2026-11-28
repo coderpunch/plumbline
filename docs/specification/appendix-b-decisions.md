@@ -700,7 +700,7 @@ Sources: OD-4; r1 EE-223 to EE-227, U-36, U-50; Renovate spec Section 5.12; reno
   - The review of 2026-11-28 found no specification of this job. The table `job` needs a repository, the wrapper runs only the CLI, and no store keeps the result.
 - **Decision.** [Section 5.16](05-execution.md) gives the full contract.
   - The check is not a row of the table `job`. The table `pool_check` keeps one row for each pool and configuration checksum ([Section 3.2](03-data-model.md)).
-  - The checksum is the SHA-256 of the merged pool configuration, as canonical JSON (RFC 8785), and the job image reference of the pool. A restart with the same checksum and a `passed` row starts no new check.
+  - The checksum is the SHA-256 of the pool name, the merged pool configuration as canonical JSON (RFC 8785), and the job image reference of the pool. A restart with the same checksum and a `passed` row starts no new check.
   - A `failed` row stays until the checksum changes. An `error` row starts again at a controller start.
   - The controller starts one bare Kata Pod `plumbline-validate-<checksum prefix>` with the label `plumbline.h3x.cat/kind: validate`. The Pod has no token, no host rules and no network egress.
   - The wrapper branch `PLUMBLINE_MODE=validate` runs `renovate-config-validator --strict` on the mounted configuration. The exit code and the termination message give the result.

@@ -788,7 +788,7 @@ EE has the public default secret `renovate` (EE-038). Plumbline has no default s
 The `inbox-map` workers of `plumbline-api` claim inbox rows with `FOR UPDATE SKIP LOCKED`, the oldest first. `LISTEN plumbline_inbox` wakes them. A poll each 5 s is the fallback (I-06). For each row, a worker does these steps:
 
 1. Parse the body with `EventMapper.Parse`. Write the top-level field `action` into the column `action`. If the body is not JSON, or its top level is not an object, write `result = ignored` with the error `invalid-json` and stop (ADR-029).
-2. Check each repository name with the prototype rule `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`, with no dot-only segment (prototype:internal/hook/hook.go:L193-L218). A bad name gives an `ActionIgnore`.
+2. Check each repository name with the prototype rule `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`, with no dot-only segment (prototype:internal/hook/hook.go:L193-L218). On GitLab, a name can have more than two segments: the rule is `^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$` (Section 4.1.7, ADR-032). A bad name gives an `ActionIgnore`.
 3. Find the repository by its platform ID. Then build the `RepoView` (Section 4.5.3).
 4. Call `EventMapper.Map`. Run each action that it returns, in one transaction with the update of the row.
 5. Write `processed_at` and `result`: `mapped` if an enqueue or a task insert ran, else `ignored`. Set `platform.last_valid_webhook_at` to the `received_at` of the row if that is newer.
@@ -1556,7 +1556,7 @@ A gate holds an entry. A held entry stays `pending` with its priority and its `a
 | Content creation | `content-limit` | No hold from the content-creation counter. The dispatcher gives the claim the list of the held organizations (Section 4.9.5). | Organization | Section 6.7 |
 | Cold `depot-kv` | `depot-kv-cold` | After a new Valkey `run_id`, one job for each trust domain first | Tenant | Section 6.7 |
 | `depot-http` health | `depot-http` | No new claim while `depot-http` is down (fail closed) | All | [Section 6.9](06-depot.md) |
-| Job image | `job-image` | The pool image has a supported CLI version label (U-38) | Pool | Section 5.3 |
+| Job image | `job-image` | The pool image has a supported CLI version label (U-38) and the CA fingerprint label of the internal CA (ADR-027) | Pool | Section 5.3 |
 | Configuration check | `config-check` | The configuration check of the pool has the state `passed` for the current pool checksum (table `pool_check`). The states `failed` and `error`, and a check that did not end yet, hold the pool. | Pool | [Section 5.16](05-execution.md); [Section 9.5](09-configuration.md) |
 | Kubernetes API | `kube-api` | The gate is open. It closes after 3 failed calls in a row to the Kubernetes API server. Rules below. | All | [Section 10.1.2](10-operations.md) |
 | Pause | `paused` | `PLUMBLINE_DISPATCH_ENABLED` is `true`. The value `false` stops all new claims. Active jobs continue. | All | [Section 9.3](09-configuration.md) |
@@ -1575,7 +1575,7 @@ Rules for the gate `quota` (ADR-026; values initial):
 
 - The gate closes when the ResourceQuota refuses a Secret or a Pod create. The create releases its claim (Section 5.1.5).
 - While the gate is closed, the dispatcher reads `status.hard` and `status.used` of the ResourceQuota `plumbline-jobs` from its watch. It computes the requests and the limits of one Pod of each size class, with the Pod overhead (Section 5.6).
-- A pool can claim an entry only if a Pod of its size class fits `hard - used`. This applies to each resource of the quota, also to `pods`. An entry with a larger class from a repository rule can still get a refusal. That refusal releases the claim again.
+- A pool can claim an entry only if a Pod of its size class fits `hard - used`. This applies to each resource of the quota, also to `pods`. An entry with a larger class from a repository rule can still get a refusal. That refusal releases the claim again. Each release for the quota moves `not_before` of the entry 30 s ahead (initial), so the same entry does not come back at once ([Section 3.3](03-data-model.md)).
 - The gate opens when the status shows room for a Pod of each size class in use. At least 30 s must also pass after the last refusal.
 - A release takes one from `attempts`. Thus, a quota refusal or an API server failure never uses up the retry of Section 5.10. The statement is `Queue.Release` ([Section 3.3](03-data-model.md)). The counter `plumbline_dispatch_total` counts it with the result `released` ([Section 10.4](10-operations.md)).
 

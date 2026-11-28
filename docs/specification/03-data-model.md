@@ -196,7 +196,7 @@ CREATE TABLE platform (
     bot_user_id           bigint,
     bot_login             text,
     last_valid_webhook_at timestamptz,
-    redelivery_after      timestamptz,                    -- delivered_at of the last redelivered delivery
+    redelivery_after      timestamptz,                    -- delivered_at of the last examined delivery
     updated_at            timestamptz NOT NULL DEFAULT now()
 );
 
@@ -285,7 +285,7 @@ Column rules:
 | `org.rate_hold_until` | The controller sets it from the `GET /rate_limit` hold ([Section 6.7](06-depot.md)). |
 | `org.last_dispatch_at`, `tenant.last_dispatch_at` | The round-robin keys of the claim order (U-23). |
 | `platform.endpoint` | Must end with `/`. The start check of EE-002 and this constraint agree. |
-| `platform.redelivery_after` | The `delivered_at` time of the last failed delivery that App Sync redelivered. The next sync lists only the failed deliveries newer than this time ([Section 4.2](04-discovery-scheduling.md), ADR-026). `NULL` before the first redelivery. |
+| `platform.redelivery_after` | The `delivered_at` time of the last delivery GUID that the redelivery step of App Sync examined. The next sync lists only the deliveries newer than this time ([Section 4.2](04-discovery-scheduling.md), ADR-026). `NULL` before the first run of the step. |
 
 ### 3.2.5 DDL: worker queues and assignments
 
@@ -1281,7 +1281,7 @@ ADR-022 allows one retry for `infra-failure` and `access-token-error`. [Section 
 - The row has the state `finishing` during the wait. A `starting` or `running` row whose Pod is lost gets `finishing` first (Section 3.3.6).
 - The wait limit is 60 s (initial). After the limit, the row stays `finishing` in the hold `cleanup`. The controller repeats the delete each 30 s (initial) and logs a warning.
 - The retry transaction runs only when both objects are gone.
-- A `claimed` row never had a Pod. Thus, it has no wait and no hold.
+- A `claimed` row normally has no Pod. Thus, it has no wait and no hold. A `claimed` row with a Pod (an old leader stopped after the create, or a create got `409`) uses the same delete and wait and stays `claimed` during it ([Section 5.10](05-execution.md)).
 
 Then the controller runs one of two fenced transactions. The row is in the state `finishing` or `claimed`.
 
@@ -1515,7 +1515,7 @@ type Queue interface {
 	ActiveCounts(ctx context.Context, tx pgx.Tx) (Counts, error)                    // [controller]
 	Claim(ctx context.Context, f Fence, c ClaimFilter) (*Claimed, error)            // [controller]
 	// Release puts a claimed job back to pending (Section 3.3.14). followUp is set if case B ran.
-	Release(ctx context.Context, f Fence, id uuid.UUID) (followUp *uuid.UUID, err error) // [controller]
+	Release(ctx context.Context, f Fence, id uuid.UUID, quota bool) (followUp *uuid.UUID, err error) // [controller]
 	MarkStarting(ctx context.Context, f Fence, s Starting) error                    // [controller]
 	MarkRunning(ctx context.Context, f Fence, id uuid.UUID, attempt int, at time.Time, node string) error
 	StoreChunk(ctx context.Context, f Fence, c Chunk) error                         // [controller]
@@ -1581,16 +1581,18 @@ The prototype has a timeout for each call (`prototype:docs/components/queue-and-
 A release puts a `claimed` job back to `pending` without a history row (ADR-026). The controller uses it in two cases of the Pod or Secret create:
 
 - The Kubernetes API refuses the object for the ResourceQuota. The gate `quota` then closes ([Section 4.9](04-discovery-scheduling.md)).
-- The Kubernetes API does not answer: a timeout, a connection error, `429` or `5xx`. The gate `kube-api` then closes.
+- The Kubernetes API does not answer: a timeout, a connection error, `429` or `5xx`. The gate `kube-api` closes after 3 failed calls in a row.
 
 An admission denial or an invalid object is not a release. It gives `infra-failure`.
 
-Before the release, the controller revokes the GitHub token and deletes the Valkey user and the Secret. Then it runs one fenced transaction. `$2` is the repository ID:
+Before the release, the controller revokes the GitHub token and deletes the Valkey user and the Secret. Then it runs one fenced transaction. `$2` is the repository ID. `$3` is `true` for a release that the quota caused:
 
 ```sql
 UPDATE plumbline.job
    SET state = 'pending', attempts = attempts - 1, claimed_at = NULL, claimed_epoch = NULL,
-       pool = NULL, queue_at_dequeue = NULL, size_class = NULL, log_key = NULL, last_alive = NULL
+       pool = NULL, queue_at_dequeue = NULL, size_class = NULL, log_key = NULL, last_alive = NULL,
+       not_before = CASE WHEN $3 THEN GREATEST(not_before, now() + interval '30 seconds')
+                         ELSE not_before END
  WHERE id = $1 AND state = 'claimed'
    AND NOT EXISTS (SELECT 1 FROM plumbline.job p
                     WHERE p.repo_id = $2 AND p.state = 'pending')
@@ -1603,7 +1605,8 @@ UPDATE plumbline.job_token SET revoked_at = now()
 COMMIT;
 ```
 
-- The row keeps its ID, its priority, its `order_at` and its `not_before`. Thus, it keeps its place in the queue. The closed gate holds it until the gate opens.
+- The row keeps its ID, its priority and its `order_at`. Thus, it keeps its place in the queue. The closed gate holds it until the gate opens.
+- A release for the quota moves `not_before` 30 s ahead (initial). An entry with a size class larger than the class of its pool can get a refusal while the gate is open. The delay stops a loop of claim and release for that entry. A release for the API server keeps `not_before`.
 - `attempts` goes down by one, so the release does not use the retry of Section 3.3.8. The statement deletes the `job_attempt` row, because the next claim uses the same attempt number.
 - A `claimed` row has no values yet in the columns that the step "Secret and Pod created" writes (Section 3.3.6). Thus, the statement resets only the columns of the claim.
 - If a follow-up entry exists, the `UPDATE` changes no row, or it fails with a unique violation of `job_one_pending`. The controller then rolls back and runs case B of Section 3.3.8 with the outcome `infra-failure`. The follow-up entry takes over, and its `attempts` value is 0. This is the only release that writes a history row. (Design decision.)

@@ -164,7 +164,7 @@ Failure of a step:
 | 2: mint | Nothing to revoke. | `access-token-error`, one retry (Section 5.10). |
 | 4: Valkey user | Revoke the token. | `infra-failure`. If `depot-kv` is down, [Section 6.9](06-depot.md) decides whether the job runs without L1. |
 | 5 or 6: the ResourceQuota refuses the create | Revoke the token. Delete the Valkey user and the Secret. Release the claim. The gate `quota` closes ([Section 4.9](04-discovery-scheduling.md)). | No outcome, no history row, no alert. The row is `pending` again. The follow-up case below is the one exception. |
-| 5 or 6: the API server is not available | The same release. The gate `kube-api` closes (Section 4.9). | No outcome, no history row, no alert. |
+| 5 or 6: the API server is not available | The same release. The gate `kube-api` closes after 3 failed calls in a row (Section 4.9). | No outcome, no history row, no alert. |
 | 5 or 6: an admission denial or an object that is not valid | Revoke the token. Delete the Valkey user and the Secret. | `infra-failure` and the alert `PlumblineJobPodCreateDenied` ([Section 10.5](10-operations.md)), because this case is a Plumbline bug. |
 | 7: patch | Retry the patch. Adoption repairs it after a restart (Section 5.10). | No change. |
 | A crash between 2 and 5 | Nobody can revoke the token. It expires within one hour (ADR-008, accepted). | Adoption finds the `claimed` row: `infra-failure`. |
@@ -1870,7 +1870,8 @@ Rules (ADR-022; U-14):
 - Before the row goes back to `pending`, the controller revokes the old tokens. Then it deletes the old Pod and the old Secret and waits until both are gone from the Kubernetes API (ADR-026). The next attempt uses the same Pod name and the same Secret name. A create while an old object exists fails with `AlreadyExists`. The garbage collector deletes a Secret only some time after its Pod, so the controller must not rely on it here.
 - The row has the state `finishing` during this wait. A row in `starting` or `running` whose Pod is lost gets the state `finishing` first. The wait has a limit of 60 s (initial).
 - After the limit, the row stays `finishing`. This is the hold `cleanup`. In the hold, the controller repeats the delete of the Pod and of the Secret each 30 s (initial) and logs a warning at each repeat. The hold has no time limit and no outcome of its own. The retry transaction of [Section 3.3](03-data-model.md) runs only when both objects are gone.
-- A `claimed` row never had a Pod. The delete of its Secret is complete when the API call returns. Thus, a `claimed` row has no wait and no hold.
+- A `claimed` row normally has no Pod. The delete of its Secret is complete when the API call returns. Thus, such a row has no wait and no hold.
+- A `claimed` row can have a Pod in two cases: the old leader stopped after the Pod create (Section 5.10.4), or a create got the answer `409` (Section 5.1.5). A retry of such a row uses the same delete and wait. The row stays `claimed` during the wait.
 - A Pod on a lost node counts as gone after the force delete of Section 5.10.4. The controller deletes its Secret in the same step.
 - Each attempt gets a new `job_attempt` row, a new job token and a new job API token in a new `job_token` row. It also gets a new Valkey user and a new Pod. The job ID stays.
 
@@ -1919,7 +1920,7 @@ At each lease take, the new leader lists the Pods and the Secrets with the label
 | Pod name, image digest, CLI version | The Pod name and the image reference of the container `renovate` |
 | Size class | The label `plumbline.h3x.cat/class` |
 | Valkey user | `plb-job-<jobId>`, the fixed name of step 4 |
-| Token expiry | `claimed_at` + 3600 s. The real time is not later than this value. |
+| Token expiry | The time of the adoption + 3600 s. A token lives 3600 s from its mint, and the mint was before the adoption. Thus, the real time is not later than this value. |
 
 Configuration check Pods have the label `plumbline.h3x.cat/kind=validate`. Job adoption ignores them. Section 5.16 gives their adoption rules.
 
@@ -2189,7 +2190,9 @@ The controller builds the check configuration of a pool from the layers of Secti
 
 The merge rules are those of Section 5.4.2. An object key or an array that a later layer replaces is thus not in the check with its earlier value. The structure check of Section 9.5 covers each layer by itself. (Design decision.)
 
-The pool checksum is the SHA-256, in lower-case hex, of these bytes: the canonical JSON of the check configuration, one line feed, and the image reference of the pool with its digest. These rules apply:
+The pool checksum is the SHA-256, in lower-case hex, of these bytes: the pool name, one line feed, the canonical JSON of the check configuration, one line feed, and the image reference of the pool with its digest. These rules apply:
+
+- The pool name is part of the bytes. Thus, two pools with the same configuration and image have different checksums and different Pod names.
 
 - Canonical JSON has the object keys in byte order and no white space (RFC 8785). (Design decision.)
 - For the checksum, each secret value is replaced by the name of its source: the file path of the setting, then `#`, then the key or the index of the value. Thus, a new secret value does not change the checksum, and a new source does.
@@ -2218,6 +2221,7 @@ stateDiagram-v2
   running --> failed: exit code 1
   running --> error: each other end
   error --> running: retry
+  error --> error: create refused at a retry, new try after 30 s
   error --> pending: next start of the controller
 ```
 
@@ -2297,7 +2301,7 @@ The controller watches the Pod. When the Pod ends, it reads the exit code and th
 | `DeadlineExceeded`, an eviction, a lost node or a deleted Pod | `error` | The Kubernetes reason |
 | The Pod is not `Running` within `maxPending` | `error` | The Kubernetes reason |
 
-A create that fails is not an end of an attempt, and it never gives `error` (ADR-025). The row stays `pending`, and `attempts` does not change:
+A create that fails is not an end of an attempt, and it never gives `error` (ADR-025). The row stays `pending`, and `attempts` does not change. If the create of a retry fails, the row stays `error`, the retry number does not change, and the controller tries the create again after 30 s (initial):
 
 | Create failure of the Secret or the Pod | Action |
 | --- | --- |
