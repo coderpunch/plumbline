@@ -1868,7 +1868,9 @@ Rules (ADR-022; U-14):
 - The retry follows [Section 3.3.8](03-data-model.md), the authority for the retry shape. Without a follow-up entry, the same row goes back to `pending` with its job ID, its priority and its `attempts` (case A). The next claim adds a new `job_attempt` row and a new log key. With a follow-up entry, the controller finalizes the job and merges it into the follow-up entry (case B).
 - `attempts` counts the claims (U-14). A job with `attempts` = 2 gets no third claim. A released claim does not count, because the release takes one from `attempts` (Section 5.1.5).
 - Before the row goes back to `pending`, the controller revokes the old tokens. Then it deletes the old Pod and the old Secret and waits until both are gone from the Kubernetes API (ADR-026). The next attempt uses the same Pod name and the same Secret name. A create while an old object exists fails with `AlreadyExists`. The garbage collector deletes a Secret only some time after its Pod, so the controller must not rely on it here.
-- The wait has a limit of 60 s (initial). After the limit, the row stays in `finishing`. This is the `cleanup` hold. The controller repeats the delete each 30 s (initial) and logs a warning. The row goes back to `pending` only when both objects are gone.
+- The row has the state `finishing` during this wait. A row in `starting` or `running` whose Pod is lost gets the state `finishing` first. The wait has a limit of 60 s (initial).
+- After the limit, the row stays `finishing`. This is the hold `cleanup`. In the hold, the controller repeats the delete of the Pod and of the Secret each 30 s (initial) and logs a warning at each repeat. The hold has no time limit and no outcome of its own. The retry transaction of [Section 3.3](03-data-model.md) runs only when both objects are gone.
+- A `claimed` row never had a Pod. The delete of its Secret is complete when the API call returns. Thus, a `claimed` row has no wait and no hold.
 - A Pod on a lost node counts as gone after the force delete of Section 5.10.4. The controller deletes its Secret in the same step.
 - Each attempt gets a new `job_attempt` row, a new job token and a new job API token in a new `job_token` row. It also gets a new Valkey user and a new Pod. The job ID stays.
 
@@ -2191,7 +2193,7 @@ The pool checksum is the SHA-256, in lower-case hex, of these bytes: the canonic
 
 - Canonical JSON has the object keys in byte order and no white space (RFC 8785). (Design decision.)
 - For the checksum, each secret value is replaced by the name of its source: the file path of the setting, then `#`, then the key or the index of the value. Thus, a new secret value does not change the checksum, and a new source does.
-- The controller computes the checksum of each pool at each start and at each load of a changed configuration.
+- The controller computes the checksum of each pool at each start only. Plumbline has no load of a changed configuration in a process that runs. A new configuration needs a restart of the controller (Section 9.5).
 - A pool whose image does not pass the check of Section 5.3.2 gets no configuration check. The gate `job-image` holds it.
 
 ### 5.16.3 Table `pool_check` and states
@@ -2202,7 +2204,7 @@ The table `pool_check` holds one row for each pool and checksum ([Section 3.2](0
 | --- | --- |
 | `pool`, `config_checksum` | The key of the row |
 | `state` | `pending`, `running`, `passed`, `failed` or `error` |
-| `attempts` | The number of Pod creates for this row |
+| `attempts` | The number of check Pods that the Kubernetes API accepted for this row. A create that the quota or the API server refuses does not count. |
 | `exit_code` | The exit code of the container `renovate`, or `NULL` |
 | `message` | The termination message of the Pod, or a text of the controller for `error`; at most 4096 bytes |
 | `started_at`, `finished_at`, `created_at` | Times of the last attempt and of the row |
@@ -2210,7 +2212,8 @@ The table `pool_check` holds one row for each pool and checksum ([Section 3.2](0
 ```mermaid
 stateDiagram-v2
   [*] --> pending: new checksum
-  pending --> running: Pod create
+  pending --> running: Pod create accepted
+  pending --> pending: create refused, new try after 30 s
   running --> passed: exit code 0
   running --> failed: exit code 1
   running --> error: each other end
@@ -2218,7 +2221,7 @@ stateDiagram-v2
   error --> pending: next start of the controller
 ```
 
-At a start or a new checksum, the controller reads the row of each pool and its current checksum:
+At each start, the controller reads the row of each pool and its current checksum:
 
 | Row found | Action |
 | --- | --- |
@@ -2293,7 +2296,16 @@ The controller watches the Pod. When the Pod ends, it reads the exit code and th
 | Each other exit code, for example 80, 99, 137 or 143 | `error` | The termination message, if present |
 | `DeadlineExceeded`, an eviction, a lost node or a deleted Pod | `error` | The Kubernetes reason |
 | The Pod is not `Running` within `maxPending` | `error` | The Kubernetes reason |
-| The Secret create or the Pod create fails, also for the quota | `error` | The answer of the Kubernetes API |
+
+A create that fails is not an end of an attempt, and it never gives `error` (ADR-025). The row stays `pending`, and `attempts` does not change:
+
+| Create failure of the Secret or the Pod | Action |
+| --- | --- |
+| The ResourceQuota refuses the create (`403` with `exceeded quota`) | Delete the Secret, if it exists. Try again after 30 s (initial). No retry count and no limit. |
+| The API server is not available (timeout, connection error, `429`, `5xx`) | The same. |
+| An admission denial or an object that is not valid | The same new try. The controller also counts the dispatch result `create-failed` for the pool, so the alert `PlumblineJobPodCreateDenied` reports it ([Section 10.5](10-operations.md)). This case is a Plumbline bug. |
+
+Thus, only a check Pod that the Kubernetes API accepted, and that ended without the exit code 0 or 1, gives `error`. A full quota never holds a pool in `error`.
 
 After the write, the controller deletes the Pod and the Secret and waits until both are gone, as in Section 5.10.2. The controller stores the message as opaque text. It never parses it. The controller does not store the stdout of the check Pod as a job log. The cluster log pipeline collects it.
 
@@ -2302,6 +2314,7 @@ After the write, the controller deletes the Pod and the Secret and waits until b
 - The state `error` gets a retry after 1 minute, then after 5 minutes, then after 15 minutes (initial). Each retry is a new Pod with the same name.
 - After the third retry, the state stays `error`. It changes only at the next start of the controller or with a new checksum (Section 5.16.3).
 - The states `passed` and `failed` get no retry. The same input gives the same result.
+- A create that fails is not a retry of this list. The row stays `pending`, and the controller tries the create again each 30 s (initial), without a count (Section 5.16.5).
 - A restart with the same checksum and a `passed` row starts no new check.
 - A leader change is not a start. The new leader reads the rows and continues the retries of an `error` row from its `attempts` value.
 
