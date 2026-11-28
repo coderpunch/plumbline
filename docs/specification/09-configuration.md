@@ -578,12 +578,12 @@ Test-only variables:
 | --- | --- | --- |
 | `PLUMBLINE_TEST_DATABASE_URL` | The Go test helper (port of `prototype:internal/dbtest`) | URL of the PostgreSQL test server. In CI, the tests fail if it is absent. Local runs skip the tests ([Section 3.7](03-data-model.md), [Section 13.1](13-testing-milestones.md)). |
 
-Job names. The controller writes them into the job Pod or into the `env` file of the job Secret. The wrapper reads them. They are not settings of the Plumbline roles. The table of job-internal `PLUMBLINE_*` names in [Section 5.2.5](05-execution.md) owns them and their values. This copy is for the search only.
+Job names. The controller writes them into the job Pod or into the `env` file of the job Secret. The wrapper reads them. They are not settings of the Plumbline roles. `PLUMBLINE_RELEASE` and `PLUMBLINE_CA_SHA256` are build arguments of the job image. They are not runtime variables of a role or of a job. The table of job-internal `PLUMBLINE_*` names in [Section 5.2.5](05-execution.md) owns them and their values. This copy is for the search only.
 
 | Name | Where | Source of the value |
 | --- | --- | --- |
 | `PLUMBLINE_JOB_DIR` | Pod `env`, the only entry of a job Pod | Fixed path of the Secret volume |
-| `PLUMBLINE_MODE` | Pod `env` of a configuration check Pod | `validate` selects the check branch of the wrapper ([Section 5.16](05-execution.md), ADR-025). The value `job`, or no entry, selects a job. |
+| `PLUMBLINE_MODE` | Pod `env` of a configuration check Pod, not a line of the `env` file | `validate` selects the check mode of the wrapper ([Section 5.16](05-execution.md), ADR-025). A job Pod does not have the name, and the wrapper then uses the mode `job`. |
 | `PLUMBLINE_JOB_ID` | `env` file | The job ID |
 | `PLUMBLINE_RELEASE` | Build argument and label of the job image, not an `env` line | The Plumbline release |
 | `PLUMBLINE_CA_SHA256` | Build argument of the job image, not an `env` line | SHA-256 of the CA certificate file of the image, or `none`. It gives the label `plumbline.h3x.cat/ca-sha256` (Section 5.3, ADR-027). |
@@ -927,7 +927,7 @@ A CI test of the Plumbline repository compares the list of exec options with the
 
 1. **Structure.** Plumbline checks each `renovateConfig` against `renovate-global-schema.json` of the CLI version of the release. Renovate generates this file (renovate/tools/generate-schema.ts:L24-L27). Plumbline uses it as data (ADR-018).
 2. **Policy.** Plumbline applies the table above.
-3. **Meaning.** The configuration check job of [Section 5.16](05-execution.md) runs `renovate-config-validator` on the merged configuration of one pool, without credentials (ADR-025, ADR-002). The controller computes the checksum of each pool at each start. The leader runs one check for each pool checksum that has no `passed` result. A check that does not pass holds the dispatch of that pool through the gate `config-check`. It also raises the alert `PlumblineConfigCheckFailed` ([Section 10.5](10-operations.md)).
+3. **Meaning.** The configuration check job of [Section 5.16](05-execution.md) runs `renovate-config-validator` for each pool (ADR-025, ADR-002). Section 5.16 owns the check configuration, the pool checksum, the states and the retries. This part does not copy them. The gate `config-check` holds a pool until the check of its current checksum has the state `passed`. The states `failed` and `error` raise the alert `PlumblineConfigCheckFailed` ([Section 10.5](10-operations.md)).
 
 ### Example
 
@@ -1102,7 +1102,7 @@ Sources: design.md Part C.5, F; owner-decisions.md (OD-4, Q5 to Q17); ADR-016; A
 | CHK-04 | `api.serverSecretFile`, if present: one or two lines; each line 32 bytes or more; not `abc123`, `renovate` or `renovate-api-secret` ([Section 8.2](08-auth-rbac-ui.md)) |
 | CHK-05 | `webhook.secretFile`: 32 bytes or more; not `renovate` |
 | CHK-06 | `limits.jobTimeoutMinutes`, `pools[].jobTimeoutMinutes` and `repositoryRules[].jobTimeoutMinutes` from 1 to 50 |
-| CHK-07 | Each organization in one tenant only. Each tenant, pool and rule name unique. Each `tenants[].presetRepositories` list has at most 5 entries of the form `<org>/<repo>`, and each `<org>` is in `orgs` of the same tenant. |
+| CHK-07 | Each organization in one tenant only. Each tenant, pool and rule name unique. Each `tenants[].presetRepositories` list has at most 5 values of the form `<owner>/<repo>`, and each `<owner>` is in `orgs` of the same tenant (Section 5.5.8). |
 | CHK-08 | Each `pools[].image` matches the digest pattern. Each `pools[].env` name is on the allowlist and is not a refused `RENOVATE_X_*` name (Section 9.2). |
 | CHK-09 | Each `renovateConfig` and each `preset` passes the checks of Section 9.5 |
 | CHK-10 | An exec pool does not have `depot.kv: rw`. Its `queues` list has only queues of the `queues` section, not `main` and not `all` (TM-23). |

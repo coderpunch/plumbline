@@ -167,7 +167,7 @@ Both namespaces get the default-deny ingress module (`terraform/modules/default-
 | --- | --- | --- |
 | ServiceAccount `plumbline-controller` | `plumbline-system` | Token mounted. The only Plumbline identity with Kubernetes rights. |
 | Role and RoleBinding `plumbline-controller` | `plumbline-jobs` | Pods: `create`, `get`, `list`, `watch`, `delete`. `pods/log`: `get`. Secrets: `create`, `get`, `list`, `watch`, `delete`, `patch` ([Section 5.8.3](05-execution.md)) |
-| ClusterRole and ClusterRoleBinding `plumbline-controller-nodes` | cluster | Nodes: `get`, `list`, `watch` |
+| ClusterRole and ClusterRoleBinding `plumbline-controller-nodes` | cluster | Nodes: `get`, `list`, `watch`. Namespaces: `get` with `resourceNames: [plumbline-jobs]`, for the probe of the gate `kube-api` ([Section 4.9](04-discovery-scheduling.md), ADR-026) |
 | ServiceAccount `plumbline-job` | `plumbline-jobs` | `automountServiceAccountToken: false`, no binding |
 
 The Role, the ClusterRole, their bindings and the ServiceAccount `plumbline-job` come from the chart `plumbline-job-namespace` (Section 12.6.2). Layer 35 makes the two namespaces with their Pod Security labels.

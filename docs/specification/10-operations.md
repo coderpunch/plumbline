@@ -99,7 +99,7 @@ Rule U-19 (design decision): all periodic tasks start on the controller leader. 
 | App Sync, and the request for failed webhook deliveries | Controller leader | Cron | `0 0,4,8,12,16,20 * * *` | EE-015; P1 §4.1 |
 | Start-up sync and start-up enqueue | Controller leader | First lease take after a process start, if no other replica held the lease in the last lease TTL | `sync.onStartup: true`; `sync.enqueueOnStartup: discovered` | EE-016, EE-019 |
 | Reconcile of the declared queues and assignments ([Section 9.6](09-configuration.md)) | Controller leader | Each lease take | — | ADR-016 |
-| Configuration check of each pool ([Section 5.16](05-execution.md)) | Controller leader | After a start, for each pool checksum without a `passed` result. Retries of an `error` after 1, 5 and 15 min (initial). A Pod create that the quota or the API server refuses tries again every 30 s (initial). | One check at a time for each pool | ADR-025 |
+| Configuration check of each pool ([Section 5.16](05-execution.md)) | Controller leader | When a pool has a checksum without a result (Section 5.16). Retries of an `error` after 1, 5 and 15 min (initial). A Pod create that the quota or the API server refuses tries again every 30 s (initial). | One check at a time for each pool | ADR-025 |
 | HOT, COLD, CAPPED, ALL | Controller leader | Cron | `0 * * * *`, `10 0 * * *`, `20 0 * * 0`, `30 0 1 * *`. The coderpunch COLD value is `5 * * * *`. | EE-024 to EE-027; ADR-021 |
 | Dispatcher | Controller leader | `NOTIFY plumbline_jobs`, and a poll each 5 s | — | ADR-004 |
 | Pod watch, adoption and stdout capture | Controller leader | Continuous | — | ADR-006, ADR-023 |
@@ -1278,6 +1278,8 @@ SELECT pool, state, attempts, exit_code, message, finished_at
 FROM pool_check ORDER BY created_at DESC LIMIT 10;
 ```
 
+A create that the quota or the API server refuses releases the claim. The gates `quota` and `kube-api` open by themselves ([Section 4.9](04-discovery-scheduling.md)).
+
 ### 10.10.3 No webhooks (`PlumblineNoValidWebhook`, `PlumblineWebhookInboxBacklog`)
 
 Checks:
@@ -1313,7 +1315,7 @@ Actions:
 Checks:
 
 ```bash
-kubectl -n plumbline-jobs get pods -l app.kubernetes.io/name=plumbline-job -o wide
+kubectl -n plumbline-jobs get pods -l app.kubernetes.io/name=plumbline-job,plumbline.h3x.cat/kind=job -o wide
 kubectl get nodes -l h3xinfra.io/kata-ci=true
 ```
 
