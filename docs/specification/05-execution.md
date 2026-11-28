@@ -13,7 +13,7 @@ The `plumbline-controller` leader owns every step in this part (ADR-013). [Secti
 
 The marks of the README apply: "Design decision", "(Inference.)", "Not measured", "Initial". A value marked "initial" is a start value. [Section 13.2](13-testing-milestones.md) gives the tests that set it.
 
-Sources: ADR-006, ADR-013; design Part E.1.
+Sources: ADR-006, ADR-013, ADR-025; design Part E.1.
 
 ## 5.1 Model and lifecycle
 
