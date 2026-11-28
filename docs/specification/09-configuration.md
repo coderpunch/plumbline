@@ -582,10 +582,11 @@ Job names. The controller writes them into the job Pod or into the `env` file of
 
 | Name | Where | Source of the value |
 | --- | --- | --- |
-| `PLUMBLINE_JOB_DIR` | Pod `env` | Fixed path of the Secret volume |
+| `PLUMBLINE_JOB_DIR` | Pod `env`, the only entry of a job Pod | Fixed path of the Secret volume |
 | `PLUMBLINE_MODE` | Pod `env` of a configuration check Pod | `validate` selects the check branch of the wrapper ([Section 5.16](05-execution.md), ADR-025). The value `job`, or no entry, selects a job. |
 | `PLUMBLINE_JOB_ID` | `env` file | The job ID |
 | `PLUMBLINE_RELEASE` | Build argument and label of the job image, not an `env` line | The Plumbline release |
+| `PLUMBLINE_CA_SHA256` | Build argument of the job image, not an `env` line | SHA-256 of the CA certificate file of the image, or `none`. It gives the label `plumbline.h3x.cat/ca-sha256` (Section 5.3, ADR-027). |
 | `PLUMBLINE_REPORT_FILE` | `env` file | Fixed path of the CLI report |
 | `PLUMBLINE_REPO_CACHE_FILE` | `env` file | The `local` path of the repository cache; not set with `pools[].depot.state: false` |
 | `PLUMBLINE_LOG_MAX_BYTES` | `env` file | `limits.uploads.logMaxBytes` |
@@ -639,7 +640,7 @@ The TLS files `server.jobApiCertFile`, `server.jobApiKeyFile`, `depot.http.tlsCe
 
 Make a key for `ui.sessionKeyFile` or `ui.encryptionKeyFile` with `openssl rand -hex 32`. A new session key ends all UI sessions ([Section 8.5](08-auth-rbac-ui.md)). The encryption key file can hold the new key in line 1 and the old key in line 2 for a change without a sign-out (Section 8.5, ADR-034).
 
-Sources: ADR-011; ADR-012; ADR-013; ADR-016; ADR-020; ADR-024; ADR-025; ADR-034; OD-4; Q14; design.md Part B, C.5; P2 Appendix B.1; r1 EE-012, EE-092, EE-178; Renovate spec Section 10.4; https://kubernetes.io/docs/concepts/services-networking/service/ (accessed 2026-11-28); prototype:charts/renovate-orchestrator/values.yaml:L386-L393; Section 3.7; Section 5.2; Section 5.3; Section 13.1.
+Sources: ADR-011; ADR-012; ADR-013; ADR-016; ADR-020; ADR-024; ADR-025; ADR-027; ADR-034; OD-4; Q14; design.md Part B, C.5; P2 Appendix B.1; r1 EE-012, EE-092, EE-178; Renovate spec Section 10.4; https://kubernetes.io/docs/concepts/services-networking/service/ (accessed 2026-11-28); prototype:charts/renovate-orchestrator/values.yaml:L386-L393; Section 3.7; Section 5.2; Section 5.3; Section 13.1.
 
 ## 9.4 Map of the Mend variables to Plumbline names
 

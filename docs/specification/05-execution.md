@@ -954,6 +954,7 @@ Notes:
 | Governance rules (`concurrentRequestLimit`, `maxRequestsPerSecond`) | Always | ADR-009; Section 6.7 |
 | `merge-confidence` rule with the placeholder token | Merge Confidence on | OD-4 |
 | Tenant credentials from Secrets, for example `ghcr.io` | When the tenant names them | Section 5.5 |
+| One `github` rule with the preset token for each repository of `tenants[].presetRepositories` | When the tenant has the key | Section 5.5.8 |
 
 ### 5.4.5 Policy for the options that let job code run
 
@@ -987,10 +988,10 @@ The `depot.kv` rule follows ADR-009 and Q6. `allowPlugins` is in the rule as wel
 | EE-231 `PIP_INDEX_URL` | Worker Secret | An `env` line from a tenant Secret. The wrapper exports it. |
 | EE-232 options that the server sets | `autodiscover` off, `forkProcessing`, pagination links, Merge Confidence endpoint, `RENOVATE_CONFIG` for Remediate | The fixed keys. `RENOVATE_X_REBASE_PAGINATION_LINKS` in `env` for GHES (EE-006, M7). The Merge Confidence keys (OD-4). The overlay for `remediate` jobs (layer 5). |
 | EE-236 global-only options | `config.js` or variables | Every global-only option in a layer, with the policy of Section 5.4.5. |
-| EE-070 Node.js options | `NODE_OPTIONS`, `RENOVATE_NODE_OPTIONS`, `MEND_RNV_NODE_OPTIONS` | `pools[].env` values that become `env` lines. The wrapper gives `RENOVATE_NODE_OPTIONS` to the CLI process as `NODE_OPTIONS` (Section 5.3.3), as the EE wrapper does. `MEND_RNV_NODE_OPTIONS` is for the EE Worker wrapper only, so it does not apply. The CLI does not pass `NODE_OPTIONS` to its child processes, unless `exposeAllEnv` or `customEnvVariables` allows it (renovate/lib/util/exec/env.ts:L5-L68). |
+| EE-070 Node.js options | `NODE_OPTIONS`, `RENOVATE_NODE_OPTIONS`, `MEND_RNV_NODE_OPTIONS` | `pools[].env` values that become `env` lines. The wrapper gives `RENOVATE_NODE_OPTIONS` to the CLI process as `NODE_OPTIONS` (Section 5.3.3), as the EE wrapper does. `MEND_RNV_NODE_OPTIONS` is for the EE Worker wrapper only, so it does not apply. `RENOVATE_NODE_ARGS` is also a key of `pools[].env`; the wrapper exports it to the launcher (Section 5.3.3, ADR-033). The CLI does not pass `NODE_OPTIONS` to its child processes, unless `exposeAllEnv` or `customEnvVariables` allows it (renovate/lib/util/exec/env.ts:L5-L68). |
 | EE-222 HeroDevs preset | `extends: ["github>mend/herodevs-replacements:all"]` | Normal preset resolution of the CLI in a layer or in the repository. The tenant gives the registry credentials of `@neverendingsupport` as a host rule from a Secret. (Inference: the job token can read this public repository. Test T13 checks it.) |
 
-Sources: design Part C.6; ADR-002, ADR-009, ADR-010, ADR-016, ADR-017, ADR-019; OD-4; Q6, Q8; EE-005, EE-022, EE-047, EE-063, EE-070, EE-071, EE-148, EE-216, EE-222, EE-228 to EE-232, EE-236; r1 §1.25; r2 §8.2, §8.8; P1 §5.5, §9.4; P2 §5.5; Renovate spec Sections 2.7, 5.2, 5.4, 5.8, 5.14, 10.4; renovate/lib/config/options/index.ts:L136-L3910, L4075-L4083; renovate/lib/modules/platform/github/index.ts:L262-L296; renovate/lib/modules/platform/github/user.ts:L9-L28; renovate/lib/util/merge-confidence/index.ts:L37-L51, L233-L236, L252-L276; renovate/lib/util/exec/env.ts:L60-L62; renovate/lib/util/http/host-guard.ts:L22-L50, L261-L301; renovate/lib/util/host-rules.ts:L759-L798; prototype:internal/registry/registry.go:L8-L22.
+Sources: design Part C.6; ADR-002, ADR-008, ADR-009, ADR-010, ADR-016, ADR-017, ADR-019, ADR-033; OD-4; Q6, Q8; EE-005, EE-022, EE-047, EE-063, EE-070, EE-071, EE-148, EE-216, EE-222, EE-228 to EE-232, EE-236; r1 §1.25; r2 §8.2, §8.8; P1 §5.5, §9.4; P2 §5.5; Renovate spec Sections 2.7, 5.2, 5.4, 5.8, 5.14, 10.4; renovate/lib/config/options/index.ts:L136-L3910, L4075-L4083; renovate/lib/modules/platform/github/index.ts:L262-L296; renovate/lib/modules/platform/github/user.ts:L9-L28; renovate/lib/util/merge-confidence/index.ts:L37-L51, L233-L236, L252-L276; renovate/lib/util/exec/env.ts:L60-L62; renovate/lib/util/http/host-guard.ts:L22-L50, L261-L301; renovate/lib/util/host-rules.ts:L759-L798; prototype:internal/registry/registry.go:L8-L22.
 
 ## 5.5 Tokens and other job credentials
 
@@ -1006,7 +1007,8 @@ Sources: design Part C.6; ADR-002, ADR-009, ADR-010, ADR-016, ADR-017, ADR-019; 
 | Docker Hub credentials | None in Phase 1 | — | — | None | Only after a measurement shows HTTP 429 (Q8). |
 | `privateKey` for `encrypted` values | A tenant Secret | Decrypts the values of that tenant (EE-237) | Long | `config.json` | Only if the tenant uses `encrypted` values ([Section 11.3](11-security.md)). |
 | Merge Confidence token | Not in the VM: `depot-http` holds the Mend key | — | — | A placeholder only | OD-4. |
-| Preset token for another private repository | The controller | `contents: read` on that repository | At most 1 hour | A URL-prefix host rule | Only after a test (ADR-008). |
+| Preset token for the repositories of `tenants[].presetRepositories` | The controller, in memory and in the job Secret | `contents: read` on those repositories only | At most 1 hour | `config.json` host rules with a URL prefix | Revoked with the job token (Section 5.5.8). |
+| Bot user token (GitLab and Bitbucket Data Center, M7) | The controller, from a mounted file | Each project of the bot account | Long | `config.json` | Never revoked ([Section 4.1](04-discovery-scheduling.md), ADR-032). |
 
 The controller reads each tenant Secret at each dispatch. A rotated value then reaches the next job without a restart. (Design decision.)
 
@@ -1064,8 +1066,9 @@ The controller revokes a job token with `DELETE /installation/token` and the job
 
 Rules (ADR-008, ADR-022):
 
-- Revoke at the container end, on cancel, after `maxPending`, on node loss and before every retry.
-- Revoke before the Pod delete. The Secret goes away with the Pod, and adoption reads the token from the Secret.
+- Revoke at the container end, on cancel, after `maxPending`, on node loss, before every retry and before every release (Section 5.1.5).
+- Revoke before the delete of the Pod and the Secret. Adoption reads the token from the Secret.
+- Each rule of this list applies also to the preset token of the job (Section 5.5.8).
 - A `401` answer means that the token is already invalid or expired. The revoke is then done.
 - On a network error or a `5xx` answer, retry with a back-off from 5 s to 60 s until `expires_at`. The job does not wait for this. The counter `plumbline_token_operations_total{op="revoke",result="error"}` counts the failed revokes, and the alert `PlumblineTokenRevokeFailed` reports them ([Section 10.4](10-operations.md), [Section 10.5](10-operations.md)).
 
@@ -1109,10 +1112,16 @@ type Minter interface {
 	// MintJobToken sends repositories [repoName] and p, then checks the
 	// response (Section 5.5.2). It never returns a cached token.
 	MintJobToken(ctx context.Context, installationID int64, repoName string, p Permissions) (JobToken, error)
+	// MintPresetToken sends repositories repoNames and PresetPermissions, then
+	// checks the response (Section 5.5.8). It never returns a cached token.
+	MintPresetToken(ctx context.Context, installationID int64, repoNames []string) (JobToken, error)
 	// RevokeJobToken calls DELETE /installation/token with the token itself.
-	// A 401 answer counts as done.
+	// A 401 answer counts as done. It also revokes a preset token.
 	RevokeJobToken(ctx context.Context, token string) error
 }
+
+// PresetPermissions is the permission list of the preset token (Section 5.5.8).
+var PresetPermissions = Permissions{"contents": "read", "metadata": "read"}
 ```
 
 The GitHub adapter implements the `CredentialIssuer` part of the platform adapter ([Section 4.1](04-discovery-scheduling.md)) with this package. `ghapp.JobToken` and `platform.JobToken` have the same fields. (Design decision.)
@@ -1128,9 +1137,44 @@ The GitHub adapter implements the `CredentialIssuer` part of the platform adapte
 
 - The CLI reads its token one time at the start and has no refresh (r3 §5.5). Thus one run has a hard limit below one hour. Plumbline caps the run at 50 minutes (Section 5.6). The owner accepts this limit (Q9). EE allows 60 minutes, so EE-064 is partial.
 - Job code can read the token from the CLI process or from `config.json` (Renovate spec Section 5.14). The token can push to that repository, also to workflow files. One repository, one hour at most and the revoke limit the damage. [Section 11.6](11-security.md) gives the other controls.
-- A token for presets in another private repository is a second token with only `contents: read`, in a URL-prefix host rule with `hostType: github`. (Inference: such a rule has rank 3 and a longer `matchHost` than the platform rule, so it wins for that path, Renovate spec Section 5.4. Test it before use, ADR-008.)
+- The job token gives no access to another private repository of the installation. An EE installation token covers all repositories of the installation. Thus, these items fail in a Plumbline job without one more credential: a preset in another private repository, a private Go module, a private Git submodule, and the tags or releases of another private repository.
+- For presets, Section 5.5.8 gives the preset token. For each other item, a tenant host rule from a Secret must give a credential (`tenants[].hostRulesFile`, [Section 9.2](09-configuration.md)). Plumbline mints no token for them. (Design decision.)
+- On GitLab and Bitbucket Data Center (M7), the job credential is the long-lived bot user token (Section 4.1, ADR-032). The revoke rules do not apply there.
 
-Sources: ADR-008, ADR-011, ADR-013, ADR-019; OD-1, OD-2, OD-4; Q8, Q9, Q13; EE-003, EE-004, EE-005, EE-011, EE-064, EE-237; r1 EE-004; r3 §4.6, §5.5, §5.6; P1 §5.5; P3 §5.4; Renovate spec Sections 5.3, 5.4, 5.14, 10.4; prototype:internal/ghapp/ghapp.go:L24-L254; prototype:internal/httpx/httpx.go:L14-L63; prototype:docs/components/github.md:L118-L127; https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app and https://docs.github.com/en/rest/apps/installations#revoke-an-installation-access-token (accessed 2026-11-28).
+### 5.5.8 Token for private preset repositories
+
+A repository can extend a preset of another private repository of the same organization, for example `github>coderpunch/renovate-config`. The job token cannot read that repository. The preset token gives this read access (ADR-008, `FR-JOBCFG-011`).
+
+| Item | Rule |
+| --- | --- |
+| Setting | `tenants[].presetRepositories`: a list of `<owner>/<repo>` values, at most 5 ([Section 9.2](09-configuration.md)) |
+| Scope | Each value must be a repository of the installation of the job repository. Thus, `<owner>` is the organization of the job. |
+| When | The controller mints the preset token in step 2 of Section 5.1.5, after the job token. It mints none if the list is empty. It leaves out the job repository, because the job token covers it. |
+| Request | `POST /app/installations/{installation_id}/access_tokens` with `{"repositories": ["<repo>", ...], "permissions": {"contents": "read", "metadata": "read"}}` |
+| Checks | The checks 1 to 4 of Section 5.5.2, with this request: `repository_selection` is `selected`, `repositories` equals the list, and `permissions` equals the request. |
+| Mint failure | The controller revokes the job token. The outcome is `access-token-error` (Section 5.9). |
+
+The controller adds one host rule for each repository of the list to `config.json`, after the tenant host rules and before the other fixed host rules (Section 5.4.4):
+
+```json
+{
+  "hostType": "github",
+  "matchHost": "https://api.github.com/repos/<owner>/<repo>/",
+  "token": "<preset token>"
+}
+```
+
+Rules:
+
+- `matchHost` is the `endpoint` of the job, then `repos/<owner>/<repo>/`. The `/` at the end stops a match of a repository whose name starts with the same text.
+- The CLI reads a `github>` preset and a `local>` preset through the contents API below this prefix. (Inference: the rule has a longer `matchHost` than the platform rule, so it wins for these paths, Renovate spec Section 5.4. Test T13 checks it.)
+- The preset token is in the job Secret only, in `config.json`. It is a line of the Secret key `redact` and a value of the stdout redaction (Section 5.11).
+- The controller revokes it at each point where it revokes the job token (Section 5.5.3). Adoption reads both tokens from `config.json`: the key `token` and each host rule whose `matchHost` has this form (Section 5.10).
+- A network error after the mint has the same accepted risk as for the job token (Section 5.5.2).
+- The preset token gives read access to the full content of the listed repositories. Job code can read it, as it can read the job token. Thus, the list must hold only repositories that each repository of the tenant can read.
+- If test T13 fails, the configuration load refuses the key at start, and a new ADR decides ([Section 13.2](13-testing-milestones.md)).
+
+Sources: ADR-008, ADR-011, ADR-013, ADR-019, ADR-032; OD-1, OD-2, OD-4; Q8, Q9, Q13; EE-003, EE-004, EE-005, EE-011, EE-064, EE-237; r1 EE-004; r3 §4.6, §5.5, §5.6; P1 §5.5; P3 §5.4; Renovate spec Sections 5.3, 5.4, 5.14, 10.4; prototype:internal/ghapp/ghapp.go:L24-L254; prototype:internal/httpx/httpx.go:L14-L63; prototype:docs/components/github.md:L118-L127; https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app and https://docs.github.com/en/rest/apps/installations#revoke-an-installation-access-token (accessed 2026-11-28).
 
 ## 5.6 Size classes, resources and deadlines
 
@@ -1193,6 +1237,7 @@ Terraform owns all network policies of `plumbline-jobs` ([Section 12.2](12-h3xin
 | All profiles (base) | kube-dns on 53 UDP and TCP; `depot-kv` on 6379; `depot-http` on 8443; the job API port 8444 of `plumbline-api`. No ingress. | 1 |
 | `public443` | Plus TCP 443 to `0.0.0.0/0` and `::/0`, without the private, CGNAT, loopback and link-local ranges, the site IPv6 prefix and the site public IPv4 address | 1 (default, Q7) |
 | `allowlist` | Plus Cilium `toFQDNs` for `api.github.com`, `github.com` and the registry hosts of the pilot logs, with a DNS rule for kube-dns | 1b, after test T6 |
+| Configuration check Pods (label `plumbline.h3x.cat/kind: validate`) | No egress and no ingress. The base profile does not select these Pods. | 1 (Section 5.16) |
 
 Rules:
 
@@ -1212,7 +1257,9 @@ metadata:
   name: plumbline-jobs-base
   namespace: plumbline-jobs
 spec:
-  podSelector: {}
+  podSelector:                         # each Pod that is not a configuration check Pod
+    matchExpressions:
+      - {key: plumbline.h3x.cat/kind, operator: NotIn, values: [validate]}
   policyTypes: [Ingress, Egress]
   egress:
     - to:
@@ -1247,6 +1294,22 @@ spec:
 ```
 
 The policy has no ingress rule, so it denies all ingress.
+
+A second policy selects the configuration check Pods and has no rule. Thus, it denies all ingress and all egress of these Pods, DNS also (ADR-025):
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: plumbline-jobs-validate
+  namespace: plumbline-jobs
+spec:
+  podSelector:
+    matchLabels: {plumbline.h3x.cat/kind: validate}
+  policyTypes: [Ingress, Egress]
+```
+
+The admission policy gives a configuration check Pod no `egress` label (Section 5.8.1). Thus, no profile policy selects it. Each Pod of the namespace has one of the two `kind` values, so one of the two policies selects it.
 
 ### 5.7.3 Profile `public443`
 
@@ -1316,13 +1379,25 @@ Conditions for the profile:
 - The wrapper waits for the end of IPv6 DAD (Section 5.3). The `got` client of the CLI also retries a failed request 2 times (Renovate spec Section 5.8). (Inference: one of the two covers the 1 s window. T7 measures it.)
 - Job code can reach any public HTTPS host in Phase 1. This is an exfiltration channel. The token scope limits the damage (ADR-010, Q7; [Section 11.7](11-security.md)).
 
-Sources: ADR-010; Q7; r3 §2.1, §5.7, §7; P1 §5.6; P2 §1.3, §5.8; P3 §5.6; Renovate spec Section 5.8; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/locals.tf:L25-L49; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gha-runners-pre/templates/runner-network-policy.yaml:L1-L45; owner records (memory index "Cilium DNS proxy IPv4 vs src_valid_mark").
+Sources: ADR-010, ADR-025; Q7; r3 §2.1, §5.7, §7; P1 §5.6; P2 §1.3, §5.8; P3 §5.6; Renovate spec Section 5.8; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/locals.tf:L25-L49; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gha-runners-pre/templates/runner-network-policy.yaml:L1-L45; owner records (memory index "Cilium DNS proxy IPv4 vs src_valid_mark").
 
 ## 5.8 Admission policy and Pod Security
 
 ### 5.8.1 Admission policy
 
 The ValidatingAdmissionPolicy `plumbline-job-pods` checks every Pod in `plumbline-jobs`, from every client, on CREATE and UPDATE and on `pods/ephemeralcontainers`. It follows `h3xinfra-gitops-pods` (h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-pre/templates/gitops-pods.yaml:L42-L233). The values are CEL literals, not a parameter object (r3 §5.8). Terraform renders the list `fullImagePools` from the pool configuration.
+
+The policy allows two Pod shapes (ADR-025). The label `plumbline.h3x.cat/kind` selects the shape. The value `job` is a job Pod. The value `validate` is a configuration check Pod (Section 5.16). The policy refuses a Pod that has neither shape. The second shape differs from the first in these items only:
+
+| Item | Job Pod | Configuration check Pod |
+| --- | --- | --- |
+| Name | `plumbline-job-<jobId>` | `plumbline-validate-<16 hex characters>` |
+| Labels | The seven keys of Section 5.2.1 | Exactly four keys: `app.kubernetes.io/name`, `plumbline.h3x.cat/kind`, `plumbline.h3x.cat/pool` and `plumbline.h3x.cat/class` with the value `s`. No `egress`, `job` or `tenant` label. |
+| `env` of the container `renovate` | One entry: `PLUMBLINE_JOB_DIR` | Two entries in this order: `PLUMBLINE_JOB_DIR`, then `PLUMBLINE_MODE=validate` |
+| `activeDeadlineSeconds` | 60 to 3000 | 60 to 300 |
+| Limits of the container `renovate` | At or below class `l` | At or below class `s` |
+
+All other rules are the same for both shapes. These are the RuntimeClass, the security contexts, the image rule, the commands, the three volumes with the Secret of the Pod name, and no ServiceAccount token.
 
 Admission plugins change the Pod before this policy sees it. The RuntimeClass plugin sets `spec.overhead`, and the RuntimeClass adds its node selector. The plugin `DefaultTolerationSeconds` adds two `NoExecute` tolerations. Thus the policy allows exactly these added values. The Kubernetes documentation states that the plugins that change objects run first. The checks, also a ValidatingAdmissionPolicy, run after them (admission controllers page, URL in the Sources line). The M1 test with `--dry-run=server` checks the exact Pod.
 
@@ -1354,17 +1429,32 @@ spec:
       expression: "[]"   # Terraform renders the pool names that can use the full image
     - name: labelKeys
       expression: >-
-        ['app.kubernetes.io/name', 'plumbline.h3x.cat/job', 'plumbline.h3x.cat/tenant',
-         'plumbline.h3x.cat/pool', 'plumbline.h3x.cat/class', 'plumbline.h3x.cat/egress']
+        ['app.kubernetes.io/name', 'plumbline.h3x.cat/kind', 'plumbline.h3x.cat/job',
+         'plumbline.h3x.cat/tenant', 'plumbline.h3x.cat/pool', 'plumbline.h3x.cat/class',
+         'plumbline.h3x.cat/egress']
+    - name: validateLabelKeys
+      expression: >-
+        ['app.kubernetes.io/name', 'plumbline.h3x.cat/kind', 'plumbline.h3x.cat/pool',
+         'plumbline.h3x.cat/class']
+    - name: validate                   # true for a configuration check Pod (Section 5.16)
+      expression: >-
+        has(object.metadata.labels) && 'plumbline.h3x.cat/kind' in object.metadata.labels &&
+        object.metadata.labels['plumbline.h3x.cat/kind'] == 'validate'
   validations:
-    # Identity: name, labels, annotations, owners.
+    # Identity: name, labels, annotations, owners. One of the two shapes must match.
     - expression: >-
-        object.metadata.name.matches('^plumbline-job-[a-z0-9][a-z0-9-]{0,47}$') &&
-        has(object.metadata.labels) && variables.labelKeys.all(k, k in object.metadata.labels) &&
+        (variables.validate
+          ? (object.metadata.name.matches('^plumbline-validate-[0-9a-f]{16}$') &&
+             size(object.metadata.labels) == 4 &&
+             variables.validateLabelKeys.all(k, k in object.metadata.labels) &&
+             object.metadata.labels['plumbline.h3x.cat/class'] == 's')
+          : (object.metadata.name.matches('^plumbline-job-[a-z0-9][a-z0-9-]{0,47}$') &&
+             has(object.metadata.labels) && variables.labelKeys.all(k, k in object.metadata.labels) &&
+             object.metadata.labels['plumbline.h3x.cat/kind'] == 'job' &&
+             'plumbline-job-' + object.metadata.labels['plumbline.h3x.cat/job'] == object.metadata.name &&
+             object.metadata.labels['plumbline.h3x.cat/class'] in ['s', 'm', 'l'] &&
+             object.metadata.labels['plumbline.h3x.cat/egress'] in ['public443', 'allowlist'])) &&
         object.metadata.labels['app.kubernetes.io/name'] == 'plumbline-job' &&
-        'plumbline-job-' + object.metadata.labels['plumbline.h3x.cat/job'] == object.metadata.name &&
-        object.metadata.labels['plumbline.h3x.cat/class'] in ['s', 'm', 'l'] &&
-        object.metadata.labels['plumbline.h3x.cat/egress'] in ['public443', 'allowlist'] &&
         (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
         (!has(object.metadata.annotations) ||
           object.metadata.annotations.all(k, !k.startsWith('io.katacontainers.')))
@@ -1432,10 +1522,14 @@ spec:
           !has(c.args) && !has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) &&
           !has(c.startupProbe) && !has(c.envFrom) && !has(c.ports) && !has(c.workingDir) &&
           !has(c.restartPolicy) && !has(c.volumeDevices)) &&
-        has(object.spec.containers[0].env) && size(object.spec.containers[0].env) == 1 &&
+        has(object.spec.containers[0].env) &&
+        size(object.spec.containers[0].env) == (variables.validate ? 2 : 1) &&
+        object.spec.containers[0].env.all(e, has(e.value) && !has(e.valueFrom)) &&
         object.spec.containers[0].env[0].name == 'PLUMBLINE_JOB_DIR' &&
-        has(object.spec.containers[0].env[0].value) && object.spec.containers[0].env[0].value == '/plumbline/job' &&
-        !has(object.spec.containers[0].env[0].valueFrom) && !has(variables.init[0].env) &&
+        object.spec.containers[0].env[0].value == '/plumbline/job' &&
+        (!variables.validate || (object.spec.containers[0].env[1].name == 'PLUMBLINE_MODE' &&
+          object.spec.containers[0].env[1].value == 'validate')) &&
+        !has(variables.init[0].env) &&
         size(object.spec.containers[0].volumeMounts) == 3 &&
         object.spec.containers[0].volumeMounts.exists(m, m.name == 'tmp' && m.mountPath == '/tmp') &&
         object.spec.containers[0].volumeMounts.exists(m, m.name == 'containerbase' && m.mountPath == '/opt/containerbase') &&
@@ -1487,6 +1581,15 @@ spec:
         quantity(string(variables.init[0].resources.limits['cpu'])).compareTo(
           quantity(string(object.spec.containers[0].resources.limits['cpu']))) <= 0
       message: "plumbline-jobs: each container needs cpu, memory and ephemeral-storage limits at or below class l."
+      reason: Forbidden
+    # Configuration check Pod: a short deadline and class s at most.
+    - expression: >-
+        !variables.validate ||
+        (object.spec.activeDeadlineSeconds <= 300 &&
+         quantity(string(object.spec.containers[0].resources.limits['cpu'])).compareTo(quantity('1')) <= 0 &&
+         quantity(string(object.spec.containers[0].resources.limits['memory'])).compareTo(quantity('3Gi')) <= 0 &&
+         quantity(string(object.spec.containers[0].resources.limits['ephemeral-storage'])).compareTo(quantity('8Gi')) <= 0)
+      message: "plumbline-jobs: a configuration check Pod has a deadline of 300 s at most and the limits of class s at most."
       reason: Forbidden
     # Volumes: two ext4 work disks and the Secret of the same name.
     - expression: >-
@@ -1562,6 +1665,9 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     verbs: [create, get, list, watch, delete, patch]
+  - apiGroups: [""]
+    resources: [resourcequotas]           # gate quota (Section 4.9)
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -1571,6 +1677,10 @@ rules:
   - apiGroups: [""]
     resources: [nodes]
     verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [namespaces]               # probe of the gate kube-api (Section 4.9)
+    resourceNames: [plumbline-jobs]
+    verbs: [get]
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -1582,9 +1692,10 @@ automountServiceAccountToken: false
 
 - The bindings name the ServiceAccount of `plumbline-controller` in `plumbline-system`.
 - Two rules need the read access to nodes. The cluster cap counts the ready Kata nodes (ADR-006). The controller detects a node loss (Section 5.10). (Design decision; it adds one read-only right to the list of ADR-013.)
+- The gates `quota` and `kube-api` need two more read-only rights: the ResourceQuota of `plumbline-jobs` and a `get` of that one namespace ([Section 4.9](04-discovery-scheduling.md), ADR-026). (Design decision.)
 - The ServiceAccount `plumbline-job` has no binding.
 
-Sources: ADR-006, ADR-013, ADR-020; EE-212, EE-213; r3 §5.8; P1 §5.7; P2 §5.9; P3 §5.7; design Part F (open technical item 4); h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-pre/templates/gitops-pods.yaml:L42-L251; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/main.tf:L60-L80, L158-L214; https://kubernetes.io/docs/reference/using-api/cel/ and https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/ (accessed 2026-11-28); context.md.
+Sources: ADR-006, ADR-013, ADR-020, ADR-025, ADR-026; EE-212, EE-213; r3 §5.8; P1 §5.7; P2 §5.9; P3 §5.7; design Part F (open technical item 4); h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-pre/templates/gitops-pods.yaml:L42-L251; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/main.tf:L60-L80, L158-L214; https://kubernetes.io/docs/reference/using-api/cel/ and https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/ (accessed 2026-11-28); context.md.
 
 ## 5.9 Status mapping
 
@@ -1596,7 +1707,7 @@ The controller maps the outcome from three inputs (ADR-013, ADR-022):
 | --- | --- | --- |
 | Kubernetes Pod status | Trusted. The job cannot forge `OOMKilled`, `DeadlineExceeded` or `Evicted` (r3 §5.11). | Phase, `status.reason`, `status.message`, the `terminated.exitCode` and `terminated.reason` of the container `renovate`, the reasons of a container that waits, the conditions, the node state. |
 | `job_result` from `plumbline-api` | Untrusted, scoped to one repository. A fake value changes only the status of its own repository. | `exit_code_reported`, the `Repository finished` line (yes or no), `cli_status`, `cli_result`, `duration_ms`, `report_present` (I-08). |
-| Controller facts | Trusted | Cancel request, purge, mint failure, create failure, `maxPending`, node loss, deletion by another client. |
+| Controller facts | Trusted | Cancel request of a user, system stop (suspend or removal), mint failure, create failure, `maxPending`, node loss, deletion by another client. |
 
 The controller never parses job uploads or log text (ADR-013). `plumbline-api` parses them and writes only the validated scalars of `job_result` ([Section 7.6](07-api-reporting-events.md)).
 
@@ -1614,8 +1725,8 @@ Plumbline has one closed `outcome` enum (U-09). Each value has one meaning:
 | `resource-limit` | The disk limit stopped the job, or the CLI result is `disk-space`. | `cli-error` | `resource-limit` | `resource-limit` | No |
 | `infra-failure` | The Pod did not start, the node or the sandbox went away, or a drain or eviction stopped it. | `worker-failure` | `infra-failure` | Unchanged; `unknown` after the second failure in a row | One |
 | `access-token-error` | The mint failed or its response did not pass the checks. | `access-token-error` | — | Unchanged | One, after 60 s |
-| `cancelled` | A user cancelled the job, through the API or the UI. | `purged` | `cancelled` | Unchanged | No |
-| `purged` | The purge task removed the job ([Section 4.7](04-discovery-scheduling.md), U-17). | `purged` | — | Unchanged | No |
+| `cancelled` | A user or the system cancelled the job. A user cancels through the API or the UI. The system (App Sync) cancels an active job at a suspend or a removal ([Section 4.3](04-discovery-scheduling.md), ADR-026). | `purged` | `cancelled` | Unchanged | No |
+| `purged` | The purge task or App Sync removed the `pending` entry ([Section 4.7](04-discovery-scheduling.md), U-17). An active job never gets this outcome. | `purged` | — | Unchanged | No |
 
 Plumbline never sets `error-fetching-new-job`, because it has no fetch loop (U-09). EE has no `cancelled` value, so a cancel shows as `purged` with `plumblineOutcome: cancelled` (ADR-022; J §4.3).
 
@@ -1628,16 +1739,18 @@ Flags add facts without a new outcome (design decision):
 | `ingest-timeout` | No `job_result` within the ingest wait. |
 | `no-report` | No report upload. |
 
+The finalize statement writes the flags of an attempt into `job_attempt.flags` and `job_history.flags` ([Section 3.2](03-data-model.md), ADR-026). Both columns are text arrays with only these four values. The operation `GET /plumbline/v1/jobs/{jobId}` returns them ([Section 7.4](07-api-reporting-events.md)). The EE operations do not show them. The counter `plumbline_job_flags_total{flag}` counts each flag ([Section 10.4](10-operations.md)).
+
 ### 5.9.3 Rules
 
 The controller reads the final Pod status after the phase is `Succeeded` or `Failed`. The container reason can be `Error` with exit code 137. Then the controller reads the status again after 5 s, because containerd can report `Error` before `OOMKilled` (r3 §2.2; ADR-022). Then the first rule that matches gives the outcome (ADR-022; U-08):
 
 | # | Observation | `outcome` | Repository status |
 | --- | --- | --- | --- |
-| 1 | A cancel request of a user exists for the job. | `cancelled` | Unchanged |
-| 2 | The purge task removed the job. | `purged` | Unchanged |
-| 3 | The mint failed, or its response did not pass the checks of Section 5.5.2. | `access-token-error` | Unchanged |
-| 4 | The Pod never reached `Running`: create refused, image pull failure, `Unschedulable`, sandbox failure, or `maxPending` passed. | `infra-failure` | Unchanged |
+| 1 | A cancel request of a user exists for the job (`job_cancel` reason `user`). | `cancelled` | Unchanged |
+| 2 | A system stop exists for the job (`job_cancel` reason `suspend` or `removed`, Section 4.3). | `cancelled` | Unchanged |
+| 3 | The mint failed, or its response did not pass the checks of Section 5.5.2 or Section 5.5.8. | `access-token-error` | Unchanged |
+| 4 | The Pod never reached `Running`: create refused by the admission policy or for an object that is not valid, image pull failure, `Unschedulable`, sandbox failure, a failed init container `prepare`, or `maxPending` passed. | `infra-failure` | Unchanged |
 | 5 | Node lost (Section 5.10), sandbox lost, or another client deleted the Pod before the container ended. | `infra-failure` | Unchanged |
 | 6 | `status.reason` is `DeadlineExceeded`. | `timeout` | `timeout` |
 | 7 | `status.reason` is `Evicted`, and `status.message` names the ephemeral storage or an emptyDir volume. | `resource-limit` | `resource-limit` |
@@ -1652,6 +1765,8 @@ The controller reads the final Pod status after the phase is `Succeeded` or `Fai
 | 16 | All other cases: exit code 8, or 0, 1 or 2 without the line, or any other code. | `unknown-error` | `unknown` |
 
 After the second `infra-failure` in a row for one repository, the repository status becomes `unknown` (`InfraInARow`, Section 5.9.6).
+
+A create that the ResourceQuota or an API server failure refuses is a release, not an outcome (Section 5.1.5). It never comes to these rules. Rules 1 and 2 give the same outcome. They differ only in `requested_by`: the user, or `system:app-sync`.
 
 Rules for a `job_result` that is not there after the ingest wait:
 
@@ -1688,7 +1803,7 @@ type Outcome string // closed enum of Section 5.9.2
 
 type PodFacts struct {
 	ReachedRunning  bool
-	NeverStarted    string // "", "create-refused", "image-pull", "unschedulable", "sandbox", "maxpending"
+	NeverStarted    string // "", "create-refused", "image-pull", "unschedulable", "sandbox", "init-failed", "maxpending"
 	Reason          string // status.reason, for example "DeadlineExceeded" or "Evicted"
 	Message         string // status.message
 	ExitCode        *int32 // container renovate; nil if it never ended
@@ -1705,10 +1820,10 @@ type JobResult struct { // plumbline-api ingest; untrusted, one repository
 }
 
 type ControllerFacts struct {
-	CancelledByUser bool
-	Purged          bool
-	MintFailed      bool
-	InfraInARow     int // infra-failure outcomes of this repository just before this job
+	CancelledByUser   bool // job_cancel reason "user" (rule 1)
+	CancelledBySystem bool // job_cancel reason "suspend" or "removed" (rule 2)
+	MintFailed        bool
+	InfraInARow       int  // infra-failure outcomes of this repository just before this job
 }
 
 type Classification struct {
@@ -1724,7 +1839,7 @@ type Classification struct {
 func Classify(p PodFacts, r *JobResult, c ControllerFacts) Classification
 ```
 
-Sources: ADR-011, ADR-013, ADR-021, ADR-022; U-07, U-08, U-09, U-17; EE-026, EE-076 to EE-081; J §4.3; r3 §2.2, §4.6, §5.11; P1 §5.8; P2 §5.10; P3 §5.8; Renovate spec Sections 2.7, 2.25; renovate/lib/workers/types.ts:L42; OA:L2464-L2468, L2652-L2671, L2857-L2891, L3141-L3151.
+Sources: ADR-011, ADR-013, ADR-021, ADR-022, ADR-026; U-07, U-08, U-09, U-17; EE-026, EE-076 to EE-081; J §4.3; r3 §2.2, §4.6, §5.11; P1 §5.8; P2 §5.10; P3 §5.8; Renovate spec Sections 2.7, 2.25; renovate/lib/workers/types.ts:L42; OA:L2464-L2468, L2652-L2671, L2857-L2891, L3141-L3151.
 
 ## 5.10 Cancellation, retries, drains and adoption
 
