@@ -563,7 +563,7 @@ The owner records each value, with the date and the test run, in the milestone r
 
 ### 13.3.3 Coverage proof
 
-The script `coverage.py` checks this section against the requirements file and Section 11.14. Its durable copy is `evidence/2026-11-28-plumbline-design/tools/coverage.py` in the `h3xinfra-private` checkout of the owner. Git ignores this directory, as the other design evidence ([README](README.md)). Run it with `python3 -I evidence/2026-11-28-plumbline-design/tools/coverage.py`. M0 copies it to `tools/coverage.py` of `coderpunch/plumbline`, so that the check needs no other repository (ADR-028, Section 13.4.2). It reads the files as text. It makes these checks:
+The script `coverage.py` checks this section against the requirements file and Section 11.14. Its durable copy is `evidence/2026-11-28-plumbline-design/tools/coverage.py` in the `h3xinfra-private` checkout of the owner. Git ignores this directory, as the other design evidence ([README](README.md)). Run it with `python3 -I evidence/2026-11-28-plumbline-design/tools/coverage.py`. It reads the files as text. It makes these checks:
 
 1. Each FR and NFR ID of Section 1.3 and Section 1.4 is in the column Requirements of one or more catalogue rows.
 2. Each requirement ID in this section exists in Section 1.
@@ -573,7 +573,16 @@ The script `coverage.py` checks this section against the requirements file and S
 6. Each test ID in the index of Section 13.2.15 exists in the catalogue.
 7. ST-01 to ST-19 are the "New" rows of the table of [Section 11.14](11-security.md), with the same names and in the same order.
 
-The last run of the script was on 2026-11-28, after the addition of the tests MT-13, XT-12 and ET-19. The review changes of the same day (ADR-031) then added SP-20 and SP-21, moved tests and requirements between milestones and added six test IDs to the index. The values below are the values after these changes. A separate count with the same checks 1, 2 and 4 to 6 gave them. The owner must run the script again to confirm all seven checks.
+The repository has the structure check `tools/spec_check.py` (ADR-028). Run it with `python3 tools/spec_check.py` from the repository root. It checks the headings, the section references, the links, the ID families, the "Sources:" lines and the parity counts. For this section, it checks that each FR and NFR of Section 1 has a mention here, that no file cites a requirement that does not exist, and that each cited test ID has a row here. Thus, it does the work of checks 2 and 6 and a part of check 1. It does not do checks 3, 4, 5 and 7.
+
+`coverage.py` is not in the repository. M0 adds `tools/coverage.py` with the checks that `tools/spec_check.py` does not do (Section 13.4.2): checks 1, 3, 4, 5 and 7, and check 8 below.
+
+These scripts ran on 2026-11-28:
+
+- `coverage.py` ran last before the review changes, after the addition of the tests MT-13, XT-12 and ET-19. It gave 196 tests, 74 test IDs in the index and 0 failed checks.
+- The review changes (ADR-031) then added SP-20 and SP-21, moved tests and requirements between milestones and added six test IDs to the index. `coverage.py` did not run after these changes.
+- `tools/spec_check.py` ran after the review changes.
+- A separate count, not `coverage.py`, gave the values below for checks 1, 2, 4, 5, 6 and 8 after the review changes. Checks 3 and 7 have no new run. The two lines for them keep the result of the last `coverage.py` run.
 
 ```text
 requirements in Section 1: 324 (260 FR, 64 NFR)
@@ -588,7 +597,7 @@ new security tests of Section 11.14: 19, equal to ST-01 to ST-19 in order: yes
 failed checks: 0
 ```
 
-ADR-031 adds one check to the script: each requirement has one or more listed tests that are due at its milestone or earlier. The count of 2026-11-28 gave 324 of 324.
+ADR-031 adds check 8 to `tools/coverage.py`: each requirement has one or more listed tests that are due at its milestone or earlier. The separate count of 2026-11-28 gave 324 of 324.
 
 ### 13.3.4 Requirement matrix
 

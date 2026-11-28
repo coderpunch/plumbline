@@ -79,7 +79,7 @@ Failover targets (no measurement exists; [Section 13](13-testing-milestones.md) 
 | A node drain (kured) | The job gets `SIGTERM`. kured gives each Pod 180 s (`drain_grace_period`), not the 30 s of the job Pod spec (`limits.jobTerminationGrace`). | The wrapper uploads a partial log and exits with 143. The outcome is `infra-failure`, and the job goes back to the queue with its old priority (U-15, [Section 5.10.3](05-execution.md)). A cordoned node leaves the cluster cap. | Automatic. | None |
 | `depot-kv` is down or restarts | The package cache is empty or absent. | Fail open: jobs start without `RENOVATE_REDIS_URL`. The controller uses half of the tenant cap, at least 1 ([Section 6.9](06-depot.md)). After a restart, the cold-L1 rule applies (ADR-009). | The controller sees a new `run_id` and creates the ACL users of the active jobs again (Section 10.1.3). | `PlumblineDepotKvDown` |
 | The memory of `depot-kv` is full | Valkey deletes old keys (`allkeys-lru`). | Lower L1 hit ratio. Jobs continue. | Raise `maxmemory` and the memory limit after a measurement. | `PlumblineDepotKvEvictions` |
-| Both `depot-http` replicas are down | Tool and OSV downloads fail. | Fail closed: the dispatch gate `depot-http` holds after all replicas fail 3 checks in a row (ADR-009, ADR-027). | Kubernetes restarts the Pods. | `PlumblineDepotHttpDown` |
+| Both `depot-http` replicas are down | Tool and OSV downloads fail. | Fail closed. The gate `depot-http` closes only when all replicas fail 3 `/readyz` checks in a row (ADR-009, ADR-027). | Kubernetes restarts the Pods. | `PlumblineDepotHttpDown` |
 | One upstream of `depot-http` fails | Tool installs or OSV downloads from that host fail. | Stale entries inside `stale-if-error`, else `502` or `504` to the client (Section 6.9). | Wait for the upstream, or remove the host from the allowlist. | `PlumblineDepotUpstreamErrors` |
 | GitHub API errors | Token mint fails. | `access-token-error`, one retry after 60 s (ADR-022, [Section 5.10.2](05-execution.md)). | Automatic. | `PlumblineJobFailureRatioHigh` |
 | The roles read different configuration files | Roles with different settings, for example during the two update steps of [Section 12.2.6](12-h3xinfra-deployment.md) | Each role exports the SHA-256 of its file (`plumbline_config_info`). | Finish the update order of Section 10.7.1. | `PlumblineConfigMismatch` |
@@ -998,7 +998,7 @@ This is the one restore procedure. [Section 3.8](03-data-model.md) cites it. The
 3. Restore the data.
    - Decrypt the backup set with the age identity of the owner.
    - Run `pg_restore` as `plumbline_migrate`, the owner of the schema, into the empty database.
-   - Mark the logs that the dump did not contain as deleted, with the statement after this list.
+   - Run the statement of [Section 3.8.3](03-data-model.md) as `plumbline_migrate`. It marks the logs that the dump did not contain as deleted.
 4. Point the roles at the new database.
    - Change the chart value `postgres.host` or `postgres.database` in layer 35 and in the Argo CD values.
    - Change the `pgpass` Secrets of the three roles, because each line names the host and the database. Use new passwords if the roles are new.
@@ -1010,12 +1010,7 @@ This is the one restore procedure. [Section 3.8](03-data-model.md) cites it. The
    - Set `PLUMBLINE_DISPATCH_ENABLED=true` and `controller.replicas: 2`. Then start the other roles.
    - Check one job of the canary pool.
 
-```sql
-UPDATE plumbline.job_artifact a
-   SET state = 'deleted', deleted_at = now()
- WHERE a.store = 'postgres' AND a.state = 'stored'
-   AND NOT EXISTS (SELECT 1 FROM plumbline.job_artifact_part p WHERE p.artifact_id = a.id);
-```
+Section 3.8.3 gives the data rules of a restore: the statement of step 3 and the count check of step 6.
 
 The active job rows of the restored dump have no Pods. The adoption step of the controller sends them through the retry rule ([Section 3.3](03-data-model.md)).
 
@@ -1385,7 +1380,7 @@ Actions:
 
 1. If a volume is not attached, follow the Longhorn procedure of the cluster.
 2. If the volume is full, delete cache entries with `POST /plumbline/v1/depot/purge` of the extension API ([Section 7.4](07-api-reporting-events.md), [Section 6.6](06-depot.md)). Then raise the volume size. The purge goes to each replica. If one replica does not answer, the answer is `502` with the code `depot-partial` (ADR-027). Repeat the call when the replica is ready.
-3. Dispatch starts again by itself when one replica is ready.
+3. The gate `depot-http` closes only when all replicas fail 3 `/readyz` checks in a row. Dispatch starts again by itself when one replica is ready.
 4. For upstream errors of one host, check the status page of that host. A `redirect-not-allowed` error in the `depot-http` log means that the host moved its files to a host outside the allowlist. Then add the new host to the allowlist in Git ([Section 6.6](06-depot.md)).
 
 ### 10.10.10 `depot-kv` down or evictions (`PlumblineDepotKvDown`, `PlumblineDepotKvEvictions`)

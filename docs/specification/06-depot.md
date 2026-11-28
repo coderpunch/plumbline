@@ -1130,9 +1130,11 @@ groups:
           sum by (registry_host) (rate(plumbline_job_datasource_cache_total{action=~"hit|miss"}[1h]))
 ```
 
+The group `plumbline-depot` is a group of the PrometheusRule `plumbline` ([Section 10.5](10-operations.md)).
+
 ### Alerts of the depot
 
-[Section 10.5](10-operations.md) gives the full alert list. The depot alerts are these (initial thresholds):
+Section 10.5 gives the full alert list. The depot alerts are these (initial thresholds):
 
 | Alert | Condition | In Section 10.5 |
 | --- | --- | --- |

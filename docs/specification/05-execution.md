@@ -1845,14 +1845,14 @@ Sources: ADR-011, ADR-013, ADR-021, ADR-022, ADR-026; U-07, U-08, U-09, U-17; EE
 
 ### 5.10.1 Cancel of an active job
 
-EE documents no cancel of a job that runs (r3 §3). Plumbline adds one through the extension API `/plumbline/v1/` ([Section 7.4](07-api-reporting-events.md)). `plumbline-api` inserts a `job_cancel` row and sends a notification ([Section 3.3](03-data-model.md)). The controller leader then does these steps:
+EE documents no cancel of a job that runs (r3 §3). Plumbline adds one through the extension API `/plumbline/v1/` ([Section 7.4](07-api-reporting-events.md)). `plumbline-api` inserts a `job_cancel` row with the reason `user` and sends a notification ([Section 3.3](03-data-model.md)). App Sync inserts the same kind of row for a system stop, with the reason `suspend` or `removed` and `requested_by` = `system:app-sync` ([Section 4.3](04-discovery-scheduling.md), ADR-026). For both, the controller leader then does these steps:
 
-1. Revoke the job token (Section 5.5.3). From now on, the job cannot write to GitHub.
+1. Revoke the job token and the preset token (Section 5.5.3). From now on, the job cannot write to GitHub.
 2. Delete the Valkey user of the job.
 3. Delete the Pod with its grace period of 30 s. The wrapper uploads the partial log and exits with 143.
-4. Map the outcome `cancelled` (rule 1 of Section 5.9.3). Write the history row.
+4. Delete the Secret. Map the outcome `cancelled` (rule 1 or rule 2 of Section 5.9.3). Write the history row. The job gets no retry.
 
-The job API token stays valid during the grace period, so the partial log can arrive. Branches and pull requests from before the cancel stay. The next run reconciles them, because each run computes the target state from the repository (r3 §4.7). A cancel of a job in the queue removes the entry ([Section 4.7](04-discovery-scheduling.md)).
+A cancel request for a `claimed` row stops the start steps. The controller revokes what it made so far, and the outcome is `cancelled`. The job API token stays valid during the grace period, so the partial log can arrive. Branches and pull requests from before the cancel stay. The next run reconciles them, because each run computes the target state from the repository (r3 §4.7). A cancel of a job in the queue removes the entry ([Section 4.7](04-discovery-scheduling.md)).
 
 ### 5.10.2 Retries
 
@@ -1865,9 +1865,10 @@ The job API token stays valid during the grace period, so the partial log can ar
 Rules (ADR-022; U-14):
 
 - The retry follows [Section 3.3.8](03-data-model.md), the authority for the retry shape. Without a follow-up entry, the same row goes back to `pending` with its job ID, its priority and its `attempts` (case A). The next claim adds a new `job_attempt` row and a new log key. With a follow-up entry, the controller finalizes the job and merges it into the follow-up entry (case B).
-- `attempts` counts the claims (U-14). A job with `attempts` = 2 gets no third claim.
-- The controller revokes the old token and makes sure that the old Pod is gone before the row goes back to `pending`. The next attempt uses the same Pod name. A create while the old Pod exists fails with `AlreadyExists`.
-- A Pod on a lost node counts as gone after the force delete of Section 5.10.4.
+- `attempts` counts the claims (U-14). A job with `attempts` = 2 gets no third claim. A released claim does not count, because the release takes one from `attempts` (Section 5.1.5).
+- Before the row goes back to `pending`, the controller revokes the old tokens. Then it deletes the old Pod and the old Secret and waits until both are gone from the Kubernetes API (ADR-026). The next attempt uses the same Pod name and the same Secret name. A create while an old object exists fails with `AlreadyExists`. The garbage collector deletes a Secret only some time after its Pod, so the controller must not rely on it here.
+- The wait has a limit of 60 s (initial). After the limit, the row stays in `finishing`. This is the `cleanup` hold. The controller repeats the delete each 30 s (initial) and logs a warning. The row goes back to `pending` only when both objects are gone.
+- A Pod on a lost node counts as gone after the force delete of Section 5.10.4. The controller deletes its Secret in the same step.
 - Each attempt gets a new `job_attempt` row, a new job token and a new job API token in a new `job_token` row. It also gets a new Valkey user and a new Pod. The job ID stays.
 
 ### 5.10.3 Node drain and controller updates
@@ -1881,7 +1882,7 @@ Rules (ADR-022; U-14):
 The controller watches the nodes (Section 5.8.3). The controller treats a node as lost when its `Ready` condition is not `True` for `nodeLostAfter` (120 s, initial). Then the controller does these steps for each job Pod on that node:
 
 1. Revoke the job token, delete the Valkey user, and end the job API token.
-2. Delete the Pod with `gracePeriodSeconds: 0`. The kubelet of a lost node cannot confirm a normal delete.
+2. Delete the Pod with `gracePeriodSeconds: 0`. The kubelet of a lost node cannot confirm a normal delete. Delete the Secret.
 3. Map `infra-failure` (rule 5). Run the retry of Section 5.10.2.
 
 A partitioned node can still run the old VM. Its credentials are dead after step 1, so two runs cannot write to one repository (r3 §4.6). When the node comes back, the kubelet stops the Pod, because the API object is gone. (Inference.)
@@ -1895,17 +1896,29 @@ A partitioned node can still run the old VM. Its credentials are dead after step
 
 ### 5.10.6 Adoption
 
-At each lease take, the new leader lists the Pods and the Secrets with the label `app.kubernetes.io/name=plumbline-job` in `plumbline-jobs`. It compares them with the active job rows (U-14):
+At each lease take, the new leader lists the Pods and the Secrets with the label `app.kubernetes.io/name=plumbline-job` in `plumbline-jobs`. Job adoption uses only the objects with the label `plumbline.h3x.cat/kind=job`. It compares them with the active job rows (U-14). The first row of the table that matches decides:
 
 | Found | Action |
 | --- | --- |
-| Pod and an active row, Pod not ended | Attach the status watch. Follow the log again with `sinceTime` = the time of the last stored line (Section 5.11). |
+| Pod and an active row in `starting`, `running` or `finishing`, Pod not ended | Attach the status watch. Follow the log again with `sinceTime` = the time of the last stored line (Section 5.11). |
+| Pod and an active row in `claimed`, Pod not ended | The old leader stopped after the Pod create and before the write of `starting`. Adopt the Pod: patch the ownerReference if it is absent, write `starting` with the values below, then attach the status watch (ADR-026). |
 | Pod and an active row, Pod ended | Finalize: revoke, map, history, delete (Section 5.1.5, steps 12 to 14). |
-| Pod without an active row | Revoke the token from the Secret. Delete the Valkey user and the Pod. Log the event `orphan-pod`. |
-| Secret without an owner and without a Pod | Revoke the token from the Secret. Delete the Secret. |
+| Pod without an active row | Revoke the tokens from the Secret. Delete the Valkey user, the Pod and the Secret. Log the event `orphan-pod`. |
+| Secret without an owner and without a Pod | Revoke the tokens from the Secret. Delete the Secret. |
 | Secret without an owner and with its Pod | Patch the ownerReference (step 7). |
-| Active row in `starting`, `running` or `finishing` without a Pod | Revoke the token if the Secret exists. Map `infra-failure` (rule 5). Run the retry of Section 5.10.2. |
-| Active row in `claimed` | A token of the old leader can exist that nobody can revoke. It expires within one hour (ADR-008). Map `infra-failure`. Run the retry of Section 5.10.2. |
+| Active row in `starting`, `running` or `finishing` without a Pod | Revoke the tokens if the Secret exists. Delete the Secret. Map `infra-failure` (rule 5). Run the retry of Section 5.10.2. |
+| Active row in `claimed` without a Pod | A token of the old leader can exist that nobody can revoke. It expires within one hour (ADR-008). Map `infra-failure`. Run the retry of Section 5.10.2. |
+
+"The tokens" are the job token and the preset token (Section 5.5.8). For a `claimed` row with a Pod, the new leader takes the values of the `starting` write from the objects ([Section 3.3](03-data-model.md)):
+
+| Value | Source |
+| --- | --- |
+| Pod name, image digest, CLI version | The Pod name and the image reference of the container `renovate` |
+| Size class | The label `plumbline.h3x.cat/class` |
+| Valkey user | `plb-job-<jobId>`, the fixed name of step 4 |
+| Token expiry | `claimed_at` + 3600 s. The real time is not later than this value. |
+
+Configuration check Pods have the label `plumbline.h3x.cat/kind=validate`. Job adoption ignores them. Section 5.16 gives their adoption rules.
 
 Plumbline keeps `last_alive` and `attempts` of EE with these meanings (EE-075, U-14):
 
@@ -1913,7 +1926,7 @@ Plumbline keeps `last_alive` and `attempts` of EE with these meanings (EE-075, U
 - `attempts` counts the claims (Section 5.10.2).
 - No Worker heartbeat exists. The leader lease of ADR-005 is the lease of all active jobs.
 
-Sources: ADR-005, ADR-008, ADR-020, ADR-022; U-14, U-15, U-17; EE-024 to EE-027, EE-069, EE-075; r1 §4; r3 §3, §4.6, §4.7, §5.13; P1 §5.9; P2 §5.11; P3 §5.9; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L297.
+Sources: ADR-005, ADR-008, ADR-020, ADR-022, ADR-025, ADR-026; U-14, U-15, U-17; EE-024 to EE-027, EE-069, EE-075; r1 §4; r3 §3, §4.6, §4.7, §5.13; P1 §5.9; P2 §5.11; P3 §5.9; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L297.
 
 ## 5.11 Log capture and the job's log of record
 
@@ -1922,7 +1935,7 @@ Sources: ADR-005, ADR-008, ADR-020, ADR-022; U-14, U-15, U-17; EE-024 to EE-027,
 - stdout of the CLI stays at `info` level in JSON (`LOG_LEVEL=info`, `LOG_FORMAT=json`). The cluster Loki pipeline also collects it (Renovate spec Section 10.4 R10).
 - The controller follows `pods/log` of the container `renovate` with `follow=true` and `timestamps=true` from the Pod start (ADR-023).
 - It cuts the stream at line ends into chunks of at most 1 s or 256 KiB (initial). The controller cuts a line longer than 1 MiB (initial).
-- Before it stores a chunk, it replaces the exact bytes of the secrets that it knows with `**redacted**`. These are the job token, the Valkey password, the job API token and the tenant secrets of the job. This is a byte replace, not a parse (ADR-013, ADR-023).
+- Before it stores a chunk, it replaces the exact bytes of the secrets that it knows with `**redacted**`. These are the job token, the preset token, the Valkey password, the job API token and the tenant secrets of the job. This is a byte replace, not a parse (ADR-013, ADR-023).
 - It stores each chunk as opaque zstd bytes in PostgreSQL within approximately 1 s ([Section 3.5](03-data-model.md)). The chunks feed the live view of the UI, the EE raw event stream ([Section 7.9](07-api-reporting-events.md)) and the fallback log.
 - After a leader change, the new leader follows the log again with `sinceTime`. It drops the lines whose timestamp is not later than the last stored line.
 
@@ -2008,6 +2021,8 @@ description: "Plumbline job Pods: never preempt other Pods."
 
 - A job never preempts another Pod. A platform Pod with a higher priority can preempt a job. The job then ends as `infra-failure` and goes back to the queue (rules 5 and 9). (Design decision.)
 - The value `10000` of `h3xinfra-app-background` comes from h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61. The value `1000` is initial.
+- A configuration check Pod counts against the quota as one Pod of class `s` (Section 5.16). It does not count against the caps of Section 5.12.2. If the quota refuses it, the check retries later.
+- The gate `quota` of [Section 4.9](04-discovery-scheduling.md) reads `status.hard` and `status.used` of this quota (ADR-026).
 
 ### 5.12.4 Memory and disk budget
 
@@ -2031,7 +2046,7 @@ kube-state-metrics reports the Pod overhead in separate experimental series, `ku
 
 The claim order is the EE priority, then tenant round robin, then organization round robin, then age (U-23, Section 4.9). A namespace with its own ResourceQuota for each tenant is the option for a hard tenant limit later. Today there is one tenant, `coderpunch` (r3 §5.14).
 
-Sources: ADR-004, ADR-006, ADR-009, ADR-020; Q16; U-23; r3 §5.9, §5.10, §5.14, §6; P1 §4.6; P2 §4.8; design Part B; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/locals.tf:L56-L58, L78-L101; h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61; https://github.com/kubernetes/kube-state-metrics/blob/main/docs/metrics/workload/pod-metrics.md (accessed 2026-11-28); context.md.
+Sources: ADR-004, ADR-006, ADR-009, ADR-020, ADR-025, ADR-026; Q16; U-23; r3 §5.9, §5.10, §5.14, §6; P1 §4.6; P2 §4.8; design Part B; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/locals.tf:L56-L58, L78-L101; h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61; https://github.com/kubernetes/kube-state-metrics/blob/main/docs/metrics/workload/pod-metrics.md (accessed 2026-11-28); context.md.
 
 ## 5.13 What Kata does not protect
 
