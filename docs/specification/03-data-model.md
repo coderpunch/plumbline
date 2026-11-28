@@ -2096,7 +2096,7 @@ ADR-020 sets this order on h3xinfra:
 There is no down migration. To go back:
 
 1. Stop all Plumbline roles.
-2. Restore the backup from before the upgrade (Section 3.8.3).
+2. Restore the backup from before the upgrade (Section 3.8.3 and [Section 10.8](10-operations.md)).
 3. Deploy the old release.
 
 The restore loses the changes after the backup. A binary of the old release can also run on the new schema if `min_binary_schema` allows it. Then a restore is not necessary.

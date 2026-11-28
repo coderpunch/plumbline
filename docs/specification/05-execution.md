@@ -105,7 +105,7 @@ sequenceDiagram
   C->>GH: DELETE installation token
   C->>KV: ACL DELUSER plb-job-J
   C->>DB: map the outcome and write history
-  C->>K: delete the Pod, the Secret goes with it
+  C->>K: delete the Pod and the Secret
 ```
 
 ### 5.1.4 Job states
@@ -126,8 +126,9 @@ stateDiagram-v2
   [*] --> pending
   pending --> claimed: dispatcher claim
   claimed --> starting: Secret and Pod created
-  claimed --> pending: retry after a mint failure
-  claimed --> [*]: mint failed, no retry left
+  claimed --> pending: retry after a mint or create failure
+  claimed --> pending: release (quota or API server)
+  claimed --> [*]: cancel, or no retry left
   starting --> running: container started
   starting --> finishing: Pod ended, maxPending or cancel
   running --> finishing: Pod ended, cancel or node lost
@@ -136,12 +137,12 @@ stateDiagram-v2
   pending --> [*]: cancel or purge
 ```
 
-A retry puts the same row, with the same job ID, back to `pending`. The next claim adds a new `job_attempt` row. If the repository has a follow-up entry, the retry merges the job into it instead ([Section 3.3](03-data-model.md); Section 5.10).
+A retry puts the same row, with the same job ID, back to `pending`. The next claim adds a new `job_attempt` row. If the repository has a follow-up entry, the retry merges the job into it instead ([Section 3.3](03-data-model.md); Section 5.10). A release also puts the row back to `pending`, but it takes one from `attempts` and writes no outcome (Section 5.1.5, ADR-026). A cancel request for a `claimed` row ends the job with `cancelled` before the Pod create.
 
 ### 5.1.5 Steps
 
 1. The dispatcher claims job J in one transaction with `FOR UPDATE SKIP LOCKED` and the epoch check (ADR-004). The state becomes `claimed`.
-2. The controller mints a GitHub installation token for the one repository of J (Section 5.5).
+2. The controller mints a GitHub installation token for the one repository of J (Section 5.5). If the tenant has `presetRepositories`, it also mints the preset token (Section 5.5.8).
 3. It creates a random job API token and keeps only its SHA-256 hash in the table `job_token` (ADR-008; Section 3.3).
 4. It creates the Valkey ACL user `plb-job-<J>` with a random password (ADR-009, [Section 6.3](06-depot.md)).
 5. It creates the Secret `plumbline-job-<J>` (Section 5.2).
@@ -151,9 +152,9 @@ A retry puts the same row, with the same job ID, back to `pending`. The next cla
 9. While the Pod runs, the controller follows the container log and writes chunks within approximately 1 s (Section 5.11). The state is `running`.
 10. The wrapper uploads the disk data, the debug log, the report and the repository cache to the job API. `plumbline-api` checks them and writes the scalar results into `job_result` (ADR-013).
 11. When the container ends, the controller reads the final Pod status. The state becomes `finishing`.
-12. The controller revokes the job token and deletes the Valkey user.
+12. The controller revokes the job token and the preset token, and deletes the Valkey user.
 13. It waits for `job_result`, at most the ingest wait. Then it maps the outcome (Section 5.9).
-14. It deletes the Pod. The garbage collector deletes the Secret. Then the controller writes the history row and the events in one fenced transaction (Section 3.3).
+14. It deletes the Pod and the Secret. The ownerReference of step 7 is the backstop: the garbage collector deletes the Secret if the controller stops first. Then the controller writes the history row and the events in one fenced transaction (Section 3.3).
 
 Failure of a step:
 
@@ -161,10 +162,23 @@ Failure of a step:
 | --- | --- | --- |
 | 2: mint | Nothing to revoke. | `access-token-error`, one retry (Section 5.10). |
 | 4: Valkey user | Revoke the token. | `infra-failure`. If `depot-kv` is down, [Section 6.9](06-depot.md) decides whether the job runs without L1. |
-| 5: Secret create | Revoke the token. Delete the Valkey user. | `infra-failure`. |
-| 6: Pod create, for example an admission denial | Revoke the token. Delete the Valkey user and the Secret. | `infra-failure` and an alert, because a denial is a Plumbline bug. |
+| 5 or 6: the ResourceQuota refuses the create | Revoke the token. Delete the Valkey user and the Secret. Release the claim. The gate `quota` closes ([Section 4.9](04-discovery-scheduling.md)). | No outcome, no history row, no alert. The row is `pending` again. |
+| 5 or 6: the API server is not available | The same release. The gate `kube-api` closes (Section 4.9). | No outcome, no history row, no alert. |
+| 5 or 6: an admission denial or an object that is not valid | Revoke the token. Delete the Valkey user and the Secret. | `infra-failure` and an alert, because this case is a Plumbline bug. |
 | 7: patch | Retry the patch. Adoption repairs it after a restart (Section 5.10). | No change. |
 | A crash between 2 and 5 | Nobody can revoke the token. It expires within one hour (ADR-008, accepted). | Adoption finds the `claimed` row: `infra-failure`. |
+
+The controller tells the three create cases apart in this way (ADR-026):
+
+| Case | Answer of the Kubernetes API |
+| --- | --- |
+| Quota refusal | `403` with a status message that contains `exceeded quota` |
+| API server not available | A timeout, a connection error, `429` or `5xx` |
+| Admission denial or object not valid | Each other `403`, and `422` |
+
+(Inference: the ResourceQuota admission plugin writes the text `exceeded quota` into the message. The M1 integration test checks the exact answer.) An answer `409` (`AlreadyExists`) for the Pod or the Secret means that an old object of the job still exists. The controller then does the delete and the wait of Section 5.10.2 and tries one more time. A second `409` gives `infra-failure`.
+
+A release is one fenced transaction ([Section 3.3](03-data-model.md)). It sets the state `pending`, clears the claim columns and takes one from `attempts`. It also deletes the `job_attempt` row of the claim and sets `revoked_at` of its `job_token` row. A released row keeps its priority, its `added_at`, its `order_at` and its `not_before`. Thus, a release never uses up the retry of Section 5.10. One exception exists: if the repository has a follow-up entry, the release finalizes the job with `infra-failure` and merges it into that entry (Section 3.3).
 
 ### 5.1.6 Timers
 
@@ -178,6 +192,8 @@ Failure of a step:
 | Second read of the Pod status after `Error` with exit code 137 | 5 s | Initial | — | P1 §5.2; ADR-022 |
 | `nodeLostAfter`: node `Ready` is not `True` | 120 s | Initial, design decision | — | Section 5.10 |
 | Retry delay after `access-token-error` | 60 s | Initial, design decision | — | Section 5.10 |
+| Wait for the delete of the old Pod and Secret before a retry | 60 s, then a new try each 30 s | Initial, design decision | — | Section 5.10; ADR-026 |
+| Deadline of a configuration check Pod | 300 s | Initial | — | Section 5.16 |
 | IPv6 DAD wait in the wrapper | 10 s maximum | Initial | — | r3 §5.3 |
 | Life of the job token | 3600 s | GitHub | — | Section 5.5 |
 | Leader lease TTL and renewal | 15 s and 5 s | Initial | `server.leaderLease.ttl`, `server.leaderLease.renewEvery` | ADR-005 |
@@ -218,14 +234,14 @@ type ClaimedJob struct {
 type CancelReason string
 
 const (
-	CancelByUser     CancelReason = "user"      // API or UI
+	CancelByUser     CancelReason = "user"      // API or UI; job_cancel reason "user"
 	CancelMaxPending CancelReason = "maxpending" // Section 5.1.6
 	CancelNodeLost   CancelReason = "node-lost"  // Section 5.10
-	CancelPurge      CancelReason = "purge"      // Section 4.7
+	CancelSystem     CancelReason = "system"     // App Sync; job_cancel reason "suspend" or "removed" (Section 4.3)
 )
 ```
 
-Sources: ADR-003, ADR-004, ADR-005, ADR-006, ADR-008, ADR-013, ADR-022; OD-1; r3 §2.1, §2.2, §4.2, §4.10, §5.1; P1 §5.2; P2 §5.2; J §5; prototype:internal/runner/runner.go:L1-L227; prototype:internal/registry/registry.go:L8-L22; prototype:docs/components/credentials-and-runner.md:L35-L40, L347-L353; prototype:internal/app/e2e_test.go:L1-L3, L205-L225; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/kata.tf:L23-L45, locals.tf:L58-L66; context.md.
+Sources: ADR-003, ADR-004, ADR-005, ADR-006, ADR-008, ADR-013, ADR-022, ADR-025, ADR-026; OD-1; r3 §2.1, §2.2, §4.2, §4.10, §5.1; P1 §5.2; P2 §5.2; J §5; prototype:internal/runner/runner.go:L1-L227; prototype:internal/registry/registry.go:L8-L22; prototype:docs/components/credentials-and-runner.md:L35-L40, L347-L353; prototype:internal/app/e2e_test.go:L1-L3, L205-L225; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/kata.tf:L23-L45, locals.tf:L58-L66; context.md.
 
 ## 5.2 Pod and Secret templates
 
@@ -238,6 +254,7 @@ The controller gives the Pod and the Secret of job J the same name and the same 
 | Namespace | `plumbline-jobs` | ADR-019 |
 | Name | `plumbline-job-<jobId>` | `<jobId>` must match `^[a-z0-9][a-z0-9-]{0,47}$`. A lower-case UUID matches. [Section 3.2](03-data-model.md) defines the job ID. |
 | Label `app.kubernetes.io/name` | `plumbline-job` | Selector of the topology spread and the network policies. |
+| Label `plumbline.h3x.cat/kind` | `job` | A configuration check Pod has `validate` (Section 5.16). The admission policy and the network policies read it. |
 | Label `plumbline.h3x.cat/job` | `<jobId>` | The admission policy compares it with the name. |
 | Label `plumbline.h3x.cat/tenant` | Tenant name, for example `coderpunch` | Metrics and adoption. |
 | Label `plumbline.h3x.cat/pool` | Pool name, for example `default` | The admission policy checks the full-image pools with it. |
@@ -259,6 +276,7 @@ metadata:
   namespace: plumbline-jobs
   labels:
     app.kubernetes.io/name: plumbline-job
+    plumbline.h3x.cat/kind: job
     plumbline.h3x.cat/job: "<jobId>"
     plumbline.h3x.cat/tenant: coderpunch
     plumbline.h3x.cat/pool: default

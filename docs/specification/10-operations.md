@@ -723,6 +723,12 @@ spec:
           annotations:
             summary: A repository of pool {{ $labels.pool }} failed twice in a row for infrastructure reasons
             description: 'The controller log names the repository. Runbook: Section 10.10.5.'
+        - alert: PlumblineJobPodCreateDenied
+          expr: sum by (pool) (increase(plumbline_dispatch_total{result="create-failed"}[15m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: The cluster refused a job Pod of pool {{ $labels.pool }}
+            description: 'An admission policy denied the Pod, or the object is not valid. Runbook: Section 10.10.5.'
         - alert: PlumblineJobStuck
           expr: max(plumbline_jobs_oldest_active_seconds) > 3900
           for: 5m
@@ -814,7 +820,14 @@ spec:
             summary: The TLS certificate of {{ $labels.endpoint }} expires in less than 14 days
             description: 'Runbook: Section 10.10.12.'
         - alert: PlumblineMergeConfidenceErrors
-          expr: sum(increase(plumbline_mc_proxy_requests_total{code=~"403|5.."}[15m])) > 0
+          # First-event form: the label code is an open set.
+          expr: |
+            sum(
+              (plumbline_mc_proxy_requests_total{code=~"403|5.."}
+                unless plumbline_mc_proxy_requests_total{code=~"403|5.."} offset 15m)
+              or
+              increase(plumbline_mc_proxy_requests_total{code=~"403|5.."}[15m])
+            ) > 0
           labels: {severity: warning}
           annotations:
             summary: The Mend Merge Confidence API returned errors
@@ -827,7 +840,7 @@ spec:
             description: 'Code in a job VM can probe the job API. Runbook: Section 10.10.14.'
 ```
 
-Sources: ADR-009, ADR-013, ADR-015, ADR-022; OD-4; r1 EE-043, EE-057; r3 §5.5; P1 §10.4; P2 §10.5; P3 §10.5; Renovate spec Section 10.1; Sections 6.9, 6.10, 12.2.6, 12.7.1; `terraform/layers/22-monitoring/gha-runners-rules.yaml:L1-L12`, `cnpg-replication-rules.yaml`, `cnpg-monitoring.tf:L1-L40`, `postgres-backup-rules.yaml`, `backup-rules.yaml`, `platform-health-rules.yaml`, `node-health-rules.yaml`; `tests/monitoring/backup.test.yaml`; ServiceMonitor `jobLabel` default (https://docs.okd.io/4.12/rest_api/monitoring_apis/servicemonitor-monitoring-coreos-com-v1.html, accessed 2026-11-28).
+Sources: ADR-009, ADR-013, ADR-015, ADR-022, ADR-025, ADR-026; OD-4; r1 EE-043, EE-057; r3 §5.5; P1 §10.4; P2 §10.5; P3 §10.5; Renovate spec Section 10.1; Sections 6.9, 6.10, 12.2.6, 12.7.1; `terraform/layers/22-monitoring/gha-runners-rules.yaml:L1-L12`, `cnpg-replication-rules.yaml`, `cnpg-monitoring.tf:L1-L40`, `postgres-backup-rules.yaml`, `backup-rules.yaml`, `platform-health-rules.yaml`, `node-health-rules.yaml`; `tests/monitoring/backup.test.yaml`; ServiceMonitor `jobLabel` default (https://docs.okd.io/4.12/rest_api/monitoring_apis/servicemonitor-monitoring-coreos-com-v1.html, accessed 2026-11-28).
 
 ## 10.6 Component logs (EE-101)
 
@@ -881,10 +894,12 @@ Sources: ADR-023; OD-1; r1 EE-101, EE-102, §4; r3 §5.12; Renovate spec Section
 The schema rules are in [Section 3.7](03-data-model.md) (U-39): forward-only migrations, expand and contract, and a binary that refuses a schema older than it needs. A binary works with a schema one version newer. The owner does all deploys (context.md).
 
 1. Read the release notes of the new version. Check the migration notes and the CLI version.
-2. Apply Terraform layer `35-plumbline` with the new controller image ([Section 12.2](12-h3xinfra-deployment.md)). The rolling update starts one new controller Pod. It runs the migrations at start, under an advisory lock that lives only for the migration (U-39).
+2. Apply Terraform layer `35-plumbline` with the new controller image ([Section 12.2](12-h3xinfra-deployment.md)). The rolling update stops one controller Pod and then starts its replacement (the strategy after this list). The new Pod runs the migrations at start, under an advisory lock that lives only for the migration (U-39). Then the update does the same for the second Pod.
 3. Wait until both controller Pods are ready. Check `plumbline_schema_version` on all roles.
 4. Merge the update of the Argo CD application `apps/plumbline` in `h3xinfra-apps`. Argo CD then updates `plumbline-api`, `plumbline-webhook` and `depot-http` with a rolling update (ADR-020).
 5. Check the alerts of Section 10.5 and one job of the canary pool.
+
+Controller update strategy (ADR-027): the chart sets `strategy: RollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1` on the controller Deployment. The reason: the two replicas use a required anti-affinity on the node, and a deployment can have only two nodes for them ([Section 12.2](12-h3xinfra-deployment.md)). A surge Pod then has no node, and an update with the Kubernetes default never ends. With this strategy, one replica runs during the update. If the update stops the leader, the other replica takes the lease (Section 10.1.1). The other Deployments keep the Kubernetes default strategy.
 
 A rolling update of the controller does not stop job VMs (U-15). The new leader adopts the job Pods (Section 10.1.1).
 
@@ -944,7 +959,7 @@ The internal CA certificate is in the job image (ADR-007). Thus a CA change need
 | PostgreSQL major version | PostgreSQL 19 is blocked on this cluster (context.md). | Plumbline v1 stays on PostgreSQL 18.x. |
 | k3s, Cilium, Envoy Gateway | A node reboot is a drain (Section 10.1.2). | Normal cluster procedure. kured drains with a 180 s grace for each Pod (`drain_grace_period`, `h3xinfra/inventory/production/host_vars/k8s/kured.yml:L22`). This value replaces the grace of the Pod spec (kured `--drain-grace-period`). |
 
-Sources: ADR-007, ADR-016, ADR-020; r1 EE-061, EE-073, U-15, U-38, U-39; P1 §10.5, §13.1; P2 §3.6, §10.7; Renovate spec Sections 5.15, 10.4 (R8); h3xinfra-private@ed707d8:tests/tool-versions.env:L28; h3xinfra-private@ed707d8:renovate.json:L17; `h3xinfra/inventory/production/host_vars/k8s/kured.yml:L22`; h3xinfra@d70d0fb:playbooks/10-kured/standup.yml:L81; h3xinfra@6e60d6a:playbooks/01-k3s/kata-ci.yml; https://kured.dev/docs/configuration/ (accessed 2026-11-28); context.md.
+Sources: ADR-007, ADR-016, ADR-020, ADR-027; r1 EE-061, EE-073, U-15, U-38, U-39; P1 §10.5, §13.1; P2 §3.6, §10.7; Renovate spec Sections 5.15, 10.4 (R8); h3xinfra-private@ed707d8:tests/tool-versions.env:L28; h3xinfra-private@ed707d8:renovate.json:L17; `h3xinfra/inventory/production/host_vars/k8s/kured.yml:L22`; h3xinfra@d70d0fb:playbooks/10-kured/standup.yml:L81; h3xinfra@6e60d6a:playbooks/01-k3s/kata-ci.yml; https://kured.dev/docs/configuration/ (accessed 2026-11-28); context.md.
 
 ## 10.8 Backup and restore
 
@@ -970,14 +985,39 @@ After a restore, these data are not there: the stdout chunks, the debug logs of 
 
 WARNING: A restore over the live database deletes the changes since the backup. Restore into a new database first. Delete the old cluster only after you verify the restored data.
 
-1. Stop dispatch. Set `PLUMBLINE_DISPATCH_ENABLED=false` on the controller through the variable `dispatch_enabled` of Terraform layer `35-plumbline` ([Section 9.3](09-configuration.md), [Section 12.2.2](12-h3xinfra-deployment.md)).
-2. Stop `plumbline-api` and `plumbline-webhook` through the Argo CD values.
-3. Decrypt the backup set with the age identity of the owner.
-4. Do the restore steps of [Section 3.8.3](03-data-model.md).
-5. Start one controller with dispatch off. Let it check the schema, adopt or delete Pods and run App Sync.
-6. Check `plumbline_schema_version` and the row counts of Section 3.8.3.
-7. Set `PLUMBLINE_DISPATCH_ENABLED=true`. Then start the other roles.
-8. Check one job of the canary pool.
+This is the one restore procedure. [Section 3.8](03-data-model.md) cites it. The names of the chart values are in Section 10.9.4.
+
+1. Stop the roles.
+   - Set `PLUMBLINE_DISPATCH_ENABLED=false` through the variable `dispatch_enabled` of Terraform layer `35-plumbline` ([Section 9.3](09-configuration.md), [Section 12.2.2](12-h3xinfra-deployment.md)).
+   - Scale `plumbline-controller` to 0 (`controller.replicas: 0`).
+   - Stop `plumbline-api` and `plumbline-webhook` through the Argo CD values (`api.replicas: 0`, `webhook.replicas: 0`).
+   - A job VM that still runs ends by itself. Its uploads fail, and its GitHub token expires within 1 h (Section 10.1.2).
+2. Make the target database with layer `35-plumbline`.
+   - Make a new CNPG cluster, or a new empty database `plumbline` in the current cluster.
+   - Make the four login roles in it: `plumbline_migrate`, `plumbline_controller`, `plumbline_api` and `plumbline_webhook` ([Section 3.2](03-data-model.md)). The dump has grants for these roles, so they must exist before the restore.
+3. Restore the data.
+   - Decrypt the backup set with the age identity of the owner.
+   - Run `pg_restore` as `plumbline_migrate`, the owner of the schema, into the empty database.
+   - Mark the logs that the dump did not contain as deleted, with the statement after this list.
+4. Point the roles at the new database.
+   - Change the chart value `postgres.host` or `postgres.database` in layer 35 and in the Argo CD values.
+   - Change the `pgpass` Secrets of the three roles, because each line names the host and the database. Use new passwords if the roles are new.
+   - The Pods read the new values at their next start (step 6).
+5. Register the backup target again in layer `30-postgres-backup` ([Section 12.7](12-h3xinfra-deployment.md)). A new CNPG cluster has a new `clusterUID` and a new `systemID`. A new database in the same cluster keeps them, but the target then needs the new database name.
+6. Start, check and open.
+   - Start one controller replica with dispatch off (`controller.replicas: 1`). It checks the schema, adopts or deletes Pods and runs App Sync.
+   - Check `plumbline_schema_version`. Compare the row counts of `repo`, `job`, `job_history` and `worker_queue` with the source.
+   - Set `PLUMBLINE_DISPATCH_ENABLED=true` and `controller.replicas: 2`. Then start the other roles.
+   - Check one job of the canary pool.
+
+```sql
+UPDATE plumbline.job_artifact a
+   SET state = 'deleted', deleted_at = now()
+ WHERE a.store = 'postgres' AND a.state = 'stored'
+   AND NOT EXISTS (SELECT 1 FROM plumbline.job_artifact_part p WHERE p.artifact_id = a.id);
+```
+
+The active job rows of the restored dump have no Pods. The adoption step of the controller sends them through the retry rule ([Section 3.3](03-data-model.md)).
 
 The GitHub tokens of the jobs at the backup time are not in the database (ADR-008). They expire within 1 h. The restored `job_token` rows are hashes of job API tokens that ended long ago. The `expires_at` check refuses them.
 
@@ -992,7 +1032,7 @@ Data-safety rules (design decision; context.md: data safety first; Section 3.8.4
 3. No migration deletes data in the same version that stops its use (Section 10.7.2).
 4. The API refuses a queue delete while the queue is in use or declared (U-21).
 
-Sources: ADR-003, ADR-008; r1 U-21; r2 §7.6; P1 §10.5; P2 §3.7; Section 3.8; context.md; `terraform/layers/30-postgres-backup/README.md:L25-L60`; `terraform/layers/30-postgres-backup/files/backup.py:L321-L323`; `inventory/production/host_vars/k8s/longhorn.yml:L44-L82`.
+Sources: ADR-003, ADR-008; r1 U-21; r2 §7.6; P1 §10.5; P2 §3.7; Section 3.2; Section 3.3; Section 3.8; Section 12.7; context.md; `terraform/layers/30-postgres-backup/README.md:L25-L60`; `terraform/layers/30-postgres-backup/files/backup.py:L321-L323`; `inventory/production/host_vars/k8s/longhorn.yml:L44-L82`.
 
 ## 10.9 Images, chart and version policy
 
@@ -1005,9 +1045,9 @@ EE has three proprietary images (EE-238). Plumbline builds two own images. CI at
 | Content | The Plumbline binary for all roles | `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>`, the internal CA, the wrapper `/usr/local/bin/plumbline-job` (ADR-007) |
 | Platforms | linux/amd64 and linux/arm64 | linux/amd64 only (Kata runs only on the MS-01 nodes) |
 | User | A non-root numeric user | `12021`, the user of the Renovate image (Renovate spec Section 5.1) |
-| Entrypoint | The binary. `PLUMBLINE_ROLE` selects `webhook`, `api`, `controller`, `depot-http` or the optional `ui` ([Section 8.6](08-auth-rbac-ui.md)). | The wrapper. [Section 5.3](05-execution.md) gives its steps. |
+| Entrypoint | The binary. `PLUMBLINE_ROLE` selects `webhook`, `api`, `controller`, `depot-http` or the optional `ui` ([Section 8.6](08-auth-rbac-ui.md)). | The wrapper. [Section 5.3](05-execution.md) gives its steps. `PLUMBLINE_MODE=validate` selects the configuration check ([Section 5.16](05-execution.md)). |
 | Ports | 8080, 8443, 8444, 8445, 9090 by role | None |
-| Labels | `org.opencontainers.image.version`, `.revision`, `.source`, `.licenses` (`MIT`) | The same keys, `org.opencontainers.image.licenses=AGPL-3.0-only` from the base image, and `plumbline.h3x.cat/renovate-version` and `plumbline.h3x.cat/job-protocol` ([Section 5.3](05-execution.md)) |
+| Labels | `org.opencontainers.image.version`, `.revision`, `.source`, `.licenses` (`MIT`) | The same keys, `org.opencontainers.image.licenses=AGPL-3.0-only` from the base image, and `plumbline.h3x.cat/renovate-version`, `plumbline.h3x.cat/job-protocol` and `plumbline.h3x.cat/ca-sha256` ([Section 5.3](05-execution.md), ADR-027) |
 | Variables | None that carry a secret | `RENOVATE_X_EXEC_GPID_HANDLE=true`, `NODE_EXTRA_CA_CERTS` (ADR-007) |
 
 The job image reports its CLI version in a label, so the controller can check it (EE-061, U-38). EE-239 is a substitute: the images are new, but the job image keeps the Renovate user `12021`.
@@ -1016,13 +1056,13 @@ The job image reports its CLI version in a label, so the controller can check it
 
 | Row | EE | Plumbline |
 | --- | --- | --- |
-| EE-240 | One Deployment each for Server, Worker and Web UI, each with the `Recreate` strategy; one optional RWO PVC for all | One chart `plumbline`. Deployments `plumbline-webhook`, `plumbline-api`, `plumbline-controller`, `depot-kv`; StatefulSet `depot-http` with one volume for each replica; Services; ConfigMap; NetworkPolicies; an optional ServiceMonitor; the PrometheusRules of Sections 10.4.8 and 10.5.2. No shared PVC. Each part has an `enabled` value, so the h3xinfra split can install the controller through Terraform and the rest through Argo CD (ADR-020). The AppProject of `apps/plumbline` allows no monitoring kinds. Thus the controller release of layer 35 installs the ServiceMonitor and the PrometheusRules ([Section 12.7.1](12-h3xinfra-deployment.md)). |
+| EE-240 | One Deployment each for Server, Worker and Web UI, each with the `Recreate` strategy; one optional RWO PVC for all | One chart `plumbline`. Deployments `plumbline-webhook`, `plumbline-api`, `plumbline-controller`, `depot-kv` and the optional `plumbline-ui` ([Section 8.6](08-auth-rbac-ui.md)); StatefulSet `depot-http` with one volume for each replica; Services, with the headless Service `depot-http-headless` for the replicas of `depot-http` (ADR-027); ConfigMap; NetworkPolicies; an optional ServiceMonitor; the PrometheusRules of Sections 10.4.8 and 10.5.2, with the rule groups `plumbline-depot` and `plumbline-job-resources`; an optional Grafana dashboard (Section 10.9.5). No shared PVC. The controller Deployment has the strategy `RollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1` (Section 10.7.1, ADR-027). The other Deployments keep the Kubernetes default strategy. Section 10.9.4 gives the values. A second chart, `plumbline-job-namespace`, has the objects of the job namespace (Section 10.9.6). Each part has an `enabled` value, so the h3xinfra split can install the controller through Terraform and the rest through Argo CD (ADR-020). The AppProject of `apps/plumbline` allows no monitoring kinds. Thus the controller release of layer 35 installs the ServiceMonitor and the PrometheusRules ([Section 12.7.1](12-h3xinfra-deployment.md)). |
 | EE-241 | `renovateWorker.pools`, one Deployment for each pool | `pools` in the values. The chart writes them into the YAML configuration file ([Section 9.2](09-configuration.md)). A pool is a dispatch rule, not a Deployment. Names must be unique. |
 | EE-242 | Secrets `mend-renovate-*` or `existingSecret` | The chart renders no Secret from values. Each part names a Secret that exists. h3xinfra makes them with Sealed Secrets or Terraform ([Section 12.2](12-h3xinfra-deployment.md)). |
 | EE-243 | Values that do not render `false` or `0`; YAML `y` and `off` coercion | `values.schema.json` with types and `additionalProperties: false`. The templates render booleans and numbers as typed values, also `false` and `0`. An unknown key stops the start of the role (ADR-016). |
 | EE-245 | Helm repository `https://mend.github.io/renovate-ce-ee` and `oci://ghcr.io/mend/charts`; chart version `10.12.0` for the application version `15.12.0` | `oci://ghcr.io/coderpunch/charts/plumbline`. The chart version equals the Plumbline version. |
 
-The chart has the value `podDisruptionBudget.enabled`, default `false`. With the default, the chart renders no PodDisruptionBudget (FR-OPS-022, NFR-HA-005). The h3xinfra values keep it off, because a PodDisruptionBudget can block node drains and kured reboots (EE-244, [Section 12.4](12-h3xinfra-deployment.md)).
+The chart has the value `podDisruptionBudget.enabled`, default `false`. With the default, the chart renders no PodDisruptionBudget (FR-OPS-022, NFR-HA-005). The h3xinfra values keep it off, because a PodDisruptionBudget can block node drains and kured reboots (EE-244, [Section 12.4](12-h3xinfra-deployment.md)). The rolling update strategies of the row EE-240 are also part of the EE-244 rule (ADR-027).
 
 ### 10.9.3 Version policy (EE-247) and Compose (EE-246)
 

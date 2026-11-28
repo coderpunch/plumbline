@@ -1373,7 +1373,7 @@ The EE `Job` and `JobInfo` objects come from the `job` row and its joins (OA:L25
 
 ### 4.7.5 Cancel
 
-`POST /plumbline/v1/jobs/{jobId}/cancel` (Section 7.4) cancels one entry. A `pending` entry goes to `job_history` with outcome `cancelled` and EE termination `purged` (ADR-022). For an active entry, `plumbline-api` inserts a cancel request into `job_cancel`. Then the controller stops the Pod (Section 5.10). A cancel of the active entry does not touch the follow-up entry of the same repository.
+`POST /plumbline/v1/jobs/{jobId}/cancel` (Section 7.4) cancels one entry. A `pending` entry goes to `job_history` with outcome `cancelled` and EE termination `purged` (ADR-022). For an active entry, `plumbline-api` inserts a cancel request into `job_cancel` with the reason `user`. Then the controller stops the Pod (Section 5.10). A cancel of the active entry does not touch the follow-up entry of the same repository. App Sync uses the same table for a system stop (Section 4.3.4).
 
 ### 4.7.6 Purge (EE-049, U-17)
 
@@ -1382,9 +1382,9 @@ The EE `Job` and `JobInfo` objects come from the `job` row and its joins (OA:L25
 1. Find each `pending` entry whose repository has `state = removed`, `enabled = false`, or an organization that is suspended or not enabled. Move the entry to `job_history` with outcome `purged`.
 2. Keep all `job_history` rows. Their retention is that of [Section 3.6](03-data-model.md).
 
-An active entry whose Pod does not exist does not wait for a purge. The adoption step of the controller finalizes it at each lease take and at each resync of the Pod watch ([Section 5.10](05-execution.md)). Thus, U-17 covers both kinds of entry. [Section 3.3](03-data-model.md) gives the SQL.
+The purge touches only `pending` entries. It never stops an active job and never writes a history row for one (ADR-026). An active entry whose Pod does not exist belongs to the adoption step of the controller. Adoption maps it to `infra-failure` with the retry rule, at each lease take and at each resync of the Pod watch ([Section 5.10](05-execution.md)). An active job of a suspended or removed repository gets a system stop from App Sync (Section 4.3.4). [Section 3.3](03-data-model.md) gives the SQL.
 
-Sources: ADR-004, ADR-008, ADR-022; r1 EE-044 to EE-049, U-14, U-17; P2 §3.3, §4.6, §4.9; P1 §4.5; P3 §4.4, §4.8; r4 §2.5; OA:L165-L224, OA:L2296-L2336, OA:L2464-L2488, OA:L2554-L2626; renovate/lib/config/options/index.ts:L3901-L3910; prototype:internal/store/store.go:L8-L17, L147-L226.
+Sources: ADR-004, ADR-008, ADR-022, ADR-026; r1 EE-044 to EE-049, U-14, U-17; P2 §3.3, §4.6, §4.9; P1 §4.5; P3 §4.4, §4.8; r4 §2.5; OA:L165-L224, OA:L2296-L2336, OA:L2464-L2488, OA:L2554-L2626; renovate/lib/config/options/index.ts:L3901-L3910; prototype:internal/store/store.go:L8-L17, L147-L226.
 
 ## 4.8 Worker queues, assignments, declared objects and pools
 
@@ -1543,16 +1543,31 @@ A gate holds an entry. A held entry stays `pending` with its priority and its `a
 | Tenant cap | `tenant-cap` | Active entries of the tenant below `tenants[].maxConcurrentJobs` | Tenant | Section 4.9.3 |
 | Start rate | `start-rate` | Starts of the tenant in the last minute below `limits.tenantStartsPerMinute` | Tenant | Section 4.9.3 |
 | GitHub budget | `rate-hold` | `org.rate_hold_until` is empty or past; the controller sets it from the `GET /rate_limit` snapshot | Organization | [Section 6.7](06-depot.md) |
-| Content creation | `content-limit` | No hold from the content-creation counter | Organization | Section 6.7 |
+| Content creation | `content-limit` | No hold from the content-creation counter. The dispatcher gives the claim the list of the held organizations (Section 4.9.5). | Organization | Section 6.7 |
 | Cold `depot-kv` | `depot-kv-cold` | After a new Valkey `run_id`, one job for each trust domain first | Tenant | Section 6.7 |
 | `depot-http` health | `depot-http` | No new claim while `depot-http` is down (fail closed) | All | [Section 6.9](06-depot.md) |
 | Job image | `job-image` | The pool image has a supported CLI version label (U-38) | Pool | Section 5.3 |
-| Configuration check | `config-check` | The `validate` job of the pool passed for the current configuration checksum | Pool | [Section 9.5](09-configuration.md) |
-| Kubernetes API | `kube-api` | The Kubernetes API server answers the controller. No new claim while it does not answer. | All | [Section 10.1.2](10-operations.md) |
+| Configuration check | `config-check` | The configuration check of the pool has the state `passed` for the current pool checksum (table `pool_check`). The states `failed` and `error`, and a check that did not end yet, hold the pool. | Pool | [Section 5.16](05-execution.md); [Section 9.5](09-configuration.md) |
+| Kubernetes API | `kube-api` | The gate is open. It closes after 3 failed calls in a row to the Kubernetes API server. Rules below. | All | [Section 10.1.2](10-operations.md) |
 | Pause | `paused` | `PLUMBLINE_DISPATCH_ENABLED` is `true`. The value `false` stops all new claims. Active jobs continue. | All | [Section 9.3](09-configuration.md) |
-| Kubernetes quota | `quota` | The Pod fits the ResourceQuota. A Pod create that the quota refuses puts the entry back. | Entry | Section 5.12 |
+| Kubernetes quota | `quota` | The gate is open, or the size class of the entry fits the free part of the ResourceQuota. Rules below. | Size class | Section 5.12 |
 
 The column `gate` value gives the label value of the metric `plumbline_dispatch_held` ([Section 10.4.5](10-operations.md)). A gate with "—" holds only one entry or one repository. It does not set the metric.
+
+Rules for the gate `kube-api` (ADR-026; values initial):
+
+- A failed call is a timeout, a connection error, or an answer `429` or `5xx` of the Kubernetes API server.
+- The gate closes after 3 failed calls in a row. A create that fails in this way also releases its claim ([Section 5.1](05-execution.md), Section 5.1.5).
+- While the gate is closed, the controller sends one probe each 10 s: a `GET` of the namespace `plumbline-jobs`.
+- The gate opens after one good probe.
+
+Rules for the gate `quota` (ADR-026; values initial):
+
+- The gate closes when the ResourceQuota refuses a Secret or a Pod create. The create releases its claim (Section 5.1.5).
+- While the gate is closed, the dispatcher reads `status.hard` and `status.used` of the ResourceQuota `plumbline-jobs` from its watch. It computes the requests and the limits of one Pod of each size class, with the Pod overhead (Section 5.6).
+- A pool can claim an entry only if a Pod of the size class of the pool fits `hard - used` for each resource of the quota, `pods` also. An entry with a larger class from a repository rule can still get a refusal. That refusal releases the claim again.
+- The gate opens when the status shows room for a Pod of each size class in use, and at least 30 s passed after the last refusal.
+- A release takes one from `attempts`. Thus, a quota refusal or an API server failure never uses up the retry of Section 5.10.
 
 ### 4.9.3 Caps
 
@@ -1605,8 +1620,9 @@ The gates of Section 4.9.2 go into the statement in this way:
 | Time, repository, repository state, GitHub budget | `WHERE` conditions on `job`, `repo` and `org` |
 | Pool | A queue list parameter, or the `all` flag of the pool |
 | Tenant cap, start rate, cold `depot-kv` | A parameter with the tenants that pass |
+| Content creation | A parameter with the organizations that the gate `content-limit` holds; the statement leaves out the entries of these organizations |
 | Cluster cap, pool cap, `depot-http` health, job image, configuration check, Kubernetes API, pause | The dispatcher does not run the claim |
-| Kubernetes quota | After the claim, at the Pod create (Section 5.12) |
+| Kubernetes quota | While the gate is closed, the dispatcher does not run the claim for a pool whose size class does not fit (Section 4.9.2). Else the quota acts after the claim, at the create (Section 5.1.5). |
 
 The claim sets `state = 'claimed'`, `claimed_at`, `claimed_epoch`, `pool`, `queue_at_dequeue` and `attempts + 1`. It also sets `last_dispatch_at` of the tenant and of the organization. Each claim runs inside the fence of the leader epoch (ADR-005).
 
@@ -1618,10 +1634,12 @@ If the fence fails, the process lost the lease. It must roll back and stop the d
 | --- | --- |
 | PostgreSQL down | No enqueue, no claim. Active jobs continue (ADR-003). |
 | Leader lost | The dispatch stops at the next epoch check. The new leader starts a pass after its lease take. |
-| Kubernetes API down | The gate `kube-api` holds new claims. A Pod create that fails puts the entry back to `pending`. Section 5.10 gives the retry rules. |
+| Kubernetes API down | The gate `kube-api` holds new claims. A Secret or Pod create that fails for this reason releases the claim: the entry goes back to `pending`, and the release does not count as an attempt (Section 5.1.5). |
+| The ResourceQuota refuses a create | The same release. The gate `quota` closes (Section 4.9.2). No history row and no alert. |
+| The admission policy refuses a create, or the object is not valid | `infra-failure`, an alert and the retry rule of Section 5.10. This case is a Plumbline bug. |
 | A gate holds all tenants | No claim. The metric `plumbline_dispatch_held{gate}` shows the gate (Section 10.4). |
 
-Sources: ADR-003 to ADR-006, ADR-009, ADR-020; Q16 (owner decisions); r1 EE-056, U-23, U-38; P2 §3.3, §4.8; P1 §4.6; P3 §4.7; r2 §7.3, §7.6, §8.5, §9; r3 §5.10, §5.14; J §3.4; prototype:internal/store/store.go:L201-L226.
+Sources: ADR-003 to ADR-006, ADR-009, ADR-020, ADR-025, ADR-026; Q16 (owner decisions); r1 EE-056, U-23, U-38; P2 §3.3, §4.8; P1 §4.6; P3 §4.7; r2 §7.3, §7.6, §8.5, §9; r3 §5.10, §5.14; J §3.4; prototype:internal/store/store.go:L201-L226.
 
 ## 4.10 Task queue, task actions and task types
 
@@ -1727,12 +1745,22 @@ Q5 is a default ([Section B.3](appendix-b-decisions.md)). It applies because the
 
 The `remediate-scan` task runs in `plumbline-api`, because OSV data is untrusted input (ADR-013). The cron and a `security_advisory` webhook (row 43) insert it. The task does these steps:
 
-1. For each OSV ecosystem that the package index uses ([Section 7.7](07-api-reporting-events.md)), get the OSV data through `depot-http` ([Section 6.6](06-depot.md)). M0 fixes the exact OSV URLs (r2 §10 Q4).
+1. For each OSV ecosystem that the package index uses ([Section 7.7](07-api-reporting-events.md)), get the OSV export of the ecosystem through `depot-http` ([Section 6.6](06-depot.md)). The paragraph "Data source" below gives the URL and the record layout.
 2. Read each advisory whose `modified` time is after the watermark `remediate_state.last_modified_seen`. Skip `withdrawn` advisories.
 3. Compute the severity of the advisory with the CLI rule (Section 4.11.5). Skip an advisory below the minimum severity of the organization of each match.
 4. Match `affected[].package.ecosystem` and `affected[].package.name` against the package index of the enabled repositories (Section 4.11.6).
 5. Enqueue each matched repository with reason `remediate` (85). Set its `repo.vulnerable_at` (Section 4.11.7).
 6. Write the newest `modified` time that the task read into the watermark, in the transaction of the last enqueue.
+
+Data source (ADR-021):
+
+- The source is the OSV export `https://osv-vulnerabilities.storage.googleapis.com/<ECOSYSTEM>/all.zip`. `<ECOSYSTEM>` is a name of the right column of Section 4.11.6, for example `npm` or `PyPI`. This URL is the candidate. The spike SP-05 confirms it in M0 ([Section 13.2](13-testing-milestones.md)).
+- `plumbline-api` gets the file only through `depot-http`. It never calls the OSV host direct.
+- The file is a zip archive with one JSON file for each advisory. Each file is one record in the OSV schema.
+- The scan reads only these fields of a record: `id`, `modified`, `withdrawn`, `affected[].package.ecosystem`, `affected[].package.name`, `affected[].ranges`, `affected[].database_specific`, `severity` and `database_specific.severity`.
+- The scan does not use `affected[].ranges` for the match. It stores no range. The CLI compares the versions in the job.
+- The scan reads the archive as a stream. It skips a record that it cannot parse and counts it in the task log. A file that is not a zip archive fails the task (Section 4.10.3).
+- This export is not the file `osv-offline.zip` that the CLI downloads in a job ([Section 6.8](06-depot.md)). The two files have different layouts.
 
 The first scan sets the watermark to the current time and enqueues nothing. Old advisories are the work of the normal runs of the CLI. A first scan against all old advisories can enqueue most repositories, because the scan does not compare versions. (Design decision.)
 
@@ -1820,6 +1848,16 @@ EE states that "vulnerability-driven updates are prioritized over routine ones" 
 | EE-218 Remediate settings | Section 4.11.2; no controller |
 | EE-219 Mend SCA priority | Priority 85 and the boost |
 | EE-220 `remediate` reason | Priority 85 (ADR-021) |
+
+### 4.11.9 Limits against Mend Remediate
+
+The substitute does not do these items of Mend Remediate (ADR-021):
+
+- It has no rule on a CVSS score. The only threshold is `minSeverity` with the four severity names of Section 4.11.5.
+- It does not close and replace an open pull request. It does only what the CLI does with `vulnerabilityFixStrategy: lowest` and its normal update rules.
+- It has no fix on demand for one advisory. The nearest operation is the EE job enqueue for the repository: `POST /api/v1/repos/{orgRepo}/-/jobs/run`, or `POST /system/v1/jobs/add` ([Section 7.3](07-api-reporting-events.md)). That job has the reason `api-request`, so it has no `remediate` overlay.
+- It finds no advisory that the OSV export does not hold.
+- The transitive coverage is that of the CLI (Section 4.11.6, not measured).
 
 Sources: ADR-013, ADR-016, ADR-021; Q5 (owner decisions); r1 EE-214 to EE-220, EE-251, U-40; P2 §7.7.4; P1 §4.4; Renovate spec Section 7.14; r2 §10 Q4; renovate/lib/config/options/index.ts:L671-L679, L2769-L2808; renovate/lib/workers/repository/process/vulnerabilities.ts:L674-L690, L764-L796; renovate/lib/util/vulnerability/utils.ts:L51-L58; renovate/lib/util/vulnerability/ecosystem.ts:L22-L40; https://api.osv.dev/v1/query (GHSA records with `database_specific.severity` `MODERATE`, `HIGH` and `CRITICAL`, accessed 2026-11-28).
 
