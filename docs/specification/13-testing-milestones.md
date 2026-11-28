@@ -1136,7 +1136,7 @@ Deliverables:
 
 - The private repository `coderpunch/plumbline` with the MIT license, `THIRD_PARTY_NOTICES.md` and CI (Q11, Q12, ADR-018). The owner adds it to the runner group `h3xinfra` ([Section 12.8.4](12-h3xinfra-deployment.md)).
 - The build inputs in the repository (ADR-028):
-  - The vendored Mend files in `third_party/mend/`, from `renovate-ce-ee` at `e0b0aba1cf7c`: `openapi-enterprise.yaml`, `packages.graphql`, `repository-packages.graphql`, `package-api.md`, `events.md`, the MIT `LICENSE` and the file `SOURCE` with the commit and the SHA-256 of each file. The generators and the conformance tests read only these copies ([Section 7.11](07-api-reporting-events.md)).
+  - The vendored Mend files in `third_party/mend/`, from `renovate-ce-ee` at `e0b0aba1cf7c`: `openapi-enterprise.yaml`, `packages.graphql`, `repository-packages.graphql`, `package-api.md`, `events.md`, the MIT `LICENSE` and the file `SOURCE` with the commit and the SHA-256 of each file. The generators and the conformance tests read only these copies ([Section 7.11](07-api-reporting-events.md)). The files are in the repository since Draft 0.2. M0 checks their SHA-256 values against `SOURCE`.
   - The script `tools/coverage.py`, with the checks of Section 13.3.3 that `tools/spec_check.py` does not do. The style checker `ste_check.py` and `STYLE.md` stay in the `h3xinfra` repository. The product repository links to them and has no copy. IN-12 uses the checker from there.
   - The port needs the prototype checkout of the owner at `9a1b608` as an input ([Section 2.8](02-architecture.md)).
 - The port of `internal/ghapp`, `internal/httpx` and `internal/dbtest` (OD-1). A small tool mints a token for one repository for T13, T14 and SP-20.

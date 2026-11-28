@@ -774,11 +774,11 @@ Sources: review (Section 5.3, Section 6.6, Section 10.7, Section 10.9, Section 1
   - The scripts that checked the traces were only on the local disk of the owner.
 - **Decision.**
   - The repository keeps a copy of these Mend files from `renovate-ce-ee` at `e0b0aba1cf7c` in `third_party/mend/`: `openapi-enterprise.yaml`, `packages.graphql`, `repository-packages.graphql`, `package-api.md`, `events.md` and the MIT `LICENSE`.
-  - The file `third_party/mend/SOURCE` gives the commit and the SHA-256 of each file. The generators and the tests read only these copies. The copy is a deliverable of M0.
+  - The file `third_party/mend/SOURCE` gives the commit and the SHA-256 of each file. The generators and the tests read only these copies. The copy is in the repository since Draft 0.2.
   - The contract of the extension API is the file `api/plumbline-v1.yaml`. The tables of [Section 7.4](07-api-reporting-events.md) are its content.
   - [Section 4.5](04-discovery-scheduling.md) writes out the Renovate marker and the built-in package file patterns. The port of the prototype compares the pattern list and records each difference in a new ADR.
   - The prototype checkout of the owner is a build input of M0 (OD-1). The specification README lists all build inputs that are not in the repository.
-  - The script `tools/spec_check.py` checks the section references, the links, the IDs and the "Sources:" lines of the specification.
+  - The script `tools/spec_check.py` checks the section references, the links, the IDs and the "Sources:" lines of the specification. It also compares the 35 rows of the operation table with the copy of the OpenAPI file: method, path, operation ID and line.
 - **Alternatives.** A download of the Mend files in each build: rejected, because a build must not depend on a file that can change or disappear.
 - **Consequences.** `THIRD_PARTY_NOTICES.md` covers the copied files (ADR-018). An update of the EE baseline is a visible change of `third_party/mend/`.
 

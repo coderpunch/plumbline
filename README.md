@@ -51,11 +51,21 @@ Plumbline specification cites it as "Renovate spec Section N.M".
 ## Checks
 
 `tools/spec_check.py` checks the structure of the specification: section
-references, links, IDs, "Sources:" lines and parity counts.
+references, links, IDs, "Sources:" lines and parity counts. It also compares
+the operation table of Section 7.3 with the copy of the Mend OpenAPI file.
 
 ```bash
 python3 tools/spec_check.py
 ```
+
+## Third-party files
+
+`third_party/mend/` has copies of five files of the public repository
+`mend/renovate-ce-ee` at commit `e0b0aba1cf7c`: the OpenAPI file, two GraphQL
+schema files, `package-api.md` and `events.md`. Their license is the MIT
+License of that repository (`third_party/mend/LICENSE`). The file
+`third_party/mend/SOURCE` gives the SHA-256 of each copy. ADR-028 records
+the decision.
 
 ## Sources outside this repository
 

@@ -366,7 +366,7 @@ OA is a build input, and this specification does not copy its schemas. Thus the 
 | `LICENSE` | — | The MIT license text of `renovate-ce-ee` |
 | `SOURCE` | — | The commit and the SHA-256 of each copied file |
 
-The generators and the conformance tests must read only these copies. They must not get a file from the network. The directory is a deliverable of M0 ([Section 13.4](13-testing-milestones.md)). An OA schema that this section names by its line is the schema of the copy.
+The generators and the conformance tests must read only these copies. They must not get a file from the network. The directory is in the repository since Draft 0.2. M0 checks its checksums ([Section 13.4](13-testing-milestones.md)). An OA schema that this section names by its line is the schema of the copy.
 
 The "OA line" is the line of the method in OA. "Mode" tells whether `strict` and `ee` differ for the operation. Section 7.2 gives the short forms of the "Authentication" column.
 

@@ -175,11 +175,11 @@ Sources: design.md Part 0; `.gitignore:L26`; ctx.
 
 ## Build inputs outside this repository
 
-The build of Plumbline needs these inputs. The repository does not have them yet (ADR-028).
+The build of Plumbline needs these inputs (ADR-028). The repository has only the Mend files. The other inputs are outside the repository.
 
 | Input | Where it is | Needed for | Rule |
 | --- | --- | --- | --- |
-| Mend OpenAPI file, the two GraphQL schema files, `package-api.md` and `events.md` | Public repository `renovate-ce-ee` at `e0b0aba1cf7c`, MIT license | Code generation and the conformance tests CT-04 and CT-06 | M0 copies them into `third_party/mend/` with the file `SOURCE` ([Section 7.11](07-api-reporting-events.md)). |
+| Mend OpenAPI file, the two GraphQL schema files, `package-api.md` and `events.md` | In this repository since Draft 0.2: `third_party/mend/`, copied from the public repository `renovate-ce-ee` at `e0b0aba1cf7c`, MIT license | Code generation and the conformance tests CT-04 and CT-06 | The file `SOURCE` gives the commit and the SHA-256 of each file. `tools/spec_check.py` compares the operation table of [Section 7.3](07-api-reporting-events.md) with the copy. |
 | Prototype `h3xcat/renovate-orchestrator` at `9a1b608` | Private repository of the owner | The port of [Section 2.8](02-architecture.md) | The owner gives the checkout for M0 (OD-1). |
 | Renovate OSS CLI at `317eb0752dd7` | Public repository `renovatebot/renovate` | The CLI facts that the specification cites by file and line | The job image pins the CLI release (ADR-007). |
 | `h3xinfra-private` and `h3xinfra-apps` | Private repositories of the owner | The reference deployment of [Section 12](12-h3xinfra-deployment.md) and the `h3x` tests | The owner applies each change. The product chart and its values are in [Section 10.9](10-operations.md). |

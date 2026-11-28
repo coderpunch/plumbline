@@ -22,9 +22,15 @@ The script reads the files as text. It checks:
 8. The treatment counts of Appendix A (Section A.1) and of Section 1.6 are equal
    to the counts of the rows of Section A.2.
 
+9. Each of the 35 rows of the operation table of Section 7.3.1 agrees with
+   third_party/mend/openapi-enterprise.yaml: method, path, operation ID and the
+   line of the method. Each file of third_party/mend/ has the SHA-256 that the
+   file SOURCE gives.
+
 The exit code is 0 if no check fails, and 1 if a check fails.
 """
 import collections
+import hashlib
 import os
 import re
 import sys
@@ -32,6 +38,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SPEC = os.path.join(ROOT, "docs", "specification")
 REF = os.path.join(ROOT, "docs", "reference", "renovate-specification")
+MEND = os.path.join(ROOT, "third_party", "mend")
 
 problems = []
 
@@ -230,6 +237,76 @@ def check_parity_counts(spec):
     return counts
 
 
+def check_mend_copies(spec):
+    source = os.path.join(MEND, "SOURCE")
+    if not os.path.exists(source):
+        problem("third_party/mend/SOURCE does not exist")
+        return 0
+    with open(source, encoding="utf-8") as handle:
+        for line in handle:
+            match = re.match(r"^([0-9a-f]{64})  (\S+)  \S+$", line.strip())
+            if not match:
+                continue
+            path = os.path.join(MEND, match.group(2))
+            if not os.path.exists(path):
+                problem(f"third_party/mend/{match.group(2)} does not exist")
+                continue
+            with open(path, "rb") as copy:
+                if hashlib.sha256(copy.read()).hexdigest() != match.group(1):
+                    problem(f"third_party/mend/{match.group(2)} does not have the SHA-256 of SOURCE")
+    # Operations of the OpenAPI file: (method, path) -> (line of the method, operation ID).
+    operations = {}
+    path = method = None
+    in_paths = False
+    with open(os.path.join(MEND, "openapi-enterprise.yaml"), encoding="utf-8") as handle:
+        for number, line in enumerate(handle.read().split("\n"), 1):
+            if line.startswith("paths:"):
+                in_paths = True
+                continue
+            if in_paths and re.match(r"^\S", line):
+                in_paths = False
+            if not in_paths:
+                continue
+            match = re.match(r"""^  ['"]?(/[^'":]*)['"]?:\s*$""", line)
+            if match:
+                path, method = match.group(1), None
+                continue
+            match = re.match(r"^    (get|post|put|delete|patch):\s*$", line)
+            if match and path:
+                method = (match.group(1).upper(), path)
+                operations[method] = [number, None]
+                continue
+            match = re.match(r"^      operationId:\s*(\S+)", line)
+            if match and method:
+                operations[method][1] = match.group(1)
+    text = spec["07-api-reporting-events.md"]
+    start = text.find("### 7.3.1")
+    end = text.find("### 7.3.2")
+    seen = set()
+    for line in text[start:end].split("\n"):
+        if not re.match(r"^\| \d+ \|", line):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        match = re.match(r"^`(GET|POST|PUT|DELETE|PATCH) (\S+)`$", cells[1])
+        cited = re.search(r"OA:L(\d+)", line)
+        if not match or not cited:
+            problem(f"Section 7.3.1: row {cells[0]} has no operation or no OA line")
+            continue
+        key = (match.group(1), match.group(2))
+        seen.add(key)
+        if key not in operations:
+            problem(f"Section 7.3.1: {key[0]} {key[1]} is not an operation of the OpenAPI copy")
+            continue
+        line_number, operation_id = operations[key]
+        if int(cited.group(1)) != line_number:
+            problem(f"Section 7.3.1: {key[0]} {key[1]} cites OA:L{cited.group(1)}, but the copy has it at L{line_number}")
+        if cells[2].strip("`") != operation_id:
+            problem(f"Section 7.3.1: {key[0]} {key[1]} names {cells[2]}, but the copy has {operation_id}")
+    for key in sorted(set(operations) - seen):
+        problem(f"Section 7.3.1 has no row for {key[0]} {key[1]} of the OpenAPI copy")
+    return len(operations)
+
+
 def main():
     spec = load(SPEC)
     ref = load(REF)
@@ -244,8 +321,10 @@ def main():
     tests = check_tests(spec)
     check_sources(spec)
     counts = check_parity_counts(spec)
+    operations = check_mend_copies(spec)
     print(f"files: {len(spec)}; numbered headings: {len(spec_headings)}; "
-          f"requirements: {len(requirements)}; tests: {len(tests)}; EE rows: {sum(counts.values())}")
+          f"requirements: {len(requirements)}; tests: {len(tests)}; EE rows: {sum(counts.values())}; "
+          f"OpenAPI operations: {operations}")
     for text in problems:
         print("PROBLEM:", text)
     print(f"{len(problems)} problem(s)")

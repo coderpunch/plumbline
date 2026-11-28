@@ -1,0 +1,12 @@
+Source repository: https://github.com/mend/renovate-ce-ee
+Commit: e0b0aba1cf7ccf4e6b8b50278025d6fe73f5a82f
+Copied: 2026-11-28
+License: MIT for the docs and examples of the source repository (file LICENSE)
+
+SHA-256 of each copied file and its path in the source repository:
+a19259cbee6d8d0051349987e9cb20ec9eed0efd99078c7c3c163d8dfbabd967  openapi-enterprise.yaml  docs/openapi-enterprise.yaml
+1e80a03103164fa4f9a804d55344afafe4c4e1a2dffc03b4782ec0345b8bc397  packages.graphql  docs/graphql/packages.graphql
+c7ee9c79ae89d3e62df07d7ccd01b299b4d949c7ffda346d8090b73c45d06c61  repository-packages.graphql  docs/graphql/repository-packages.graphql
+e10831628533375c68ccbb42633124819b86c82b46fb1aa2ae86c5a88a6d2094  package-api.md  docs/package-api.md
+e9b31ee27f80935f6a3a4a3630eab52196a82d2cb1a2b0e1d8678f12b4462e5c  events.md  docs/events.md
+e31ea4dd303a88db60b1a1fe8a012d896b217ef233c496cde26de93d1e5d4792  LICENSE  LICENSE
