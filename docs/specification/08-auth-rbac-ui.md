@@ -136,7 +136,7 @@ Plumbline offers the five security schemes of the MIT OpenAPI file with the same
 `AuthenticateAPI` checks the `Authorization` value in this order. The first rule that applies gives the result.
 
 1. Remove the scheme name `Bearer` if it is there. An empty value gives `401`.
-2. A value that starts with `plb_` goes to the API key check (Section 8.3). A value that starts with `plbs_` is the session form of the role `ui` (Section 8.6). It gives the principal of the session, or `401` if the session is not valid or `PLUMBLINE_UI_SEPARATE` is not `true`.
+2. A value that starts with `plb_` goes to the API key check (Section 8.3).
 3. A value that is equal to a server secret gives the secret principal.
 4. A value that starts with `ghs_` gives `401`.
 5. If `rbac.enabled` is `false`, and `rbac.systemAllowedUsers` and `rbac.bypassUsers` are both empty, the result is `401`. Plumbline then resolves no platform user.
@@ -579,7 +579,7 @@ Role `ui` (ADR-034):
 | Ports | 8080 for `/ui`, `/oauth`, `/livez` and `/readyz`; 9090 for the metrics, with the label `role="ui"` |
 | Database | The database role `plumbline_api`, with its own `PGPASSFILE` mount of the same Secret. No new database role exists. |
 | Secret files | The files of the role `api` in Section 9.3, without the server API secret, the job API TLS files, the event sink keys and the `depot-http` admin token |
-| Depot actions | Port 8445 of `depot-http` accepts only `plumbline-api` ([Section 6.3](06-depot.md), rule I10). Thus the role `ui` sends the depot purge and the depot statistics to the extension API of `plumbline-api`, port 8080 (Section 7.4). The call is server-side. It carries `Authorization: Bearer plbs_<session cookie value>`. `plumbline-api` finds the `ui_session` row by its `id_hash` and builds the principal of that user, as for a UI request. It accepts this form only with `PLUMBLINE_UI_SEPARATE=true` (step 2 of the check order, Section 8.2). These two actions need the switches `api.enabled` and `api.enableExtension`. |
+| Depot actions | Port 8445 of `depot-http` accepts only `plumbline-api` ([Section 6.3](06-depot.md), rule I10). Thus the role `ui` cannot call `depot-http`. With `ui.separate: true`, the Web UI does not show the depot purge action and the depot statistics. An administrator uses the extension API of `plumbline-api` with an API key for them (Section 7.4). The role `ui` gets no new credential form. (Design decision, ADR-034.) |
 | Configuration | The sections of `plumbline-api`, without `events` (Section 9.1). `ui.signInModes` must have a mode. |
 | Tasks | None. The task `session-expire` and all other `api` tasks stay in the role `api`. |
 | Route | The UI route of Section 8.8 points to the Service `plumbline-ui`, port 8080. The paths and the authentication do not change. |

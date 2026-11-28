@@ -30,7 +30,7 @@ Rules:
 | `sync`, `schedulers`, `tenants`, `pools`, `repositoryRules`, `limits`, `rateLimits` | — | read-only views | yes | — |
 | `webhook` | yes | event map | — | — |
 | `queues`, `assignments` | — | yes | yes (reconcile at each lease take) | — |
-| `depot` | — | `depot.http` administration part | `depot.kv`, `depot.state`, URLs, `depot.http.replicaService` | `depot.http`, `depot.mergeConfidence` |
+| `depot` | — | `depot.http` administration part | `depot.kv`, `depot.state`, URLs, `depot.http.replicaService`, `depot.http.replicas` | `depot.http`, `depot.mergeConfidence` |
 | `api`, `rbac`, `ui`, `events` | — | yes | — | — |
 | `logStore`, `retention` | — | yes | yes | — |
 
@@ -324,6 +324,7 @@ Rules change settings for a set of repositories (ADR-016). For each field, the r
 | `depot.http.url` | `url` | `https://depot-http.plumbline.svc:8443` | `PLUMBLINE_DEPOT_HTTP_URL` | Mirror base URL for `URL_REPLACE_*` (Section 6.8) |
 | `depot.http.adminUrl` | `url` | `https://depot-http.plumbline.svc:8445` | `PLUMBLINE_DEPOT_HTTP_ADMIN_URL` | I-04. The load-balanced URL, for a call that one replica can answer. |
 | `depot.http.replicaService` | `string` | `depot-http-headless` | `PLUMBLINE_DEPOT_HTTP_REPLICA_SERVICE` | Name of the headless Service of `depot-http`, in the namespace of `depot.http.adminUrl`. `plumbline-api` and the controller find each replica through its DNS records (ADR-027, Section 6.6). |
+| `depot.http.replicas` | `int` (1 to 9) | `2` | `PLUMBLINE_DEPOT_HTTP_REPLICAS` | Number of `depot-http` replicas that `plumbline-api` and the controller expect: the ordinals 0 to N-1 of the StatefulSet. The chart sets it from the chart value `depotHttp.replicas` (ADR-027, Section 6.6). |
 | `depot.http.adminTokenFile` | `path` | `/etc/plumbline/secrets/depot-http/admin-token` | `PLUMBLINE_DEPOT_HTTP_ADMIN_TOKEN_FILE` | `plumbline-api` and `depot-http` |
 | `depot.http.mirrorPort` | `int` | `8443` | `PLUMBLINE_DEPOT_HTTP_MIRROR_PORT` | `depot-http` role ([Section 6.6](06-depot.md)) |
 | `depot.http.adminPort` | `int` | `8445` | `PLUMBLINE_DEPOT_HTTP_ADMIN_PORT` | `depot-http` role |
@@ -603,7 +604,7 @@ The kubelet adds `{SVCNAME}_SERVICE_HOST`, `{SVCNAME}_SERVICE_PORT` and more var
 | --- | --- | --- | --- |
 | `PLUMBLINE_ROLE` | required | all | `webhook`, `api`, `ui`, `controller` or `depot-http` (design.md Part C.5; `ui` from EE-178) |
 | `PLUMBLINE_CONFIG_FILE` | `/etc/plumbline/config.yaml` | all | Path of the YAML file |
-| `PLUMBLINE_UI_SEPARATE` | `false` | api | `true`: the `api` role serves no `/ui` and no `/oauth` path, because the role `ui` serves them. It then accepts the session form `plbs_` of the role `ui` on the extension API. The chart sets it from the chart value `ui.separate` ([Section 8.6](08-auth-rbac-ui.md), ADR-034). |
+| `PLUMBLINE_UI_SEPARATE` | `false` | api | `true`: the `api` role serves no `/ui` and no `/oauth` path, because the role `ui` serves them. The chart sets it from the chart value `ui.separate` ([Section 8.6](08-auth-rbac-ui.md), ADR-034). |
 | `PLUMBLINE_DISPATCH_ENABLED` | `true` | controller | `false` stops new dispatch. Active jobs continue. The owner uses it for restore and incident steps ([Section 10.8](10-operations.md), [Section 11.3](11-security.md)). |
 | `PLUMBLINE_SERVER_HTTPS_CONFIG` | not set | webhook, api, ui | JSON `ServerHttpsConfig`. It wins over `server.httpsConfigFile`. The `key` value must be a `file://` value (Section 11.8). |
 | `PLUMBLINE_CLIENT_HTTPS_CONFIG` | not set | all | JSON `ClientHttpsOptions`. It wins over `server.clientHttpsConfigFile` (Section 11.8). |

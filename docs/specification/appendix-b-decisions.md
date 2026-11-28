@@ -757,7 +757,7 @@ Sources: review (Section 4.2, Section 4.3, Section 4.9, Section 5.1, Section 5.9
   - The two charts have the same version. The second chart does not make the namespace.
   - The kind tests install both charts. On h3xinfra, Terraform layer `35-plumbline` applies the rendered output of the second chart. Thus the ownership split of ADR-020 stays.
   - The controller Deployment uses a rolling update with `maxSurge: 0` and `maxUnavailable: 1`.
-  - The chart has the headless Service `depot-http-headless` with `publishNotReadyAddresses: true`. The key `depot.http.replicaService` names it. The expected replicas are the ordinals of the StatefulSet, so a replica that is down counts as failed. The API and the controller find each replica through it ([Section 6.6](06-depot.md)).
+  - The chart has the headless Service `depot-http-headless` with `publishNotReadyAddresses: true`. The key `depot.http.replicaService` names it. The expected replicas are the ordinals of the StatefulSet up to the key `depot.http.replicas`, so a replica that is down counts as failed. The API and the controller find each replica through it ([Section 6.6](06-depot.md)).
   - The Dockerfile of the job image takes the CA certificate from a named build context `ca`. The image label `plumbline.h3x.cat/ca-sha256` gives the fingerprint, or `none`.
   - The controller refuses a pool image whose fingerprint label is different from the fingerprint of its internal CA ([Section 5.3](05-execution.md)).
   - The public certificate of coderpunch is the file `deploy/coderpunch/ca/plumbline-ca.crt` in the product repository. The owner makes the CA before the first image build of M0.
@@ -891,7 +891,7 @@ Sources: review (Appendix A); Renovate spec Section 6, Section 7, Section 9, App
   - The CI gate of `h3xinfra-private` verifies the attestation of the two image digests ([Section 12.2](12-h3xinfra-deployment.md)).
   - [Section 11.3](11-security.md) gives a change procedure for each secret.
   - [Section 8.4](08-auth-rbac-ui.md) gives the error map and the page rule of the permission lookup. If GitHub does not answer the lookup, the API answers `503` with the code `rbac-unavailable`. The EE OpenAPI file does not have this status ([Section 7.11](07-api-reporting-events.md)).
-  - The role `ui` does not get the admin token of `depot-http`. It sends depot actions through `plumbline-api`. The column `repo.private` tells if a repository is public. Spike SP-21 confirms the lookup call before M3.
+  - The role `ui` does not get the admin token of `depot-http`. With `ui.separate: true`, the Web UI does not show the depot actions. An administrator uses the extension API for them. The column `repo.private` tells if a repository is public. Spike SP-21 confirms the lookup call before M3.
   - The server adds the origin of the sign-out endpoint to the CSP directive `form-action`. The UI encryption key file can have two lines for a key change.
   - A bypass token with RBAC off gets `403`. Step 5 of the check order gives `401` only when both user lists are empty ([Section 8.2](08-auth-rbac-ui.md)).
   - A configuration key without an environment name in [Section 9.2](09-configuration.md) has none. A `PLUMBLINE_*` name for such a key stops the start.

@@ -1130,7 +1130,7 @@ Values of each component:
 | --- | --- | --- | --- |
 | `<component>.enabled` | `bool` | `true` for `controller`, `api`, `webhook`, `depotKv`, `depotHttp`. The value does not exist for `ui`. | `false` leaves out all objects of the component. |
 | `ui.separate` | `bool` | `false` | `true` adds the Deployment and the Service `plumbline-ui` and sets `PLUMBLINE_UI_SEPARATE=true` on `plumbline-api` ([Section 8.6](08-auth-rbac-ui.md)). |
-| `<component>.replicas` | `int` | `2`. The value does not exist for `depotKv`, which has 1 replica. | Replicas of the Deployment or the StatefulSet |
+| `<component>.replicas` | `int` | `2`. The value does not exist for `depotKv`, which has 1 replica. | Replicas of the Deployment or the StatefulSet. The chart also writes `depotHttp.replicas` into the key `depot.http.replicas` (Section 9.2). |
 | `<component>.resources` | `object` | Initial: the values of the examples in Section 12.2 and Section 12.4. `ui` uses the `api` values. | Kubernetes resources of the container |
 | `<component>.nodeSelector` | `map<string,string>` | `{}` | Node selector of the Pods |
 | `<component>.affinity` | `object` | `{}` | Affinity of the Pods. The chart adds the block of `preferNonKataNodes` to it. |

@@ -590,7 +590,7 @@ The chart has a second, headless Service for the replicas (ADR-027). `depot.http
 These rules make the replica set complete:
 
 - The headless Service sets `publishNotReadyAddresses: true`. Thus a replica that is not ready still has a DNS record.
-- The expected set is the StatefulSet ordinals `depot-http-0` to `depot-http-(N-1)`. N is the replica count of the chart value for `depot-http`, 2 in version 1. The chart gives N to `plumbline-api` and to the controller.
+- The expected set is the StatefulSet ordinals `depot-http-0` to `depot-http-(N-1)`. N is the key `depot.http.replicas`, with the default 2 ([Section 9.2](09-configuration.md)). The chart sets it from the chart value `depotHttp.replicas`.
 - A replica of the expected set without a DNS record, or without an answer, counts as failed.
 
 A purge call and a stats call go to each replica. Thus a deletion reaches both stores. If a replica of the expected set fails, the extension API answers `502` with the code `depot-partial` and the result of each replica ([Section 7.4](07-api-reporting-events.md)). The caller can send the call again, because a purge has the same effect each time. The extension API gives the admin call to users with the `admin` role. `plumbline-api` writes an audit record for each deletion.
