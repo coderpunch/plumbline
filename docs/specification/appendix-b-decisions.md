@@ -700,14 +700,15 @@ Sources: OD-4; r1 EE-223 to EE-227, U-36, U-50; Renovate spec Section 5.12; reno
   - The review of 2026-11-28 found no specification of this job. The table `job` needs a repository, the wrapper runs only the CLI, and no store keeps the result.
 - **Decision.** [Section 5.16](05-execution.md) gives the full contract.
   - The check is not a row of the table `job`. The table `pool_check` keeps one row for each pool and configuration checksum ([Section 3.2](03-data-model.md)).
-  - The checksum is the SHA-256 of the merged pool configuration and the job image digest of the pool. A restart with the same checksum and a `passed` row starts no new check.
+  - The checksum is the SHA-256 of the merged pool configuration, as canonical JSON (RFC 8785), and the job image reference of the pool. A restart with the same checksum and a `passed` row starts no new check.
+  - A `failed` row stays until the checksum changes. An `error` row starts again at a controller start.
   - The controller starts one bare Kata Pod `plumbline-validate-<checksum prefix>` with the label `plumbline.h3x.cat/kind: validate`. The Pod has no token, no host rules and no network egress.
   - The wrapper branch `PLUMBLINE_MODE=validate` runs `renovate-config-validator --strict` on the mounted configuration. The exit code and the termination message give the result.
   - Exit code 0 gives `passed`. Exit code 1 gives `failed`. Each other end of a Pod that ran gives `error` and a retry after 1, 5 and 15 minutes (initial).
   - A quota refusal at the create of the Pod is not an error. The row stays `pending`, and the controller tries again every 30 s (initial).
   - The cleanup keeps the newest 10 rows of each pool. It also keeps each row in `pending` or `running` and each row of a checksum that a pool uses.
   - The gate `config-check` is open only for `passed`. The states `failed` and `error` hold the pool and raise an alert ([Section 10.5](10-operations.md)).
-  - The admission policy has a second allowed Pod shape for the label `kind: validate` ([Section 5.8](05-execution.md)).
+  - The admission policy `plumbline-job-pods` has a second allowed Pod shape for the label `kind: validate`. It stays one policy object ([Section 5.8](05-execution.md)).
 - **Alternatives.** A row of the table `job` with a mode column: rejected, because each job rule then needs an exception. A check in the server process: rejected by ADR-018.
 - **Consequences.** A pool does not dispatch while the check infrastructure fails. The alert shows this state. The job namespace needs one more network policy and one more admission shape.
 
@@ -723,6 +724,7 @@ Sources: review (Section 4.9, Section 5.4, Section 9.5); ADR-002, ADR-016, ADR-0
   - A retry used the Secret name of the last attempt before the garbage collector removed that Secret.
   - The status classifier made flags that no column kept.
 - **Decision.**
+  - The controller knows a quota refusal by the answer `403` with the text `exceeded quota`. (Inference. A test of M1 confirms it.)
   - A quota refusal, or an API server that is not available, releases the claim. The row goes back to `pending`, and `attempts` goes down by one ([Section 3.3](03-data-model.md)). The gate `quota` or `kube-api` then closes ([Section 4.9](04-discovery-scheduling.md)).
   - An admission denial or an invalid object stays an `infra-failure` with the alert `PlumblineJobPodCreateDenied`, because it shows a Plumbline bug. The metric `plumbline_dispatch_total` has the result `released` for a released claim.
   - The table `job_cancel` has a column `reason` with the values `user`, `suspend` and `removed`. App Sync writes a row for each active job of a suspended or removed organization or repository. The outcome is `cancelled`, without a retry ([Section 5.10](05-execution.md)).
@@ -845,6 +847,8 @@ Sources: review (Section 13.3, Section 13.4); ADR-011; OD-3.
   - On GitLab, an organization is the full group path of a repository. On Bitbucket Data Center, it is the project key (Renovate spec Section 6.5, Section 7.5).
   - [Section 4.1](04-discovery-scheduling.md), [Section 4.2](04-discovery-scheduling.md) and [Section 4.5](04-discovery-scheduling.md) give the discovery steps and the event maps of the two platforms.
   - The job credential is the token of the bot user of the platform connection, as in EE. It is in the job Secret and in the `redact` list.
+  - Plumbline maps only the event set of EE. Thus some job reasons of GitHub have no source on these platforms. Personal projects of Bitbucket Data Center are not organizations.
+  - The API paths and the payload fields of the two platforms come from the public platform documentation. (Inference. The tests IT-26 and ET-17 confirm them in M7.)
   - The EE paths accept an organization value with `/` in the percent-encoded form ([Section 7.2](07-api-reporting-events.md)).
 - **Alternatives.** A project access token for each job on GitLab: a later option. It needs a role and a product tier that not each instance has.
 - **Consequences.** On these platforms, a job VM holds a token that can reach each repository of the bot user. [Section 11.7](11-security.md) records this residual risk.
@@ -861,7 +865,7 @@ Sources: review (Section 4.1, Section 4.5); OD-2; ADR-008, ADR-017; Renovate spe
   - [Section 9.9](09-configuration.md) lists each default that is different from the EE default.
   - `/health` is on the public listeners of `plumbline-api` and `plumbline-webhook`.
   - A raw Kafka record has the field `org`, as in EE.
-  - `RENOVATE_NODE_ARGS` is a legal key of `pools[].env`. The wrapper sets `HOME` to a directory in the writable volume.
+  - `RENOVATE_NODE_ARGS` is a legal key of `pools[].env`. The wrapper sets `HOME` to `/tmp/home` in the writable volume.
   - Section 4.11 lists the functions of Mend Remediate that the OSV substitute does not have.
   - [Section 1.5](01-requirements.md) names job VMs on arm64 and free Pod settings of a pool as out of scope.
 - **Alternatives.** Job VMs on arm64: not possible on h3xinfra, because Kata runs only on the amd64 nodes.
