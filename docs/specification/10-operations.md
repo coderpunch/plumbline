@@ -363,6 +363,7 @@ The API replicas compute the queue gauges from the database at each scrape, with
 | `plumbline_events_dropped_total` | counter | `stream`, `sink` | Lost events of the raw stream: chunks with `raw_pending` that the publisher skips after the 7-day bound (`stream="raw"`). The controller counts the typed stream (Section 10.4.5). | ADR-015 |
 | `plumbline_events_sink_errors_total` | counter | `sink`, `code` | Failed deliveries to a sink | EE-195 |
 | `plumbline_remediate_scans_total` | counter | `result` | Results of the `remediate-scan` tasks | EE-214 |
+| `plumbline_suspect_push_total` | counter | — | Suspect pushes that the inbox worker saw: a push of the Plumbline bot to a default branch that is not the merge of a pull request of the bot ([Section 11.5](11-security.md), [Section 4.5](04-discovery-scheduling.md), ADR-034). The series exists with 0 from the start. | — |
 
 The two job statistics histograms use data from the VM. A job can send false values. Use them only to size the classes. (Design decision.)
 
@@ -599,6 +600,7 @@ The thresholds and `for` values are initial. The owner sets the final values (P2
 | `PlumblineTlsCertificateExpiring` | A Plumbline TLS certificate expires in less than 14 days, for 1 h. | warning | Section 10.10.12 |
 | `PlumblineMergeConfidenceErrors` | The Mend API gave a `403` or a `5xx` through the proxy in the last 15 min. | warning | Section 10.10.13 |
 | `PlumblineJobApiAuthFailures` | More than 10 failed job-token checks in 15 min ([Section 11.5](11-security.md)). | warning | Section 10.10.14 |
+| `PlumblineSuspectPush` | The Plumbline bot pushed to a default branch without a merged pull request of the bot, in the last 1 h (TM-28, Section 11.5, ADR-034). The alert fires on the first push. | critical | Section 10.10.18 |
 
 These current alerts of the cluster also cover Plumbline. Plumbline adds no copy of them:
 
@@ -622,7 +624,7 @@ The rule `PlumblineDepotHttpDown` reads `up{job="depot-http"}`. The Prometheus O
 Alerts on the first event (design decision):
 
 - An alert of the form `increase(<counter>[w]) > 0` needs two samples of the series. A series that starts with the value 1 does not fire it.
-- The counters of these alerts have fixed label sets, so each series exists with 0 from the start (Section 10.4.1): `PlumblineJobInfraFailuresRepeated`, `PlumblineJobPodCreateDenied`, `PlumblineTokenRevokeFailed`, `PlumblineEventsDropped` and `PlumblineJobApiAuthFailures`.
+- The counters of these alerts have fixed label sets, so each series exists with 0 from the start (Section 10.4.1): `PlumblineJobInfraFailuresRepeated`, `PlumblineJobPodCreateDenied`, `PlumblineTokenRevokeFailed`, `PlumblineEventsDropped`, `PlumblineJobApiAuthFailures` and `PlumblineSuspectPush`.
 - `PlumblineMergeConfidenceErrors` reads a counter with the open label `code`. It uses the first-event form: the value of a series that did not exist one window before, else the increase.
 
 ```promql
@@ -838,6 +840,12 @@ spec:
           annotations:
             summary: The Plumbline job API refused many job tokens
             description: 'Code in a job VM can probe the job API. Runbook: Section 10.10.14.'
+        - alert: PlumblineSuspectPush
+          expr: sum(increase(plumbline_suspect_push_total[1h])) > 0
+          labels: {severity: critical}
+          annotations:
+            summary: The Plumbline bot pushed to a default branch without a merged pull request
+            description: 'A job token can be in wrong hands, or a branch automerge ran. Runbook: Section 10.10.18.'
 ```
 
 Sources: ADR-009, ADR-013, ADR-015, ADR-022, ADR-025, ADR-026; OD-4; r1 EE-043, EE-057; r3 §5.5; P1 §10.4; P2 §10.5; P3 §10.5; Renovate spec Section 10.1; Sections 6.9, 6.10, 12.2.6, 12.7.1; `terraform/layers/22-monitoring/gha-runners-rules.yaml:L1-L12`, `cnpg-replication-rules.yaml`, `cnpg-monitoring.tf:L1-L40`, `postgres-backup-rules.yaml`, `backup-rules.yaml`, `platform-health-rules.yaml`, `node-health-rules.yaml`; `tests/monitoring/backup.test.yaml`; ServiceMonitor `jobLabel` default (https://docs.okd.io/4.12/rest_api/monitoring_apis/servicemonitor-monitoring-coreos-com-v1.html, accessed 2026-11-28).
