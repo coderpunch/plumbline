@@ -115,7 +115,7 @@ The EE defaults stay the product defaults. The coderpunch values run COLD each h
 | ID | Requirement | Trace | Owner | Verification |
 | --- | --- | --- | --- | --- |
 | FR-HOOK-001 | `plumbline-webhook` must serve `POST /webhook` as the only role that the internet can reach, with its own Deployment and route. | EE-036, ADR-013 | [Section 4.5](04-discovery-scheduling.md) | Section 13 (integration) |
-| FR-HOOK-002 | `plumbline-webhook` must check the HMAC signature, ignore a repeated delivery ID, refuse a body above 25 MiB and answer `202` after the inbox insert. | EE-038, ADR-013 | Section 4.5 | Section 13 (unit) |
+| FR-HOOK-002 | `plumbline-webhook` must check the HMAC signature, ignore a repeated delivery ID, refuse a body above 25 MiB and answer `202` after the inbox insert of the raw body. | EE-038, ADR-013, ADR-029 | Section 4.5 | Section 13 (unit) |
 | FR-HOOK-003 | Plumbline must have no default webhook secret and no signature skip switch outside a development build. | EE-038, r1 §4 | Section 4.5 | Section 13 (unit) |
 | FR-HOOK-004 | `plumbline-api` must map each inbox event to a job reason with the GitHub event map of Section 4.5. | EE-037, U-03, ADR-021 | Section 4.5 | Section 13 (integration) |
 | FR-HOOK-005 | The event map must give `automerge` for a passed check only on a branch whose last report has `automerge: true`. | EE-037, ADR-021 | Section 4.5 | Section 13 (integration) |
@@ -138,7 +138,7 @@ The EE defaults stay the product defaults. The coderpunch values run COLD each h
 | FR-QUEUE-004 | The job record must carry the EE `Job` fields; `lastAlive` is the time of the newest stdout chunk, and `attempts` counts claims. | EE-046, U-14 | Section 4.7 | Section 13 (conformance) |
 | FR-QUEUE-005 | The queue must merge the `checkedBranches` of all triggers of an entry and give the result to the job configuration. | EE-047 | Section 4.7 | Section 13 (integration) |
 | FR-QUEUE-006 | The task queue must hold fan-out work with string IDs and name the executor role of each task. | EE-048, EE-096 | [Section 4.10](04-discovery-scheduling.md) | Section 13 (unit) |
-| FR-QUEUE-007 | A purge must delete `pending` entries of removed, disabled or suspended repositories and active entries without a Pod, and write `purged` history rows. | EE-049, U-17 | Section 4.7 | Section 13 (integration) |
+| FR-QUEUE-007 | A purge must delete `pending` entries of removed, disabled or suspended repositories and write `purged` history rows; a suspend or a removal stops the active jobs as `cancelled`. | EE-049, U-17, ADR-026 | Section 4.7 | Section 13 (integration) |
 | FR-QUEUE-008 | Worker queues must follow the EE rules for names, reserved names, `locked` and delete, and the queue list includes `main`. | EE-050, U-22 | [Section 4.8](04-discovery-scheduling.md) | Section 13 (conformance) |
 | FR-QUEUE-009 | A queue delete must fail with `409` while the queue is locked, assigned, used by `pending` jobs or declared in the YAML file. | EE-126, U-21 | Section 4.8 | Section 13 (conformance) |
 | FR-QUEUE-010 | Plumbline must resolve the effective queue at dequeue time: repository assignment, then organization assignment, then `main`. | EE-051, U-24 | Section 4.8 | Section 13 (unit) |
@@ -274,7 +274,7 @@ The REST API is wire-compatible with all 35 operations of the MIT OpenAPI file (
 | FR-API-020 | `plumbline-api` must serve the extension API under `/plumbline/v1/` with its own OpenAPI file. | ADR-011 | [Section 7.4](07-api-reporting-events.md) | Section 13 (conformance) |
 | FR-API-021 | `plumbline-api` must serve the job API on a separate TLS port (8444) that only the namespace `plumbline-jobs` can reach. | EE-112, U-13, ADR-013 | [Section 7.5](07-api-reporting-events.md) | Section 13 (integration) |
 | FR-API-022 | The job API must refuse an upload above its size cap and a token after the job end plus the grace period. | U-13, ADR-008 | Section 7.5 | Section 13 (integration) |
-| FR-API-023 | `/livez` must show the process state; `/readyz` and `/health` show the database state and the schema version. | EE-111, U-44 | [Section 7.10](07-api-reporting-events.md) | Section 13 (unit) |
+| FR-API-023 | `/livez` must show the process state; `/readyz` and `/health` show the database state and the schema version, with `/health` on the two public listeners. | EE-111, U-44, ADR-033 | [Section 7.10](07-api-reporting-events.md) | Section 13 (unit) |
 
 ### 1.3.12 Reports, logs and retention
 
@@ -391,7 +391,7 @@ The REST API is wire-compatible with all 35 operations of the MIT OpenAPI file (
 | FR-OPS-009 | Component logs must be JSON lines on stdout, at `info` by default, with no debug mode that prints secrets. | EE-101, R10 | [Section 10.6](10-operations.md) | Section 13 (unit) |
 | FR-OPS-010 | Every role must serve Go runtime metrics and Plumbline metrics on port 9090; the chart can add a ServiceMonitor. | EE-198, EE-199 | [Section 10.4](10-operations.md) | Section 13 (integration) |
 | FR-OPS-011 | Plumbline must export the queue metrics with `plumbline_*` names and give recording rules for the EE names. | EE-201 to EE-205 | Section 10.4 | Section 13 (unit) |
-| FR-OPS-012 | Plumbline must export the CPU, memory peak and disk use of each job instead of Worker runtime metrics. | EE-200 | Section 10.4 | Section 13 (integration) |
+| FR-OPS-012 | Plumbline must give the CPU, memory and disk use of each job instead of Worker runtime metrics; CPU and memory come from the kubelet series of the Pod through recording rules. | EE-200, ADR-031 | Section 10.4 | Section 13 (integration) |
 | FR-OPS-013 | Each role must offer an HTTPS listener with the Go TLS subset of `ServerHttpsConfig` and refuse the options that only Node.js knows. | EE-206 | Section 11.8 | Section 13 (unit) |
 | FR-OPS-014 | Each role must offer a switch that turns plain HTTP off. | EE-207 | Section 11.8 | Section 13 (unit) |
 | FR-OPS-015 | Client TLS options must add CAs to the system list; `replaceSystemCAs` gives the EE behavior. | EE-208 | Section 11.8 | Section 13 (unit) |
@@ -435,7 +435,7 @@ The CLI reads the token of the `merge-confidence` host rule and sends it as `Aut
 | FR-SUB-015 | Plumbline must not change the public badge presets; the browser gets the badges direct from Mend without a key. | EE-226 | Section 7.8 | Section 13 (inspection) |
 | FR-SUB-016 | Each job must give `mergeConfidenceDatasources` to the CLI, which limits the list to its `allowedValues`. | EE-227 | Section 7.8 | Section 13 (unit) |
 
-Sources: r1 §1, §3, §4; design.md Part A, Part C.6, Part D.2, Part D.3; OD-1 to OD-4; Q1, Q5, Q6, Q8, Q9, Q13, Q15, Q16; Renovate spec Section 5.3, Renovate spec Section 10.4; r2 §0, §4; r3 §7; P1 §4.1; P2 §7.7.4; P3 §10.6; renovate/lib/util/merge-confidence/index.ts:L24, L172-L181, L214, L238, L252-L268, L284-L298; renovate/lib/util/http/auth.ts:L66-L67; renovate/lib/util/http/rate-limits.ts:L27-L37, L99-L121; renovate/lib/config/options/index.ts:L3382-L3390; renovate/docs/usage/configuration-options.md:L2538-L2543; renovate/lib/util/vulnerability/utils.ts:L51-L58; prototype:internal/httpserver/httpserver.go:L32.
+Sources: r1 §1, §3, §4; design.md Part A, Part C.6, Part D.2, Part D.3; OD-1 to OD-4; Q1, Q5, Q6, Q8, Q9, Q13, Q15, Q16; Renovate spec Section 5.3, Renovate spec Section 10.4; r2 §0, §4; r3 §7; P1 §4.1; P2 §7.7.4; P3 §10.6; renovate/lib/util/merge-confidence/index.ts:L24, L172-L181, L214, L238, L252-L268, L284-L298; renovate/lib/util/http/auth.ts:L66-L67; renovate/lib/util/http/rate-limits.ts:L27-L37, L99-L121; renovate/lib/config/options/index.ts:L3382-L3390; renovate/docs/usage/configuration-options.md:L2538-L2543; renovate/lib/util/vulnerability/utils.ts:L51-L58; prototype:internal/httpserver/httpserver.go:L32; ADR-026, ADR-029, ADR-031, ADR-033; review.
 
 ## 1.4 Non-functional requirements
 
@@ -471,7 +471,7 @@ The owner sets the acceptance ratio for warm against cold runs after the first m
 
 | ID | Requirement | Trace | Owner | Verification |
 | --- | --- | --- | --- | --- |
-| NFR-RATE-001 | For each repository, a warm run must send fewer upstream requests than a cold run; the owner sets the acceptance ratio after the first measurement. | ADR-009, P1 §8.3 | [Section 6.10](06-depot.md) | Section 13 (measurement) |
+| NFR-RATE-001 | For each repository, a warm run must send at most the acceptance ratio (initial: 0.5) of the upstream requests of a cold run; the owner tunes the ratio after the first measurement. | ADR-009, P1 §8.3 | [Section 6.10](06-depot.md) | Section 13 (measurement) |
 | NFR-RATE-002 | The fleet must stay below the GitHub secondary limit of 100 concurrent requests and its content-creation limits. | ADR-009, r2 §4 | [Section 6.7](06-depot.md) | Section 13 (measurement) |
 | NFR-RATE-003 | The fleet must stay below the documented limits for each IP address, for example 10 requests for each second on RubyGems.org. | ADR-009, r2 §4 | Section 6.7 | Section 13 (measurement) |
 | NFR-RATE-004 | Plumbline must fetch each allowlisted tool file and the OSV database from upstream one time for each TTL, not one time for each job. | ADR-009 | [Section 6.6](06-depot.md) | D1, T11 |
@@ -574,7 +574,7 @@ All rows are targets. No measurement exists yet.
 | NFR-DOC-002 | Each fact in the documentation must keep its source; a number without a source is a target, an initial value or not measured. | design.md Part 0 | Section 13.3 | Section 13 (inspection) |
 | NFR-DOC-003 | The documentation must have a page about personal data in logs, reports and the package index. | design.md Part D.0 (M6) | [Section 11.9](11-security.md) | Section 13 (inspection) |
 
-Sources: ctx (owner preferences, brand rule, licensing facts); OD-1, OD-4; Q6, Q7, Q8, Q11, Q13, Q16; ADR-001 to ADR-023; design.md Part 0, Part D.0; r2 §4, §9; r3 §5.9, §7; r4 §5; P1 §8.1, §8.3; P2 §8.3; P3 §10.6; renovate/docs/usage/logo-brand-guidelines.md:L5-L12; https://www.postgresql.org/docs/current/sql-insert.html (privileges of `ON CONFLICT`), https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api, https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks, https://guides.rubygems.org/rubygems-org-rate-limits/ (all accessed 2026-11-28).
+Sources: ctx (owner preferences, brand rule, licensing facts); OD-1, OD-4; Q6, Q7, Q8, Q11, Q13, Q16; ADR-001 to ADR-023; design.md Part 0, Part D.0; r2 §4, §9; r3 §5.9, §7; r4 §5; P1 §8.1, §8.3; P2 §8.3; P3 §10.6; renovate/docs/usage/logo-brand-guidelines.md:L5-L12; https://www.postgresql.org/docs/current/sql-insert.html (privileges of `ON CONFLICT`), https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api, https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks, https://guides.rubygems.org/rubygems-org-rate-limits/ (all accessed 2026-11-28); review.
 
 ## 1.5 Out of scope
 
@@ -596,8 +596,11 @@ Plumbline does not offer these items. The owner can change a default decision.
 | A warm pool of job VMs (r3 model 2) | Not in version 1. Only test T1 can show a need for it. | ADR-006 |
 | Kubernetes TokenReview for callers in the cluster | Not in version 1. | ADR-012 |
 | Release timestamps for registries that have none, for example `lscr.io` | No design decision covers it. Age gates do not apply to these tags. | ctx; r1 §1.15 (EE-161) |
+| Job VMs on arm64 (part of EE-071 and EE-238) | Kata runs only on the amd64 nodes. The job image is linux/amd64 only. | ADR-006; ADR-033 |
+| Free Pod settings of a pool, for example `nodeSelector`, `tolerations`, `affinity`, extra volumes and init containers (part of EE-241) | The pool keys are a closed set, and the admission policy pins the Pod shape. | ADR-016; ADR-033 |
+| The one-line and `base64://` forms of the App key, and the client HTTPS options `passphrase` and `pfx` (parts of EE-003 and EE-208) | The key is a PEM file in one role. The TLS options are a safe subset. | ADR-008; ADR-033 |
 
-Sources: r1 §0.1, §1.27, §4; design.md Part D.2, Part F; OD-1, OD-3, OD-4; Q1; ADR-006, ADR-011, ADR-012, ADR-015, ADR-017; ctx.
+Sources: r1 §0.1, §1.27, §4; design.md Part D.2, Part F; OD-1, OD-3, OD-4; Q1; ADR-006, ADR-008, ADR-011, ADR-012, ADR-015, ADR-016, ADR-017, ADR-033; ctx.
 
 ## 1.6 Traceability summary
 
@@ -635,13 +638,13 @@ The script `gen.py` checked the traces. The results are:
 - Each trace refers to an EE row, a U-item, an ADR, an OD, a Q or an R that exists.
 - Each requirement has exactly one "must".
 
-Each EE row has one treatment (Appendix A). The class A and B rows have these treatments:
+Each EE row has one treatment (Appendix A). ADR-033 changed the treatment of 11 class A rows after the review of 2026-11-28. The class A and B rows have these treatments:
 
 | Treatment | Class A | Class B |
 | --- | --- | --- |
-| covered | 203 | 0 |
-| partial | 8 | 0 |
-| substitute | 20 | 6 |
+| covered | 192 | 0 |
+| partial | 14 | 0 |
+| substitute | 25 | 6 |
 | pass-through | 0 | 5 |
 | not covered | 4 | 0 |
 | **All** | **235** | **11** |
@@ -652,4 +655,4 @@ To trace a requirement:
 2. Find the requirement in Section 1.3 or Section 1.4. The column Owner gives the section with the details.
 3. Read the column Verification. [Section 13.3](13-testing-milestones.md) gives the acceptance criterion. Its matrix (Section 13.3.4) gives the test IDs of the requirement. [Section 13.2](13-testing-milestones.md) gives each test, also T1 to T14, V1 to V3 and D1 to D4.
 
-Sources: r1 §1, §2, §3; design.md Part D.2, Part D.3, Part E; Appendix A; script `scratchpad/plumbline/write/requirements/gen.py` (reads r1, design.md and the requirement data as text with `python3 -I`).
+Sources: r1 §1, §2, §3; design.md Part D.2, Part D.3, Part E; Appendix A; script `scratchpad/plumbline/write/requirements/gen.py` (reads r1, design.md and the requirement data as text with `python3 -I`); ADR-033; `tools/spec_check.py` (parity counts after the review of 2026-11-28).

@@ -11,10 +11,18 @@ glossary:
 [docs/style/STYLE.md](https://github.com/coderpunch/h3xinfra/blob/main/docs/style/STYLE.md).
 Do not copy its rules into this repository. Link to them.
 
-Run the checker of the style guide on each file that you change:
+Run the checker of the style guide on each file that you change. The
+checker `ste_check.py` is in `docs/style/` of the `h3xinfra` repository:
 
 ```bash
-python3 ste_check.py docs/specification/<file>.md
+python3 <h3xinfra>/docs/style/ste_check.py docs/specification/<file>.md
+```
+
+Run the structure check of this repository after each change. It must
+report no problem:
+
+```bash
+python3 tools/spec_check.py
 ```
 
 ## Rules for the specification

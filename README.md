@@ -13,8 +13,10 @@ Plumbline is not an official Renovate product. It is not a Mend product.
 
 ## Status
 
-The repository contains only the specification, Draft 0.1 of 2026-11-28.
-It contains no code yet.
+The repository contains only the specification, Draft 0.2 of 2026-11-28.
+It contains no code yet. Draft 0.2 has the resolutions of a review of
+Draft 0.1. ADR-025 to ADR-034 record them. The owner did not confirm
+them yet.
 
 ## Specification
 
@@ -46,6 +48,15 @@ specifies the Renovate OSS CLI, Mend Renovate CE, Mend Renovate EE and
 Mend Renovate Cloud. It is the baseline that Plumbline must match. The
 Plumbline specification cites it as "Renovate spec Section N.M".
 
+## Checks
+
+`tools/spec_check.py` checks the structure of the specification: section
+references, links, IDs, "Sources:" lines and parity counts.
+
+```bash
+python3 tools/spec_check.py
+```
+
 ## Sources outside this repository
 
 The research evidence of both specifications is not in this repository. It
@@ -59,8 +70,9 @@ is on the local disk of the `h3xinfra-private` checkout. Git ignores the
 
 ## License
 
-The owner did not choose a license yet. ADR-018 recommends the MIT License.
-Without a `LICENSE` file, the copyright holder keeps all rights.
+The default decision is the MIT License (ADR-018, question Q11). The owner
+did not confirm it yet, and the repository has no `LICENSE` file. Without a
+`LICENSE` file, the copyright holder keeps all rights.
 
 ## Contributing
 

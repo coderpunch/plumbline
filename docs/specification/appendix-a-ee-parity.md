@@ -31,15 +31,15 @@ The counts for each class and treatment are:
 
 | Treatment | Class A | Class B | Class C | All |
 | --- | --- | --- | --- | --- |
-| covered | 203 | 0 | 0 | 203 |
-| partial | 8 | 0 | 0 | 8 |
-| substitute | 20 | 6 | 0 | 26 |
+| covered | 192 | 0 | 0 | 192 |
+| partial | 14 | 0 | 0 | 14 |
+| substitute | 25 | 6 | 0 | 31 |
 | pass-through | 0 | 5 | 0 | 5 |
 | not covered | 4 | 0 | 0 | 4 |
 | not applicable | 0 | 0 | 8 | 8 |
 | **All** | **235** | **11** | **8** | **254** |
 
-OD-4 changed the counts of design.md Part D.1. The rows EE-223, EE-224, EE-225 and EE-227 moved from substitute to pass-through. EE-226 moved from covered to pass-through.
+OD-4 changed the counts of design.md Part D.1. The rows EE-223, EE-224, EE-225 and EE-227 moved from substitute to pass-through. EE-226 moved from covered to pass-through. ADR-033 changed the counts again after the review of 2026-11-28. EE-003, EE-071, EE-113, EE-208, EE-238 and EE-241 moved from covered to partial. EE-201 to EE-205 moved from covered to substitute.
 
 The first milestone of each row is:
 
@@ -54,7 +54,7 @@ Each section owns these rows:
 | EE rows | 10 | 60 | 35 | 4 | 76 | 26 | 0 | 24 | 10 | 1 | 8 | 254 |
 | U-items | 4 | 18 | 9 | 1 | 14 | 6 | 1 | 1 | 0 | 0 | 0 | 54 |
 
-The partial rows are EE-029, EE-064, EE-093, EE-098, EE-101, EE-190, EE-194, EE-206. 4 class A rows are not in Plumbline: EE-066, EE-091, EE-235, EE-246.
+The partial rows are EE-003, EE-029, EE-064, EE-071, EE-093, EE-098, EE-101, EE-113, EE-190, EE-194, EE-206, EE-208, EE-238 and EE-241. 4 class A rows are not in Plumbline: EE-066, EE-091, EE-235, EE-246.
 
 The script made these checks:
 
@@ -76,7 +76,7 @@ The table has one row for each EE feature of r1 §1.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | EE-001 | Supported SCM platforms | A | covered | `plumbline-controller`, `plumbline-api` | [Section 4.1](04-discovery-scheduling.md) | M1, M7 | FR-PLAT-001, FR-PLAT-002, FR-PLAT-003 | GitHub.com in M1; GHES, GitLab, Bitbucket DC in M7 behind a platform adapter |
 | EE-002 | Platform selection and API endpoint | A | covered | all roles | Section 4.1 | M1 | FR-PLAT-004 | `PLUMBLINE_PLATFORM` and `PLUMBLINE_ENDPOINT`. Plumbline stops at start if the endpoint does not end with `/`. |
-| EE-003 | GitHub App credentials | A | covered | `plumbline-controller` | [Section 5.5](05-execution.md) | M1 | FR-PLAT-005 | The key file is only in `plumbline-controller` (Terraform Secret). No key in the environment and no `base64://` form. |
+| EE-003 | GitHub App credentials | A | partial | `plumbline-controller` | [Section 5.5](05-execution.md) | M1 | FR-PLAT-005 | The key file is only in `plumbline-controller` (Terraform Secret). Limit: only the PEM file form. No key in the environment, no one-line form and no `base64://` form (ADR-033). |
 | EE-004 | GitHub App permissions and events | A | covered | documentation | Section 5.5 | M1 | FR-PLAT-006 | Own App name; OSS permission list (P2 §5.6) |
 | EE-005 | Bot user ID for `gitAuthor` | A | covered | `plumbline-controller` | Section 4.1 | M1 | FR-PLAT-007 | Authenticated App API, stored in `platform` |
 | EE-006 | GHES pagination link rewrite | A | covered | `plumbline-controller`, `plumbline-job` | Section 4.1 | M7 | FR-PLAT-008, FR-JOBCFG-004 | `RENOVATE_X_REBASE_PAGINATION_LINKS` in the job `env` file. |
@@ -137,14 +137,14 @@ The table has one row for each EE feature of r1 §1.
 | EE-061 | Version check | A | substitute | `plumbline-controller` | [Section 5.3](05-execution.md) | M1 | FR-DISP-006 | Image label check before dispatch. |
 | EE-062 | Job payload to the Worker (`NextJob`) | A | substitute | `plumbline-controller` (job Secret) | [Section 5.2](05-execution.md) | M1 | FR-EXEC-004 | Job Secret (I-01). |
 | EE-063 | Job result from the Worker (`CompleteJob`) | A | substitute | `plumbline-controller` (Pod status), `plumbline-api` (job API, ingest) | [Section 5.9](05-execution.md) | M1 | FR-EXEC-005, FR-RPT-001 | Uploads and Pod status. |
-| EE-064 | Execution timeout | A | partial | `plumbline-controller` | [Section 5.6](05-execution.md) | M1 | FR-EXEC-015 | At most 3000 s (50 min), because the installation token lives 1 hour. EE allows 60 min. |
+| EE-064 | Execution timeout | A | partial | `plumbline-controller` | [Section 5.6](05-execution.md) | M1 | FR-EXEC-015 | At most 3000 s (50 min), because the installation token lives 1 hour. The default is 30 min. The EE default is 60 min (Section 9.9). |
 | EE-065 | Single-job Worker | A | covered | `plumbline-controller` | Section 5.1 | M1 | FR-EXEC-001 | The normal mode |
 | EE-066 | Exit after inactivity | A | not covered | — | Section 5.1 | — | FR-EXEC-003 | No idle Worker exists. Thus there is nothing to stop after inactivity. |
 | EE-067 | Worker file cleanup | A | substitute | `plumbline-job` | Section 5.1 | M1 | FR-EXEC-016 | Plumbline deletes the VM and its disks after each job. |
 | EE-068 | Disk usage warning | A | covered | `plumbline-job`, `plumbline-controller` | Section 5.3 | M1 | FR-EXEC-014 | Wrapper `df`; same filter and threshold settings; metric |
 | EE-069 | Graceful stop | A | substitute | `plumbline-controller`, `plumbline-job` | [Section 5.10](05-execution.md) | M1 | FR-EXEC-017, FR-EXEC-018 | A controller rollout never stops a job. A node drain ends the job and requeues it (U-15). |
 | EE-070 | Node.js options | A | covered | `plumbline-job` | [Section 5.4](05-execution.md) | M1 | FR-EXEC-023 | `NODE_OPTIONS`, `RENOVATE_NODE_OPTIONS`; wrapper-only variable not applicable |
-| EE-071 | Worker image variants | A | covered | `plumbline-job`, chart, Terraform | Section 5.3 | M1 | FR-EXEC-010 | Slim default; full image allowed for one pool |
+| EE-071 | Worker image variants | A | partial | `plumbline-job`, chart, Terraform | Section 5.3 | M1 | FR-EXEC-010 | Slim default; full image allowed for one pool. Limit: linux/amd64 only, because Kata runs only on the amd64 nodes (ADR-033). |
 | EE-072 | Process-group kill | A | covered | `plumbline-job` | Section 5.3 | M1 | FR-EXEC-010 | Set in the job image |
 | EE-073 | Bundled CLI version | A | covered | `plumbline-job`, `plumbline-api` | Section 5.3 | M1 | FR-EXEC-011 | One pinned version; pool override; `renovateVersion` |
 | EE-074 | Worker health and metrics endpoint | A | substitute | `plumbline-controller` | Section 5.1 | M1 | FR-EXEC-012 | The controller watches the Pod. Metrics for each job. |
@@ -184,9 +184,9 @@ The table has one row for each EE feature of r1 §1.
 | EE-108 | `orgRepo` path parameter | A | covered | `plumbline-api` | Section 7.2 | M1 | FR-API-008 | Router splits at `/-/` |
 | EE-109 | API compatibility policy | A | covered | `plumbline-api` | Section 7.2 | M3 | FR-API-009 | SemVer |
 | EE-110 | Server version header | A | covered | `plumbline-api` | Section 7.2 | M1 | FR-API-010 | `Plumbline-Version`; EE header name only in `ee` compat mode. |
-| EE-111 | Health endpoint | A | covered | all roles | [Section 7.10](07-api-reporting-events.md) | M1 | FR-API-023 | `/health`, `/livez`, `/readyz` |
+| EE-111 | Health endpoint | A | covered | all roles | [Section 7.10](07-api-reporting-events.md) | M1 | FR-API-023 | `/health` on the public listeners of `plumbline-api` and `plumbline-webhook`; `/livez` and `/readyz` on each role (ADR-033) |
 | EE-112 | Internal Worker API | A | substitute | `plumbline-api` (job API) | [Section 7.5](07-api-reporting-events.md) | M1 | FR-EXEC-005, FR-API-021 | Plumbline job API on `plumbline-api` port 8444 (U-13). |
-| EE-113 | `GET /metrics` (`getPrometheusMetrics`) | A | covered | `plumbline-api` | Section 7.3 | M1 | FR-API-001, FR-API-019 | Plus the separate metrics port |
+| EE-113 | `GET /metrics` (`getPrometheusMetrics`) | A | partial | `plumbline-api` | Section 7.3 | M1 | FR-API-001, FR-API-019 | Plus the separate metrics port. Limit: a scrape shows the Plumbline metric names. Recording rules give the EE names (Section 10.4, ADR-033). |
 | EE-114 | `POST /system/v1/sync` (`requestAppSync`) | A | covered | `plumbline-api` | Section 7.3 | M1 | FR-API-001, FR-API-014 | — |
 | EE-115 | `POST /system/v1/jobs/purge` (`purgeFailedJobs`) | A | covered | `plumbline-api` | Section 7.3 | M3 | FR-API-001, FR-API-014 | — |
 | EE-116 | `POST /system/v1/jobs/add` (`enqueueRepoJob`) | A | covered | `plumbline-api` | Section 7.3 | M1 | FR-API-001, FR-API-014 | — |
@@ -269,28 +269,28 @@ The table has one row for each EE feature of r1 §1.
 | EE-193 | Web UI probes and Service | A | covered | `plumbline-api`, chart, Terraform | Section 8.6 | M4 | FR-UI-014 | `/readyz`, `/livez` |
 | EE-194 | Enable events | A | partial | `plumbline-api` (event publisher) | [Section 7.9](07-api-reporting-events.md) | M5 | FR-EVT-002, FR-EVT-003, FR-EVT-009 | franz-go. Plumbline accepts only the mapped librdkafka keys. |
 | EE-195 | Topic | A | covered | `plumbline-api` (event publisher) | Section 7.9 | M5 | FR-EVT-003, FR-EVT-004 | Default `plumbline-events`. A topic that does not exist does not stop jobs. |
-| EE-196 | Record content and key | A | covered | `plumbline-api` (event publisher), `plumbline-controller` (log stream) | Section 7.9 | M5 | FR-EVT-005 | Same JSON log line value; key candidates |
+| EE-196 | Record content and key | A | covered | `plumbline-api` (event publisher), `plumbline-controller` (log stream) | Section 7.9 | M5 | FR-EVT-005 | Same JSON log line value, with the field `org` as in EE (ADR-033); key candidates |
 | EE-197 | `file://` and `base64://` values | A | covered | `plumbline-api` (event publisher) | Section 7.9 | M5 | FR-EVT-006 | — |
 | EE-198 | Metrics switch | A | covered | all roles | [Section 10.4](10-operations.md) | M1 | FR-OPS-010 | Plus ServiceMonitor |
 | EE-199 | Server Node.js runtime metrics | A | substitute | all roles | Section 10.4 | M1 | FR-OPS-010 | Go runtime metrics. |
-| EE-200 | Worker Node.js runtime metrics | A | substitute | `plumbline-controller` | Section 10.4 | M1 | FR-EXEC-012, FR-OPS-012 | Resource metrics for each job. Limit: v1 has no source for the peak memory. Thus v1 does not export `plumbline_job_peak_memory_bytes`. Test T8 chooses the source, for example `memory.peak` of the Pod cgroup. |
-| EE-201 | `mend_renovate_queue_size` | A | covered | `plumbline-api` | Section 10.4 | M1 | FR-OPS-011 | `plumbline_queue_size`; EE names through documented recording rules. |
-| EE-202 | `mend_renovate_queue_max_wait` | A | covered | `plumbline-api` | Section 10.4 | M1 | FR-OPS-011 | `plumbline_queue_max_wait`; EE names through recording rules. |
-| EE-203 | `mend_renovate_worker_queue_size` | A | covered | `plumbline-api` | Section 10.4 | M1 | FR-OPS-011 | `plumbline_worker_queue_size`; EE names through recording rules. |
-| EE-204 | `mend_renovate_worker_queue_max_wait` | A | covered | `plumbline-api` | Section 10.4 | M1 | FR-OPS-011 | `plumbline_worker_queue_max_wait`; EE names through recording rules. |
-| EE-205 | `mend_renovate_job_wait_time` | A | covered | `plumbline-controller` | Section 10.4 | M1 | FR-OPS-011 | Summary and histogram. Section 10.4 puts the metric in the controller, because the leader makes each claim. |
+| EE-200 | Worker Node.js runtime metrics | A | substitute | `plumbline-controller` | Section 10.4 | M1 | FR-EXEC-012, FR-OPS-012 | Resource metrics for each job. CPU and memory come from the kubelet series of the Pod sandbox through recording rules (ADR-031). `job_history.peak_memory_bytes` stays `NULL` in v1. Test T8 confirms the series for Kata Pods. |
+| EE-201 | `mend_renovate_queue_size` | A | substitute | `plumbline-api` | Section 10.4 | M1 | FR-OPS-011 | `plumbline_queue_size`. Plumbline does not export the EE name. A recording rule of the chart gives it (ADR-033). |
+| EE-202 | `mend_renovate_queue_max_wait` | A | substitute | `plumbline-api` | Section 10.4 | M1 | FR-OPS-011 | `plumbline_queue_max_wait`. Plumbline does not export the EE name. A recording rule of the chart gives it (ADR-033). |
+| EE-203 | `mend_renovate_worker_queue_size` | A | substitute | `plumbline-api` | Section 10.4 | M1 | FR-OPS-011 | `plumbline_worker_queue_size`. Plumbline does not export the EE name. A recording rule of the chart gives it (ADR-033). |
+| EE-204 | `mend_renovate_worker_queue_max_wait` | A | substitute | `plumbline-api` | Section 10.4 | M1 | FR-OPS-011 | `plumbline_worker_queue_max_wait`. Plumbline does not export the EE name. A recording rule of the chart gives it (ADR-033). |
+| EE-205 | `mend_renovate_job_wait_time` | A | substitute | `plumbline-controller` | Section 10.4 | M1 | FR-OPS-011 | Summary and histogram under the Plumbline name; a recording rule gives the EE name (ADR-033). Section 10.4 puts the metric in the controller, because the leader makes each claim. |
 | EE-206 | Server HTTPS listener | A | partial | all roles | [Section 11.8](11-security.md) | M6 | FR-OPS-013 | Go TLS subset of `ServerHttpsConfig`. Plumbline refuses the options that only Node.js knows. |
 | EE-207 | Plain HTTP off | A | covered | all roles | Section 11.8 | M6 | FR-OPS-014 | — |
-| EE-208 | Client HTTPS options | A | covered | all roles | Section 11.8 | M6 | FR-JOBCFG-008, FR-OPS-015 | CAs added; `replaceSystemCAs` gives EE behavior |
+| EE-208 | Client HTTPS options | A | partial | all roles | Section 11.8 | M6 | FR-JOBCFG-008, FR-OPS-015 | CAs added; `replaceSystemCAs` gives EE behavior. Limit: `rejectUnauthorized` can only be `true`; `passphrase` and `pfx` are refused (Section 11.8, ADR-033). |
 | EE-209 | Worker to Server TLS | A | substitute | `plumbline-api` (job API TLS), `plumbline-job` | Section 11.8 | M1 | FR-EXEC-006, FR-OPS-016 | Job API over TLS. The job image contains the internal CA. |
 | EE-210 | Web UI TLS | A | covered | `plumbline-api` | Section 11.8 | M4 | FR-OPS-017 | — |
 | EE-211 | TLS example | A | covered | documentation | Section 11.8 | M6 | FR-OPS-018 | cert-manager example |
 | EE-212 | Read-only root file system | A | covered | all roles, `plumbline-job` | Section 5.2 | M1 | FR-EXEC-022 | Default on for every role |
 | EE-213 | Pod security defaults | A | covered | chart, Terraform | [Section 11.4](11-security.md) | M1 | FR-OPS-019 | Stricter; VAP for job Pods |
-| EE-214 | Vulnerability fix pull requests | B | substitute | `plumbline-api` (`remediate-scan` task), `plumbline-controller` (enqueue) | [Section 4.11](04-discovery-scheduling.md) | M5 | FR-SUB-001, FR-SUB-002, FR-SUB-007 | OSV scan and the CLI option `osvVulnerabilityAlerts` (Q5: on, minimum severity `HIGH`). |
+| EE-214 | Vulnerability fix pull requests | B | substitute | `plumbline-api` (`remediate-scan` task), `plumbline-controller` (enqueue) | [Section 4.11](04-discovery-scheduling.md) | M5 | FR-SUB-001, FR-SUB-002, FR-SUB-007 | OSV scan and the CLI option `osvVulnerabilityAlerts` (Q5: on, minimum severity `HIGH`). Section 4.11 lists the limits against Mend Remediate (ADR-033). |
 | EE-215 | Supported managers and transitive fixes | B | substitute | `plumbline-job` | Section 4.11 | M5 | FR-SUB-001 | CLI coverage. Transitive coverage: not measured. |
 | EE-216 | Configuration levels | B | substitute | `plumbline-controller` (job configuration overlay) | Section 4.11 | M5 | FR-SUB-003 | Security preset as the top layer for `remediate` jobs. |
-| EE-217 | Workflow rules | B | substitute | `plumbline-api` (`remediate-scan` task) | Section 4.11 | M5 | FR-SUB-004 | Organization policy and `packageRules`. No `.whitesource` file. |
+| EE-217 | Workflow rules | B | substitute | `plumbline-api` (`remediate-scan` task) | Section 4.11 | M5 | FR-SUB-004 | Organization policy and `packageRules`. No `.whitesource` file. No rule on a CVSS score, only the four severity names (Section 4.11). |
 | EE-218 | Remediate settings | B | substitute | `plumbline-controller` | Section 4.11 | M5 | FR-SUB-005 | No Mend controller. OSV scheduler settings. |
 | EE-219 | Mend SCA prioritization | B | substitute | `plumbline-controller` (priority boost) | Section 4.11 | M5 | FR-SUB-006 | Priority boost from OSV and the package index. |
 | EE-220 | `remediate` job reason | A | covered | `plumbline-controller` | Section 4.11 | M5 | FR-SUB-002 | Priority 85 (ADR-021). |
@@ -311,13 +311,13 @@ The table has one row for each EE feature of r1 §1.
 | EE-235 | TLS verification switches | A | not covered | — | Section 11.8 | — | FR-JOBCFG-008 | Plumbline refuses these switches (r1 §4). A CA bundle covers internal hosts. |
 | EE-236 | Global-only options | A | covered | `plumbline-controller` | Section 5.4 | M1 | FR-JOBCFG-003 | Global configuration for each pool and organization. |
 | EE-237 | Encrypted secrets key | A | covered | `plumbline-job` | [Section 11.3](11-security.md) | M1 | FR-JOBCFG-006 | `privateKey` in `config.json` |
-| EE-238 | Images | A | covered | chart, Terraform | [Section 10.9](10-operations.md) | M1 | FR-OPS-020 | Own attested images |
+| EE-238 | Images | A | partial | chart, Terraform | [Section 10.9](10-operations.md) | M1 | FR-OPS-020 | Own attested images. Limit: the job image is linux/amd64 only (Section 10.9, ADR-033). |
 | EE-239 | Image runtime facts | A | substitute | `plumbline-job` | Section 10.9 | M1 | FR-OPS-020 | Own images. The job image keeps user 12021. |
 | EE-240 | Helm chart structure | A | covered | chart, Terraform | Section 10.9 | M1 | FR-OPS-021 | No shared PVC |
-| EE-241 | Worker pools in the chart | A | covered | chart, Terraform | Section 10.9 | M1 | FR-CFG-008, FR-OPS-021 | Pools in values |
+| EE-241 | Worker pools in the chart | A | partial | chart, Terraform | Section 10.9 | M1 | FR-CFG-008, FR-OPS-021 | Pools in values. Limit: a closed set of pool keys. A job Pod has no free `nodeSelector`, `tolerations`, `affinity`, extra volumes or init containers (Section 9.2, ADR-033). |
 | EE-242 | Chart Secrets | A | covered | chart, Terraform | Section 10.9 | M1 | FR-OPS-021 | Own names; Sealed Secrets |
 | EE-243 | Chart value pitfalls | A | covered | chart, Terraform | Section 10.9 | M1 | FR-CFG-002 | `values.schema.json` |
-| EE-244 | Chart availability gaps | A | covered | chart, Terraform | [Section 12.4](12-h3xinfra-deployment.md) | M1 | FR-OPS-021, FR-OPS-022 | Rolling updates, network policies and a ServiceMonitor; no PodDisruptionBudget (h3xinfra rule). |
+| EE-244 | Chart availability gaps | A | covered | chart, Terraform | [Section 12.4](12-h3xinfra-deployment.md) | M1 | FR-OPS-021, FR-OPS-022 | Rolling updates (the controller with `maxSurge: 0`, Section 10.9, ADR-027), network policies and a ServiceMonitor; no PodDisruptionBudget (h3xinfra rule). |
 | EE-245 | Chart distribution | A | covered | chart, Terraform | Section 10.9 | M1 | FR-OPS-023 | OCI chart on GHCR. The chart version equals the application version. |
 | EE-246 | Docker Compose examples | A | not covered | — | Section 10.9 | — | FR-OPS-008 | Kubernetes only (Q1 default). |
 | EE-247 | Release and version policy | A | covered | chart, Terraform | Section 10.9 | M1 | FR-OPS-024 | SemVer |
@@ -353,7 +353,7 @@ r1 §3 lists 54 EE behaviors that the sources do not document (gap) or document 
 | U-14 | gap | Changed: the controller leader owns all active jobs, `last_alive` is the newest stdout chunk time, `attempts` counts claims, and infrastructure failures get one retry. | [Section 5.10](05-execution.md) | FR-QUEUE-004, FR-EXEC-002, FR-EXEC-019 |
 | U-15 | gap | The wrapper handles `SIGTERM` (partial log upload, exit 143); controller updates never stop jobs; a drain requeues the job. | Section 5.10 | FR-EXEC-017, FR-EXEC-018 |
 | U-16 | gap | Not offered (no idle Worker). | [Section 5.1](05-execution.md) | FR-EXEC-003 |
-| U-17 | gap | A purge deletes `pending` entries of removed, disabled or suspended repositories and active entries without a Pod, and writes `purged` history rows; old history stays. | [Section 4.7](04-discovery-scheduling.md) | FR-QUEUE-007 |
+| U-17 | gap | A purge deletes `pending` entries of removed, disabled or suspended repositories and writes `purged` history rows; old history stays. Adoption handles an active entry without a Pod (Section 5.10). A suspend or a removal stops active jobs with the outcome `cancelled` (ADR-026). | [Section 4.7](04-discovery-scheduling.md) | FR-QUEUE-007 |
 | U-18 | gap | Lease row with an epoch; TTL 15 s; renewal each 5 s (ADR-005). | [Section 3.4](03-data-model.md) | FR-OPS-002 |
 | U-19 | gap | All periodic tasks run on the controller leader; the event publisher uses the API lease `events`. | [Section 10.1](10-operations.md) | FR-OPS-003 |
 | U-20 | gap | Any replica returns the full status. | [Section 7.3](07-api-reporting-events.md) | FR-API-013 |
