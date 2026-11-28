@@ -1686,7 +1686,7 @@ Each task insert sends `NOTIFY plumbline_tasks` in its transaction (I-06).
 | `rollup-repair` | `internal` | controller | Cron `20 * * * *` (U-49) | `rollup-repair` | 20 | [Section 7.6](07-api-reporting-events.md) |
 | `retention` | `internal` | controller | Cron `history-cleanup` | `retention` | 10 | Section 3.6 |
 | `log-expire` | `internal` | api | Cron `log-cleanup`; the controller records the fire | `log-expire` | 10 | Section 3.6 |
-| `session-expire` | `internal` | api | The `retention` task inserts it (reason `parent-task`), because the controller role cannot read `ui_session` | `session-expire` | 10 | Section 3.6 |
+| `session-expire` | `internal` | api | The `retention` task inserts it (reason `parent-task`), because the controller role cannot read `ui_session` or `api_key`. It deletes old sessions and old API key rows (Section 3.6). | `session-expire` | 10 | Section 3.6 |
 | `ingest` | `external` | api | Job upload | `ingest:<job ID>` | 90 | Section 7.6 |
 | `remediate-scan` | `internal` | api | Cron, `security_advisory` | `remediate-scan` | 50 | Section 4.11 |
 | `package-fanout` | `internal` for the system path; `external` for one organization | api | Package job trigger | `package-fanout:<request ID>` | 40 | Section 7.7 |

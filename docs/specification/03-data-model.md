@@ -56,7 +56,7 @@ Each role reads the libpq environment variables, as EE does (EE-092). With an em
 | `PGSSLMODE` | `verify-full` or `verify-ca` | Other values stop the start, except in the development mode of Section 9.3. |
 | `PGSSLROOTCERT` | Path of the CA file of the CNPG server certificate | Replaces `MEND_RNV_POSTGRES_SSL_PEM_PATH` (EE-092). |
 | `PGAPPNAME` | `plumbline-<role>` | Shows the role in `pg_stat_activity`. |
-| `PLUMBLINE_DB_MAX_CONNS` | Initial: controller 8, api 16, webhook 4 | [Section 9.3](09-configuration.md) defines the variable. The prototype uses the job concurrency plus 4 (`prototype:internal/app/app.go:L245`), with a minimum of 4 (`prototype:internal/store/store.go:L91-L93`). |
+| `PLUMBLINE_DB_MAX_CONNS` | Initial: controller 8, api 16, webhook 4, ui 8 | [Section 9.3](09-configuration.md) defines the variable. The prototype uses the job concurrency plus 4 (`prototype:internal/app/app.go:L245`), with a minimum of 4 (`prototype:internal/store/store.go:L91-L93`). |
 
 Pool rules:
 
@@ -143,7 +143,7 @@ Writers and readers: C = `plumbline_controller`, A = `plumbline_api`, W = `plumb
 | `package_usage` | Package index: dependency occurrences | A; C (delete at removal) | A | GraphQL `Usage` | Replaced at each indexed job | Yes |
 | `package_update_target` | Package index: update targets | A | A | GraphQL `UpdateTarget`, `UpdateState` | With the usage | Yes |
 | `remediate_state` | State of the OSV scan of the `remediate-scan` task | A | A | None | Not time-limited | Yes |
-| `api_key` | Plumbline API keys (hashes) | A | A | None | Until an admin deletes the key | Yes |
+| `api_key` | Plumbline API keys (hashes) | A | A | None | 90 days after the revoke or the expiry | Yes |
 | `ui_session` | Web UI sessions | A | A | None | Until `expires_at` | Yes |
 | `audit_log` | Admin actions | A, C | A | None | 365 days | Yes |
 | `event_outbox` | Typed events for the sinks | A, C | A | None | 7 days | Yes |
@@ -498,7 +498,7 @@ Column rules:
 | `job.state` | `pending` waits for a claim. `claimed`, `starting`, `running` and `finishing` are the active states (ADR-004). Section 3.3.1 gives the transitions. |
 | `job.priority` | ADR-021 gives the numbers. A higher number runs first. |
 | `job.order_at` | The claim order key. It starts equal to `added_at`. Finalize sets it to `now()` for the follow-up entry of the same repository (Section 3.3.7). |
-| `job.not_before` | The earliest claim time: debounce, start spread or retry delay (Section 3.3.3). |
+| `job.not_before` | The earliest claim time: debounce, start spread, retry delay or the delay after a release for the quota (Section 3.3.3). |
 | `job.attempts` | Counts claims (U-14). The claim adds 1. A release of the claim takes 1 off again (Section 3.3.14). |
 | `job.queue_at_dequeue` | The effective queue at the claim. EE `JobInfo.queueName` of an active or finished job (OA:L2554-L2573). |
 | `job.log_key` | The store-independent part of the log key of the current attempt (Section 3.5.3). |
@@ -1080,6 +1080,7 @@ The caller computes the delay `$6`. The database clock adds it to `now()`.
 | `api-request`, `web-ui`, `package-api-request`, `remediate` | `now()` | Design decision |
 | App Sync and start-up (`installed`, `repositories-added`, `repositories-added-sync`, `unsuspend`) | `now()` + random(0, spread) | Design decision: a new installation can add many repositories at one time. |
 | Retry (Section 3.3.8) | `now()` + the delay of [Section 5.10](05-execution.md): none for `infra-failure`, initial 60 s for `access-token-error` | ADR-022 |
+| Release for the quota (Section 3.3.14) | The later of the old value and `now()` + 30 s (initial). A release for the API server keeps the old value. | ADR-026 |
 
 A burst of webhooks for one repository gives at most one run plus one follow-up (ADR-004). The first event sets `not_before`. The next events in the window merge into the same row, and `LEAST` keeps the first time. Events after the claim make one follow-up entry.
 
@@ -1895,7 +1896,7 @@ The names follow the EE suffix rule (ADR-016). The defaults are the EE defaults 
 | `job_log_chunk.raw_pending` | The publisher skips rows older than 7 days. It adds them to the counter of lost events, `plumbline_events_dropped_total` ([Section 10.4](10-operations.md)). | 7 days | Event publisher, `plumbline-api` |
 | `audit_log` | Delete rows older than 365 days | 365 days (P2 §3.5; owner choice) | `history-cleanup`, controller |
 | `ui_session` | Not valid after `expires_at`. Delete daily. | Session lifetime 12 h (U-35) | Task `session-expire`, `plumbline-api` |
-| `api_key` | Kept until an admin deletes the key. Revoked and expired keys stay for audit. | Not time-limited | Admin through the extension API |
+| `api_key` | A key that is not revoked and not expired stays. The revoke of the extension API keeps the row and sets `revoked_at`. The cleanup deletes a revoked or expired row 90 days after `revoked_at` or `expires_at`, the earlier of the two. | 90 days (initial, fixed in version 1) | Task `session-expire`, `plumbline-api` |
 | `repo_cache` | Keep two generations. Delete all 30 days after the repository removal. | 2 generations; 30 days (P2 §3.5) | Upload (generations), `history-cleanup` (removal) |
 | `package_usage`, `package_update_target` | Replaced at each indexed job. App Sync deletes them at the removal of the repository (U-30). | Not time-limited | Ingest; App Sync |
 | `repo_report`, `pull_request` | Kept while the `repo` row exists | Not time-limited | Cascade |
@@ -1906,7 +1907,7 @@ The names follow the EE suffix rule (ADR-016). The defaults are the EE defaults 
 | `depot-http` disk | TTL classes of [Section 6.5](06-depot.md) | Not applicable | `depot-http` |
 | Job Pod and Secret | Deleted at the job end ([Section 5.10](05-execution.md)) | Not applicable | Controller |
 
-NOTE: `plumbline_controller` cannot read `ui_session`. The `history-cleanup` task thus inserts an `api` task `session-expire` for the session delete. A session is never valid after `expires_at`, also before the delete.
+NOTE: `plumbline_controller` cannot read `ui_session` or `api_key`. The `history-cleanup` task thus inserts an `api` task `session-expire` for the session delete and the API key delete. A session is never valid after `expires_at`, also before the delete. The same applies to a revoked or expired API key. The audit log keeps the record of a deleted key for its 365 days.
 
 ### 3.6.3 Cleanup SQL
 
@@ -1989,6 +1990,14 @@ DELETE FROM plumbline.webhook_inbox
                         ORDER BY received_at LIMIT 1000);
 ```
 
+The `session-expire` task of `plumbline-api` deletes the expired sessions and the old API key rows. `LEAST` ignores a `NULL` value of `revoked_at`:
+
+```sql
+DELETE FROM plumbline.ui_session WHERE expires_at < now();
+DELETE FROM plumbline.api_key
+ WHERE LEAST(revoked_at, expires_at) < now() - interval '90 days';
+```
+
 The `log-expire` task of `plumbline-api`:
 
 ```sql
@@ -2011,7 +2020,7 @@ The task deletes each object through the `job_artifact` row. Thus, it needs no l
 
 | Scheduler | Fires | Executor | Tasks |
 | --- | --- | --- | --- |
-| `history-cleanup` | `PLUMBLINE_DATABASE_HISTORY_CLEANUP_CRON` | Controller (leader) | Task `retention` (I-07): all controller rows of Section 3.6.2, in the order of Section 3.6.3. Then it adds the `api` task `session-expire`. |
+| `history-cleanup` | `PLUMBLINE_DATABASE_HISTORY_CLEANUP_CRON` | Controller (leader) | Task `retention` (I-07): all controller rows of Section 3.6.2, in the order of Section 3.6.3. Then it adds the `api` task `session-expire`, which deletes the expired sessions and the old API key rows. |
 | None | Each hour (initial) | Inbox worker of `plumbline-api` | The inbox delete of Section 3.6.3. It has no task row, as the `inbox-map` work ([Section 4.10](04-discovery-scheduling.md)). |
 | `log-cleanup` | `PLUMBLINE_LOG_HISTORY_CLEANUP_CRON` | Controller records the fire; `plumbline-api` runs the work | Task `log-expire` (executor `api`) |
 | `rollup-repair` | `20 * * * *` (U-49) | Controller (leader) | Task `rollup-repair` (I-07). One SQL statement recomputes `org_aggregate` from `repo`, `repo_report` and `pull_request` ([Section 7.6](07-api-reporting-events.md)). The controller process does not decode the JSON. |
