@@ -2144,13 +2144,13 @@ Sources: design Part D.2, D.3, E; r1 §1.6, §1.7, §1.10, §1.21, §1.23, §1.2
 | T9 | Job time, memory and disk for each repository. It runs in the dry-run stage of M2, with `dryRun: full` for the repositories that Mend still serves ([Section 12.9](12-h3xinfra-deployment.md)). | The class values; `nodeMaxMemory`; the default deadline; the caps; the end disk value against the peak (Section 5.3.5) |
 | T10 | Log size | `PLUMBLINE_LOG_MAX_BYTES`; the stdout level (Section 5.11) |
 | T11 | Tool install cost, in the same dry-run stage as T9 | The start cost of each job |
-| T12 | Read-only root file system | Extra volumes, if a package manager writes elsewhere (EE-212) |
-| T13 | Token scope | The permission list; the HeroDevs preset read (Section 5.4.6) |
+| T12 | Read-only root file system | The `HOME` rule of the wrapper. A symlink into `/tmp` in a new image release, if a package manager still writes elsewhere. No new volume (EE-212, ADR-033). |
+| T13 | Token scope | The permission list; the HeroDevs preset read (Section 5.4.6); the preset token and its host rule (Section 5.5.8) |
 | T14 | Revoke | A push after the revoke must fail with 401 (Section 5.5.3) |
 
 M0 also checks these items of this part:
 
-- The pinned base image has `curl`, `gzip` and GNU `df` for the wrapper.
+- The pinned base image has `curl`, `gzip` and GNU `df` for the wrapper. It has `renovate-config-validator` on `PATH` for the mode `validate` (Section 5.16).
 - A stub job image runs the wrapper with a fake CLI. The fake CLI sleeps, writes a fake report and exits with a chosen code. The integration tests use it for each rule of Section 5.9.3 (design Part D.0).
 - A server-side dry run of the exact Pod passes the admission policy after the RuntimeClass and the toleration plugins (Section 5.8.1).
 - The patch of `ownerReferences` works on the immutable Secret (Section 5.2.5).

@@ -34,7 +34,7 @@ The repository `coderpunch/plumbline` has copies of OA, GQL, RGQL, PKG and EV in
 | `plumbline-webhook`, `plumbline-controller` | 9090 | None | `/metrics`, `/livez`, `/readyz` | Prometheus, kubelet | Cluster. |
 | `depot-http` | 8443, 8445 | TLS | Mirror, Merge Confidence pass-through and admin paths | Job Pods; `plumbline-api` | [Section 6.6](06-depot.md). |
 
-`plumbline-api` serves the Web UI on port 8080 ([Section 8.6](08-auth-rbac-ui.md)). A role flag can move the UI to its own Deployment (EE-178). [Section 12.5](12-h3xinfra-deployment.md) gives the routes of the coderpunch deployment.
+`plumbline-api` serves the Web UI on port 8080 ([Section 8.6](08-auth-rbac-ui.md)). The optional role `ui` serves `/ui/` and `/oauth/` on port 8080 when the chart value `ui.separate` is `true` (Section 8.6, EE-178). Then `plumbline-api` does not serve `/ui/`. [Section 12.5](12-h3xinfra-deployment.md) gives the routes of the coderpunch deployment.
 
 ### HTTP server limits
 
@@ -43,7 +43,7 @@ Plumbline ports the server timeouts of the prototype for `plumbline-webhook` (OD
 | Role | `ReadHeaderTimeout` | `ReadTimeout` | `WriteTimeout` | `IdleTimeout` | Write deadline that the handler sets |
 | --- | --- | --- | --- | --- | --- |
 | `plumbline-webhook`, `plumbline-controller` | 10 s | 60 s | 30 s | 90 s | None |
-| `plumbline-api` | 10 s | 60 s | None | 90 s | 30 s for the full response. A log download and the live log stream are the exceptions: 30 s for each write. |
+| `plumbline-api`, and the optional role `ui` | 10 s | 60 s | None | 90 s | 30 s for the full response. A log download and the live log stream are the exceptions: 30 s for each write. |
 | `depot-http` | 10 s | None | None | 90 s | 60 s (initial) for each write |
 
 These rules apply to the table:
@@ -850,11 +850,11 @@ A `from` or `to` value that is not a timestamp gets `400` with `plumblineCode: i
 | `actor` | string | Never `null` | The principal, never a secret |
 | `actorKind` | string | Never `null` | `server-secret`, `api-key`, `oidc`, `gateway`, `github` or `system` |
 | `action` | string | Never `null` | The action name |
-| `target` | string | `null` if the action has no target | The object of the action |
+| `target` | string | `null` if the action has no single object | The object of the action, in the form `<kind>:<name>` |
 | `result` | string | Never `null` | `ok`, `denied` or `failed` |
 | `details` | object | Never `null`; `{}` if empty | More data of the action |
 
-Section 8.3 gives the catalogue of the `action` names, the format of `target` and the content of `details`.
+"Audit catalogue" in Section 8.3 gives the full list of the `action` names, the kinds of `target` and the keys of `details` for each action. For the results `denied` and `failed`, `details` also has `code`, the `plumblineCode` of the answer.
 
 ### API keys
 

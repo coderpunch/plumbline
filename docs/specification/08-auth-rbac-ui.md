@@ -184,9 +184,12 @@ A key has one or more scopes. The grammar is:
 scope      = "system" / org-scope / repo-scope
 org-scope  = ( "org:read" / "org:write" ) "@" ( org / "*" )
 repo-scope = ( "repo:read" / "repo:write" ) "@" ( org / "*" ) "/" ( repo / "*" )
-org        = 1*( ALPHA / DIGIT / "-" / "_" / "." )
-repo       = 1*( ALPHA / DIGIT / "-" / "_" / "." )
+org        = segment *( "/" segment )
+repo       = segment
+segment    = 1*( ALPHA / DIGIT / "-" / "_" / "." )
 ```
+
+On GitHub and Bitbucket Data Center, `org` has one segment. On GitLab (M7), `org` is the full group path and can have more segments, for example `infrastructure/renovate` (ADR-032). In a `repo-scope`, the last segment is always the repository, and the segments before it are the `org`.
 
 | Scope | Grant |
 | --- | --- |
@@ -206,8 +209,8 @@ repo       = 1*( ALPHA / DIGIT / "-" / "_" / "." )
 | --- | --- |
 | Default lifetime | `api.keys.defaultLifetime`, initial `2160h` (90 days) |
 | Maximum lifetime | `api.keys.maxLifetime`, initial `8760h` (365 days). A key without an expiry is not possible. |
-| Create | `POST /plumbline/v1/api-keys` with `name`, `scopes` and `expiresIn` ([Section 7.4](07-api-reporting-events.md)), or the API keys screen (Section 8.6). The caller needs `system`. A caller can give only scopes that it holds. |
-| Revoke | `DELETE /plumbline/v1/api-keys/{id}`, or the screen. The effect is immediate on each replica, because each check reads the row. |
+| Create | `POST /plumbline/v1/api-keys` with `name`, `scopes` and `expiresIn` ([Section 7.4](07-api-reporting-events.md)), or the API keys screen (Section 8.6). The caller needs `system`. A caller can give only scopes that it holds. The response field `secret` holds the full key `plb_<id>_<secret>`. Plumbline shows it only this one time. |
+| Revoke | `DELETE /plumbline/v1/api-keys/{id}`, or the screen. The effect is immediate on each replica, because each check reads the row. An `id` that has no row gets `404` with `plumblineCode: api-key-not-found` (Section 7.4). |
 | List | `GET /plumbline/v1/api-keys` returns all fields except `secret_hash`. |
 | First key | The owner creates it in the UI with the `admin` role, or with the server API secret. No command-line tool is necessary. |
 | Audit | Create, revoke and each failed check (key ID only, never the secret) go to the audit log (Section 3.2). The audit catalogue below gives the action names. |
@@ -261,7 +264,7 @@ Rules for the columns:
 - Plumbline writes at most one `api-key.check-failed` row each minute for each target (initial). Thus a caller cannot fill the table with false key IDs.
 - The reconcile of Section 9.6 writes a row only for an object that it changes.
 
-Sources: ADR-011; ADR-012; P2 §7.4; P3 §7.6; design.md Part B, C.2 (E-04); TM-12 ([Section 11.5](11-security.md)); Section 3.2; Section 7.3; Section 7.4; Section 9.6.
+Sources: ADR-011; ADR-012; ADR-032; P2 §7.4; P3 §7.6; design.md Part B, C.2 (E-04); TM-12 ([Section 11.5](11-security.md)); Section 3.2; Section 7.3; Section 7.4; Section 9.6.
 
 ## 8.4 RBAC model
 

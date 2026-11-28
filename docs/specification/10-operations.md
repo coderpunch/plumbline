@@ -344,7 +344,7 @@ The API replicas compute the queue gauges from the database at each scrape, with
 | `plumbline_task_queue_size` | gauge | `type`, `executor` | Tasks that wait | EE-048 |
 | `plumbline_tasks_total` | counter | `type`, `result` | Tasks by result: `success`, `failed` and `cancelled` as in `task_history.result` ([Section 3.2](03-data-model.md)), and `retried` for a failure that is not final | EE-048 |
 | `plumbline_task_duration_seconds` | histogram | `type` | Task run time | — |
-| `plumbline_ingest_total` | counter | `kind`, `result` | Job uploads. `kind`: `log`, `report`, `repo-cache`, `stats`. `result`: `stored`, `kept-old`, `too-large` (`413`), `invalid` (`400`, `415`, `422`), `unauthorized` (`401`), `conflict` (`409`, for example `attempt-not-active`), `error`. [Section 7.5](07-api-reporting-events.md) gives the codes. | EE-063 |
+| `plumbline_ingest_total` | counter | `kind`, `result` | Job uploads. `kind`: `log`, `report`, `repo-cache`, `stats`. `result`: `stored`, `kept-old`, `too-large` (`413` `upload-too-large`), `invalid` (`400` `invalid-body`, `415`, and `422` `content-sha256-mismatch`), `unauthorized` (`401`), `conflict` (`409`, for example `attempt-not-active`), `error`. [Section 7.5](07-api-reporting-events.md) gives the codes. | EE-063 |
 | `plumbline_ingest_bytes_total` | counter | `kind` | Bytes of the accepted uploads | — |
 | `plumbline_repo_cache_requests_total` | counter | `result` | Repository cache reads of jobs (`hit`, `miss`) | EE-233 |
 | `plumbline_job_peak_memory_bytes` | histogram | `class` | Not exported in version 1. The wrapper reports no memory value, and `job_history.peak_memory_bytes` stays `NULL` ([Section 3.2.6](03-data-model.md)). The recording rules of Section 10.4.9 give the memory and the CPU of each job from the kubelet series of the Pod (ADR-031). | EE-200 |
@@ -429,7 +429,7 @@ The controller reads Valkey `INFO` itself with its admin connection (I-03). Plum
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `plumbline_depot_http_requests_total` | counter | `host`, `result` | Client requests. `result`: `hit`, `miss`, `revalidated`, `stale`, `coalesced`, `bypass`, `negative`, `refused`, `error`. `error` is a client request that ended with `502` or `504` ([Section 6.10](06-depot.md)). |
+| `plumbline_depot_http_requests_total` | counter | `host`, `result` | Client requests. `result`: `hit`, `miss`, `revalidated`, `stale`, `coalesced`, `bypass`, `negative`, `refused`, `error`. `error` is a client request that ended with `502` or `504` ([Section 6.10](06-depot.md)). `refused` also counts a request with a credential header, which gets `400` `credentials-not-allowed` (ADR-030). |
 | `plumbline_depot_http_bytes_total` | counter | `host`, `result` | Bytes sent to clients |
 | `plumbline_depot_http_upstream_requests_total` | counter | `host`, `code` | Requests to upstreams |
 | `plumbline_depot_http_upstream_duration_seconds` | histogram | `host` | Upstream request time |

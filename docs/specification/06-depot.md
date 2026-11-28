@@ -583,6 +583,8 @@ Upstream requests carry only these headers: `Accept` (from the client), `User-Ag
 | `GET /admin/v1/stats` | — | JSON `{"hosts": {"<host>": <counts>}, "total": <counts>}`. `<counts>` is `{"entries": <n>, "bytes": <n>, "hit": <n>, "miss": <n>, "error": <n>}`: the entry count, the stored bytes, and the hit, miss and error counts since the start. |
 | `POST /admin/v1/purge` | `{"url": "https://nodejs.org/dist/index.json"}` or `{"host": "nodejs.org"}` | Deletes the entries of the URL or the host. JSON `{"deleted": <n>}`. |
 
+Each admin call has the header `Authorization: Bearer <admin token>`. The admin token file `depot.http.adminTokenFile` can have two lines. `depot-http` accepts each line. `plumbline-api` sends line 1. Thus the owner can change the token without a failed call (ADR-034). A call without a valid token gets `401`.
+
 The chart has a second, headless Service for the replicas (ADR-027). `depot.http.replicaService` gives its name, default `depot-http-headless`. `plumbline-api` and the controller read its DNS records to find each replica. They then call each replica by its Pod name, for example `depot-http-0.depot-http-headless.plumbline.svc`. `depot.http.adminUrl` stays the load-balanced URL for a call that needs only one replica.
 
 A purge call and a stats call go to each replica. Thus a deletion reaches both stores. If a replica does not answer, the extension API answers `502` with the code `depot-partial` and the result of each replica ([Section 7.4](07-api-reporting-events.md)). The caller can send the call again, because a purge has the same effect each time. The extension API gives the admin call to users with the `admin` role. `plumbline-api` writes an audit record for each deletion.
@@ -641,7 +643,7 @@ type Budget interface {
 }
 ```
 
-Sources: ADR-002; ADR-009; ADR-010; ADR-019; ADR-021; ADR-027; ADR-030; I-04; SP-05; Section 4.11, Section 7.1, Section 7.4; r2 §2.5, §2.6, §3, §4, §6.d, §7.2, §7.5, §7.6, §8.1 to §8.5, §8.8, §9; P1 §6.5; P2 §6.5; P3 §6.1, §10.6; J §4.3; Renovate spec Section 5.8; `renovate/lib/util/http/rate-limits.ts:L7-L24`; `renovate/lib/util/http/http.ts:L234`; `containerbase/base:docs/custom-registries.md:L32-L41` (accessed 2026-11-28).
+Sources: ADR-002; ADR-009; ADR-010; ADR-019; ADR-021; ADR-027; ADR-030; ADR-034; I-04; SP-05; Section 4.11, Section 7.1, Section 7.4; r2 §2.5, §2.6, §3, §4, §6.d, §7.2, §7.5, §7.6, §8.1 to §8.5, §8.8, §9; P1 §6.5; P2 §6.5; P3 §6.1, §10.6; J §4.3; Renovate spec Section 5.8; `renovate/lib/util/http/rate-limits.ts:L7-L24`; `renovate/lib/util/http/http.ts:L234`; `containerbase/base:docs/custom-registries.md:L32-L41` (accessed 2026-11-28).
 
 ## 6.7 Fleet rate governance
 

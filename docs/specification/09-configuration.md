@@ -338,7 +338,7 @@ Rules change settings for a set of repositories (ADR-016). For each field, the r
 | `depot.http.upstreamHeaderTimeout` | `duration` | `30s` (initial) | `PLUMBLINE_DEPOT_HTTP_UPSTREAM_HEADER_TIMEOUT` | Section 6.6 |
 | `depot.http.upstreamIdleTimeout` | `duration` | `60s` (initial) | `PLUMBLINE_DEPOT_HTTP_UPSTREAM_IDLE_TIMEOUT` | Section 6.6 |
 | `depot.http.defaultBudget` | `object` | `{concurrency: 16}` | — | Per-host budget if a host entry has none |
-| `depot.http.hosts` | `list<object>` | The list of the release | — | Allowlist entries `{host, replace, rules, otherPaths, redirectTargets, budget}` (Section 6.6) |
+| `depot.http.hosts` | `list<object>` | The list of the release: `github.com`, `containerbase.github.io`, `nodejs.org` and `osv-vulnerabilities.storage.googleapis.com` | — | Allowlist entries `{host, replace, rules, otherPaths, redirectTargets, budget}` (Section 6.6) |
 | `depot.http.forwardProxy.enabled` | `bool` | `false` | — | Phase 2 only ([Section 6.11](06-depot.md)) |
 | `depot.state.enabled` | `bool` | `true` | `PLUMBLINE_DEPOT_STATE_ENABLED` | L3 repository cache |
 | `depot.state.maxBytes` | `quantity` | `32Mi` (initial) | `PLUMBLINE_DEPOT_STATE_MAX_BYTES` | Body cap of `PUT /job/v1/repo-cache` (Section 7.5) |
@@ -627,7 +627,7 @@ All secrets come from files. No environment variable and no YAML key holds a sec
 | OIDC client secret | `ui.oidc.clientSecretFile` | `PLUMBLINE_OIDC_CLIENT_SECRET_FILE` | api, ui | String | SealedSecret |
 | GitHub OAuth client secret | `ui.github.clientSecretFile` | `PLUMBLINE_UI_GITHUB_CLIENT_SECRET_FILE` | api, ui | String | SealedSecret |
 | Valkey admin password | `depot.kv.adminPasswordFile` | `PLUMBLINE_VALKEY_ADMIN_PASSWORD_FILE` | controller | String | Terraform |
-| depot-http admin token | `depot.http.adminTokenFile` | `PLUMBLINE_DEPOT_HTTP_ADMIN_TOKEN_FILE` | api, ui, depot-http | 32 bytes or more | SealedSecret |
+| depot-http admin token | `depot.http.adminTokenFile` | `PLUMBLINE_DEPOT_HTTP_ADMIN_TOKEN_FILE` | api, ui, depot-http | One or two lines of 32 bytes or more. `plumbline-api` sends line 1. `depot-http` accepts each line (ADR-034). | SealedSecret |
 | Mend Merge Confidence key | `depot.mergeConfidence.keyFile` | `PLUMBLINE_MC_KEY_FILE` | depot-http | String | SealedSecret, after the owner adds a key (OD-4) |
 | Tenant files | `tenants[].hostRulesFile`, `renovateSecretsFile`, `privateKeyFile`, `npmrcFile`, `jobEnvFile`; `repositoryRules[].hostRulesFiles` | — | controller | JSON or text | Terraform |
 | S3 keys | `logStore.s3.accessKeyIdFile`, `secretAccessKeyFile` | `PLUMBLINE_S3_ACCESS_KEY_ID_FILE`, `PLUMBLINE_S3_SECRET_ACCESS_KEY_FILE` | api, ui | String | SealedSecret |

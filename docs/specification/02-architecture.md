@@ -621,7 +621,7 @@ Sources: ADR-004, ADR-005, ADR-006, ADR-008, ADR-009, ADR-013, ADR-021, ADR-022,
 
 [Section 11.8](11-security.md) gives the TLS options of each listener. [Section 5.7](05-execution.md) gives the job network policies. [Section 12.4](12-h3xinfra-deployment.md) gives the network policies of the namespace `plumbline`.
 
-Sources: design.md Part C.1, Part C.2; ADR-009, ADR-010, ADR-012, ADR-013, ADR-015, ADR-024; P1 §4.1; P2 §7.1; U-44; renovate/lib/util/merge-confidence/index.ts:L172-L179, L238.
+Sources: design.md Part C.1, Part C.2; ADR-009, ADR-010, ADR-012, ADR-013, ADR-015, ADR-024, ADR-027; P1 §4.1; P2 §7.1; U-44; renovate/lib/util/merge-confidence/index.ts:L172-L179, L238.
 
 ## 2.6 Decision summary
 

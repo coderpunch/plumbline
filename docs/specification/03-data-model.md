@@ -97,7 +97,7 @@ Sources: ADR-003, ADR-016, OD-1, OD-4, Q1; P2 §3.1; P1 §3.1; P3 §3.1; r1 EE-0
 
 ### 3.2.2 Roles
 
-Terraform layer `35-plumbline` creates the four login roles in the CNPG `Cluster` ([Section 12.2](12-h3xinfra-deployment.md)). `plumbline_migrate` owns the database `plumbline`. Migration `0001` grants the table rights (Section 3.2.12). The grants put the trust boundaries of ADR-013 into the database.
+Terraform layer `35-plumbline` creates the four login roles in the CNPG `Cluster` ([Section 12.2](12-h3xinfra-deployment.md)). `plumbline_migrate` owns the database `plumbline`. Migration `0001` grants the table rights (Section 3.2.12). The grants put the trust boundaries of ADR-013 into the database. The optional role `ui` uses the database role `plumbline_api` ([Section 8.6](08-auth-rbac-ui.md)).
 
 | Role | Used by | Rights |
 | --- | --- | --- |
@@ -508,7 +508,7 @@ Column rules:
 | `job_history.error_name`, `error_message` | EE `ErrorObject` (OA:L2627-L2636). The controller sets them from its status map, not from job data. |
 | `job_history.retried_into` | The follow-up entry that took over a retry (Section 3.3.8). |
 | `job_history.peak_disk_bytes` | The finalize copies `job_result.disk_used_bytes`. The wrapper measures the disks after the CLI ends, and the CLI deletes its clone at the end (`persistRepoData` default `false`, renovate/lib/workers/repository/index.ts:L204-L210). Thus, the value is a lower bound of the peak. |
-| `job_history.peak_memory_bytes` | `NULL` in version 1. No trusted input gives the guest peak. Test T8 decides the source, for example the cgroup peak of the Pod on the node ([Section 5.6](05-execution.md)). |
+| `job_history.peak_memory_bytes` | `NULL` in version 1. No trusted input gives the guest peak. The recording rules of [Section 10.4](10-operations.md) give the memory of each job from the kubelet series (ADR-031). Test T8 confirms these series for Kata Pods ([Section 5.6](05-execution.md)). |
 | `job_cancel` | `plumbline-api` cannot change an active row (Section 3.2.12). It inserts a cancel request, and the controller acts on it. |
 | `job_cancel.reason` | `user` for a request of a user. App Sync of the controller inserts rows with `suspend` or `removed` for the active jobs of a suspended or removed organization or repository. Their `requested_by` is `system:app-sync` (ADR-026, [Section 5.10](05-execution.md)). |
 | `job_token` | The controller inserts the row before it creates the job Secret (Section 3.3.6). Thus, the row exists before the wrapper sends its first request. |
@@ -645,6 +645,7 @@ CREATE TABLE pool_check (
 - `webhook_inbox.body` is the raw request body as bytes (ADR-029). `plumbline-webhook` checks its size and its signature and does not parse it. `event` is the value of the header `X-GitHub-Event`.
 - `webhook_inbox.action` is `NULL` at the insert. The inbox worker of `plumbline-api` parses the body and sets `action` from the top-level field `action` (Section 3.3.11). A body that is not a JSON object gets `result = 'ignored'` and `error = 'invalid-json'`.
 - `pool_check` has one row for each pool and each pool checksum (ADR-025). [Section 5.16](05-execution.md) defines the checksum, the states and the retries. The dispatch gate `config-check` of a pool is open only while the row of its current checksum has the state `passed`. `message` holds the last 4096 bytes of the validator output as opaque text. The check is not a row of the table `job`.
+- A quota refusal or an API server failure at the create of the check Pod is not an `error`. The row stays `pending`, and the controller tries again each 30 s (initial). `attempts` does not go up. Only a Pod that ran and ended without the exit code 0 or 1 gives `error` (ADR-025).
 - `platform.last_valid_webhook_at` gives `Status.webhooks.lastValidWebhookReceived` (OA:L2730-L2769). The inbox worker of `plumbline-api` updates it. Thus, the value stays after the inbox rows expire.
 - `scheduler_state.name` values: `app-sync`, `schedule-hot`, `schedule-cold`, `schedule-capped`, `schedule-all`, `log-cleanup`, `history-cleanup`, `rollup-repair` and `remediate-scan`. The first five give the EE `Scheduler` object (OA:L2512-L2527). Each scheduler value of a repository rule adds one row `<scheduler>-<rule name>`, for example `cold-apps-hourly` ([Section 4.4](04-discovery-scheduling.md)).
 - The `isStale` flag of a rate-limit snapshot comes from `updated_at` at read time (U-51, [Section 7.6](07-api-reporting-events.md)).
@@ -980,7 +981,7 @@ EE documents seven tables and names other stored state without its location (EE-
 | Package index | `package_usage`, `package_update_target` |
 | Job logs (outside the database in EE) | `job_log_chunk`, `job_artifact`, `job_artifact_part` (Section 3.5) |
 
-Sources: ADR-003, ADR-004, ADR-008, ADR-012, ADR-013, ADR-015, ADR-016, ADR-021, ADR-025, ADR-026, ADR-029, ADR-034; P2 §3.2, §4.7, §8.2; P1 §3.4; P3 §3.2; r1 EE-095, EE-096, U-07, U-09, U-14, U-21 to U-24, U-28, U-51; r2 §8.3; OA (openapi-enterprise.yaml:L2344-L2390, L2512-L2831, L2976-L3157, L3249-L3260, L3612-L3614); renovate-ce-ee/docs/graphql/packages.graphql:L1-L232; renovate-ce-ee/docs/configuration-options.md:L270-L273, L392-L393; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-delete.html, https://www.postgresql.org/docs/18/sql-createtable.html (accessed 2026-11-28); prototype:docs/components/queue-and-persistence.md; renovate/lib/workers/repository/index.ts:L204-L210; Section 5.9, Section 5.16, Section 6.7, Section 6.10, Section 8.4, Section 8.5 of this specification.
+Sources: ADR-003, ADR-004, ADR-008, ADR-012, ADR-013, ADR-015, ADR-016, ADR-021, ADR-025, ADR-026, ADR-029, ADR-031, ADR-034; P2 §3.2, §4.7, §8.2; P1 §3.4; P3 §3.2; r1 EE-095, EE-096, U-07, U-09, U-14, U-21 to U-24, U-28, U-51; r2 §8.3; OA (openapi-enterprise.yaml:L2344-L2390, L2512-L2831, L2976-L3157, L3249-L3260, L3612-L3614); renovate-ce-ee/docs/graphql/packages.graphql:L1-L232; renovate-ce-ee/docs/configuration-options.md:L270-L273, L392-L393; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-delete.html, https://www.postgresql.org/docs/18/sql-createtable.html (accessed 2026-11-28); prototype:docs/components/queue-and-persistence.md; renovate/lib/workers/repository/index.ts:L204-L210; Section 5.9, Section 5.16, Section 6.7, Section 6.10, Section 8.4, Section 8.5, Section 8.6, Section 10.4 of this specification.
 
 ## 3.3 Queue SQL
 
@@ -1668,7 +1669,7 @@ SELECT 1
 
 - `FOR SHARE` blocks an `UPDATE` of the lease row until the commit (PostgreSQL row-level lock table). A take is such an `UPDATE`. Thus, a new leader cannot take the lease while an old leader commits a fenced write. The old write commits under the old epoch before the take, or the fence fails.
 - A renewal also waits for the fenced transactions of its own leader. Thus, a fenced transaction must be short. The `lock_timeout` and the call timeouts of Section 3.3.12 limit it.
-- A new `FOR SHARE` lock does not wait behind a renewal that waits. (Inference from the PostgreSQL row-level lock rules.) Thus, a long chain of fenced transactions that overlap can delay a renewal. To limit the chain, the log flush stores the stdout of each job at most one time each second (Section 3.3.6). RISK-24 records this risk, with a measurement of the renewal time at 6 and at 50 active jobs ([Section 13.6](13-testing-milestones.md)). Not measured.
+- A new `FOR SHARE` lock does not wait behind a renewal that waits. (Inference from the PostgreSQL row-level lock rules.) Thus, a long chain of fenced transactions that overlap can delay a renewal. To limit the chain, the log flush stores the stdout of each job at most one time each second (Section 3.3.6). RISK-24 records this risk ([Section 13.6](13-testing-milestones.md)). The measurement MT-07 records the renewal time at 6 and at 50 active jobs ([Section 13.2](13-testing-milestones.md)). Not measured.
 - If the lease row changed during the wait, PostgreSQL checks the `WHERE` condition again on the new version of the row (PostgreSQL Read Committed rules). Thus, a take, a renewal or a fence that waited cannot pass on an old view of the row.
 - The fence covers each write of the leader: claim, state changes, stdout chunks, finalize, retry, fire records, App Sync, retention and controller tasks.
 
@@ -1738,7 +1739,7 @@ ON CONFLICT (name) DO UPDATE
 
 The event publisher of `plumbline-api` uses the row `events` with the same SQL. Its writes to `event_outbox.pending_sinks` and `job_log_chunk.raw_pending` run behind the fence with the lease name `events` (ADR-015). All other work of `plumbline-api` uses `SKIP LOCKED` tasks and needs no lease (ADR-005, U-19).
 
-Sources: ADR-005, ADR-015, ADR-016, ADR-025, ADR-026; P2 §3.4, §4.2, §4.3; P1 §8.1; J §3.4; r1 EE-016, EE-019, EE-032, EE-086, EE-087, U-04, U-18, U-19; Section 13.6 (RISK-24); https://www.postgresql.org/docs/18/explicit-locking.html, https://www.postgresql.org/docs/18/transaction-iso.html (accessed 2026-11-28).
+Sources: ADR-005, ADR-015, ADR-016, ADR-025, ADR-026; P2 §3.4, §4.2, §4.3; P1 §8.1; J §3.4; r1 EE-016, EE-019, EE-032, EE-086, EE-087, U-04, U-18, U-19; Section 13.2 (MT-07), Section 13.6 (RISK-24); https://www.postgresql.org/docs/18/explicit-locking.html, https://www.postgresql.org/docs/18/transaction-iso.html (accessed 2026-11-28).
 
 ## 3.5 Log stores and key layout
 
@@ -2170,7 +2171,7 @@ Sources: ADR-005, ADR-013, ADR-020, OD-1; P2 §3.6; P1 §3.4, §10.5; P3 §3.2; 
 
 For the steps after it, obey Section 10.8. They make the new database with its login roles, restore the dump with `pg_restore` as `plumbline_migrate`, connect the roles and the backup target, and start the controller. This section adds only the data rules of a restore:
 
-- After the `pg_restore` and before the controller starts, mark the logs that the dump did not contain as deleted. Run this statement as `plumbline_migrate`:
+- After the `pg_restore` and before the controller starts, mark the logs that the dump did not contain as deleted. Run this statement as `plumbline_migrate`. Section 10.8 has the same statement in its restore order:
 
 ```sql
 UPDATE plumbline.job_artifact a
