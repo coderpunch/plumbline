@@ -647,8 +647,9 @@ CREATE TABLE pool_check (
 - `webhook_inbox.body` is the raw request body as bytes (ADR-029). `plumbline-webhook` checks its size and its signature and does not parse it. `event` is the value of the header `X-GitHub-Event`.
 - `webhook_inbox.action` is `NULL` at the insert. The inbox worker of `plumbline-api` parses the body and sets `action` from the top-level field `action` (Section 3.3.11). A body that is not a JSON object gets `result = 'ignored'` and `error = 'invalid-json'`.
 - `webhook_inbox.error` also holds the rule of an ignored delivery. For an installation without a tenant, the row gets `result = 'ignored'` and `error = 'no-tenant'` ([Section 4.5](04-discovery-scheduling.md), ADR-026).
-- `pool_check` has one row for each pool and each pool checksum (ADR-025). [Section 5.16](05-execution.md) defines the checksum, the states and the retries. The dispatch gate `config-check` of a pool is open only while the row of its current checksum has the state `passed`. `message` holds the last 4096 bytes of the validator output as opaque text. The check is not a row of the table `job`.
-- A quota refusal or an API server failure at the create of the check Pod is not an `error`. The row stays `pending`, and the controller tries again each 30 s (initial). `attempts` does not go up. Only a Pod that ran and ended without the exit code 0 or 1 gives `error` (ADR-025).
+- `pool_check` has one row for each pool and each pool checksum (ADR-025). [Section 5.16](05-execution.md) defines the checksum, the states and the retries. The checksum is over the canonical JSON of RFC 8785. The dispatch gate `config-check` of a pool is open only while the row of its current checksum has the state `passed`. `message` holds the last 4096 bytes of the validator output as opaque text. The check is not a row of the table `job`.
+- `pool_check.attempts` counts the check Pods that the Kubernetes API accepted for the row. A create that the quota, the API server or the admission policy refuses is not an `error`. The row stays `pending`, the controller tries again each 30 s (initial), and `attempts` does not change. Only an accepted Pod gives `error`: it ended without the exit code 0 or 1, or it was not `Running` within `maxPending` (ADR-025).
+- A `failed` row stays until the checksum of the pool changes. At each controller start, an `error` row of the current checksum goes back to `pending` with `attempts = 0`. A `passed` row starts no new check.
 - `platform.last_valid_webhook_at` gives `Status.webhooks.lastValidWebhookReceived` (OA:L2730-L2769). The inbox worker of `plumbline-api` updates it. Thus, the value stays after the inbox rows expire.
 - `scheduler_state.name` values: `app-sync`, `schedule-hot`, `schedule-cold`, `schedule-capped`, `schedule-all`, `log-cleanup`, `history-cleanup`, `rollup-repair` and `remediate-scan`. The first five give the EE `Scheduler` object (OA:L2512-L2527). Each scheduler value of a repository rule adds one row `<scheduler>-<rule name>`, for example `cold-apps-hourly` ([Section 4.4](04-discovery-scheduling.md)).
 - The `isStale` flag of a rate-limit snapshot comes from `updated_at` at read time (U-51, [Section 7.6](07-api-reporting-events.md)).
@@ -996,18 +997,16 @@ flowchart LR
     pending -->|"claim by the leader"| claimed["claimed"]
     claimed -->|"Secret and Pod created"| starting["starting"]
     starting -->|"container started"| running["running"]
-    starting -->|"Pod ended"| finishing["finishing"]
-    running -->|"Pod ended"| finishing
+    starting -->|"Pod ended or lost"| finishing["finishing"]
+    running -->|"Pod ended or lost"| finishing
     finishing -->|"finalize"| history[("job_history")]
     claimed -->|"token mint failed, or cancel"| history
     claimed -->|"retry, or release"| pending
-    starting -->|"retry"| pending
-    running -->|"retry"| pending
     finishing -->|"retry"| pending
     pending -->|"cancel or purge"| history
 ```
 
-The retry from `starting` or `running` applies to an active row whose Pod is gone (adoption, Section 3.4.6). The release puts a `claimed` row back when the Kubernetes API refuses the Pod for the quota or does not answer (Section 3.3.14).
+A `starting` or `running` row whose Pod is lost gets the state `finishing` first. Thus, a retry starts only from `finishing` or from `claimed` (Section 3.3.8). The release puts a `claimed` row back when the Kubernetes API refuses the Pod for the quota or does not answer (Section 3.3.14).
 
 The queue keeps these rules:
 
@@ -1224,6 +1223,8 @@ UPDATE plumbline.job_token SET expires_at = now() + make_interval(secs => $4)
 ```
 
 - An `UPDATE` that changes no row means that another step changed the job first. The controller reads the row again and does not repeat the step.
+- Adoption also runs the `starting` write for a `claimed` row whose Pod exists ([Section 5.10](05-execution.md), ADR-026). The old leader stopped after the Pod create and before this write.
+- The "Pod ended" write applies also to a `starting` or `running` row whose Pod is lost. Its exit code is then `NULL`.
 - The `job_token` row commits before the Secret exists. Thus, the row is there for the first request of the wrapper. If a later step of the start fails, the controller sets `revoked_at` on the row.
 - `$11` is `maxPending` plus `activeDeadlineSeconds` plus the grace ([Section 5.6](05-execution.md)). `$12` is the size class.
 - The controller flushes the stdout of one job at most one time each second (initial). One flush stores all chunks that wait. Thus, each active job adds at most one fenced transaction each second (Section 3.4.3).
@@ -1274,7 +1275,15 @@ COMMIT;
 
 ### 3.3.8 Retry
 
-ADR-022 allows one retry for `infra-failure` and `access-token-error`. The controller revokes the token first (ADR-008). It also deletes the Pod and the Secret and waits until both are gone, because the next attempt uses the same names (ADR-026, [Section 5.10](05-execution.md)). The limit of the wait is 60 s (initial). After the limit, the row stays in its active state in a `cleanup` hold, and the controller tries the delete again. Then it runs one of two fenced transactions.
+ADR-022 allows one retry for `infra-failure` and `access-token-error`. [Section 5.10](05-execution.md) owns the steps before the retry (ADR-008, ADR-026):
+
+- Before a row goes back to `pending`, the controller revokes the old tokens. Then it deletes the old Pod and the old Secret and waits until both are gone. The next attempt uses the same names.
+- The row has the state `finishing` during the wait. A `starting` or `running` row whose Pod is lost gets `finishing` first (Section 3.3.6).
+- The wait limit is 60 s (initial). After the limit, the row stays `finishing` in the hold `cleanup`. The controller repeats the delete each 30 s (initial) and logs a warning.
+- The retry transaction runs only when both objects are gone.
+- A `claimed` row never had a Pod. Thus, it has no wait and no hold.
+
+Then the controller runs one of two fenced transactions. The row is in the state `finishing` or `claimed`.
 
 Case A: the repository has no follow-up entry. The job goes back to `pending` with its ID, its priority and its attempt count.
 
@@ -1733,7 +1742,7 @@ ON CONFLICT (name) DO UPDATE
 
 ### 3.4.6 Start-up tasks and adoption
 
-- "Start-up" means the first lease take of a process, if no other leader held the lease in the last TTL. The first condition is a flag in process memory. The second condition is true if `previous_expiry` of the take (Section 3.4.2) is older than `now()` minus the TTL. Thus, the start-up tasks of `sync.onStartup` and `sync.enqueueOnStartup` run at most one time for each process (EE-016, EE-019). A leader change in a fleet that runs does not start them ([Section 4.2](04-discovery-scheduling.md)).
+- "Start-up" means the first lease take of a process after its process start. This is a flag in process memory. The start-up tasks run only if no other holder's lease ended less than one TTL before the take ([Section 4.2](04-discovery-scheduling.md)). This is true if `previous_expiry` of the take (Section 3.4.2) is older than `now()` minus the TTL. Thus, the start-up tasks of `sync.onStartup` and `sync.enqueueOnStartup` run at most one time for each process (EE-016, EE-019). A leader change in a fleet that runs does not start them.
 - At each lease take, the new leader also writes the declared queues and assignments of the YAML file (ADR-016) and the tenant rows. This write does not depend on the configuration checksum.
 - At each lease take, the leader adopts the active rows. It lists the Pods in `plumbline-jobs` by label and compares them with the active rows ([Section 5.10](05-execution.md)). A row without a Pod goes through the retry rule (Section 3.3.8). The controller deletes a job Pod without a row.
 - The job adoption ignores the Pods of a configuration check (label `plumbline.h3x.cat/kind: validate`). The controller compares them with the `pool_check` rows in the state `running` ([Section 5.16](05-execution.md)). It watches a Pod with such a row again, and it deletes a Pod without one (ADR-025).
