@@ -2116,7 +2116,7 @@ Plumbline ports `prototype:internal/dbtest/dbtest.go` with these changes:
 
 | Prototype | Plumbline |
 | --- | --- |
-| `New(t)` creates `renovate_test_<12 hex>` and drops it with `DROP DATABASE ... WITH (FORCE)` at cleanup | Name `plumbline_test_<12 hex>`. `New(t)` also creates the four roles with a test suffix, and it runs all migrations. |
+| `New(t)` creates `renovate_test_<12 hex>` and drops it with `DROP DATABASE ... WITH (FORCE)` at cleanup | Name `plumbline_test_<12 hex>`. `New(t)` makes one new database for each test in one disposable PostgreSQL instance, and it runs all migrations. The four roles have their real names, without a suffix, because migration `0001` names them in its grants. The helper creates them one time for the instance, if they do not exist. |
 | Variable `TEST_DATABASE_URL`. The tests skip if the variable is absent (`prototype:internal/dbtest/dbtest.go:L25-L27`). | Variable `PLUMBLINE_TEST_DATABASE_URL`, a test setting only. [Section 9.3](09-configuration.md) defines it, and the Plumbline roles ignore it. In CI, the tests fail if the variable is absent. Local runs skip. |
 | `Conn(t, url)` for fixtures | Kept. Also `ConnAs(t, url, role)` to test the grants and the row-level security. |
 
@@ -2160,14 +2160,17 @@ Sources: ADR-005, ADR-013, ADR-020, OD-1; P2 §3.6; P1 §3.4, §10.5; P3 §3.2; 
 | Repository caches | Lost | The next run starts cold. It costs more GitHub requests one time (r2 §6.e). |
 | API-managed worker queues and assignments | Lost | Declared ones come back from the YAML file. Others: none. |
 | API keys, sessions, audit log | Lost | Admins make new keys. Users sign in again. |
+| Results of the configuration checks | Lost | The controller runs the check of each pool again at its start ([Section 5.16](05-execution.md)). |
 
 ### 3.8.3 Restore procedure and restore test
 
-Restore:
+[Section 10.8](10-operations.md) gives the one restore procedure. It starts with this step:
 
-1. Stop `plumbline-controller`, `plumbline-api` and `plumbline-webhook`.
-2. Restore the dump into an empty database `plumbline` with `pg_restore`, as the owner of the schema.
-3. Mark the logs that the dump did not contain as deleted:
+1. Set `PLUMBLINE_DISPATCH_ENABLED=false`, and scale `plumbline-controller` to 0. This variable has no YAML key ([Section 9.3](09-configuration.md)).
+
+For the steps after it, obey Section 10.8. They make the new database with its login roles, restore the dump with `pg_restore` as `plumbline_migrate`, connect the roles and the backup target, and start the controller. This section adds only the data rules of a restore:
+
+- After the `pg_restore` and before the controller starts, mark the logs that the dump did not contain as deleted. Run this statement as `plumbline_migrate`:
 
 ```sql
 UPDATE plumbline.job_artifact a
@@ -2176,14 +2179,12 @@ UPDATE plumbline.job_artifact a
    AND NOT EXISTS (SELECT 1 FROM plumbline.job_artifact_part p WHERE p.artifact_id = a.id);
 ```
 
-4. Start one controller with `PLUMBLINE_DISPATCH_ENABLED=false`. This variable has no YAML key ([Section 9.3](09-configuration.md)). The controller checks the schema, adopts or deletes Pods and runs App Sync.
-5. Check the row counts of `repo`, `job`, `job_history` and `worker_queue` against the source.
-6. Set `PLUMBLINE_DISPATCH_ENABLED=true`.
-7. Start the other roles.
+- The controller starts with dispatch off. It checks the schema, adopts or deletes Pods and runs App Sync.
+- Before dispatch goes on, check the row counts of `repo`, `job`, `job_history` and `worker_queue` against the source.
 
 The active rows of the restored dump have no Pods. The adoption step sends them through the retry rule (Section 3.3.8).
 
-Run the restore test in M6. After M6, run it each quarter (target). The test runs steps 2 to 5 against a scratch database in a test namespace, with dispatch off. The test passes if the controller starts, the schema check passes, and the counts agree. [Section 13.2](13-testing-milestones.md) gives the test IDs: ET-16 for this test on h3xinfra, and IT-27 for the restore drill in CI. The layer 30 README states that a scheduled run does not prove a restore (README.md:L74-L78). Thus, this test is necessary.
+Run the restore test in M6. After M6, run it each quarter (target). The test runs the `pg_restore`, the statement of this section, a controller start with dispatch off and the count check. It uses a scratch database in a test namespace. The test passes if the controller starts, the schema check passes, and the counts agree. [Section 13.2](13-testing-milestones.md) gives the test IDs: ET-16 for this test on h3xinfra, and IT-27 for the restore drill in CI. The layer 30 README states that a scheduled run does not prove a restore (README.md:L74-L78). Thus, this test is necessary.
 
 ### 3.8.4 Data-safety rules
 
@@ -2216,7 +2217,7 @@ These rules follow the owner preference "data safety first" (context.md):
 7. Each table that holds secrets keeps only hashes or encrypted values: `job_token`, `api_key`, `ui_session`. The GitHub installation token is never in PostgreSQL (ADR-008).
 8. One Plumbline instance uses one database (Section 3.1.1).
 
-Sources: ADR-003, ADR-008, ADR-020; P1 §10.5; P2 §3.7; r2 §6.e, §7.6, §8.3; r1 U-07; context.md (owner preferences); terraform/layers/30-postgres-backup/README.md:L49-L50, L74-L78; terraform/layers/30-postgres-backup/backup.json:L8; terraform/layers/30-postgres-backup/files/backup.py:L321-L322, L367-L368, L372; https://www.postgresql.org/docs/18/app-pgdump.html (accessed 2026-11-28).
+Sources: ADR-003, ADR-008, ADR-020, ADR-025; P1 §10.5; P2 §3.7; r2 §6.e, §7.6, §8.3; r1 U-07; Section 10.8; context.md (owner preferences); terraform/layers/30-postgres-backup/README.md:L49-L50, L74-L78; terraform/layers/30-postgres-backup/backup.json:L8; terraform/layers/30-postgres-backup/files/backup.py:L321-L322, L367-L368, L372; https://www.postgresql.org/docs/18/app-pgdump.html (accessed 2026-11-28).
 
 ## 3.9 Size: not measured; the measurement method
 

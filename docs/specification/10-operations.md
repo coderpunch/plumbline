@@ -617,7 +617,7 @@ These current alerts of the cluster also cover Plumbline. Plumbline adds no copy
 
 The owner can test the rules with `promtool test rules` in the style of `tests/monitoring/backup.test.yaml` (test DT-08, [Section 12.7.1](12-h3xinfra-deployment.md)).
 
-The rule `PlumblineDepotHttpDown` reads `up{job="depot-http"}`. The Prometheus Operator sets `job` to the name of the Service when the ServiceMonitor has no `jobLabel`. (Inference: the chart names the Service `depot-http`. DT-08 checks the label with a rendered ServiceMonitor.) The ServiceMonitor selects the Service `depot-http`, not the headless Service `depot-http-headless`. Thus each replica is one target with this `job` value.
+The rule `PlumblineDepotHttpDown` reads `up{job="depot-http"}`. The Prometheus Operator sets `job` to the name of the Service when the ServiceMonitor has no `jobLabel`. (Inference: the chart names the Service `depot-http`. DT-08 checks the label with a rendered ServiceMonitor.) The headless Service `depot-http-headless` has no port `metrics`. Thus the ServiceMonitor makes no second target for a replica, and each replica has this `job` value.
 
 Alerts on the first event (design decision):
 
@@ -682,6 +682,13 @@ spec:
           annotations:
             summary: Plumbline worker queue {{ $labels.queue }} has jobs and no pool
             description: 'No pool lists this queue, so its jobs never start. Runbook: Section 10.10.2.'
+        - alert: PlumblineConfigCheckFailed
+          expr: max by (pool, state) (plumbline_config_check_state{state=~"failed|error"}) == 1
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: The configuration check of pool {{ $labels.pool }} has the state {{ $labels.state }}
+            description: 'The pool starts no job until its check passes. Runbook: Section 10.10.2.'
         - alert: PlumblineNoValidWebhook
           expr: time() - max(plumbline_webhook_last_valid_timestamp_seconds) > 86400
           for: 15m

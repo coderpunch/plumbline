@@ -861,7 +861,7 @@ Rules for the table:
 - The port of `hook.go` in M0 compares the table with `packageFilePatterns` of the prototype (prototype:internal/hook/hook.go:L100-L138). An ADR records each difference and the pattern that Plumbline keeps (ADR-028).
 - A miss costs one delay until the next schedule. The mode `any` of `webhook.pushTrigger` removes the list from the decision.
 
-List D, the Renovate markers (Renovate spec Section 2.23, Section 3.17):
+List D, the Renovate markers (Renovate spec Section 2.23, Renovate spec Section 3.17):
 
 - In a pull request body: `<!-- rebase-check -->`, or `<!--renovate-debug:`.
 - In an issue body: `<!-- approve-all-pending-prs -->`, `<!-- create-all-awaiting-schedule-prs -->`, `<!-- create-all-rate-limited-prs -->`, `<!-- rebase-all-open-prs -->` or `<!-- create-config-migration-pr -->`.
@@ -1300,7 +1300,9 @@ flowchart LR
   F -->|"finalize"| H["job_history"]
   P -->|"cancel, purge, suspend, remove"| H
   S -->|"Pod ended"| F
-  C -->|"retry after a mint failure"| P
+  C -->|"retry after a mint or create failure"| P
+  C -->|"release: quota or API server"| P
+  C -->|"cancel, or no retry left"| H
   F -->|"retry"| P
 ```
 
@@ -1312,7 +1314,7 @@ flowchart LR
 | `running` | The container runs. | controller |
 | `finishing` | The container ended. The controller collects the result. | controller |
 
-EE shows `pending` as `pending`, and the four active states as `running` (`ActiveJobStatus`, OA:L2464-L2468). [Section 5.1](05-execution.md) specifies the transitions after the claim. A retry puts the same entry, with the same job ID, back to `pending`, and the next claim adds a new attempt row. This is possible only if no other `pending` entry of the repository exists. Else the controller finalizes the entry with `retried_into` and merges it into the follow-up entry with the enqueue rules. [Section 3.3](03-data-model.md) (Section 3.3.8) gives the SQL. (Design decision.)
+EE shows `pending` as `pending`, and the four active states as `running` (`ActiveJobStatus`, OA:L2464-L2468). [Section 5.1](05-execution.md) specifies the transitions after the claim. A release puts a `claimed` entry back to `pending` and takes one from its `attempts` (Section 5.1.5, ADR-026). A retry puts the same entry, with the same job ID, back to `pending`, and the next claim adds a new attempt row. This is possible only if no other `pending` entry of the repository exists. Else the controller finalizes the entry with `retried_into` and merges it into the follow-up entry with the enqueue rules. [Section 3.3](03-data-model.md) (Section 3.3.8) gives the SQL. (Design decision.)
 
 ### 4.7.2 Enqueue (EE-044, EE-045, EE-047)
 
