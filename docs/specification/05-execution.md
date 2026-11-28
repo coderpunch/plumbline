@@ -384,8 +384,8 @@ The Pod has no `nodeSelector`, no `tolerations` and no `imagePullSecrets` in the
 | Same image for both containers | One digest to pin and to pull (r3 §5.2). |
 | `command` with `renovate-entrypoint.sh` | It keeps the Containerbase init and `dumb-init` of the image. The entrypoint passes an executable first argument on unchanged (renovate/tools/docker/bin/renovate-entrypoint.sh:L8-L14). |
 | One `env` entry | Credentials stay out of the Pod spec. The admission policy pins the list exactly (P2 §5.3). |
-| User `12021`, read-only root file system | The image user (renovate/tools/docker/Dockerfile:L120-L121). Writes go only to the ext4 disks (EE-212). |
-| Two emptyDir volumes with `sizeLimit` | Containerbase needs a writable `/opt/containerbase`. The EE guide for a read-only root gives `/tmp` and `/opt/containerbase` for the EE Worker (renovate-ce-ee/docs/read-only-fs.md:L17-L19). `/tmp` holds `baseDir`, `cacheDir` and `/tmp/containerbase` (Renovate spec Section 5.2; renovate/tools/docker/bin/renovate:L8-L11). The CLI binary stays visible, because it is in `/usr/local/renovate`, not under `/opt/containerbase` (renovate/tools/docker/Dockerfile:L99-L102). (Not verified for the OSS image: T12 runs each manager with the empty volume.) No `subPath` on block-plain volumes until a test shows that it works (r3 §5.2). |
+| User `12021`, read-only root file system | The image user (renovate/tools/docker/Dockerfile:L120-L121). Writes go only to the ext4 disks (EE-212). The home directory of the image is on the read-only root. Thus, the wrapper sets `HOME` to `/tmp/home` on the `tmp` disk (Section 5.3.3, ADR-033). |
+| Two emptyDir volumes with `sizeLimit` | Containerbase needs a writable `/opt/containerbase`. The EE guide for a read-only root gives `/tmp` and `/opt/containerbase` for the EE Worker (renovate-ce-ee/docs/read-only-fs.md:L17-L19). `/tmp` holds `baseDir`, `cacheDir` and `/tmp/containerbase` (Renovate spec Section 5.2; renovate/tools/docker/bin/renovate:L8-L11). The CLI binary stays visible, because it is in `/usr/local/renovate`, not under `/opt/containerbase` (renovate/tools/docker/Dockerfile:L99-L102). (Not verified for the OSS image: T12 runs each manager with the empty volume.) A path that still fails in T12 gets a symlink into `/tmp` in a new image release, not a new volume (ADR-033). No `subPath` on block-plain volumes until a test shows that it works (r3 §5.2). |
 | Secret volume with mode `0444` | One Secret, one volume, no secret in a variable. User `12021` can read the files without `fsGroup` (r3 §5.2). |
 
 ### 5.2.4 Secret template
@@ -398,6 +398,7 @@ metadata:
   namespace: plumbline-jobs
   labels:
     app.kubernetes.io/name: plumbline-job
+    plumbline.h3x.cat/kind: job
     plumbline.h3x.cat/job: "<jobId>"
     plumbline.h3x.cat/tenant: coderpunch
     plumbline.h3x.cat/pool: default
