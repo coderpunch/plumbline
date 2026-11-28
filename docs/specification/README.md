@@ -123,9 +123,9 @@ The text uses these marks from design.md Part 0:
 | R1 to R10 | Requirements for all self-hosted options of coderpunch | Renovate spec Section 10.4 |
 | T1 to T14 | Measurements and tests of Kata job runs (r3 §7) | [Section 13.2](13-testing-milestones.md) (Section 13.2.2) |
 | V1 to V3, D1 to D4 | Tests of Valkey and `depot-http` (P3 §10.6) | Section 13.2 (Section 13.2.3) |
-| SP-nn, UT-nn, IT-nn, KT-nn, CT-nn, ET-nn, MT-nn, XT-nn, ST-nn, DT-nn, IN-nn | Test families: spikes, unit, integration, end-to-end on kind, conformance, end-to-end on h3xinfra, measurements, chaos, security, deployment checks and inspection checks. Section 13.1.1 gives the level of each family and the six verification levels of the column Verification of Section 1.3. Section 13.2.15 maps the rules that other sections name to their test IDs. | Section 13.2 only (Section 13.2.1) |
+| SP-nn, UT-nn, IT-nn, KT-nn, CT-nn, ET-nn, MT-nn, XT-nn, ST-nn, DT-nn, IN-nn | Test families: spikes, unit, integration, end-to-end on kind, conformance, end-to-end on h3xinfra, measurements, chaos, security, deployment checks and inspection checks. Section 13.1.1 gives the level of each family and the six verification levels of the column Verification of Section 1.3. Section 13.2.15 maps the rules that other sections name to their test IDs. The spikes SP-20 and SP-21 came from the review of 2026-11-28 (ADR-031). | Section 13.2 only (Section 13.2.1) |
 | CO-nn | Checks of the cut-over | [Section 13.5](13-testing-milestones.md) |
-| RISK-nn | Risks | [Section 13.6](13-testing-milestones.md) |
+| RISK-nn | Risks. RISK-24 came from the review of 2026-11-28. | [Section 13.6](13-testing-milestones.md) |
 | M0 to M7 | Milestones | [Section 13.4](13-testing-milestones.md) |
 | I-01 to I-10, E-01 to E-10 | Internal and external interfaces | [Section 2.5](02-architecture.md) |
 | TB-1 to TB-12 | Trust boundaries. TB-1 to TB-8 are in Section 2.3.1. TB-9 to TB-12 are in Section 11.2. | [Section 2.3](02-architecture.md), [Section 11.2](11-security.md) |

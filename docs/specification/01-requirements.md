@@ -76,7 +76,7 @@ GitHub.com comes first, behind an adapter interface. The other EE platforms foll
 | FR-PLAT-009 | On GitLab and Bitbucket Data Center, the controller must add, check and repair the repository webhooks at each App Sync. | EE-010 | [Section 4.2](04-discovery-scheduling.md) | Section 13 (integration) |
 | FR-PLAT-010 | The Plumbline roles must send the user agent `plumbline/<version>`, and the CLI keeps its default user agent. | EE-011, ADR-019 | Section 4.1 | Section 13 (unit) |
 | FR-PLAT-011 | All roles and jobs must accept `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, and jobs accept the CLI option `enableHttp2`. | EE-012 | [Section 6.8](06-depot.md) | Section 13 (integration) |
-| FR-PLAT-012 | Milestone M7 must check short-lived job tokens for one project on GitLab and Bitbucket Data Center before the release of these adapters. | ADR-017, OD-2 | Section 4.1 | Section 13 (end-to-end) |
+| FR-PLAT-012 | Milestone M7 must record if GitLab and Bitbucket Data Center can give a short-lived job token for one project; the job credential of version 1 is the bot user token. | ADR-017, ADR-032, OD-2 | Section 4.1 | Section 13 (end-to-end) |
 
 ### 1.3.2 App Sync and repository discovery
 

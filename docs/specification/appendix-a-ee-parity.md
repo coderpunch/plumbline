@@ -39,13 +39,13 @@ The counts for each class and treatment are:
 | not applicable | 0 | 0 | 8 | 8 |
 | **All** | **235** | **11** | **8** | **254** |
 
-OD-4 changed the counts of design.md Part D.1. The rows EE-223, EE-224, EE-225 and EE-227 moved from substitute to pass-through. EE-226 moved from covered to pass-through. ADR-033 changed the counts again after the review of 2026-11-28. EE-003, EE-071, EE-113, EE-208, EE-238 and EE-241 moved from covered to partial. EE-201 to EE-205 moved from covered to substitute.
+OD-4 changed the counts of design.md Part D.1. The rows EE-223, EE-224, EE-225 and EE-227 moved from substitute to pass-through. EE-226 moved from covered to pass-through. ADR-033 changed the counts again after the review of 2026-11-28. EE-003, EE-071, EE-113, EE-208, EE-238 and EE-241 moved from covered to partial. EE-201 to EE-205 moved from covered to substitute. ADR-031 moved the first milestone of EE-206, EE-207 and EE-208 from M6 to M4.
 
 The first milestone of each row is:
 
 | Milestone | M1 | M2 | M3 | M4 | M5 | M6 | M7 | None | All |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Rows | 128 | 3 | 51 | 17 | 31 | 4 | 7 | 13 | 254 |
+| Rows | 128 | 3 | 51 | 20 | 31 | 1 | 7 | 13 | 254 |
 
 Each section owns these rows:
 
@@ -279,9 +279,9 @@ The table has one row for each EE feature of r1 §1.
 | EE-203 | `mend_renovate_worker_queue_size` | A | substitute | `plumbline-api` | Section 10.4 | M1 | FR-OPS-011 | `plumbline_worker_queue_size`. Plumbline does not export the EE name. A recording rule of the chart gives it (ADR-033). |
 | EE-204 | `mend_renovate_worker_queue_max_wait` | A | substitute | `plumbline-api` | Section 10.4 | M1 | FR-OPS-011 | `plumbline_worker_queue_max_wait`. Plumbline does not export the EE name. A recording rule of the chart gives it (ADR-033). |
 | EE-205 | `mend_renovate_job_wait_time` | A | substitute | `plumbline-controller` | Section 10.4 | M1 | FR-OPS-011 | Summary and histogram under the Plumbline name; a recording rule gives the EE name (ADR-033). Section 10.4 puts the metric in the controller, because the leader makes each claim. |
-| EE-206 | Server HTTPS listener | A | partial | all roles | [Section 11.8](11-security.md) | M6 | FR-OPS-013 | Go TLS subset of `ServerHttpsConfig`. Plumbline refuses the options that only Node.js knows. |
-| EE-207 | Plain HTTP off | A | covered | all roles | Section 11.8 | M6 | FR-OPS-014 | — |
-| EE-208 | Client HTTPS options | A | partial | all roles | Section 11.8 | M6 | FR-JOBCFG-008, FR-OPS-015 | CAs added; `replaceSystemCAs` gives EE behavior. Limit: `rejectUnauthorized` can only be `true`; `passphrase` and `pfx` are refused (Section 11.8, ADR-033). |
+| EE-206 | Server HTTPS listener | A | partial | all roles | [Section 11.8](11-security.md) | M4 | FR-OPS-013 | Go TLS subset of `ServerHttpsConfig`. Plumbline refuses the options that only Node.js knows. |
+| EE-207 | Plain HTTP off | A | covered | all roles | Section 11.8 | M4 | FR-OPS-014 | — |
+| EE-208 | Client HTTPS options | A | partial | all roles | Section 11.8 | M4 | FR-JOBCFG-008, FR-OPS-015 | CAs added; `replaceSystemCAs` gives EE behavior. Limit: `rejectUnauthorized` can only be `true`; `passphrase` and `pfx` are refused (Section 11.8, ADR-033). |
 | EE-209 | Worker to Server TLS | A | substitute | `plumbline-api` (job API TLS), `plumbline-job` | Section 11.8 | M1 | FR-EXEC-006, FR-OPS-016 | Job API over TLS. The job image contains the internal CA. |
 | EE-210 | Web UI TLS | A | covered | `plumbline-api` | Section 11.8 | M4 | FR-OPS-017 | — |
 | EE-211 | TLS example | A | covered | documentation | Section 11.8 | M6 | FR-OPS-018 | cert-manager example |

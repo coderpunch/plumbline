@@ -617,6 +617,24 @@ say() { printf '{"name":"plumbline-job","level":%d,"msg":"%s","time":"%s"}\n' "$
 term=0
 trap 'term=1' TERM
 
+# 0. HOME on the writable work disk (the root file system is read-only). Then the mode.
+export HOME=/tmp/home
+mkdir -p "$HOME" "$WORK"
+readonly MODE="${PLUMBLINE_MODE:-job}"
+if [ "$MODE" = validate ]; then
+  # Configuration check (Section 5.16): no env file, no token, no network, no upload.
+  [ -r "$JOB_DIR/config.json" ] || { say 50 "job input is not readable"; exit 80; }
+  RENOVATE_CONFIG_FILE="$JOB_DIR/config.json" LOG_LEVEL=info \
+    renovate-config-validator --strict > "$WORK/validate.out" 2>&1
+  rc=$?
+  cat "$WORK/validate.out"
+  { tail -c 4096 "$WORK/validate.out" > /dev/termination-log; } 2>/dev/null
+  [ "$term" -eq 1 ] && exit 143
+  exit "$rc"
+elif [ "$MODE" != job ]; then
+  say 50 "PLUMBLINE_MODE is not job or validate"; exit 80
+fi
+
 # 1. Read the job input. Export only allowlisted names.
 if [ ! -r "$JOB_DIR/env" ] || [ ! -r "$JOB_DIR/config.json" ] || [ ! -r "$JOB_DIR/job-token" ] || [ ! -r "$JOB_DIR/job-api" ]; then
   say 50 "job input is not readable"; exit 80
@@ -781,6 +799,9 @@ Notes on the script:
 - A value with a character that JSON escapes, for example `"`, can stay in the debug log as its escaped form. (Inference: the job token, the Valkey password and the job API token have no such character.)
 - The wrapper does not redact the repository cache. A change of the file breaks its `hash` field (renovate/lib/util/cache/repository/impl/base.ts:L80-L101).
 - `/usr/local/renovate/node` is the Node.js binary of the CLI. The image also links it as `/bin/node` (renovate/tools/docker/Dockerfile:L99-L102). `NODE_OPTIONS` also applies to the redaction step.
+- Step 0 sets `HOME` before each other step, in both modes (ADR-033). The CLI gives `HOME` to its child processes (Renovate spec Section 5.9). Thus, the tools write their user files to the `tmp` disk.
+- The mode `validate` calls `renovate-config-validator` by its name. (Inference: the image has the binary on `PATH`, because it is in all distributions, Renovate spec Section 5.13. M0 checks the pinned image.)
+- `/dev/termination-log` is the default termination message file of Kubernetes. The kubelet mounts it into the container, so the read-only root file system does not block the write. (Inference. The M1 test of Section 5.16 checks it in a Kata Pod.)
 
 ### 5.3.5 Disk use report
 
@@ -800,7 +821,7 @@ The wrapper measures the disks after the CLI ends. At the end of a run, the CLI 
 - The Renovate rule that updates the base digest also updates the label `plumbline.h3x.cat/renovate-version` and the tag.
 - The server image `ghcr.io/coderpunch/plumbline` is a different image. The job image contains no Plumbline server code.
 
-Sources: ADR-006, ADR-007, ADR-018; EE-061, EE-068, EE-071, EE-072, EE-073; U-38, U-52; r2 §8.8; r3 §2.3, §5.3, §5.4; P2 §5.4; P3 §5.5; P1 §13.1; Renovate spec Sections 2.7, 2.25, 5.7, 5.8, 10.4; renovate/tools/docker/Dockerfile:L87-L121; renovate/tools/docker/bin/renovate:L13; renovate/lib/util/exec/common.ts:L261-L268; renovate/lib/logger/bunyan.ts:L51-L84; renovate/lib/workers/repository/index.ts:L204-L240; renovate/lib/config/options/index.ts:L1256-L1262; renovate/lib/proxy.ts:L7-L40; renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate-ce-ee/docs/tls.md:L293-L298; tests/tool-versions.env:L28; design Part C.1; context.md.
+Sources: ADR-006, ADR-007, ADR-018, ADR-025, ADR-027, ADR-033; EE-061, EE-068, EE-071, EE-072, EE-073; U-38, U-52; r2 §8.8; r3 §2.3, §5.3, §5.4; P2 §5.4; P3 §5.5; P1 §13.1; Renovate spec Sections 2.7, 2.25, 5.1, 5.7, 5.8, 5.9, 5.13, 7.17, 10.4; renovate/tools/docker/Dockerfile:L87-L121; renovate/tools/docker/bin/renovate:L13; renovate/lib/util/exec/common.ts:L261-L268; renovate/lib/logger/bunyan.ts:L51-L84; renovate/lib/workers/repository/index.ts:L204-L240; renovate/lib/config/options/index.ts:L1256-L1262; renovate/lib/proxy.ts:L7-L40; renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate-ce-ee/docs/tls.md:L293-L298; tests/tool-versions.env:L28; design Part C.1; context.md.
 
 ## 5.4 Job configuration
 

@@ -79,7 +79,7 @@ Failover targets (no measurement exists; [Section 13](13-testing-milestones.md) 
 | A node drain (kured) | The job gets `SIGTERM`. kured gives each Pod 180 s (`drain_grace_period`), not the 30 s of the job Pod spec (`limits.jobTerminationGrace`). | The wrapper uploads a partial log and exits with 143. The outcome is `infra-failure`, and the job goes back to the queue with its old priority (U-15, [Section 5.10.3](05-execution.md)). A cordoned node leaves the cluster cap. | Automatic. | None |
 | `depot-kv` is down or restarts | The package cache is empty or absent. | Fail open: jobs start without `RENOVATE_REDIS_URL`. The controller uses half of the tenant cap, at least 1 ([Section 6.9](06-depot.md)). After a restart, the cold-L1 rule applies (ADR-009). | The controller sees a new `run_id` and creates the ACL users of the active jobs again (Section 10.1.3). | `PlumblineDepotKvDown` |
 | The memory of `depot-kv` is full | Valkey deletes old keys (`allkeys-lru`). | Lower L1 hit ratio. Jobs continue. | Raise `maxmemory` and the memory limit after a measurement. | `PlumblineDepotKvEvictions` |
-| Both `depot-http` replicas are down | Tool and OSV downloads fail. | Fail closed: the dispatch gate `depot-http` holds (ADR-009). | Kubernetes restarts the Pods. | `PlumblineDepotHttpDown` |
+| Both `depot-http` replicas are down | Tool and OSV downloads fail. | Fail closed: the dispatch gate `depot-http` holds after all replicas fail 3 checks in a row (ADR-009, ADR-027). | Kubernetes restarts the Pods. | `PlumblineDepotHttpDown` |
 | One upstream of `depot-http` fails | Tool installs or OSV downloads from that host fail. | Stale entries inside `stale-if-error`, else `502` or `504` to the client (Section 6.9). | Wait for the upstream, or remove the host from the allowlist. | `PlumblineDepotUpstreamErrors` |
 | GitHub API errors | Token mint fails. | `access-token-error`, one retry after 60 s (ADR-022, [Section 5.10.2](05-execution.md)). | Automatic. | `PlumblineJobFailureRatioHigh` |
 | The roles read different configuration files | Roles with different settings, for example during the two update steps of [Section 12.2.6](12-h3xinfra-deployment.md) | Each role exports the SHA-256 of its file (`plumbline_config_info`). | Finish the update order of Section 10.7.1. | `PlumblineConfigMismatch` |
@@ -1384,7 +1384,7 @@ sum by (host, code) (increase(plumbline_depot_http_upstream_requests_total[1h]))
 Actions:
 
 1. If a volume is not attached, follow the Longhorn procedure of the cluster.
-2. If the volume is full, delete cache entries with `POST /plumbline/v1/depot/purge` of the extension API ([Section 7.4](07-api-reporting-events.md), [Section 6.6](06-depot.md)). Then raise the volume size.
+2. If the volume is full, delete cache entries with `POST /plumbline/v1/depot/purge` of the extension API ([Section 7.4](07-api-reporting-events.md), [Section 6.6](06-depot.md)). Then raise the volume size. The purge goes to each replica. If one replica does not answer, the answer is `502` with the code `depot-partial` (ADR-027). Repeat the call when the replica is ready.
 3. Dispatch starts again by itself when one replica is ready.
 4. For upstream errors of one host, check the status page of that host. A `redirect-not-allowed` error in the `depot-http` log means that the host moved its files to a host outside the allowlist. Then add the new host to the allowlist in Git ([Section 6.6](06-depot.md)).
 

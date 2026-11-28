@@ -703,7 +703,9 @@ Sources: OD-4; r1 EE-223 to EE-227, U-36, U-50; Renovate spec Section 5.12; reno
   - The checksum is the SHA-256 of the merged pool configuration and the job image digest of the pool. A restart with the same checksum and a `passed` row starts no new check.
   - The controller starts one bare Kata Pod `plumbline-validate-<checksum prefix>` with the label `plumbline.h3x.cat/kind: validate`. The Pod has no token, no host rules and no network egress.
   - The wrapper branch `PLUMBLINE_MODE=validate` runs `renovate-config-validator --strict` on the mounted configuration. The exit code and the termination message give the result.
-  - Exit code 0 gives `passed`. Exit code 1 gives `failed`. Each other end gives `error` and a retry after 1, 5 and 15 minutes (initial).
+  - Exit code 0 gives `passed`. Exit code 1 gives `failed`. Each other end of a Pod that ran gives `error` and a retry after 1, 5 and 15 minutes (initial).
+  - A quota refusal at the create of the Pod is not an error. The row stays `pending`, and the controller tries again every 30 s (initial).
+  - The cleanup keeps the newest 10 rows of each pool. It also keeps each row in `pending` or `running` and each row of a checksum that a pool uses.
   - The gate `config-check` is open only for `passed`. The states `failed` and `error` hold the pool and raise an alert ([Section 10.5](10-operations.md)).
   - The admission policy has a second allowed Pod shape for the label `kind: validate` ([Section 5.8](05-execution.md)).
 - **Alternatives.** A row of the table `job` with a mode column: rejected, because each job rule then needs an exception. A check in the server process: rejected by ADR-018.
@@ -726,7 +728,10 @@ Sources: review (Section 4.9, Section 5.4, Section 9.5); ADR-002, ADR-016, ADR-0
   - The table `job_cancel` has a column `reason` with the values `user`, `suspend` and `removed`. App Sync writes a row for each active job of a suspended or removed organization or repository. The outcome is `cancelled`, without a retry ([Section 5.10](05-execution.md)).
   - A purge changes only `pending` rows. Adoption handles an active row without a Pod.
   - App Sync skips an installation whose account is in no tenant. It logs a warning and sets a gauge. The inbox map ignores the webhooks of that installation.
+  - A release deletes the `job_attempt` row of the released attempt and revokes its token row. If a follow-up entry waits for the same repository, the release uses case B of the retry with the outcome `infra-failure`.
   - Before a retry, the controller deletes the Pod and the Secret and waits until both are gone.
+  - The controller flushes the stdout of one job at most one time each second (initial). This bounds the number of fenced transactions (RISK-24).
+  - The task insert of a scheduler fire does nothing if a task with the same key waits.
   - The columns `job_attempt.flags` and `job_history.flags` keep the flags of the classifier. The extension API shows them, and a counter counts them.
   - The redelivery of failed webhook deliveries keeps its position in `platform.redelivery_after` and compares deliveries by their GUID ([Section 4.2](04-discovery-scheduling.md)).
 - **Alternatives.** A quota refusal as a final failure: rejected, because a full quota is a normal state. A default tenant for unknown installations: rejected, because any GitHub account can install a public App.
@@ -745,9 +750,10 @@ Sources: review (Section 4.2, Section 4.3, Section 4.9, Section 5.1, Section 5.9
 - **Decision.**
   - [Section 10.9](10-operations.md) gives a reference of all chart values with type, default and meaning. It is the source of `values.schema.json`.
   - The product repository has a second chart, `plumbline-job-namespace`. It has the admission policy, the ResourceQuota, the PriorityClass, the RBAC objects and the network policies of the job namespace.
+  - The two charts have the same version. The second chart does not make the namespace.
   - The kind tests install both charts. On h3xinfra, Terraform layer `35-plumbline` applies the rendered output of the second chart. Thus the ownership split of ADR-020 stays.
   - The controller Deployment uses a rolling update with `maxSurge: 0` and `maxUnavailable: 1`.
-  - The chart has the headless Service `depot-http-headless`. The API and the controller find each replica through it ([Section 6.6](06-depot.md)).
+  - The chart has the headless Service `depot-http-headless`. The key `depot.http.replicaService` names it. The API and the controller find each replica through it ([Section 6.6](06-depot.md)).
   - The Dockerfile of the job image takes the CA certificate from a named build context `ca`. The image label `plumbline.h3x.cat/ca-sha256` gives the fingerprint, or `none`.
   - The controller refuses a pool image whose fingerprint label is different from the fingerprint of its internal CA ([Section 5.3](05-execution.md)).
   - The public certificate of coderpunch is the file `deploy/coderpunch/ca/plumbline-ca.crt` in the product repository. The owner makes the CA before the first image build of M0.
@@ -800,7 +806,8 @@ Sources: review (Section 2.2, Section 2.3, Section 3.2, Section 4.5); ADR-013.
 - **Decision.**
   - [Section 7.1](07-api-reporting-events.md) gives the timeouts for each role. `plumbline-webhook` keeps the values of the prototype. `plumbline-api` sets a write limit in each handler. `depot-http` has a write limit that moves forward at each write.
   - `depot-http` never sends a credential upstream. A request with `Authorization`, `Cookie`, `Proxy-Authorization` or `Private-Token` gets `400` with the code `credentials-not-allowed` ([Section 6.6](06-depot.md)).
-  - If the answer of the leader is not stored, each waiter makes its own upstream request under the host budget. The key skips single flight for 60 s (initial).
+  - If the answer of the leader is not stored, each waiter makes its own upstream request under the host budget. The key gets the mark `uncacheable` and skips single flight for 60 s (initial).
+  - The release allowlist of the mirror has four hosts: three tool hosts and the host of the OSV export for the `remediate` scan.
   - A purge or a statistics call goes to each replica. If one replica fails, the answer is `502` with the code `depot-partial` and the result of each replica.
   - The gate that closes dispatch for a failed depot closes only when all replicas fail.
 - **Alternatives.** A relay of the credential without a store: rejected, because the depot then sends a job credential from its own address.
@@ -820,6 +827,8 @@ Sources: review (Section 6.2, Section 6.6, Section 6.9, Section 7.1); ADR-009, A
   - A listed test of a later milestone must pass at its own milestone. If it fails there, the requirement is open again.
   - The conformance test covers the 30 operations of M3 at the exit of M3, and all 35 operations at the exit of M5. FR-API-001 is accepted at M5.
   - FR-OPS-012 uses the kubelet series of the Pod sandbox for CPU and memory. Its milestone is M2, after test T8.
+  - FR-OPS-013 to FR-OPS-015 and test UT-22 move from M6 to M4, because EE-210 needs the TLS options in M4. Spike SP-17 moves to M2.
+  - Each requirement must have one or more tests that are due at its milestone or earlier. The check of Section 13.3 proves it.
   - The spikes SP-20 and SP-21 and the risk RISK-24 are new ([Section 13.2](13-testing-milestones.md), [Section 13.6](13-testing-milestones.md)).
   - If test T1 fails, a new ADR and a design task for a warm pool come before the exit of M1. The estimate does not contain this task.
 - **Alternatives.** A move of each requirement to the milestone of its last test: rejected, because most later tests are chaos tests and measurements of a function that works earlier.
@@ -869,7 +878,9 @@ Sources: review (Appendix A); Renovate spec Section 6, Section 7, Section 9, App
   - The GitHub permission lookup had no rule for errors, for pages and for public repositories.
   - The default CSP stopped the redirect of the sign-out to the identity provider.
 - **Decision.**
-  - TM-28 and [Section 11.7](11-security.md) state the real limit of the ruleset. Spike SP-20 tests it in M0. An alert shows a push of the App to the default branch that is not a merge.
+  - TM-28 and [Section 11.7](11-security.md) state the real limit of the ruleset. Spike SP-20 tests it in M0.
+  - The inbox worker counts a suspect push: a `push` event on the default branch from the bot whose commit is not the merge commit of a pull request of the bot. An alert fires on the first one ([Section 11.5](11-security.md)).
+  - The admin token file of `depot-http` can have two lines, so a token change has no gap.
   - The CI gate of `h3xinfra-private` verifies the attestation of the two image digests ([Section 12.2](12-h3xinfra-deployment.md)).
   - [Section 11.3](11-security.md) gives a change procedure for each secret.
   - [Section 8.4](08-auth-rbac-ui.md) gives the error map and the page rule of the permission lookup. The column `repo.private` tells if a repository is public. Spike SP-21 confirms the lookup call before M3.
