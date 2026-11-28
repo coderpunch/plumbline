@@ -860,7 +860,7 @@ Sources: review (Section 4.1, Section 4.5); OD-2; ADR-008, ADR-017; Renovate spe
 - **Status.** Accepted (review default), 2026-11-28. The owner can change it.
 - **Context.** A comparison with the Renovate specification found rows with the treatment "covered" where Plumbline changes an EE contract or a default.
 - **Decision.**
-  - EE-003, EE-071, EE-113, EE-208, EE-238 and EE-241 are `partial`. [Appendix A](appendix-a-ee-parity.md) gives each limit: one form of the App key, job VMs on amd64 only, Plumbline metric names in a scrape, a subset of the HTTPS client options and a closed set of pool keys.
+  - EE-003, EE-071, EE-208, EE-238 and EE-241 are `partial`. [Appendix A](appendix-a-ee-parity.md) gives each limit: one form of the App key, job VMs on amd64 only, a subset of the HTTPS client options and a closed set of pool keys.
   - EE-201 to EE-205 are `substitute`: recording rules give the EE metric names ([Section 10.4](10-operations.md)).
   - [Section 9.9](09-configuration.md) lists each default that is different from the EE default.
   - `/health` is on the public listeners of `plumbline-api` and `plumbline-webhook`.
@@ -869,7 +869,7 @@ Sources: review (Section 4.1, Section 4.5); OD-2; ADR-008, ADR-017; Renovate spe
   - Section 4.11 lists the functions of Mend Remediate that the OSV substitute does not have.
   - [Section 1.5](01-requirements.md) names job VMs on arm64 and free Pod settings of a pool as out of scope.
 - **Alternatives.** Job VMs on arm64: not possible on h3xinfra, because Kata runs only on the amd64 nodes.
-- **Consequences.** The parity counts are 192 covered, 14 partial and 31 substitute rows.
+- **Consequences.** The parity counts are 193 covered, 13 partial and 31 substitute rows.
 
 Sources: review (Appendix A); Renovate spec Section 6, Section 7, Section 9, Appendix C; ADR-006, ADR-011.
 

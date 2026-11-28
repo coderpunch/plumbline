@@ -638,12 +638,12 @@ The script `gen.py` checked the traces. The results are:
 - Each trace refers to an EE row, a U-item, an ADR, an OD, a Q or an R that exists.
 - Each requirement has exactly one "must".
 
-Each EE row has one treatment (Appendix A). ADR-033 changed the treatment of 11 class A rows after the review of 2026-11-28. The class A and B rows have these treatments:
+Each EE row has one treatment (Appendix A). ADR-033 changed the treatment of 10 class A rows after the review of 2026-11-28. The class A and B rows have these treatments:
 
 | Treatment | Class A | Class B |
 | --- | --- | --- |
-| covered | 192 | 0 |
-| partial | 14 | 0 |
+| covered | 193 | 0 |
+| partial | 13 | 0 |
 | substitute | 25 | 6 |
 | pass-through | 0 | 5 |
 | not covered | 4 | 0 |

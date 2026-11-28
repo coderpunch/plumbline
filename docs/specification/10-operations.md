@@ -1518,16 +1518,16 @@ This section owns these EE rows and this U-item. Appendix A gives the full map.
 | EE-101 | Service logs | partial | Level, format and request logger; no debug mode that prints secrets | 10.6 |
 | EE-198 | Metrics switch | covered | Port 9090 always on; the EE switch adds `GET /metrics` on port 8080; ServiceMonitors | 10.4.1 |
 | EE-199 | Server Node.js runtime metrics | substitute | Go runtime and process metrics | 10.4.1 |
-| EE-200 | Worker Node.js runtime metrics | substitute | Per-job disk and time metrics in version 1. The memory metric waits for a source from test T8 (Section 10.4). | 10.4.4, 10.4.5 |
-| EE-201 | `mend_renovate_queue_size` | covered | `plumbline_queue_size`; EE name through a recording rule | 10.4.4, 10.4.8 |
-| EE-202 | `mend_renovate_queue_max_wait` | covered | `plumbline_queue_max_wait`; recording rule | 10.4.4, 10.4.8 |
-| EE-203 | `mend_renovate_worker_queue_size` | covered | `plumbline_worker_queue_size`; recording rule | 10.4.4, 10.4.8 |
-| EE-204 | `mend_renovate_worker_queue_max_wait` | covered | `plumbline_worker_queue_max_wait`; recording rule | 10.4.4, 10.4.8 |
-| EE-205 | `mend_renovate_job_wait_time` | covered | Summary `plumbline_job_wait_time` and histogram `plumbline_job_wait_seconds`; recording rules | 10.4.5, 10.4.8 |
-| EE-238 | Images | covered | Own attested images, pinned by index digest | 10.9.1 |
+| EE-200 | Worker Node.js runtime metrics | substitute | Per-job disk and time metrics; CPU and memory from the kubelet series of the Pod through recording rules (Section 10.4.9, ADR-031) | 10.4.4, 10.4.5, 10.4.9 |
+| EE-201 | `mend_renovate_queue_size` | substitute | `plumbline_queue_size`; EE name through a recording rule | 10.4.4, 10.4.8 |
+| EE-202 | `mend_renovate_queue_max_wait` | substitute | `plumbline_queue_max_wait`; recording rule | 10.4.4, 10.4.8 |
+| EE-203 | `mend_renovate_worker_queue_size` | substitute | `plumbline_worker_queue_size`; recording rule | 10.4.4, 10.4.8 |
+| EE-204 | `mend_renovate_worker_queue_max_wait` | substitute | `plumbline_worker_queue_max_wait`; recording rule | 10.4.4, 10.4.8 |
+| EE-205 | `mend_renovate_job_wait_time` | substitute | Summary `plumbline_job_wait_time` and histogram `plumbline_job_wait_seconds`; recording rules | 10.4.5, 10.4.8 |
+| EE-238 | Images | partial | Own attested images, pinned by index digest; the job image is linux/amd64 only (ADR-033) | 10.9.1 |
 | EE-239 | Image runtime facts | substitute | Own images; the job image keeps user `12021` and reports its CLI version | 10.9.1 |
 | EE-240 | Helm chart structure | covered | One chart, parts with `enabled` values, no shared PVC | 10.9.2 |
-| EE-241 | Worker pools in the chart | covered | `pools` in the values, written into the YAML file | 10.9.2 |
+| EE-241 | Worker pools in the chart | partial | `pools` in the values, written into the YAML file; a closed set of pool keys (ADR-033) | 10.9.2 |
 | EE-242 | Chart Secrets | covered | No Secret from values; Sealed Secrets or Terraform | 10.9.2 |
 | EE-243 | Chart value pitfalls | covered | `values.schema.json`, typed values, unknown keys stop the start | 10.9.2 |
 | EE-245 | Chart distribution | covered | OCI chart on GHCR; chart version equals the Plumbline version | 10.9.2 |

@@ -826,7 +826,7 @@ This section owns these EE rows. Appendix A gives the full map.
 | EE-177 | API exposure warning | covered | Public route for `/webhook` only; the UI behind OIDC; the machine API in the cluster or on the LAN | 11.2.3 |
 | EE-206 | Server HTTPS listener | partial | Go subset of `ServerHttpsConfig`; Node.js-only options refused | 11.8.2 |
 | EE-207 | Plain HTTP off | covered | `PLUMBLINE_HTTP_SERVER_DISABLED` | 11.8.2 |
-| EE-208 | Client HTTPS options | covered | CAs added to the system roots; `replaceSystemCAs` gives the EE behavior | 11.8.3 |
+| EE-208 | Client HTTPS options | partial | CAs added to the system roots; `replaceSystemCAs` gives the EE behavior; `rejectUnauthorized` only `true`, `passphrase` and `pfx` refused (ADR-033) | 11.8.3 |
 | EE-209 | Worker to Server TLS | substitute | Job API over TLS with the internal CA in the job image | 11.8.4 |
 | EE-210 | Web UI TLS | covered | The UI uses the server HTTPS options | 11.8.4 |
 | EE-211 | TLS example | covered | cert-manager example | 11.8.4 |

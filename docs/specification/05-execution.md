@@ -2077,7 +2077,7 @@ This file owns 35 rows of the parity map (design Part E). [Appendix A](appendix-
 
 | ID | Feature | Status | Milestone | Plumbline rule | Section | Requirement |
 | --- | --- | --- | --- | --- | --- | --- |
-| EE-003 | GitHub App credentials | covered | M1 | The key only as a file, only in the controller | 5.5.6 | FR-PLAT-005 |
+| EE-003 | GitHub App credentials | partial | M1 | The key only as a PEM file, only in the controller; no one-line form and no `base64://` form (ADR-033) | 5.5.6 | FR-PLAT-005 |
 | EE-004 | GitHub App permissions and events | covered | M1 | Own App name; OSS permission list; 8 events | 5.5.6 | FR-PLAT-006 |
 | EE-058 | Server and Worker split | substitute | M1 | Control plane plus one Kata Pod for each job; no Worker process | 5.1 | FR-EXEC-001 |
 | EE-059 | Worker loop | substitute | M1 | The leader pushes one job into one new Pod; `NOTIFY` wakes the dispatcher | 5.1 | FR-EXEC-003, FR-DISP-001, FR-DISP-002 |
@@ -2085,14 +2085,14 @@ This file owns 35 rows of the parity map (design Part E). [Appendix A](appendix-
 | EE-061 | Version check | substitute | M1 | Image label check before the dispatch | 5.3.2 | FR-DISP-006 |
 | EE-062 | Job payload (`NextJob`) | substitute | M1 | The job Secret: `config.json` for `globalConfig`, `env` for `settings.env`; the job API decides the log key | 5.2, 5.4 | FR-EXEC-004 |
 | EE-063 | Job result (`CompleteJob`) | substitute | M1 | Pod status and the four uploads | 5.3, 5.9 | FR-EXEC-005, FR-RPT-001 |
-| EE-064 | Execution timeout | partial | M1 | `activeDeadlineSeconds`, at most 50 minutes; EE allows 60 | 5.6 | FR-EXEC-015 |
+| EE-064 | Execution timeout | partial | M1 | `activeDeadlineSeconds`, at most 50 minutes, default 30; the EE default is 60 | 5.6 | FR-EXEC-015 |
 | EE-065 | Single-job Worker | covered | M1 | The normal mode | 5.1 | FR-EXEC-001 |
 | EE-066 | Exit after inactivity | not covered | — | No idle Worker exists (U-16) | 5.14.2 | FR-EXEC-003 |
 | EE-067 | Worker file cleanup | substitute | M1 | The VM and its disks go away after each job (U-47) | 5.1 | FR-EXEC-016 |
 | EE-068 | Disk usage warning | covered | M1 | Wrapper `df`; the same filter and threshold; a metric | 5.3.5 | FR-EXEC-014 |
 | EE-069 | Graceful stop | substitute | M1 | Controller updates never stop jobs; a drain requeues | 5.10.3 | FR-EXEC-017, FR-EXEC-018 |
 | EE-070 | Node.js options | covered | M1 | `NODE_OPTIONS`, `RENOVATE_NODE_OPTIONS` through `env` | 5.4.6 | FR-EXEC-023 |
-| EE-071 | Worker image variants | covered | M1 | Slim by default; the full image for listed pools | 5.3.1 | FR-EXEC-010 |
+| EE-071 | Worker image variants | partial | M1 | Slim by default; the full image for listed pools; linux/amd64 only (ADR-033) | 5.3.1 | FR-EXEC-010 |
 | EE-072 | Process-group kill | covered | M1 | `RENOVATE_X_EXEC_GPID_HANDLE=true` in the image | 5.3.1 | FR-EXEC-010 |
 | EE-073 | Bundled CLI version | covered | M1 | One pinned version; a pool override; `renovateVersion` | 5.3.2 | FR-EXEC-011 |
 | EE-074 | Worker health and metrics endpoint | substitute | M1 | The controller watches the Pod; per-job metrics | 5.1, 5.3.5 | FR-EXEC-012 |
@@ -2113,7 +2113,7 @@ This file owns 35 rows of the parity map (design Part E). [Appendix A](appendix-
 | EE-232 | CLI options that the Server sets | covered | M1 | The fixed keys of `config.json` | 5.4.1 | FR-JOBCFG-001 |
 | EE-236 | Global-only options | covered | M1 | Any global-only option in the layers; exec options only in pools | 5.4.5 | FR-JOBCFG-003 |
 
-Counts: 23 covered, 10 substitute, 1 partial, 1 not covered.
+Counts: 21 covered, 10 substitute, 3 partial, 1 not covered.
 
 ### 5.14.2 Undocumented EE behaviors
 

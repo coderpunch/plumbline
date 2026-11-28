@@ -31,15 +31,15 @@ The counts for each class and treatment are:
 
 | Treatment | Class A | Class B | Class C | All |
 | --- | --- | --- | --- | --- |
-| covered | 192 | 0 | 0 | 192 |
-| partial | 14 | 0 | 0 | 14 |
+| covered | 193 | 0 | 0 | 193 |
+| partial | 13 | 0 | 0 | 13 |
 | substitute | 25 | 6 | 0 | 31 |
 | pass-through | 0 | 5 | 0 | 5 |
 | not covered | 4 | 0 | 0 | 4 |
 | not applicable | 0 | 0 | 8 | 8 |
 | **All** | **235** | **11** | **8** | **254** |
 
-OD-4 changed the counts of design.md Part D.1. The rows EE-223, EE-224, EE-225 and EE-227 moved from substitute to pass-through. EE-226 moved from covered to pass-through. ADR-033 changed the counts again after the review of 2026-11-28. EE-003, EE-071, EE-113, EE-208, EE-238 and EE-241 moved from covered to partial. EE-201 to EE-205 moved from covered to substitute. ADR-031 moved the first milestone of EE-206, EE-207 and EE-208 from M6 to M4.
+OD-4 changed the counts of design.md Part D.1. The rows EE-223, EE-224, EE-225 and EE-227 moved from substitute to pass-through. EE-226 moved from covered to pass-through. ADR-033 changed the counts again after the review of 2026-11-28. EE-003, EE-071, EE-208, EE-238 and EE-241 moved from covered to partial. EE-201 to EE-205 moved from covered to substitute. ADR-031 moved the first milestone of EE-206, EE-207 and EE-208 from M6 to M4.
 
 The first milestone of each row is:
 
@@ -54,7 +54,7 @@ Each section owns these rows:
 | EE rows | 10 | 60 | 35 | 4 | 76 | 26 | 0 | 24 | 10 | 1 | 8 | 254 |
 | U-items | 4 | 18 | 9 | 1 | 14 | 6 | 1 | 1 | 0 | 0 | 0 | 54 |
 
-The partial rows are EE-003, EE-029, EE-064, EE-071, EE-093, EE-098, EE-101, EE-113, EE-190, EE-194, EE-206, EE-208, EE-238 and EE-241. 4 class A rows are not in Plumbline: EE-066, EE-091, EE-235, EE-246.
+The partial rows are EE-003, EE-029, EE-064, EE-071, EE-093, EE-098, EE-101, EE-190, EE-194, EE-206, EE-208, EE-238 and EE-241. 4 class A rows are not in Plumbline: EE-066, EE-091, EE-235, EE-246.
 
 The script made these checks:
 
@@ -186,7 +186,7 @@ The table has one row for each EE feature of r1 §1.
 | EE-110 | Server version header | A | covered | `plumbline-api` | Section 7.2 | M1 | FR-API-010 | `Plumbline-Version`; EE header name only in `ee` compat mode. |
 | EE-111 | Health endpoint | A | covered | all roles | [Section 7.10](07-api-reporting-events.md) | M1 | FR-API-023 | `/health` on the public listeners of `plumbline-api` and `plumbline-webhook`; `/livez` and `/readyz` on each role (ADR-033) |
 | EE-112 | Internal Worker API | A | substitute | `plumbline-api` (job API) | [Section 7.5](07-api-reporting-events.md) | M1 | FR-EXEC-005, FR-API-021 | Plumbline job API on `plumbline-api` port 8444 (U-13). |
-| EE-113 | `GET /metrics` (`getPrometheusMetrics`) | A | partial | `plumbline-api` | Section 7.3 | M1 | FR-API-001, FR-API-019 | Plus the separate metrics port. Limit: a scrape shows the Plumbline metric names. Recording rules give the EE names (Section 10.4, ADR-033). |
+| EE-113 | `GET /metrics` (`getPrometheusMetrics`) | A | covered | `plumbline-api` | Section 7.3 | M1 | FR-API-001, FR-API-019 | Plus the separate metrics port. A scrape shows the Plumbline metric names. The rows EE-201 to EE-205 give the EE names as a substitute (Section 10.4, ADR-033). |
 | EE-114 | `POST /system/v1/sync` (`requestAppSync`) | A | covered | `plumbline-api` | Section 7.3 | M1 | FR-API-001, FR-API-014 | — |
 | EE-115 | `POST /system/v1/jobs/purge` (`purgeFailedJobs`) | A | covered | `plumbline-api` | Section 7.3 | M3 | FR-API-001, FR-API-014 | — |
 | EE-116 | `POST /system/v1/jobs/add` (`enqueueRepoJob`) | A | covered | `plumbline-api` | Section 7.3 | M1 | FR-API-001, FR-API-014 | — |

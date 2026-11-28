@@ -209,7 +209,7 @@ CREATE TABLE tenant (
 CREATE TABLE org (
     id                   bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     tenant_id            text        NOT NULL REFERENCES tenant (id),
-    platform_key         text        NOT NULL UNIQUE,    -- GitHub account ID as text
+    platform_key         text        NOT NULL UNIQUE,    -- account, namespace or project ID as text
     name                 text        NOT NULL CHECK (name ~ '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$'),
     name_lower           text        GENERATED ALWAYS AS (lower(name)) STORED,
     installation_id      bigint      UNIQUE,
@@ -280,6 +280,8 @@ Column rules:
 | `repo.effective_*`, `config_file_name`, `dashboard_issue`, `package_files` | `plumbline-api` writes them from the last report. The webhook rules use them ([Section 4.5](04-discovery-scheduling.md)). |
 | `repo.vulnerable_at` | The `remediate-scan` task sets it. While the value is there, the scheduler adds the priority boost of ADR-021 ([Section 4.11](04-discovery-scheduling.md)). |
 | `repo.last_job_id` | No foreign key, because history rows expire. |
+| `org.platform_key` | The GitHub account ID, the GitLab namespace ID or the Bitbucket Data Center project ID, as text ([Section 4.2](04-discovery-scheduling.md), ADR-032). |
+| `org.installation_id` | The GitHub App installation ID. `NULL` on GitLab and Bitbucket Data Center. |
 | `org.rate_hold_until` | The controller sets it from the `GET /rate_limit` hold ([Section 6.7](06-depot.md)). |
 | `org.last_dispatch_at`, `tenant.last_dispatch_at` | The round-robin keys of the claim order (U-23). |
 | `platform.endpoint` | Must end with `/`. The start check of EE-002 and this constraint agree. |
@@ -644,6 +646,7 @@ CREATE TABLE pool_check (
 - `webhook_inbox.delivery_id` is the `X-GitHub-Delivery` value. A redelivery has the same ID, so the primary key removes duplicates (P1 §4.3).
 - `webhook_inbox.body` is the raw request body as bytes (ADR-029). `plumbline-webhook` checks its size and its signature and does not parse it. `event` is the value of the header `X-GitHub-Event`.
 - `webhook_inbox.action` is `NULL` at the insert. The inbox worker of `plumbline-api` parses the body and sets `action` from the top-level field `action` (Section 3.3.11). A body that is not a JSON object gets `result = 'ignored'` and `error = 'invalid-json'`.
+- `webhook_inbox.error` also holds the rule of an ignored delivery. For an installation without a tenant, the row gets `result = 'ignored'` and `error = 'no-tenant'` ([Section 4.5](04-discovery-scheduling.md), ADR-026).
 - `pool_check` has one row for each pool and each pool checksum (ADR-025). [Section 5.16](05-execution.md) defines the checksum, the states and the retries. The dispatch gate `config-check` of a pool is open only while the row of its current checksum has the state `passed`. `message` holds the last 4096 bytes of the validator output as opaque text. The check is not a row of the table `job`.
 - A quota refusal or an API server failure at the create of the check Pod is not an `error`. The row stays `pending`, and the controller tries again each 30 s (initial). `attempts` does not go up. Only a Pod that ran and ended without the exit code 0 or 1 gives `error` (ADR-025).
 - `platform.last_valid_webhook_at` gives `Status.webhooks.lastValidWebhookReceived` (OA:L2730-L2769). The inbox worker of `plumbline-api` updates it. Thus, the value stays after the inbox rows expire.
