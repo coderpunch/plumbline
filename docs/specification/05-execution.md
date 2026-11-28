@@ -163,7 +163,7 @@ Failure of a step:
 | --- | --- | --- |
 | 2: mint | Nothing to revoke. | `access-token-error`, one retry (Section 5.10). |
 | 4: Valkey user | Revoke the token. | `infra-failure`. If `depot-kv` is down, [Section 6.9](06-depot.md) decides whether the job runs without L1. |
-| 5 or 6: the ResourceQuota refuses the create | Revoke the token. Delete the Valkey user and the Secret. Release the claim. The gate `quota` closes ([Section 4.9](04-discovery-scheduling.md)). | No outcome, no history row, no alert. The row is `pending` again. |
+| 5 or 6: the ResourceQuota refuses the create | Revoke the token. Delete the Valkey user and the Secret. Release the claim. The gate `quota` closes ([Section 4.9](04-discovery-scheduling.md)). | No outcome, no history row, no alert. The row is `pending` again. The follow-up case below is the one exception. |
 | 5 or 6: the API server is not available | The same release. The gate `kube-api` closes (Section 4.9). | No outcome, no history row, no alert. |
 | 5 or 6: an admission denial or an object that is not valid | Revoke the token. Delete the Valkey user and the Secret. | `infra-failure` and the alert `PlumblineJobPodCreateDenied` ([Section 10.5](10-operations.md)), because this case is a Plumbline bug. |
 | 7: patch | Retry the patch. Adoption repairs it after a restart (Section 5.10). | No change. |
@@ -573,7 +573,7 @@ The wrapper is a bash script of approximately 190 lines. It has two modes. The P
 7. It uploads, in this order, each with a size cap: the disk data, the debug log, the report, and the repository cache. Before the upload of the debug log and the report, it replaces each value of the Secret key `redact` with `**redacted**`. If this step fails, that file does not go up. The cache goes up only after exit code 0 or a `Repository finished` line, and never after SIGTERM (P3 §5.5). An unchanged cache does not go up.
 8. It exits with the exit code of the CLI, or with 143 after SIGTERM.
 
-Each upload has the header `Plumbline-Content-SHA256` with the SHA-256 of the decoded body. The job API checks it for the repository cache (Section 6.2). Each upload has at most 3 tries.
+Each upload has the header `Plumbline-Content-SHA256` with the SHA-256 of the decoded body. The job API checks it for the repository cache (Section 6.2). Each upload has at most 3 tries. The job API answers `400` with the code `invalid-body` for a report or a repository cache whose format it cannot read. It answers `422` only for a `Plumbline-Content-SHA256` value that does not match ([Section 7.5](07-api-reporting-events.md)). The wrapper logs each answer that is not `2xx` and continues.
 
 The allowlist of exported names is the I-01 list (design Part C.1):
 
@@ -1148,8 +1148,8 @@ A repository can extend a preset of another private repository of the same organ
 
 | Item | Rule |
 | --- | --- |
-| Setting | `tenants[].presetRepositories`: a list of `<owner>/<repo>` values, at most 5 ([Section 9.2](09-configuration.md)) |
-| Scope | Each value must be a repository of the installation of the job repository. Thus, `<owner>` is the organization of the job. |
+| Setting | `tenants[].presetRepositories`: a list of `<org>/<repo>` names, at most 5 names ([Section 9.2](09-configuration.md)) |
+| Scope | Each `<org>` is in `orgs` of the tenant (CHK-07). The controller uses, for one job, only the names whose `<org>` is the organization of the job repository. One token covers one installation. |
 | When | The controller mints the preset token in step 2 of Section 5.1.5, after the job token. It mints none if the list is empty. It leaves out the job repository, because the job token covers it. |
 | Request | `POST /app/installations/{installation_id}/access_tokens` with `{"repositories": ["<repo>", ...], "permissions": {"contents": "read", "metadata": "read"}}` |
 | Checks | The checks 1 to 4 of Section 5.5.2, with this request: `repository_selection` is `selected`, `repositories` equals the list, and `permissions` equals the request. |
@@ -1727,7 +1727,7 @@ Plumbline has one closed `outcome` enum (U-09). Each value has one meaning:
 | `infra-failure` | The Pod did not start, the node or the sandbox went away, or a drain or eviction stopped it. | `worker-failure` | `infra-failure` | Unchanged; `unknown` after the second failure in a row | One |
 | `access-token-error` | The mint failed or its response did not pass the checks. | `access-token-error` | — | Unchanged | One, after 60 s |
 | `cancelled` | A user or the system cancelled the job. A user cancels through the API or the UI. The system (App Sync) cancels an active job at a suspend or a removal ([Section 4.3](04-discovery-scheduling.md), ADR-026). | `purged` | `cancelled` | Unchanged | No |
-| `purged` | The purge task or App Sync removed the `pending` entry ([Section 4.7](04-discovery-scheduling.md), U-17). An active job never gets this outcome. | `purged` | — | Unchanged | No |
+| `purged` | The purge task or App Sync removed the `pending` entry ([Section 4.7](04-discovery-scheduling.md), U-17). An active job never gets this outcome. | `purged` | `purged` | Unchanged | No |
 
 Plumbline never sets `error-fetching-new-job`, because it has no fetch loop (U-09). EE has no `cancelled` value, so a cancel shows as `purged` with `plumblineOutcome: cancelled` (ADR-022; J §4.3).
 
@@ -1936,6 +1936,7 @@ Sources: ADR-005, ADR-008, ADR-020, ADR-022, ADR-025, ADR-026; U-14, U-15, U-17;
 - stdout of the CLI stays at `info` level in JSON (`LOG_LEVEL=info`, `LOG_FORMAT=json`). The cluster Loki pipeline also collects it (Renovate spec Section 10.4 R10).
 - The controller follows `pods/log` of the container `renovate` with `follow=true` and `timestamps=true` from the Pod start (ADR-023).
 - It cuts the stream at line ends into chunks of at most 1 s or 256 KiB (initial). The controller cuts a line longer than 1 MiB (initial).
+- The controller flushes the stdout of one job at most one time each second (initial). One flush stores all chunks that wait ([Section 3.3](03-data-model.md)).
 - Before it stores a chunk, it replaces the exact bytes of the secrets that it knows with `**redacted**`. These are the job token, the preset token, the Valkey password, the job API token and the tenant secrets of the job. This is a byte replace, not a parse (ADR-013, ADR-023).
 - It stores each chunk as opaque zstd bytes in PostgreSQL within approximately 1 s ([Section 3.5](03-data-model.md)). The chunks feed the live view of the UI, the EE raw event stream ([Section 7.9](07-api-reporting-events.md)) and the fallback log.
 - After a leader change, the new leader follows the log again with `sinceTime`. It drops the lines whose timestamp is not later than the last stored line.
@@ -1959,7 +1960,7 @@ Limit: the kubelet rotates container logs at 10 Mi, and a follower of a rotated 
 - Logs contain repository data and need access control (Renovate spec Section 5.14). The API returns a log only with `repo:read` or a System API secret or key ([Section 8.4](08-auth-rbac-ui.md)).
 - In Loki, the job ID and the repository are JSON fields, not labels (ADR-023).
 
-Sources: ADR-013, ADR-023; EE-097, EE-100; U-27; r3 §5.12; P1 §5.10; P2 §5.12; P3 §5.10; Renovate spec Sections 5.10, 5.14, 10.4; renovate/lib/logger/index.ts:L22-L25; renovate/lib/logger/bunyan.ts:L56.
+Sources: ADR-013, ADR-023, ADR-026; EE-097, EE-100; U-27; r3 §5.12; P1 §5.10; P2 §5.12; P3 §5.10; Renovate spec Sections 5.10, 5.14, 10.4; renovate/lib/logger/index.ts:L22-L25; renovate/lib/logger/bunyan.ts:L56.
 
 ## 5.12 Placement, concurrency and quotas
 
@@ -2022,7 +2023,7 @@ description: "Plumbline job Pods: never preempt other Pods."
 
 - A job never preempts another Pod. A platform Pod with a higher priority can preempt a job. The job then ends as `infra-failure` and goes back to the queue (rules 5 and 9). (Design decision.)
 - The value `10000` of `h3xinfra-app-background` comes from h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61. The value `1000` is initial.
-- A configuration check Pod counts against the quota as one Pod of class `s` (Section 5.16). It does not count against the caps of Section 5.12.2. If the quota refuses it, the check retries later.
+- The Pod of a configuration check job (class `s`) counts against the ResourceQuota (Section 5.16). It does not count against the caps of Section 5.12.2. If the quota refuses its create, the check stays `pending`, and the controller tries the create again each 30 s (initial).
 - The gate `quota` of [Section 4.9](04-discovery-scheduling.md) reads `status.hard` and `status.used` of this quota (ADR-026).
 
 ### 5.12.4 Memory and disk budget
