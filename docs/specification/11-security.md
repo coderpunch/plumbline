@@ -785,7 +785,7 @@ The tests below check the controls of this section. Tests with an ID in the last
 | Read-only root file system | Each manager in use works with `readOnlyRootFilesystem: true`. | TM-30 | T12 |
 | Valkey ACL command list | A job with the minimal command list shows no `NOPERM`. | TM-13, TM-16 | V1 |
 | Read-only tier | A job with a `%R~` user only warns. | TM-16 | V3 |
-| No cache of credentialed requests | A request with `Authorization` gets `bypass` and no stored entry. | TM-18 | D4 |
+| No cache of credentialed requests | A mirror request with `Authorization` gets `400` `credentials-not-allowed` (result `refused`). `depot-http` sends no upstream request. | TM-18 | D4 |
 | Webhook signature | A delivery with a false or absent signature gets `401` and no inbox row. A body above 25 MiB gets `413`. | TM-01, TM-03 | New |
 | Webhook replay | The same delivery ID two times gives one inbox row. | TM-02 | New |
 | Public route | Requests to `/api`, `/system`, `/plumbline` and `/metrics` through the public host get no Plumbline answer. | TM-04, TM-10 | New |
@@ -794,7 +794,7 @@ The tests below check the controls of this section. Tests with an ID in the last
 | UI session | Cookies have `HttpOnly`, `Secure`, `SameSite=Lax`. A form without the CSRF token gets `403`. | TM-09 | New |
 | Admission policy | The VAP refuses a Pod with another image or RuntimeClass. It also refuses `valueFrom` in `env`, ephemeral containers, Kata annotations and the Secret of another job. It accepts the exact validate Pod of Section 5.16 and refuses a validate Pod with another command, `env` or Secret. The tests follow `tests/helm/test_gitops_pods.py` (r3 §5.8). | TM-25, TM-30, TM-33 | New |
 | Kubernetes RBAC | `kubectl auth can-i --as` for each ServiceAccount gives only the rights of Section 11.4.2. | TM-33 | New |
-| Database grants | The webhook role cannot read the column `payload` of `webhook_inbox`. The API role cannot change the lease row `controller`. | TM-22 | New |
+| Database grants | The webhook role cannot read the column `body` of `webhook_inbox`. The API role cannot change the lease row `controller`. | TM-22 | New |
 | Network policy from a Kata job Pod | The allowed targets connect. LAN, node, Pod, Service and metadata addresses time out. The ARC spike did the same probes (r3 §2.1). | TM-27, TM-29 | New |
 | Cross-tenant Valkey access | A job user of tenant A gets `NOPERM` on a key of tenant B. | TM-17 | New |
 | `depot-http` refusals | A host outside the allowlist, an internal address, and a redirect to a host outside the allowlist all get a refusal. | TM-19 | New |

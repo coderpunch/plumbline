@@ -932,7 +932,7 @@ Layer 35 makes the ResourceQuota `plumbline-jobs` and the PriorityClass `plumbli
 
 `locals.tf` computes the sums from the class values and the overhead copy. A test compares them with this table (DT-09).
 
-The Pod of a configuration check job has class `s` and counts against this quota (Section 5.16). The key `pods` has room for it. When 6 jobs of class `m` run, the other keys have no room, and its create fails. Section 5.16 then gives the retry.
+The Pod of a configuration check job has class `s` and counts against this quota (Section 5.16). The key `pods` has room for it. When 6 jobs of class `m` run, the other keys have no room, and the API server refuses its create. The check then stays `pending`, and the controller tries the create again every 30 s (initial), without a retry count (Section 5.16). Thus, a full quota does not put a pool into the state `error`. The pool starts no job until the check passes.
 
 ### 12.6.4 Job network policies
 

@@ -1478,7 +1478,24 @@ Actions:
 2. If the Argo CD roles have the new hash, apply layer `35-plumbline`.
 3. If a Pod of one role has an old hash, Kubernetes did not restart it. Check the `checksum/config` annotation of its Deployment.
 
-Sources: ADR-005, ADR-008, ADR-009, ADR-015, ADR-016, ADR-019, ADR-022, ADR-025, ADR-026, ADR-027; r2 §7.4, §9; r3 §9; P1 §4.1, §13.1; P2 §9.4 (S5); Sections 6.3, 6.5, 6.10, 7.4, 12.2.4, 12.2.6; `renovate/lib/util/merge-confidence/index.ts:L284-L298`; `terraform/layers/22-monitoring/platform-health-rules.yaml`; `valkey-cli` variable `VALKEYCLI_AUTH` (https://valkey.io/topics/cli/, accessed 2026-11-28).
+### 10.10.18 Suspect push (`PlumblineSuspectPush`)
+
+The Plumbline bot pushed to a default branch, and the commit is not the merge of a pull request of the bot ([Section 11.5](11-security.md), TM-28). Code in a job can have used the job token for this push.
+
+Checks:
+
+1. Read the log of `plumbline-api` for the line of the suspect push. It names the repository, the commit and the delivery ID.
+2. Look at the commit in the Activity view of the repository in GitHub.
+3. A repository with `automergeType: branch` gives this event in normal operation. Then the commit is a dependency update of the bot.
+
+Actions:
+
+1. If the commit is a normal branch automerge, no action is necessary.
+2. Else set `PLUMBLINE_DISPATCH_ENABLED=false` and revert the commit in the repository.
+3. Find the job that ran for the repository at the time of the push. Read its log and the repository change that it ran.
+4. Follow the incident steps of [Section 11.3](11-security.md) for the job token and the App key.
+
+Sources: ADR-005, ADR-008, ADR-009, ADR-015, ADR-016, ADR-019, ADR-022, ADR-025, ADR-026, ADR-027, ADR-034; r2 §7.4, §9; r3 §9; P1 §4.1, §13.1; P2 §9.4 (S5); Sections 6.3, 6.5, 6.10, 7.4, 12.2.4, 12.2.6; `renovate/lib/util/merge-confidence/index.ts:L284-L298`; `terraform/layers/22-monitoring/platform-health-rules.yaml`; `valkey-cli` variable `VALKEYCLI_AUTH` (https://valkey.io/topics/cli/, accessed 2026-11-28).
 
 ## 10.11 Parity rows of this section
 
