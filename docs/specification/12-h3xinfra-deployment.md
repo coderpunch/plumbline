@@ -212,7 +212,7 @@ Terraform writes these Secrets:
 | `plumbline-internal-ca` | `cert-manager` | `tls.crt` (from `plumbline-ca.crt`), `tls.key` | `ca.key` | cert-manager only |
 | `plumbline-ui-oidc` | `plumbline` | `client-secret` | `oidc.client_secret` | Envoy Gateway |
 
-The `pgpass` lines use the host `plumbline-pg-rw.plumbline-system.svc`, the port `5432` and the database `plumbline` ([Section 3.1](03-data-model.md)). Each role gets only its own lines.
+The `pgpass` lines use the host `plumbline-pg-rw.plumbline-system.svc`, the port `5432` and the database `plumbline` ([Section 3.1](03-data-model.md)). Each role gets only its own lines. The key `pgpass` mounts at `/etc/plumbline/secrets/pg/pgpass`, and the chart sets `PGPASSFILE` to it ([Section 10.9](10-operations.md)).
 
 The tenant host rules of coderpunch hold the GHCR read-only token (Section 12.9.6, Q8). The controller copies them into each job `config.json`. This is a residual risk that the owner accepted (Q8, [Section 11.7](11-security.md)).
 
@@ -258,7 +258,7 @@ spec:
 | --- | --- | --- | --- | --- |
 | `plumbline-job-api` | `plumbline` | `plumbline-job-api-tls` | `plumbline-api.plumbline.svc` and the long form | `plumbline-api` port 8444 |
 | `plumbline-depot-kv` | `plumbline` | `plumbline-depot-kv-tls` | `depot-kv.plumbline.svc` and the long form | `depot-kv` port 6379 |
-| `plumbline-depot-http` | `plumbline` | `plumbline-depot-http-tls` | `depot-http.plumbline.svc` and the long form | `depot-http` ports 8443 and 8445 |
+| `plumbline-depot-http` | `plumbline` | `plumbline-depot-http-tls` | `depot-http.plumbline.svc` and the long form. `*.depot-http-headless.plumbline.svc` and the long form, for the Pod names of the replicas under the headless Service `depot-http-headless` ([Section 6.6](06-depot.md), ADR-027). | `depot-http` ports 8443 and 8445 |
 | `plumbline-pg-server` | `plumbline-system` | `plumbline-pg-server-tls` (label `cnpg.io/reload`) | `plumbline-pg-rw`, `plumbline-pg-ro`, `plumbline-pg-r`, each also with `.plumbline-system` and `.plumbline-system.svc` (the CNPG example form) | `plumbline-pg` |
 
 The PostgreSQL server certificate comes from the same CA (design decision). CNPG takes it through `spec.certificates.serverTLSSecret` (a Secret of type `kubernetes.io/tls` with `tls.crt` and `tls.key`) and `serverCASecret` (a Secret with the key `ca.crt`). The cert-manager example of CNPG sets both fields to the same Secret, as Section 12.2.7 does (CNPG documentation, `docs/src/certificates.md`, sections "Server certificates" and "Cert-manager example", accessed 2026-11-28). CNPG still makes and manages the client certificates. Thus, every client uses one CA file, `PGSSLROOTCERT=/etc/plumbline/ca/ca.crt`, with `PGSSLMODE=verify-full`.
@@ -385,11 +385,11 @@ depotKv: {enabled: false}
 depotHttp: {enabled: false}
 podDisruptionBudget: {enabled: false}
 serviceMonitors: {enabled: true, namespaces: [plumbline-system, plumbline]}
-prometheusRules: {enabled: true, namespace: monitoring}
+prometheusRules: {enabled: true, namespace: monitoring, labels: {app.kubernetes.io/part-of: kube-prometheus-stack, release: h3xinfra-monitoring-main}}
 grafanaDashboard: {enabled: true, namespace: monitoring, folder: Plumbline}
 ```
 
-`controller.tf` adds these values from Terraform: the image, the App ID, `PLUMBLINE_DISPATCH_ENABLED` from `dispatch_enabled`, and `podAnnotations.checksum/config`.
+`controller.tf` adds these values from Terraform ([Section 10.9](10-operations.md)): `image.tag` (the image), `controller.env.PLUMBLINE_GITHUB_APP_ID` (the App ID), `controller.dispatchEnabled` (from `dispatch_enabled`) and `config.checksum`.
 
 - The controller runs on the arm64 nodes, away from the Kata nodes. The ARC controller uses the same rule for its App key (h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/controller-values.yaml:L41-L44).
 - The arm64 agent nodes are `h3xpi04` and `h3xpi05` (inventory/production/hosts.yml:L24-L56). The server nodes `h3xpi01` to `h3xpi03` have the taint `CriticalAddonsOnly=true:NoSchedule` (inventory/production/group_vars/k3s_cluster/main.yml:L26-L27). The controller has no toleration. Thus, the anti-affinity puts one replica on `h3xpi04` and one on `h3xpi05`. If one of them is down, the second replica stays `Pending`. The leader on the other node continues.
@@ -580,6 +580,7 @@ plumbline:
       - objects.githubusercontent.com
       - containerbase.github.io
       - nodejs.org
+      - osv-vulnerabilities.storage.googleapis.com   # OSV export for the remediate scan (Section 4.11)
       - developer.mend.io                        # Merge Confidence upstream (ADR-024)
     podAnnotations:
       checksum/sealedsecret-plumbline-depot-http-admin: <checksum>
@@ -673,12 +674,13 @@ The namespace gets a default-deny NetworkPolicy, as `apps/reports` has (h3xinfra
 | `plumbline-webhook` | 8080: Envoy Gateway Pods of `h3xinfra-gateway-pre-shared`; host (probes). 9090: Prometheus. | 53: kube-dns. 5432: `plumbline-pg` instances in `plumbline-system`. |
 | `plumbline-api` | 8080: Envoy Gateway Pods; host (probes). 8444: `plumbline-job` Pods in `plumbline-jobs`. 9090: Prometheus. | 53: kube-dns with the DNS rule. 5432: `plumbline-pg`. 8443 and 8445: `depot-http`. 10443: Envoy Gateway Pods (Keycloak JWKS through the Gateway, as `apps/reports`). 443: `api.github.com` and `github.com` by `toFQDNs` (RBAC calls, GitHub sign-in). |
 | `depot-kv` | 6379: `plumbline-job` Pods in `plumbline-jobs`; `plumbline-controller` in `plumbline-system`. | None |
-| `depot-http` | 8443: `plumbline-job` Pods; `plumbline-controller` (`/readyz`); `plumbline-api` (OSV, [Section 4.11](04-discovery-scheduling.md)). 8445: `plumbline-api`. 9090: Prometheus. Host (probes). | 53: kube-dns with the DNS rule. 443 by `toFQDNs` `matchName`, only to the names of `depotHttp.egressHosts`. These are each `host` and each `redirectTargets` entry of `depot.http.hosts` ([Section 6.6](06-depot.md)). The list also has `developer.mend.io` for the Merge Confidence pass-through (ADR-024). |
+| `depot-http` | 8443: `plumbline-job` Pods; `plumbline-controller` (`/readyz`); `plumbline-api` (OSV, [Section 4.11](04-discovery-scheduling.md)). 8445: `plumbline-api`. 9090: Prometheus. Host (probes). | 53: kube-dns with the DNS rule. 443 by `toFQDNs` `matchName`, only to the names of `depotHttp.egressHosts`. These are each `host` and each `redirectTargets` entry of `depot.http.hosts` ([Section 6.6](06-depot.md)). The list also has `osv-vulnerabilities.storage.googleapis.com` for the OSV export and `developer.mend.io` for the Merge Confidence pass-through (ADR-024). |
 
 Rules for the policies:
 
 - `plumbline-api` port 8080 accepts only the Envoy Gateway Pods and the host. coderpunch has no machine API client in the cluster today. A new EE API client needs its own peer in this policy, or a LAN route ([Section 8.8](08-auth-rbac-ui.md)). The internet route carries no machine API path (Section 12.5.1).
 - Each Plumbline role (`plumbline-webhook`, `plumbline-api`, `plumbline-controller`, `depot-http`) accepts TCP 9090 only from Prometheus. `depot-kv` has no metrics port. The controller reads its `INFO` ([Section 10.1.3](10-operations.md)).
+- `plumbline-controller` and `plumbline-api` reach each `depot-http` replica by its Pod name under the headless Service `depot-http-headless` ([Section 6.6](06-depot.md), ADR-027). The controller uses port 8443 (`/readyz` of each replica). `plumbline-api` uses ports 8443 and 8445 of each replica. The policies select the Pods by label. Thus, the same rules allow the Service address and each Pod address, and port 8445 stays for `plumbline-api` only.
 - `depot-http` is a runc Pod. Thus, `toFQDNs` works for it without test T6. The DNS rule on kube-dns is necessary, because `toFQDNs` learns the addresses from it (h3xinfra-apps@9258439:apps/reports/networkpolicy.yaml:L56-L67).
 - The list `depotHttp.egressHosts` must contain the hosts of `plumbline-config.yaml`. If a host is not in the list, the request fails closed: the upstream connection times out, and `depot-http` answers `502` or `504`. No other workload gets the access. Inspection IN-17 compares the two lists at each change. The address guard of Section 6.6 stays as a second control.
 
@@ -965,7 +967,7 @@ Sources: ADR-006, ADR-010, ADR-020, ADR-025, ADR-027; Q7, Q16, Q18; Section 5.16
 | Item | Owner | Content |
 | --- | --- | --- |
 | ServiceMonitor `plumbline` | Controller release (layer 35) | Namespaces `plumbline-system` and `plumbline`. Selector `app.kubernetes.io/part-of: plumbline`. Endpoint port `metrics` (9090), interval 30 s. It covers the four roles with a metrics port: `plumbline-webhook`, `plumbline-api`, `plumbline-controller` and `depot-http` ([Section 10.4](10-operations.md)). |
-| PrometheusRule `plumbline` in the namespace `monitoring` | Controller release (layer 35) | The alerts of [Section 10.5](10-operations.md) (Section 10.5.2). Labels `app.kubernetes.io/part-of: kube-prometheus-stack` and `release: h3xinfra-monitoring-main`. |
+| PrometheusRule `plumbline` in the namespace `monitoring` | Controller release (layer 35) | The alerts of [Section 10.5](10-operations.md) (Section 10.5.2) and the rule groups `plumbline-depot` and `plumbline-job-resources`. The alerts include `PlumblineSuspectPush` for TM-28 ([Section 11.5](11-security.md)). Labels `app.kubernetes.io/part-of: kube-prometheus-stack` and `release: h3xinfra-monitoring-main`. |
 | PrometheusRule `plumbline-ee-metric-names` in the namespace `monitoring` | Controller release (layer 35) | The EE metric names of [Section 10.4.8](10-operations.md). Same labels. |
 | CNPG PodMonitor | Layer 22 | Add `plumbline-system` to `namespaceSelector.matchNames` of the PodMonitor `h3xinfra-monitoring-cnpg` (terraform/layers/22-monitoring/cnpg-monitoring.tf:L16; the list is `["keycloak", "openwebui"]` today). Then the CNPG replication alerts cover `plumbline-pg`. |
 
@@ -1060,7 +1062,7 @@ After the registration:
 | Change | Repositories | Reason |
 | --- | --- | --- |
 | Add a `ci-ok` aggregate job to CI | `qb-natpmp`, `reports`, `warren` | The ruleset needs a check that each pull request gets |
-| Add a `main` ruleset that requires `ci-ok`, with no bypass for the Plumbline App | `decapcms-gateway`, `qb-natpmp`, `reports`, `warren` | The job token can push to the default branch (r3 §6). The ruleset stops a direct push without a passed check. It does not stop a workflow change that makes `ci-ok` pass (TM-28 of [Section 11.5](11-security.md), ADR-034; test SP-20). |
+| Add a `main` ruleset that requires `ci-ok`, with no bypass for the Plumbline App | `decapcms-gateway`, `qb-natpmp`, `reports`, `warren` | The job token can push to the default branch (r3 §6). The ruleset stops a direct push without a passed check. It does not stop a workflow change that makes `ci-ok` pass (TM-28 of [Section 11.5](11-security.md), ADR-034; test SP-20). The alert `PlumblineSuspectPush` reports a suspect push of the bot to the default branch. |
 | Accept both bots in the actor check | `decapcms-gateway`, `qb-natpmp`, `h3xinfra-runner` | Renovate spec Section 10.4 R3. The cut-over and a rollback then need no workflow change. |
 | Change the texts that name the Mend portal | `h3xinfra-apps` (`renovate.json` L21, L59), `reports` (`renovate.json` L14) | The host rule moves to Plumbline (Section 12.9.6) |
 | No automerge of the Plumbline images | `h3xinfra-apps`, `h3xinfra-private` | A bad job image can break all jobs (ADR-007; P1 §13.1 R-7) |

@@ -7,6 +7,7 @@ This part specifies how Plumbline runs the Renovate CLI for one repository in on
 - The credentials, the resources, the network rules and the admission rules of a job.
 - The status map, cancel, retries and adoption.
 - Logs, placement and quotas.
+- The configuration check job of a pool (Section 5.16).
 
 The `plumbline-controller` leader owns every step in this part (ADR-013). [Section 4.9](04-discovery-scheduling.md) gives the claim order and the gates before a job comes to this part. [Section 7.5](07-api-reporting-events.md) gives the contract of the job API that the wrapper calls.
 
@@ -2155,4 +2156,169 @@ M0 also checks these items of this part:
 - A server-side dry run of the exact Pod passes the admission policy after the RuntimeClass and the toleration plugins (Section 5.8.1).
 - The patch of `ownerReferences` works on the immutable Secret (Section 5.2.5).
 
-Sources: r3 §7; design Part D.0; OD-1.
+Sources: r3 §7; design Part D.0; OD-1; ADR-025, ADR-033.
+
+## 5.16 Configuration check job
+
+### 5.16.1 Purpose and scope
+
+The configuration check is one run of `renovate-config-validator` for the merged Renovate configuration of one pool (ADR-025). It is the check "Meaning" of [Section 9.5](09-configuration.md). Its result decides the dispatch gate `config-check` of that pool ([Section 4.9](04-discovery-scheduling.md)). The first milestone is M1.
+
+The check is not a job of the queue. These rules apply (design decisions of ADR-025):
+
+- It is not a row of the table `job`. It has no repository, no tenant and no job ID.
+- It has no job token, no preset token, no job API token, no Valkey user and no host rule with a credential.
+- It does not count against the caps or the start rate of Section 4.9. It counts as one Pod against the ResourceQuota (Section 5.12.3).
+- At most one check runs at a time for each pool.
+- The check Pod runs no repository content. It reads only the configuration that the controller made.
+- The check Pod has no network access (Section 5.7.2).
+
+### 5.16.2 Check configuration and pool checksum
+
+The controller builds the check configuration of a pool from the layers of Section 5.4.2:
+
+1. The release defaults (layer 1) and `pools[].renovateConfig` of the pool (layer 2).
+2. Each `tenants[].renovateConfig` in the order of the file (layer 3).
+3. Each `repositoryRules[].renovateConfig` in the rule order of Section 5.4.2 (layer 4).
+4. The `remediate` overlays, if the `remediate` scheduler is on (layer 5).
+5. The computed keys with the numbers of one active job (layer 6).
+6. The fixed keys of Section 5.4.1 (layer 7), with `repositories: ["plumbline/config-check"]`.
+
+The merge rules are those of Section 5.4.2. An object key or an array that a later layer replaces is thus not in the check with its earlier value. The structure check of Section 9.5 covers each layer by itself. (Design decision.)
+
+The pool checksum is the SHA-256, in lower-case hex, of these bytes: the canonical JSON of the check configuration, one line feed, and the image reference of the pool with its digest. These rules apply:
+
+- Canonical JSON has the object keys in byte order and no white space (RFC 8785). (Design decision.)
+- For the checksum, each secret value is replaced by the name of its source: the file path of the setting, then `#`, then the key or the index of the value. Thus, a new secret value does not change the checksum, and a new source does.
+- The controller computes the checksum of each pool at each start and at each load of a changed configuration.
+- A pool whose image does not pass the check of Section 5.3.2 gets no configuration check. The gate `job-image` holds it.
+
+### 5.16.3 Table `pool_check` and states
+
+The table `pool_check` holds one row for each pool and checksum ([Section 3.2](03-data-model.md)). The controller writes it. `plumbline-api` reads it. The cleanup of [Section 3.6](03-data-model.md) keeps the newest 10 rows of each pool.
+
+| Column | Content |
+| --- | --- |
+| `pool`, `config_checksum` | The key of the row |
+| `state` | `pending`, `running`, `passed`, `failed` or `error` |
+| `attempts` | The number of Pod creates for this row |
+| `exit_code` | The exit code of the container `renovate`, or `NULL` |
+| `message` | The termination message of the Pod, or a text of the controller for `error`; at most 4096 bytes |
+| `started_at`, `finished_at`, `created_at` | Times of the last attempt and of the row |
+
+```mermaid
+stateDiagram-v2
+  [*] --> pending: new checksum
+  pending --> running: Pod create
+  running --> passed: exit code 0
+  running --> failed: exit code 1
+  running --> error: each other end
+  error --> running: retry
+  error --> pending: next start of the controller
+```
+
+At a start or a new checksum, the controller reads the row of each pool and its current checksum:
+
+| Row found | Action |
+| --- | --- |
+| None | Insert a row with the state `pending`. Start the check. |
+| `passed` | No new check. The gate is open. |
+| `failed` | No new check. The gate stays closed until the checksum changes. |
+| `error` | Set `pending` and `attempts = 0`. Start the check. |
+| `pending` | Start the check. |
+| `running` | Adoption (Section 5.16.6). |
+
+### 5.16.4 Pod and Secret
+
+The check Pod is the job Pod of Section 5.2.2 with these differences. The admission policy pins them as its second shape (Section 5.8.1).
+
+| Item | Value |
+| --- | --- |
+| Name of the Pod and of the Secret | `plumbline-validate-<first 16 hex characters of the pool checksum>` |
+| Labels | `app.kubernetes.io/name: plumbline-job`, `plumbline.h3x.cat/kind: validate`, `plumbline.h3x.cat/pool: <pool>`, `plumbline.h3x.cat/class: s`. No other label. |
+| Annotations | `plumbline.h3x.cat/epoch` only |
+| Image | The image reference of the pool, for both containers |
+| `activeDeadlineSeconds` | `300` (initial) |
+| `env` of the container `renovate` | `PLUMBLINE_JOB_DIR=/plumbline/job`, then `PLUMBLINE_MODE=validate` |
+| Resources and `sizeLimit` values | Those of the size class `s` (Section 5.6.1), for both containers |
+| Secret volume | The Secret of the same name, mode `0444`, mounted at `/plumbline/job` |
+
+All other fields are those of Section 5.2.2. These are the RuntimeClass, the security contexts, the init container `prepare`, the two work disks, the topology spread, the PriorityClass and no ServiceAccount token.
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: plumbline-validate-<16 hex>
+  namespace: plumbline-jobs
+  labels:
+    app.kubernetes.io/name: plumbline-job
+    plumbline.h3x.cat/kind: validate
+    plumbline.h3x.cat/pool: default
+  ownerReferences:                     # added by a patch after the Pod create, as in Section 5.2.6
+    - {apiVersion: v1, kind: Pod, name: plumbline-validate-<16 hex>, uid: <uid of the Pod>}
+type: Opaque
+immutable: true
+stringData:
+  config.json: |
+    {"platform": "github", "token": "redacted", "...": "the check configuration"}
+```
+
+Rules for the Secret:
+
+- It has the one key `config.json` with the check configuration of Section 5.16.2.
+- Each secret value in it is the fixed text `redacted`. These are `token`, each `token` and `password` of a host rule, `privateKey`, `npmrc`, each value of `secrets` and the placeholder of Merge Confidence.
+- Thus, the Secret and the check Pod hold no secret value.
+- The create order is that of Section 5.2.6: Secret, Pod, then the patch.
+
+### 5.16.5 Run and result
+
+The wrapper has the mode `validate` for this Pod (Section 5.3.3, Section 5.3.4). It does these steps:
+
+1. It sets `HOME` and reads `PLUMBLINE_MODE`.
+2. It runs `renovate-config-validator --strict` with `RENOVATE_CONFIG_FILE=/plumbline/job/config.json`. The validator then checks this file as a global configuration (Renovate spec Section 3.8).
+3. It writes the output of the validator to stdout.
+4. It writes the last 4096 bytes of the output to the termination message file `/dev/termination-log`.
+5. It exits with the exit code of the validator. It makes no call to the job API or to another host.
+
+The validator gives exit code 1 for a file that it cannot parse and for each error or warning. With `--strict`, it gives 1 also when the file needs a migration. An error that it does not expect gives 99 (Renovate spec Section 3.8).
+
+The controller watches the Pod. When the Pod ends, it reads the exit code and the field `message` of the terminated container `renovate`. Then it writes the row in one fenced transaction:
+
+| End of the attempt | `state` | `message` |
+| --- | --- | --- |
+| Exit code 0 | `passed` | The termination message |
+| Exit code 1 | `failed` | The termination message |
+| Each other exit code, for example 80, 99, 137 or 143 | `error` | The termination message, if present |
+| `DeadlineExceeded`, an eviction, a lost node or a deleted Pod | `error` | The Kubernetes reason |
+| The Pod is not `Running` within `maxPending` | `error` | The Kubernetes reason |
+| The Secret create or the Pod create fails, also for the quota | `error` | The answer of the Kubernetes API |
+
+After the write, the controller deletes the Pod and the Secret and waits until both are gone, as in Section 5.10.2. The controller stores the message as opaque text. It never parses it. The controller does not store the stdout of the check Pod as a job log. The cluster log pipeline collects it.
+
+### 5.16.6 Retries, restart and adoption
+
+- The state `error` gets a retry after 1 minute, then after 5 minutes, then after 15 minutes (initial). Each retry is a new Pod with the same name.
+- After the third retry, the state stays `error`. It changes only at the next start of the controller or with a new checksum (Section 5.16.3).
+- The states `passed` and `failed` get no retry. The same input gives the same result.
+- A restart with the same checksum and a `passed` row starts no new check.
+- A leader change is not a start. The new leader reads the rows and continues the retries of an `error` row from its `attempts` value.
+
+Adoption at each lease take (Section 5.10.6):
+
+| Found | Action |
+| --- | --- |
+| A check Pod, and the `running` row of its pool label has a checksum that starts with the 16 characters of the Pod name | Attach the status watch. If the Pod ended, write the result (Section 5.16.5). |
+| A check Pod without such a row | Delete the Pod and its Secret. |
+| A check Secret without a Pod | Delete the Secret. |
+| A `running` row without a Pod | Treat the attempt as `error` with the message `pod lost`. Apply the retry rule. |
+
+### 5.16.7 Gate, metric and alert
+
+- The gate `config-check` of a pool is open only if the row of its current checksum has the state `passed` (Section 4.9). Each other state, and no row, holds the pool. Active jobs of the pool continue.
+- The gauge `plumbline_config_check_state{pool,state}` has the value 1 for the current state of each pool and 0 for the other states ([Section 10.4](10-operations.md)).
+- The states `failed` and `error` raise the alert `PlumblineConfigCheckFailed` ([Section 10.5](10-operations.md)).
+- `GET /plumbline/v1/pools` shows the state and the message of each pool ([Section 7.4](07-api-reporting-events.md)).
+- The tests of [Section 13.2](13-testing-milestones.md) run the check with the stub job image. They check each row of the result table, the gate and the refusal of a check Pod with a wrong shape.
+
+Sources: ADR-002, ADR-016, ADR-018, ADR-025; r4 §7; P1 §1.3; Renovate spec Sections 3.8, 5.13; RFC 8785, JSON Canonicalization Scheme (not accessed for this text).

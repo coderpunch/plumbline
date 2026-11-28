@@ -366,7 +366,7 @@ Detection for TM-28 (design decision, ADR-034):
 
 - The audit source is the `push` events of GitHub in `webhook_inbox` ([Section 4.5](04-discovery-scheduling.md)). The App receives each push of an installed repository.
 - A suspect push is a `push` event on the default branch with the Plumbline bot as the sender, whose `after` commit is not the merge commit of a merged pull request of the bot.
-- `plumbline-api` must count each suspect push. An alert of [Section 10.5](10-operations.md) must fire on the first one.
+- `plumbline-api` must count each suspect push in the counter `plumbline_suspect_push_total`. The alert `PlumblineSuspectPush` of [Section 10.5](10-operations.md) must fire on the first one.
 - A branch automerge (`automergeType: branch`) also gives this event. The owner then checks the commit.
 - The Activity view of the repository in GitHub shows the same pushes. The owner uses it for the review of step 4 of Section 11.3.3.
 
@@ -663,7 +663,7 @@ A trust domain is the set of repositories that run with the same administrator c
 | I7 | `depot-http` injects no upstream credentials into mirror requests. | The Mend key of Section 11.12 is the only upstream secret. It never goes to a mirror upstream. The Merge Confidence path has no store by default (OD-4). |
 | I8 | `depot-http` is not an open proxy. | Allowlist of hosts and paths, and the Mend base URL. Refusal of internal and metadata addresses, also as a redirect target. |
 | I9 | The repository cache is per repository. | Only the job API reads and writes it, with a token for one job and one repository (ADR-009). |
-| I10 | Network | `depot-kv` accepts only job Pods and the controller. Port 8443 of `depot-http` accepts only job Pods and the health check of the controller. Port 8445 accepts only `plumbline-api` (ADR-010, Section 6.3). |
+| I10 | Network | `depot-kv` accepts only job Pods and the controller. Port 8443 of `depot-http` accepts only job Pods, the health check of the controller and `plumbline-api` (the OSV export for the `remediate` scan). Port 8445 accepts only `plumbline-api` (ADR-010, Section 6.3). |
 
 ### 11.11.2 Poisoning for each layer
 

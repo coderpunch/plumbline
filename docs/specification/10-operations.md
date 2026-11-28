@@ -72,7 +72,7 @@ Failover targets (no measurement exists; [Section 13](13-testing-milestones.md) 
 | The PostgreSQL primary fails | Writes fail until CNPG promotes the replica. | `/readyz` fails on all roles. Envoy Gateway then returns `503` to GitHub. The leader stops (rule 3). Job VMs continue. | CNPG promotes the replica. The roles connect again. | CNPG alerts of `22-monitoring` (Section 10.5) |
 | Both PostgreSQL instances fail | As above, for longer | As above | Restore from the backup (Section 10.8). | CNPG alerts |
 | The Kubernetes API or etcd is down | No new Pods | A Pod or Secret create that gets a timeout, a connection error, `429` or `5xx` releases the claim (ADR-026). The entry goes back to `pending` without a history row. After 3 failed calls in a row, the dispatch gate `kube-api` holds ([Section 4.9](04-discovery-scheduling.md)). The queue stays in PostgreSQL. Job Pods continue on their nodes. (Inference of r3 and P1 §8.1: a kubelet keeps its Pods while the API server is down.) | The gate opens after one good probe. The leader adopts the Pods after the recovery. | `KubeAPIServerQuorumLost` (`22-monitoring`); `PlumblineDispatchHeld` after 30 min |
-| The ResourceQuota refuses a job Pod | The create gets `403` with the quota reason. | The controller releases the claim in the same way: no history row and no failure (ADR-026). The dispatch gate `quota` holds each entry whose size class does not fit the free quota (Section 4.9). | Automatic when the quota status shows room. | `PlumblineDispatchHeld` after 30 min |
+| The ResourceQuota refuses a job Pod | The create gets `403` with the quota reason. | The controller releases the claim in the same way: no history row and no failure (ADR-026). The dispatch gate `quota` holds each entry whose size class does not fit the free quota (Section 4.9). A configuration check Pod that the quota or the API server refuses is not an `error`: its `pool_check` row stays `pending`, and the controller tries again every 30 s (initial), without a retry count (ADR-025). | Automatic when the quota status shows room. | `PlumblineDispatchHeld` after 30 min |
 | An admission policy denies a job Pod, or the object is not valid (`422`) | The job does not start. | The controller revokes the token and deletes the Valkey user and the Secret. The outcome is `infra-failure` (ADR-026, [Section 5.1](05-execution.md)). | A denial is a Plumbline bug. Correct the Pod template or the policy. | `PlumblineJobPodCreateDenied` |
 | The Pi-side switch link goes down | The controller runs on arm64 nodes ([Section 2.2](02-architecture.md)). It loses the API server and PostgreSQL. | No leader, no dispatch. Job VMs continue. | Automatic after the link comes back. | `PlumblineNoLeader` |
 | A Kata node goes down | The node loses its job Pods. | Revoke, then re-queue one time with the old priority (`infra-failure`, ADR-022). The cluster cap drops by the per-node cap. | Automatic. | `PlumblineJobInfraFailuresRepeated` |
@@ -99,7 +99,7 @@ Rule U-19 (design decision): all periodic tasks start on the controller leader. 
 | App Sync, and the request for failed webhook deliveries | Controller leader | Cron | `0 0,4,8,12,16,20 * * *` | EE-015; P1 §4.1 |
 | Start-up sync and start-up enqueue | Controller leader | First lease take after a process start, if no other replica held the lease in the last lease TTL | `sync.onStartup: true`; `sync.enqueueOnStartup: discovered` | EE-016, EE-019 |
 | Reconcile of the declared queues and assignments ([Section 9.6](09-configuration.md)) | Controller leader | Each lease take | — | ADR-016 |
-| Configuration check of each pool ([Section 5.16](05-execution.md)) | Controller leader | After a start, for each pool checksum without a `passed` result. Retries after 1, 5 and 15 min (initial). | One check at a time for each pool | ADR-025 |
+| Configuration check of each pool ([Section 5.16](05-execution.md)) | Controller leader | After a start, for each pool checksum without a `passed` result. Retries of an `error` after 1, 5 and 15 min (initial). A Pod create that the quota or the API server refuses tries again every 30 s (initial). | One check at a time for each pool | ADR-025 |
 | HOT, COLD, CAPPED, ALL | Controller leader | Cron | `0 * * * *`, `10 0 * * *`, `20 0 * * 0`, `30 0 1 * *`. The coderpunch COLD value is `5 * * * *`. | EE-024 to EE-027; ADR-021 |
 | Dispatcher | Controller leader | `NOTIFY plumbline_jobs`, and a poll each 5 s | — | ADR-004 |
 | Pod watch, adoption and stdout capture | Controller leader | Continuous | — | ADR-006, ADR-023 |
@@ -565,7 +565,7 @@ groups:
 
 The memory peak of one job is `max_over_time(plumbline:job_memory_working_set_bytes{job_id="<jobId>"}[1h])`. The working set is a sample each 30 s. A short peak between two samples does not show. Use these values to size the classes, together with the outcome `kernel-out-of-memory`.
 
-Sources: ADR-010, ADR-011, ADR-015, ADR-019, ADR-022, ADR-023, ADR-025, ADR-026, ADR-031; OD-4; Appendix A; I-03, I-08 (Section 2.5); r1 EE-013, EE-033, EE-035, EE-043, EE-068, EE-092, EE-113, EE-198 to EE-205, U-24; r2 §7.5; r3 §5.11, §7; P1 §7.8; P2 §6.8, §7.11; Renovate spec Section 6.11; Sections 3.2.8, 3.6, 3.9.2, 6.10, 7.6, 7.9, 12.2.6, 12.7.1; `renovate-ce-ee/docs/prometheus-metrics.md:L1-L154`; `renovate-ce-ee/docs/openapi-enterprise.yaml:L59-L71` (`/metrics` without security); `renovate-ce-ee/docs/openapi-enterprise.yaml:L2528-L2553` (23 job reasons); `terraform/layers/22-monitoring/gha-runners-monitoring.tf:L1-L24`; `terraform/layers/22-monitoring/kube-prometheus-stack-values.yaml:L287-L300`.
+Sources: ADR-010, ADR-011, ADR-015, ADR-019, ADR-022, ADR-023, ADR-025, ADR-026, ADR-030, ADR-031, ADR-034; OD-4; Appendix A; I-03, I-08 (Section 2.5); r1 EE-013, EE-033, EE-035, EE-043, EE-068, EE-092, EE-113, EE-198 to EE-205, U-24; r2 §7.5; r3 §5.11, §7; P1 §7.8; P2 §6.8, §7.11; Renovate spec Section 6.11; Sections 3.2.8, 3.6, 3.9.2, 6.10, 7.6, 7.9, 12.2.6, 12.7.1; `renovate-ce-ee/docs/prometheus-metrics.md:L1-L154`; `renovate-ce-ee/docs/openapi-enterprise.yaml:L59-L71` (`/metrics` without security); `renovate-ce-ee/docs/openapi-enterprise.yaml:L2528-L2553` (23 job reasons); `terraform/layers/22-monitoring/gha-runners-monitoring.tf:L1-L24`; `terraform/layers/22-monitoring/kube-prometheus-stack-values.yaml:L287-L300`.
 
 ## 10.5 Alerts
 
@@ -848,7 +848,7 @@ spec:
             description: 'A job token can be in wrong hands, or a branch automerge ran. Runbook: Section 10.10.18.'
 ```
 
-Sources: ADR-009, ADR-013, ADR-015, ADR-022, ADR-025, ADR-026; OD-4; r1 EE-043, EE-057; r3 §5.5; P1 §10.4; P2 §10.5; P3 §10.5; Renovate spec Section 10.1; Sections 6.9, 6.10, 12.2.6, 12.7.1; `terraform/layers/22-monitoring/gha-runners-rules.yaml:L1-L12`, `cnpg-replication-rules.yaml`, `cnpg-monitoring.tf:L1-L40`, `postgres-backup-rules.yaml`, `backup-rules.yaml`, `platform-health-rules.yaml`, `node-health-rules.yaml`; `tests/monitoring/backup.test.yaml`; ServiceMonitor `jobLabel` default (https://docs.okd.io/4.12/rest_api/monitoring_apis/servicemonitor-monitoring-coreos-com-v1.html, accessed 2026-11-28).
+Sources: ADR-009, ADR-013, ADR-015, ADR-022, ADR-025, ADR-026, ADR-034; OD-4; r1 EE-043, EE-057; r3 §5.5; P1 §10.4; P2 §10.5; P3 §10.5; Renovate spec Section 10.1; Sections 6.9, 6.10, 12.2.6, 12.7.1; `terraform/layers/22-monitoring/gha-runners-rules.yaml:L1-L12`, `cnpg-replication-rules.yaml`, `cnpg-monitoring.tf:L1-L40`, `postgres-backup-rules.yaml`, `backup-rules.yaml`, `platform-health-rules.yaml`, `node-health-rules.yaml`; `tests/monitoring/backup.test.yaml`; ServiceMonitor `jobLabel` default (https://docs.okd.io/4.12/rest_api/monitoring_apis/servicemonitor-monitoring-coreos-com-v1.html, accessed 2026-11-28).
 
 ## 10.6 Component logs (EE-101)
 
@@ -955,7 +955,7 @@ To roll back a CLI version, set the old digest on the pool again. The owner can 
 | `ghcr.io/coderpunch/plumbline-job` | A new CLI version; a new digest of the same base tag; a new wrapper in a Plumbline version; a new internal CA certificate | CI of `coderpunch/plumbline` on the ARC Kata runners (ADR-007). Renovate tracks the `FROM` digest. |
 | `ghcr.io/coderpunch/plumbline` | A Plumbline version; a Go update; a module update with a security fix; a new base image digest | Same CI. Multi-arch index for amd64 and arm64 (ADR-007). |
 
-The internal CA certificate is in the job image (ADR-007). Thus a CA change needs a new job image. [Section 11.8](11-security.md) gives the CA change order.
+The internal CA certificate is in the job image (ADR-007). Thus a CA change needs a new job image. [Section 11.8](11-security.md) gives the CA change order. A change of the internal CA does not use the canary step of Section 10.7.3 (Section 11.8).
 
 ### 10.7.5 Updates of the platform parts
 
@@ -1163,6 +1163,7 @@ Secret mounts. The chart mounts each key of a Secret at the default path of its 
 | `depotHttp.secretMounts.tls` | `tls.crt`, `tls.key` | `/etc/plumbline/tls/depot-http/` |
 | `depotHttp.secretMounts.mergeConfidenceKey` | `key` | `/etc/plumbline/mc/key`. Empty: no mount (OD-4). |
 
+- `secretMounts.apiSecrets` mounts the Secret as two volumes with `items`: `server-secret` under `/etc/plumbline/secrets/api/`, and `session-key` and `encryption-key` under `/etc/plumbline/secrets/ui/`. No mount uses `subPath`.
 - A component mounts only the Secrets that its `secretMounts` name. No other Pod template names them (ADR-013).
 - The chart sets `enableServiceLinks: false` on each Pod (Section 9.3).
 - The job image of each pool is a value of `config.pools[].image`, not a chart value of its own (Section 10.7.3).
@@ -1268,7 +1269,7 @@ Actions by gate:
 | `paused` | The owner stopped dispatch. Set `PLUMBLINE_DISPATCH_ENABLED=true` again. |
 | `depot-kv-cold` | Normal after a Valkey restart. It ends after the first job of each trust domain. |
 | `job-image` | The pool image has a CLI version that this Plumbline version does not support, or a `ca-sha256` label that differs from the internal CA. Set a supported digest (Section 10.7.3). |
-| `config-check` (`PlumblineConfigCheckFailed`) | The configuration check of the pool did not pass ([Section 5.16](05-execution.md)). Read `state` and `message` with the query after this table. `failed`: the validator refused the configuration. Correct the pool configuration in Git. `error`: the check Pod did not end. Look at the Pod events in `plumbline-jobs`. A new checksum or a controller restart starts a new check. |
+| `config-check` (`PlumblineConfigCheckFailed`) | The configuration check of the pool did not pass ([Section 5.16](05-execution.md)). Read `state` and `message` with the query after this table. `failed`: the validator refused the configuration. Correct the pool configuration in Git. `error`: the check Pod ran and did not end with the exit code 0 or 1. Look at the Pod events in `plumbline-jobs`. A new checksum or a controller restart starts a new check. `pending` for a long time: the quota or the API server refuses the check Pod. The controller tries again every 30 s (initial), and this state is not an `error`. |
 | No gate, long waits | The caps are full. Compare the mean job time with Section 10.2.2. Raise the tenant cap or add a Kata node. |
 | No pool for a queue | Add the queue to a pool in the YAML file. Or remove the queue assignment through the System API. |
 
