@@ -707,7 +707,7 @@ The event `id` is `<chunk seq>:<line number in the chunk>`. A client that reconn
 
 ### Depot administration
 
-The API forwards the `depot-http` paths to the admin port 8445 of each `depot-http` replica. It finds the replicas through the DNS records of the headless Service `depot.http.replicaService`, default `depot-http-headless` ([Section 6.6](06-depot.md), ADR-027). The body of `POST /plumbline/v1/depot/purge` is `{"url": "<url>"}` or `{"host": "<host>"}`. The response is `200` with `{"deleted": <count>}`, the sum over the replicas.
+The API forwards the `depot-http` paths to the admin port 8445 of each `depot-http` replica. It finds the replicas through the DNS records of the headless Service `depot.http.replicaService`, default `depot-http-headless` ([Section 6.6](06-depot.md), ADR-027). The expected set is each ordinal of the StatefulSet, also a replica that is not ready. A replica without a DNS record or without an answer counts as failed. The body of `POST /plumbline/v1/depot/purge` is `{"url": "<url>"}` or `{"host": "<host>"}`. The response is `200` with `{"deleted": <count>}`, the sum over the replicas.
 
 `GET /plumbline/v1/depot/stats` returns `200` with this object, if each replica answers:
 

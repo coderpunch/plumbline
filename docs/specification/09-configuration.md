@@ -603,7 +603,7 @@ The kubelet adds `{SVCNAME}_SERVICE_HOST`, `{SVCNAME}_SERVICE_PORT` and more var
 | --- | --- | --- | --- |
 | `PLUMBLINE_ROLE` | required | all | `webhook`, `api`, `ui`, `controller` or `depot-http` (design.md Part C.5; `ui` from EE-178) |
 | `PLUMBLINE_CONFIG_FILE` | `/etc/plumbline/config.yaml` | all | Path of the YAML file |
-| `PLUMBLINE_UI_SEPARATE` | `false` | api | `true`: the `api` role serves no `/ui` and no `/oauth` path, because the role `ui` serves them. The chart sets it from the chart value `ui.separate` ([Section 8.6](08-auth-rbac-ui.md), ADR-034). |
+| `PLUMBLINE_UI_SEPARATE` | `false` | api | `true`: the `api` role serves no `/ui` and no `/oauth` path, because the role `ui` serves them. It then accepts the session form `plbs_` of the role `ui` on the extension API. The chart sets it from the chart value `ui.separate` ([Section 8.6](08-auth-rbac-ui.md), ADR-034). |
 | `PLUMBLINE_DISPATCH_ENABLED` | `true` | controller | `false` stops new dispatch. Active jobs continue. The owner uses it for restore and incident steps ([Section 10.8](10-operations.md), [Section 11.3](11-security.md)). |
 | `PLUMBLINE_SERVER_HTTPS_CONFIG` | not set | webhook, api, ui | JSON `ServerHttpsConfig`. It wins over `server.httpsConfigFile`. The `key` value must be a `file://` value (Section 11.8). |
 | `PLUMBLINE_CLIENT_HTTPS_CONFIG` | not set | all | JSON `ClientHttpsOptions`. It wins over `server.clientHttpsConfigFile` (Section 11.8). |
@@ -627,7 +627,7 @@ All secrets come from files. No environment variable and no YAML key holds a sec
 | OIDC client secret | `ui.oidc.clientSecretFile` | `PLUMBLINE_OIDC_CLIENT_SECRET_FILE` | api, ui | String | SealedSecret |
 | GitHub OAuth client secret | `ui.github.clientSecretFile` | `PLUMBLINE_UI_GITHUB_CLIENT_SECRET_FILE` | api, ui | String | SealedSecret |
 | Valkey admin password | `depot.kv.adminPasswordFile` | `PLUMBLINE_VALKEY_ADMIN_PASSWORD_FILE` | controller | String | Terraform |
-| depot-http admin token | `depot.http.adminTokenFile` | `PLUMBLINE_DEPOT_HTTP_ADMIN_TOKEN_FILE` | api, ui, depot-http | One or two lines of 32 bytes or more. `plumbline-api` sends line 1. `depot-http` accepts each line (ADR-034). | SealedSecret |
+| depot-http admin token | `depot.http.adminTokenFile` | `PLUMBLINE_DEPOT_HTTP_ADMIN_TOKEN_FILE` | api, depot-http | One or two lines of 32 bytes or more. `plumbline-api` sends line 1. `depot-http` accepts each line (ADR-034). | SealedSecret |
 | Mend Merge Confidence key | `depot.mergeConfidence.keyFile` | `PLUMBLINE_MC_KEY_FILE` | depot-http | String | SealedSecret, after the owner adds a key (OD-4) |
 | Tenant files | `tenants[].hostRulesFile`, `renovateSecretsFile`, `privateKeyFile`, `npmrcFile`, `jobEnvFile`; `repositoryRules[].hostRulesFiles` | — | controller | JSON or text | Terraform |
 | S3 keys | `logStore.s3.accessKeyIdFile`, `secretAccessKeyFile` | `PLUMBLINE_S3_ACCESS_KEY_ID_FILE`, `PLUMBLINE_S3_SECRET_ACCESS_KEY_FILE` | api, ui | String | SealedSecret |
@@ -1158,7 +1158,7 @@ Sources: ADR-002; ADR-008; ADR-016; ADR-021; ADR-027; TM-23; r1 §4, EE-243; P1 
 | `MEND_RNV_UI_ENABLE_ALTERNATIVE_AVATARS` | `ui.enableAlternativeAvatars` | `false` | GitHub.com avatars need no authentication (r1 EE-192 note) | `false` |
 | `MEND_RNV_GITHUB_REBASE_PAGINATION_LINKS` | `github.rebasePaginationLinks` | `false` | Only GHES needs it (EE-006) | `false` |
 
-The other defaults of Section 9.2 are the EE defaults where EE has one, with these known differences (ADR-033):
+The other defaults of Section 9.2 are the EE defaults where EE has one. This table lists the known differences (ADR-033). A new difference must get a row here.
 
 | Plumbline key or rule | Plumbline | EE | Reason |
 | --- | --- | --- | --- |
@@ -1166,6 +1166,8 @@ The other defaults of Section 9.2 are the EE defaults where EE has one, with the
 | `limits.jobTimeoutMinutes` | `30`, maximum `50` | `60` | The job token lives 1 hour (EE-064, ADR-008, Q9). |
 | `ui.sessionAge` | `12h`; no `0` value | `0`, which is "disabled" | U-35 ([Section 8.5](08-auth-rbac-ui.md)) |
 | `rbac.cacheTtl.rbacIdentity` | `1h` | `8h` | U-54 ([Section 8.4](08-auth-rbac-ui.md)) |
+| `events.kafka.topic` | `plumbline-events` | `mend-renovate-ee` (Renovate spec Appendix C.12) | The name must not look like a Mend product (ADR-019). |
+| `logStore.filesystem.dir` | `/var/lib/plumbline/logs` | `/tmp/renovate` (Renovate spec Appendix C.9) | A volume path of Plumbline, not a temporary directory (EE-098) |
 | Removal of a user from `rbac.systemAllowedUsers` or `rbac.bypassUsers` | Takes effect at the rolling restart of the configuration change | Takes effect immediately | The lists are configuration, and Plumbline has no hot reload (ADR-016, Section 8.4). |
 
 The tables mark a value without a source as "initial".

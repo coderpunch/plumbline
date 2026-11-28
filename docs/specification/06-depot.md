@@ -587,7 +587,13 @@ Each admin call has the header `Authorization: Bearer <admin token>`. The admin 
 
 The chart has a second, headless Service for the replicas (ADR-027). `depot.http.replicaService` gives its name, default `depot-http-headless`. `plumbline-api` and the controller read its DNS records to find each replica. They then call each replica by its Pod name, for example `depot-http-0.depot-http-headless.plumbline.svc`. `depot.http.adminUrl` stays the load-balanced URL for a call that needs only one replica.
 
-A purge call and a stats call go to each replica. Thus a deletion reaches both stores. If a replica does not answer, the extension API answers `502` with the code `depot-partial` and the result of each replica ([Section 7.4](07-api-reporting-events.md)). The caller can send the call again, because a purge has the same effect each time. The extension API gives the admin call to users with the `admin` role. `plumbline-api` writes an audit record for each deletion.
+These rules make the replica set complete:
+
+- The headless Service sets `publishNotReadyAddresses: true`. Thus a replica that is not ready still has a DNS record.
+- The expected set is the StatefulSet ordinals `depot-http-0` to `depot-http-(N-1)`. N is the replica count of the chart value for `depot-http`, 2 in version 1. The chart gives N to `plumbline-api` and to the controller.
+- A replica of the expected set without a DNS record, or without an answer, counts as failed.
+
+A purge call and a stats call go to each replica. Thus a deletion reaches both stores. If a replica of the expected set fails, the extension API answers `502` with the code `depot-partial` and the result of each replica ([Section 7.4](07-api-reporting-events.md)). The caller can send the call again, because a purge has the same effect each time. The extension API gives the admin call to users with the `admin` role. `plumbline-api` writes an audit record for each deletion.
 
 ### Storage and eviction
 
@@ -821,7 +827,7 @@ The gate names are those of the metric `plumbline_dispatch_held{gate}` ([Section
 
 | Gate | Condition | Effect | Fail mode |
 | --- | --- | --- | --- |
-| `depot-http` | The controller probes `/readyz` on port 8443 of each replica each 10 s (initial). It finds the replicas through the headless Service (Section 6.6, ADR-027). The gate closes only when all replicas fail 3 checks in a row. It opens when one replica passes one check. | No new dispatch (FR-DEPOT-012) | Closed (ADR-009) |
+| `depot-http` | The controller probes `/readyz` on port 8443 of each replica each 10 s (initial). It finds the replicas through the headless Service and the expected set of Section 6.6 (ADR-027). A replica without a DNS record fails the check. The gate closes only when all replicas of the expected set fail 3 checks in a row. Thus zero answers close the gate. It opens when one replica passes one check. | No new dispatch (FR-DEPOT-012) | Closed (ADR-009) |
 | No gate: `depot-kv` down | 2 failed `INFO` reads in a row, each 30 s (initial) | Jobs start without `RENOVATE_REDIS_URL`; tenant cap times 0.5, at least 1 | Open (r2 §7.6) |
 | `depot-kv-cold` | Section above | 1 job for each domain | — |
 | `rate-hold` | `org.rate_hold_until` in the future | No new jobs of the organization | — |
@@ -1018,7 +1024,7 @@ Sources: ADR-007; ADR-009; ADR-010; ADR-016; ADR-021; ADR-023; ADR-027; I-01; C.
 | `depot-kv` memory full | `evicted_keys` grows | `allkeys-lru` deletes old keys | Lower hit ratio | `PlumblineDepotKvEvictions` |
 | Read-only user writes | `NOPERM` | Renovate logs one warning | None | — |
 | `depot-http` down | `/readyz` of all replicas fails 3 times in a row (Section 6.7) | Fail closed: no new dispatch (FR-DEPOT-012) | A job that runs can fail a tool install or the OSV download. The next schedule runs it again. | `PlumblineDepotHttpDown` |
-| One `depot-http` replica down | Service endpoints; the probe of each replica | The other replica serves. The gate stays open. A purge or stats call of the extension API gets `502` `depot-partial` (Section 6.6). | The other replica can fetch an object again | — |
+| One `depot-http` replica down | Service endpoints; the probe of each replica of the expected set, also a replica without a DNS record | The other replica serves. The gate stays open. A purge or stats call of the extension API gets `502` `depot-partial` (Section 6.6). | The other replica can fetch an object again | — |
 | `depot-http` disk full or write error | Write error | Serve without store (`bypass`) | None | — (dashboard: `plumbline_depot_http_cache_bytes`) |
 | Upstream `5xx`, timeout or connection error | Upstream answer | Serve a stale entry inside `stale-if-error`, else `502` or `504` | Tool install or OSV download can fail | `PlumblineDepotUpstreamErrors` |
 | Upstream `429` | Upstream answer | Pass it with `Retry-After`; do not store | Client retry | — (the result is not `error`, because `error` counts only `502` and `504`; `plumbline_depot_http_upstream_requests_total{code="429"}` shows it) |
