@@ -724,7 +724,7 @@ Sources: review (Section 4.9, Section 5.4, Section 9.5); ADR-002, ADR-016, ADR-0
   - The status classifier made flags that no column kept.
 - **Decision.**
   - A quota refusal, or an API server that is not available, releases the claim. The row goes back to `pending`, and `attempts` goes down by one ([Section 3.3](03-data-model.md)). The gate `quota` or `kube-api` then closes ([Section 4.9](04-discovery-scheduling.md)).
-  - An admission denial or an invalid object stays an `infra-failure` with an alert, because it shows a Plumbline bug.
+  - An admission denial or an invalid object stays an `infra-failure` with the alert `PlumblineJobPodCreateDenied`, because it shows a Plumbline bug. The metric `plumbline_dispatch_total` has the result `released` for a released claim.
   - The table `job_cancel` has a column `reason` with the values `user`, `suspend` and `removed`. App Sync writes a row for each active job of a suspended or removed organization or repository. The outcome is `cancelled`, without a retry ([Section 5.10](05-execution.md)).
   - A purge changes only `pending` rows. Adoption handles an active row without a Pod.
   - App Sync skips an installation whose account is in no tenant. It logs a warning and sets a gauge. The inbox map ignores the webhooks of that installation.
@@ -748,7 +748,8 @@ Sources: review (Section 4.2, Section 4.3, Section 4.9, Section 5.1, Section 5.9
   - Two controller replicas with a required anti-affinity on two nodes cannot make a rolling update with a surge Pod.
   - `plumbline-api` must reach each `depot-http` replica, but only a load-balanced Service existed.
 - **Decision.**
-  - [Section 10.9](10-operations.md) gives a reference of all chart values with type, default and meaning. It is the source of `values.schema.json`.
+  - [Section 10.9](10-operations.md) gives a reference of all chart values with type, default and meaning. It is the source of `values.schema.json`. It also gives the panels of the Grafana dashboard.
+  - The PrometheusRule `plumbline` has the alerts and the rule groups `plumbline-depot` and `plumbline-job-resources` ([Section 10.4](10-operations.md)).
   - The product repository has a second chart, `plumbline-job-namespace`. It has the admission policy, the ResourceQuota, the PriorityClass, the RBAC objects and the network policies of the job namespace.
   - The two charts have the same version. The second chart does not make the namespace.
   - The kind tests install both charts. On h3xinfra, Terraform layer `35-plumbline` applies the rendered output of the second chart. Thus the ownership split of ADR-020 stays.
@@ -885,7 +886,9 @@ Sources: review (Appendix A); Renovate spec Section 6, Section 7, Section 9, App
   - [Section 11.3](11-security.md) gives a change procedure for each secret.
   - [Section 8.4](08-auth-rbac-ui.md) gives the error map and the page rule of the permission lookup. The column `repo.private` tells if a repository is public. Spike SP-21 confirms the lookup call before M3.
   - The server adds the origin of the sign-out endpoint to the CSP directive `form-action`. The UI encryption key file can have two lines for a key change.
-  - [Section 8.6](08-auth-rbac-ui.md) specifies the optional role `ui`.
+  - A bypass token with RBAC off gets `403`. Step 5 of the check order gives `401` only when both user lists are empty ([Section 8.2](08-auth-rbac-ui.md)).
+  - A configuration key without an environment name in [Section 9.2](09-configuration.md) has none. A `PLUMBLINE_*` name for such a key stops the start.
+  - [Section 8.6](08-auth-rbac-ui.md) specifies the optional role `ui`. The chart value `ui.separate` and the variable `PLUMBLINE_UI_SEPARATE` turn it on.
 - **Alternatives.** A ruleset that refuses each change of a workflow file by the App: rejected for now, because Renovate must update the actions in those files.
 - **Consequences.** The owner accepts the residual risk of TM-28 until the result of SP-20.
 
