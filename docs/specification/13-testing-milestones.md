@@ -176,7 +176,7 @@ The columns of the catalogue tables are these:
 | T9 | Job time, memory and disk | Record `durationMs`, the guest memory peak and the emptyDir use of each repository. Sample the emptyDir use during the run, for example each 10 s, and compare the peak with the end value `job_result.disk_used_bytes` of the wrapper. The end value is a lower bound, because the CLI deletes its clone before the wrapper measures ([Section 5.3.5](05-execution.md)). The dry-run stage of Section 12.9 gives the runs. Set the classes from the results. | `h3x` | M2 | FR-EXEC-015, FR-OPS-012, NFR-SCALE-004 |
 | T10 | Log size | Record the bytes of stdout at `info` and of the debug file of each job. Read one report line through the Pod log API. | `h3x` | M0 | FR-EXEC-024 |
 | T11 | Tool install cost | Record the time of `install-tool` in each job, with and without `depot-http`. | `h3x` | M2 | NFR-RATE-004 |
-| T12 | Read-only root file system | Run each manager in use (npm, pip, Go, Helm, Docker, regex) with `readOnlyRootFilesystem: true`. List each write failure. | `h3x` | M0 | FR-EXEC-022 |
+| T12 | Read-only root file system | Run each manager in use (npm, pip, Go, Helm, Docker, regex) with `readOnlyRootFilesystem: true`. List each write failure. The wrapper sets `HOME` to a directory in the `/tmp` volume ([Section 5.3](05-execution.md)). The fallback for a path that still fails is a symlink into `/tmp` in a new image release, and no new volume (ADR-033). | `h3x` | M0 | FR-EXEC-022 |
 | T13 | Token scope | Run a job with a token for one repository. The Dependency Dashboard, vulnerability alerts, automerge after `ci-ok` and a workflow file update must work. Read a preset in another private repository with the second token of `tenants[].presetRepositories` and its host rule ([Section 5.5](05-execution.md)). The job token alone must not read that repository. | `h3x` | M0 | FR-EXEC-007, FR-JOBCFG-007, FR-JOBCFG-011, FR-PLAT-006, NFR-SEC-003 |
 | T14 | Revoke | Call `DELETE /installation/token`. A push from the Pod after the revoke must fail with `401`. | `h3x` | M0 | FR-EXEC-008, NFR-SEC-003 |
 
@@ -541,7 +541,7 @@ More rules:
 | The RuntimeClass overhead and the quota sums | `500m`, `640Mi` | T8 | [Section 12.6](12-h3xinfra-deployment.md) |
 | The size classes and `pools[].jobTimeoutMinutes` | Section 5.6; 50 min in each coderpunch pool (the product default of `limits.jobTimeoutMinutes` is 30 min) | T9 | Section 5.6, Section 12.10 |
 | The upload caps | 128Mi log, 16Mi report, 32Mi repository cache (`depot.state.maxBytes`) | T10, MT-12 | [Section 7.5](07-api-reporting-events.md) |
-| Extra writable volumes | None | T12 | Section 5.2 |
+| Symlinks into `/tmp` for paths that a package manager still writes | None. No new volume. | T12 | Section 5.2 |
 | The permission list; the second token for presets | Section 5.5.2 | T13 | Section 5.5 |
 | `depot.kv.jobCommands` | None | V1 | [Section 6.3](06-depot.md) |
 | The fail-open rule for `depot-kv` | Section 6.9 | V2 | Section 6.9 |

@@ -795,6 +795,13 @@ The `inbox-map` workers of `plumbline-api` claim inbox rows with `FOR UPDATE SKI
 
 A worker that stops in the middle leaves the row claimable. The next worker repeats it. The enqueue upsert and the task dedup key make a repeat safe (Section 4.7.2, 4.10.1). Another parse error, a map error or a database error rolls back. After 3 attempts (initial), the row gets `result = failed` (Section 3.3). The gauge `plumbline_webhook_inbox_backlog` counts the open rows (Section 10.4).
 
+Suspect push (ADR-034, TM-28 of [Section 11.5](11-security.md)): a `push` event on the default branch with the Plumbline bot as the sender, whose `after` commit is not the merge commit of a merged pull request of the bot, is a suspect push. The worker counts it in the counter `plumbline_suspect_push_total` and logs the repository, the commit and the delivery ID ([Section 10.4](10-operations.md)). The count does not change the map result of the event. The worker decides in this way (design decision):
+
+- The push is not suspect if `webhook_inbox` has a `pull_request` `closed` delivery of the same repository with `merged: true`, a bot pull request, and a `pull_request.merge_commit_sha` equal to `after` of the push.
+- The two deliveries can arrive in each order. Thus, the worker does the check when it maps the push. If it finds no such delivery, it does the check one more time after 60 s (initial). Only a miss of the second check counts.
+- The second check is a timer in the memory of the worker. At its start, a worker repeats the check for each such push that it mapped in the last 5 minutes (initial). A restart can thus count one push two times. The alert needs only the first count.
+- A repository with branch automerge gives such pushes in normal work (Section 4.5.6). The runbook of the alert covers this case ([Section 10.5](10-operations.md)).
+
 The map runs in `plumbline-api`, not in the controller. Thus, the holder of the App key never parses a webhook payload (ADR-013). The API role reads the bot identity from the `platform` row that the controller writes.
 
 ### 4.5.3 Terms and data of the map
@@ -954,6 +961,7 @@ type RepoRef struct {
 
 type PushEvent struct {
 	Ref     string // "refs/heads/<branch>" or a tag ref
+	After   string // SHA of the head commit after the push (suspect push rule, Section 4.5.2)
 	Deleted bool
 	Commits []Commit // at most 2048 in one payload
 }
@@ -969,6 +977,7 @@ type PullRequestEvent struct {
 	HeadRef      string // pull_request.head.ref
 	State        string // "open" or "closed"
 	Merged       bool
+	MergeCommit  string // pull_request.merge_commit_sha; "" if not merged
 	Body         string
 	BodyFrom     *string // changes.body.from; nil if the body did not change
 	TitleChanged bool    // changes.title is present
@@ -1234,7 +1243,7 @@ Notes on the Bitbucket Data Center map:
 
 (Inference: the header names and the payload fields of both maps come from the public webhook documentation of the two platforms. No file of this repository gives them. The adapter suite of M7 checks them against real payloads, [Section 13.2](13-testing-milestones.md).)
 
-Sources: ADR-004, ADR-012, ADR-013, ADR-021, ADR-026, ADR-028, ADR-029, ADR-032; OD-1; r1 EE-004, EE-036 to EE-043, U-03, U-42, §4; P2 §4.4; P1 §4.3; P3 §4.3; J §3.3; Renovate spec Section 2.23, Renovate spec Section 3.17, Renovate spec Section 6.5, Renovate spec Section 6.8, Renovate spec Section B.3; OA:L2744-L2748; prototype:internal/hook/hook.go, prototype:internal/hook/hook_test.go, prototype:internal/httpserver/httpserver.go:L32-L47, L155-L190, prototype:internal/config/config.go:L312-L382; mog:src/webhook/renovateCheckbox.go:L9-L59; renovate/lib/config/app-strings.ts:L6-L15; renovate/lib/config/options/index.ts:L346-L353, L2471-L2476; renovate/lib/instrumentation/types.ts:L53-L84; renovate/lib/util/cache/repository/types.ts:L68-L134; renovate/lib/modules/manager/types.ts:L138, L170-L171; https://docs.github.com/en/webhooks/webhook-events-and-payloads (25 MB cap, default `installation` events, 2048 commits for `push`, 10 branches for `status`) and https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks (2XX within 10 seconds), accessed 2026-11-28.
+Sources: ADR-004, ADR-012, ADR-013, ADR-021, ADR-026, ADR-028, ADR-029, ADR-032, ADR-034; OD-1; r1 EE-004, EE-036 to EE-043, U-03, U-42, §4; P2 §4.4; P1 §4.3; P3 §4.3; J §3.3; Renovate spec Section 2.23, Renovate spec Section 3.17, Renovate spec Section 6.5, Renovate spec Section 6.8, Renovate spec Section B.3; OA:L2744-L2748; prototype:internal/hook/hook.go, prototype:internal/hook/hook_test.go, prototype:internal/httpserver/httpserver.go:L32-L47, L155-L190, prototype:internal/config/config.go:L312-L382; mog:src/webhook/renovateCheckbox.go:L9-L59; renovate/lib/config/app-strings.ts:L6-L15; renovate/lib/config/options/index.ts:L346-L353, L2471-L2476; renovate/lib/instrumentation/types.ts:L53-L84; renovate/lib/util/cache/repository/types.ts:L68-L134; renovate/lib/modules/manager/types.ts:L138, L170-L171; https://docs.github.com/en/webhooks/webhook-events-and-payloads (25 MB cap, default `installation` events, 2048 commits for `push`, 10 branches for `status`) and https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks (2XX within 10 seconds), accessed 2026-11-28.
 
 ## 4.6 Job reasons and priorities
 
@@ -1567,7 +1576,7 @@ Rules for the gate `quota` (ADR-026; values initial):
 - While the gate is closed, the dispatcher reads `status.hard` and `status.used` of the ResourceQuota `plumbline-jobs` from its watch. It computes the requests and the limits of one Pod of each size class, with the Pod overhead (Section 5.6).
 - A pool can claim an entry only if a Pod of the size class of the pool fits `hard - used` for each resource of the quota, `pods` also. An entry with a larger class from a repository rule can still get a refusal. That refusal releases the claim again.
 - The gate opens when the status shows room for a Pod of each size class in use, and at least 30 s passed after the last refusal.
-- A release takes one from `attempts`. Thus, a quota refusal or an API server failure never uses up the retry of Section 5.10.
+- A release takes one from `attempts`. Thus, a quota refusal or an API server failure never uses up the retry of Section 5.10. The statement is `Queue.Release` ([Section 3.3](03-data-model.md)). The counter `plumbline_dispatch_total` counts it with the result `released` ([Section 10.4](10-operations.md)).
 
 ### 4.9.3 Caps
 
@@ -1620,7 +1629,7 @@ The gates of Section 4.9.2 go into the statement in this way:
 | Time, repository, repository state, GitHub budget | `WHERE` conditions on `job`, `repo` and `org` |
 | Pool | A queue list parameter, or the `all` flag of the pool |
 | Tenant cap, start rate, cold `depot-kv` | A parameter with the tenants that pass |
-| Content creation | A parameter with the organizations that the gate `content-limit` holds; the statement leaves out the entries of these organizations |
+| Content creation | A parameter with the organizations that the gate `content-limit` holds (`ClaimFilter.HeldOrgs`); the statement leaves out the entries of these organizations |
 | Cluster cap, pool cap, `depot-http` health, job image, configuration check, Kubernetes API, pause | The dispatcher does not run the claim |
 | Kubernetes quota | While the gate is closed, the dispatcher does not run the claim for a pool whose size class does not fit (Section 4.9.2). Else the quota acts after the claim, at the create (Section 5.1.5). |
 
@@ -1634,9 +1643,10 @@ If the fence fails, the process lost the lease. It must roll back and stop the d
 | --- | --- |
 | PostgreSQL down | No enqueue, no claim. Active jobs continue (ADR-003). |
 | Leader lost | The dispatch stops at the next epoch check. The new leader starts a pass after its lease take. |
-| Kubernetes API down | The gate `kube-api` holds new claims. A Secret or Pod create that fails for this reason releases the claim: the entry goes back to `pending`, and the release does not count as an attempt (Section 5.1.5). |
-| The ResourceQuota refuses a create | The same release. The gate `quota` closes (Section 4.9.2). No history row and no alert. |
-| The admission policy refuses a create, or the object is not valid | `infra-failure`, an alert and the retry rule of Section 5.10. This case is a Plumbline bug. |
+| Kubernetes API down | The gate `kube-api` holds new claims. A Secret or Pod create that fails for this reason releases the claim: the entry goes back to `pending`, and the release does not count as an attempt (Section 5.1.5). The dispatch result is `released`. |
+| The ResourceQuota refuses a create | The same release, with the dispatch result `released`. The gate `quota` closes (Section 4.9.2). No history row and no alert. |
+| A release when the repository has a follow-up entry | The release uses case B of the retry with the outcome `infra-failure` ([Section 3.3](03-data-model.md)). This is the only release that writes a history row. |
+| The admission policy refuses a create, or the object is not valid | `infra-failure`, the alert `PlumblineJobPodCreateDenied` ([Section 10.5](10-operations.md)) and the retry rule of Section 5.10. This case is a Plumbline bug. |
 | A gate holds all tenants | No claim. The metric `plumbline_dispatch_held{gate}` shows the gate (Section 10.4). |
 
 Sources: ADR-003 to ADR-006, ADR-009, ADR-020, ADR-025, ADR-026; Q16 (owner decisions); r1 EE-056, U-23, U-38; P2 §3.3, §4.8; P1 §4.6; P3 §4.7; r2 §7.3, §7.6, §8.5, §9; r3 §5.10, §5.14; J §3.4; prototype:internal/store/store.go:L201-L226.

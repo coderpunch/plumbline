@@ -889,6 +889,9 @@ Examples of LogQL queries:
 {namespace="plumbline-jobs", app="plumbline-job"} | json
   | repository="coderpunch/h3xinfra-apps" | msg="Repository finished"
 
+# A configuration check Pod has the same app value. Select it, or leave it out, by the Pod name.
+{namespace="plumbline-jobs", app="plumbline-job", pod=~"plumbline-validate-.+"}
+
 # Lease changes of the controller.
 {namespace="plumbline-system", app="plumbline-controller"} | json | msg=~"lease.*"
 ```

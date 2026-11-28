@@ -166,7 +166,7 @@ Both namespaces get the default-deny ingress module (`terraform/modules/default-
 | Object | Namespace | Rights |
 | --- | --- | --- |
 | ServiceAccount `plumbline-controller` | `plumbline-system` | Token mounted. The only Plumbline identity with Kubernetes rights. |
-| Role and RoleBinding `plumbline-controller` | `plumbline-jobs` | Pods: `create`, `get`, `list`, `watch`, `delete`. `pods/log`: `get`. Secrets: `create`, `get`, `list`, `watch`, `delete`, `patch` ([Section 5.8.3](05-execution.md)) |
+| Role and RoleBinding `plumbline-controller` | `plumbline-jobs` | Pods: `create`, `get`, `list`, `watch`, `delete`. `pods/log`: `get`. Secrets: `create`, `get`, `list`, `watch`, `delete`, `patch`. ResourceQuotas: `get`, `list`, `watch`, for the gate `quota` ([Section 5.8.3](05-execution.md)) |
 | ClusterRole and ClusterRoleBinding `plumbline-controller-nodes` | cluster | Nodes: `get`, `list`, `watch`. Namespaces: `get` with `resourceNames: [plumbline-jobs]`, for the probe of the gate `kube-api` ([Section 4.9](04-discovery-scheduling.md), ADR-026) |
 | ServiceAccount `plumbline-job` | `plumbline-jobs` | `automountServiceAccountToken: false`, no binding |
 
@@ -224,7 +224,7 @@ The owner did not change the default of Q14: a new cert-manager CA issuer in lay
 
 These rules apply (design decision):
 
-1. The owner makes the CA key one time and keeps it in SOPS. The owner makes it in M0, before the first job image build ([Section 13.4.2](13-testing-milestones.md)). The public certificate `plumbline-ca.crt` is a file in the layer. The product repository has the same file at `deploy/coderpunch/ca/plumbline-ca.crt`. The job image build takes that file as the build context `ca` and writes its SHA-256 into the label `plumbline.h3x.cat/ca-sha256` ([Section 5.3](05-execution.md), ADR-007, ADR-027). Test DT-09 compares the SHA-256 of the layer file with this label of each pool image. The controller refuses a pool image with another fingerprint (Section 5.3).
+1. The owner makes the CA key one time and keeps it in SOPS. The owner makes it in M0, before the first job image build ([Section 13.4.2](13-testing-milestones.md)). The public certificate `plumbline-ca.crt` is a file in the layer. The product repository has the same file at `deploy/coderpunch/ca/plumbline-ca.crt`. The job image build takes that file as the build context `ca` and writes its SHA-256 into the label `plumbline.h3x.cat/ca-sha256`. The build command has `--build-context ca=deploy/coderpunch/ca --build-arg PLUMBLINE_CA_SHA256=<sha256>` ([Section 5.3](05-execution.md), ADR-007, ADR-027). Test DT-09 compares the SHA-256 of the layer file with this label of each pool image. The controller refuses a pool image with another fingerprint (Section 5.3).
 2. A `ClusterIssuer` of type `ca` reads the Secret `cert-manager/plumbline-internal-ca`. Only cert-manager can read that namespace. No Plumbline identity can read the key ([Section 11.8.5](11-security.md)).
 3. No AppProject allows `Certificate` or `CertificateRequest`. Thus, only Terraform can ask this issuer for a certificate (h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L48-L99).
 4. The CA lifetime is 5 years and the leaf lifetime is 90 days (initial values of Section 11.8.5).
@@ -899,7 +899,7 @@ If both layers must own the RuntimeClass later, move it to a shared layer (ADR-0
 ### 12.6.2 Admission policy and Pod Security
 
 - The product chart `plumbline-job-namespace` has the objects of the job namespace ([Section 10.9](10-operations.md), ADR-027). These are the admission policy and its binding, the ResourceQuota, the PriorityClass, the ServiceAccount `plumbline-job`, the RBAC of the controller and the network policies. Layer 35 renders the vendored chart and applies the output with Terraform. Argo CD does not install it. Thus, the ownership split of ADR-020 stays. The `kind` tests install the same chart ([Section 13.1.2](13-testing-milestones.md)).
-- The chart gives the ValidatingAdmissionPolicy `plumbline-job-pods` of [Section 5.8.1](05-execution.md), with the second shape for the validate Pod of [Section 5.16](05-execution.md) (ADR-025). Terraform sets the value for `fullImagePools` from the pools of `plumbline-config.yaml` with `imageVariant: full`.
+- The chart gives the one ValidatingAdmissionPolicy object `plumbline-job-pods` of [Section 5.8.1](05-execution.md). Its CEL variable `validate` selects the second shape, for the validate Pod of [Section 5.16](05-execution.md) (ADR-025). No second policy object exists. Terraform sets the value for `fullImagePools` from the pools of `plumbline-config.yaml` with `imageVariant: full`.
 - The binding has `validationActions: [Deny]` and the namespace selector of `plumbline-jobs`:
 
 ```yaml
@@ -938,7 +938,7 @@ The Pod of a configuration check job has class `s` and counts against this quota
 
 ### 12.6.4 Job network policies
 
-The chart `plumbline-job-namespace` gives the base policy and the profiles `public443` and `allowlist` of [Section 5.7](05-execution.md). It also gives the policy that denies all egress of a Pod with the label `plumbline.h3x.cat/kind: validate` (Section 5.16). Layer 35 sets the CIDR list as a chart value. The `public443` profile excludes the ranges of `public_egress_except_cidrs` of layer 34 (h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/locals.tf:L25-L43). Section 5.7.1 needs one copy for both layers. Thus, the list moves to the file `terraform/public-egress-except-cidrs.json`. Both layers read it with `jsondecode(file(...))`. Layer 30 reads a shared file in the same way (h3xinfra-private@ed707d8:terraform/layers/30-postgres-backup/main.tf:L6). FlareSolverr in `h3xinfra-apps` keeps its own copy (locals.tf:L28-L30).
+The chart `plumbline-job-namespace` gives the base policy and the profiles `public443` and `allowlist` of [Section 5.7](05-execution.md). The base policy `plumbline-jobs-base` has the `podSelector` `plumbline.h3x.cat/kind NotIn [validate]`. The chart also gives the NetworkPolicy `plumbline-jobs-validate`. It selects the Pods with the label `plumbline.h3x.cat/kind: validate` and has no rule. Thus, it denies all ingress and all egress of a validate Pod (Section 5.7.2, Section 5.16). Layer 35 sets the CIDR list as a chart value. The `public443` profile excludes the ranges of `public_egress_except_cidrs` of layer 34 (h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/locals.tf:L25-L43). Section 5.7.1 needs one copy for both layers. Thus, the list moves to the file `terraform/public-egress-except-cidrs.json`. Both layers read it with `jsondecode(file(...))`. Layer 30 reads a shared file in the same way (h3xinfra-private@ed707d8:terraform/layers/30-postgres-backup/main.tf:L6). FlareSolverr in `h3xinfra-apps` keeps its own copy (locals.tf:L28-L30).
 
 The `allowlist` profile waits for test T6 (Q7).
 
