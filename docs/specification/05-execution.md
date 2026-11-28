@@ -165,7 +165,7 @@ Failure of a step:
 | 4: Valkey user | Revoke the token. | `infra-failure`. If `depot-kv` is down, [Section 6.9](06-depot.md) decides whether the job runs without L1. |
 | 5 or 6: the ResourceQuota refuses the create | Revoke the token. Delete the Valkey user and the Secret. Release the claim. The gate `quota` closes ([Section 4.9](04-discovery-scheduling.md)). | No outcome, no history row, no alert. The row is `pending` again. |
 | 5 or 6: the API server is not available | The same release. The gate `kube-api` closes (Section 4.9). | No outcome, no history row, no alert. |
-| 5 or 6: an admission denial or an object that is not valid | Revoke the token. Delete the Valkey user and the Secret. | `infra-failure` and an alert, because this case is a Plumbline bug. |
+| 5 or 6: an admission denial or an object that is not valid | Revoke the token. Delete the Valkey user and the Secret. | `infra-failure` and the alert `PlumblineJobPodCreateDenied` ([Section 10.5](10-operations.md)), because this case is a Plumbline bug. |
 | 7: patch | Retry the patch. Adoption repairs it after a restart (Section 5.10). | No change. |
 | A crash between 2 and 5 | Nobody can revoke the token. It expires within one hour (ADR-008, accepted). | Adoption finds the `claimed` row: `infra-failure`. |
 
@@ -179,7 +179,7 @@ The controller tells the three create cases apart in this way (ADR-026):
 
 (Inference: the ResourceQuota admission plugin writes the text `exceeded quota` into the message. The M1 integration test checks the exact answer.) An answer `409` (`AlreadyExists`) for the Pod or the Secret means that an old object of the job still exists. The controller then does the delete and the wait of Section 5.10.2 and tries one more time. A second `409` gives `infra-failure`.
 
-A release is one fenced transaction ([Section 3.3](03-data-model.md)). It sets the state `pending`, clears the claim columns and takes one from `attempts`. It also deletes the `job_attempt` row of the claim and sets `revoked_at` of its `job_token` row. A released row keeps its priority, its `added_at`, its `order_at` and its `not_before`. Thus, a release never uses up the retry of Section 5.10. One exception exists: if the repository has a follow-up entry, the release finalizes the job with `infra-failure` and merges it into that entry (Section 3.3).
+A release is one fenced transaction ([Section 3.3](03-data-model.md)). It sets the state `pending`, clears the claim columns and takes one from `attempts`. It also deletes the `job_attempt` row of the claim and sets `revoked_at` of its `job_token` row. A released row keeps its priority, its `added_at`, its `order_at` and its `not_before`. Thus, a release never uses up the retry of Section 5.10. The method is `Queue.Release`, and the dispatch result is `released` ([Section 10.4](10-operations.md)). If a follow-up entry exists, the release uses case B of the retry with the outcome `infra-failure` (Section 3.3). The row cannot go back to `pending` while a second `pending` row of the repository exists. This is the only release that writes a history row.
 
 ### 5.1.6 Timers
 

@@ -579,7 +579,7 @@ GitHub shows a suspended installation with `suspended_at` (prototype:internal/gh
 
 A suspended installation blocks the API access of the App. Thus, an active job can fail and retry with `access-token-error` (Section 5.9). The stop prevents that retry. (Inference.)
 
-System stop (ADR-026): App Sync stops an active job with a row in `job_cancel` ([Section 3.3](03-data-model.md)). The reason is `suspend` for a suspended organization. It is `removed` for a removed repository or organization (Section 4.3.5). `requested_by` is `system:app-sync`. The cancel steps of [Section 5.10](05-execution.md) then stop the job. The outcome is `cancelled`, and the job gets no retry. (Design decision.)
+System stop (ADR-026): App Sync stops an active job with a row in `job_cancel` (`RequestSystemCancel`, [Section 3.3](03-data-model.md)). The reason is `suspend` for a suspended organization. It is `removed` for a removed repository or organization (Section 4.3.5). `requested_by` is `system:app-sync`. The cancel steps of [Section 5.10](05-execution.md) then stop the job. The outcome is `cancelled`, and the job gets no retry. (Design decision.)
 
 ### 4.3.5 Archive, removal and platform-disabled repositories
 
