@@ -583,7 +583,7 @@ Role `ui` (ADR-034):
 | Configuration | The sections of `plumbline-api`, without `events` (Section 9.1). `ui.signInModes` must have a mode. |
 | Tasks | None. The task `session-expire` and all other `api` tasks stay in the role `api`. |
 | Route | The UI route of Section 8.8 points to the Service `plumbline-ui`, port 8080. The paths and the authentication do not change. |
-| Network policy | Ingress: port 8080 as the UI path of `plumbline-api` (Section 8.8), and port 9090 from Prometheus. Egress: as `plumbline-api`. |
+| Network policy | Ingress: port 8080 as the UI path of `plumbline-api` (Section 8.8), and port 9090 from Prometheus. Egress: as `plumbline-api`, without port 8445 of `depot-http`, and with port 8080 of `plumbline-api`. The policy of `plumbline-api` names `plumbline-ui` as a client of port 8080. |
 | Sessions | The same `ui_session` rows. A session is valid on each replica, because PostgreSQL holds it. |
 | Test | Test IT-23 of [Section 13.2](13-testing-milestones.md) runs its checks also with `ui.separate: true` (M4). |
 

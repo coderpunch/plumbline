@@ -1172,7 +1172,7 @@ The other defaults of Section 9.2 are the EE defaults where EE has one. This tab
 
 The tables mark a value without a source as "initial".
 
-Sources: ADR-008; ADR-016; ADR-033; r1 U-35, U-45, U-54, EE-006, EE-013, EE-064, EE-170, EE-175, EE-192, EE-207; design.md Part C.5, D.3; Renovate spec Appendix C.3, C.5, C.6, C.10, C.13.
+Sources: ADR-008; ADR-016; ADR-019; ADR-033; r1 U-35, U-45, U-54, EE-006, EE-013, EE-064, EE-098, EE-170, EE-175, EE-192, EE-195, EE-207; design.md Part C.5, D.3; Renovate spec Appendix C.3, C.5, C.6, C.9, C.10, C.12, C.13.
 
 ## 9.10 Requirements trace
 
