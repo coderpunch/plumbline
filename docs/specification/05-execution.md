@@ -435,6 +435,7 @@ stringData:
   job-api: https://plumbline-api.plumbline.svc:8444
   redact: |
     <job token>
+    <preset token, if the tenant has presetRepositories (Section 5.5.8)>
     <Valkey password>
     <job API token>
     <each secret value of the tenant, one for each line>
@@ -450,17 +451,18 @@ This is the job Secret contract I-01 (design Part C.1, U-13):
 
 | Key | Reader | Content |
 | --- | --- | --- |
-| `config.json` | The CLI, through `RENOVATE_CONFIG_FILE` | The global configuration of this one run (Section 5.4). It contains the job token. |
+| `config.json` | The CLI, through `RENOVATE_CONFIG_FILE` | The global configuration of this one run (Section 5.4). It contains the job token and, if the tenant has `presetRepositories`, the preset token (Section 5.5.8). |
 | `env` | The wrapper | `KEY=VALUE` lines. The wrapper exports the allowlisted names and keeps the `PLUMBLINE_*` names for itself (Section 5.3). A value cannot contain a line break. |
 | `job-token` | The wrapper | The job API token. The table `job_token` keeps only its SHA-256 hash ([Section 3.2](03-data-model.md)). |
 | `job-api` | The wrapper | The base URL of the job API. |
 | `redact` | The wrapper | The exact secret values of this job, one for each line. The controller uses the same list for the stdout chunks (Section 5.11). The wrapper replaces these values in the debug log and the report before the upload (Section 5.3). |
 
-This table is the list of the job-internal `PLUMBLINE_*` names. The controller writes them into the `env` key, except two names that the table marks. They exist only in the job VM. They are not settings of the Plumbline roles. [Section 9.3](09-configuration.md) links to this table.
+This table is the list of the job-internal `PLUMBLINE_*` names. The controller writes them into the `env` key, except three names that the table marks. They exist only in the job VM. They are not settings of the Plumbline roles. [Section 9.3](09-configuration.md) links to this table.
 
 | Name | Value | Source |
 | --- | --- | --- |
 | `PLUMBLINE_JOB_DIR` | `/plumbline/job`, the mount of the job Secret. It is the only `env` entry of the Pod spec, not a line of the `env` key. | Fixed (Section 5.2.2) |
+| `PLUMBLINE_MODE` | `validate` in the Pod spec of a configuration check Pod (Section 5.16). A job Pod does not have the name, and the wrapper then uses the mode `job`. It is an `env` entry of the Pod spec, not a line of the `env` key. | Fixed (Section 5.16) |
 | `PLUMBLINE_JOB_ID` | The job ID | The job row |
 | `PLUMBLINE_REPORT_FILE` | `/tmp/plumbline/report.json`, equal to `reportPath` | Fixed (Section 5.4.1) |
 | `PLUMBLINE_REPO_CACHE_FILE` | `<cacheDir>/renovate/repository/github/<org>/<repo>.json`, the `local` file of the CLI (renovate/lib/util/cache/repository/common.ts:L6-L13). The controller leaves out the line if the pool sets `depot.state: false`. | `pools[].depot.state` |
@@ -474,8 +476,8 @@ This table is the list of the job-internal `PLUMBLINE_*` names. The controller w
 Rules for the Secret:
 
 - `immutable: true`. The kubelet then does not watch it. (Inference: the patch of `metadata.ownerReferences` still works on an immutable Secret, because the rule covers only the data. The M1 integration test checks it.)
-- The controller reads `config.json` again to revoke the token after a restart (Section 5.10). Thus it must revoke before it deletes the Pod.
-- No other object holds the job token. PostgreSQL does not hold it (ADR-008).
+- The controller reads `config.json` again to revoke the job token and the preset token after a restart (Section 5.10). Thus it must revoke before it deletes the Pod and the Secret.
+- No other object holds the job token or the preset token. PostgreSQL does not hold them (ADR-008).
 - The `redact` key adds no new secret to the VM. All its values are also in `config.json`, `env` or `job-token`.
 
 ### 5.2.6 Create order
@@ -486,13 +488,13 @@ The order is Secret, Pod, then the patch (r3 §5.1):
 2. An ownerReference needs the UID of the Pod. Thus the patch comes after the Pod create.
 3. If the controller stops between step 1 and step 3, adoption finds a Secret without an owner. It revokes the token from that Secret and deletes the Secret (Section 5.10).
 
-Sources: design Part C.1, C.4; ADR-006, ADR-007, ADR-008, ADR-019; U-13; renovate-ce-ee/docs/read-only-fs.md:L17-L19; renovate/tools/docker/bin/renovate:L8-L11; r3 §2.1, §4.6, §5.1, §5.2; P2 §5.3, §5.5; renovate/tools/docker/bin/renovate-entrypoint.sh:L8-L14; renovate/tools/docker/Dockerfile:L93-L121; Renovate spec Section 5.2; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/kata.tf:L23-L26; h3xinfra@d70d0fb:playbooks/01-k3s/registries.yml:L1-L31; https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/, https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/ (accessed 2026-11-28); renovate/lib/util/cache/repository/common.ts:L6-L13; renovate/lib/util/stats.ts:L280-L676; renovate/lib/modules/platform/github/index.ts:L2061-L2064.
+Sources: design Part C.1, C.4; ADR-006, ADR-007, ADR-008, ADR-019, ADR-025, ADR-033; U-13; renovate-ce-ee/docs/read-only-fs.md:L17-L19; renovate/tools/docker/bin/renovate:L8-L11; r3 §2.1, §4.6, §5.1, §5.2; P2 §5.3, §5.5; renovate/tools/docker/bin/renovate-entrypoint.sh:L8-L14; renovate/tools/docker/Dockerfile:L93-L121; Renovate spec Section 5.2; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/kata.tf:L23-L26; h3xinfra@d70d0fb:playbooks/01-k3s/registries.yml:L1-L31; https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/, https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/ (accessed 2026-11-28); renovate/lib/util/cache/repository/common.ts:L6-L13; renovate/lib/util/stats.ts:L280-L676; renovate/lib/modules/platform/github/index.ts:L2061-L2064.
 
 ## 5.3 Job image and wrapper
 
 ### 5.3.1 Image
 
-The job image is `ghcr.io/coderpunch/plumbline-job:<renovate-version>` (ADR-007). It is the default (slim) Renovate image with four additions. The Dockerfile lives in the Plumbline repository.
+The job image is `ghcr.io/coderpunch/plumbline-job:<renovate-version>` (ADR-007). It is the default (slim) Renovate image with five additions. The Dockerfile lives in the Plumbline repository.
 
 ```dockerfile
 # syntax=docker/dockerfile:1
@@ -500,16 +502,20 @@ The job image is `ghcr.io/coderpunch/plumbline-job:<renovate-version>` (ADR-007)
 FROM ghcr.io/renovatebot/renovate:45.3.2@sha256:<index digest>
 
 ARG PLUMBLINE_RELEASE
+# SHA-256 of the file plumbline-ca.crt of the build context "ca", or "none".
+ARG PLUMBLINE_CA_SHA256=none
 USER root
 # The internal CA of depot-kv, depot-http and the job API (Q14). Public data.
-COPY plumbline-ca.crt /usr/local/share/ca-certificates/plumbline-ca.crt
+# The named build context "ca" holds plumbline-ca.crt, or it is empty (ADR-027).
+COPY --from=ca / /usr/local/share/ca-certificates/
 RUN update-ca-certificates
 COPY --chmod=0555 job/plumbline-job.sh /usr/local/bin/plumbline-job
 ENV RENOVATE_X_EXEC_GPID_HANDLE=true \
-    NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/plumbline-ca.crt \
+    NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 LABEL plumbline.h3x.cat/renovate-version="45.3.2" \
       plumbline.h3x.cat/job-protocol="1" \
+      plumbline.h3x.cat/ca-sha256="${PLUMBLINE_CA_SHA256}" \
       plumbline.h3x.cat/release="${PLUMBLINE_RELEASE}" \
       plumbline.h3x.cat/dockerfile="https://github.com/coderpunch/plumbline/blob/main/job/Dockerfile"
 USER 12021
@@ -518,7 +524,8 @@ USER 12021
 | Addition | Reason | Source |
 | --- | --- | --- |
 | The internal CA in the system store with `update-ca-certificates` | Containerbase wants the CA in the image store, not a mount over `/etc/ssl/certs`. The image runs Node.js with `--use-openssl-ca`, so the CLI uses the system store. | r2 §8.8; Renovate spec Section 5.8; renovate/tools/docker/bin/renovate:L13 |
-| `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` | The Renovate guide names both for a private CA. | Renovate spec Section 5.8 |
+| `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` | The Renovate guide names both for a private CA. Both name the system bundle, which `update-ca-certificates` builds. Thus, the path exists also for a build with an empty `ca` context. (Design decision.) | Renovate spec Section 5.8; ADR-027 |
+| The label `plumbline.h3x.cat/ca-sha256` | The SHA-256 of the file `plumbline-ca.crt` in lower-case hex, or `none`. The controller compares it with its own CA (Section 5.3.2). | ADR-027 |
 | `RENOVATE_X_EXEC_GPID_HANDLE=true` | The CLI then stops the full process group of a child that it stops (EE-072). | renovate/lib/util/exec/common.ts:L261-L268 |
 | The wrapper `/usr/local/bin/plumbline-job` | Section 5.3.4. It changes only with a new image digest. | ADR-007 |
 | User `12021` again | The upstream image user. | renovate/tools/docker/Dockerfile:L120-L121 |
@@ -529,6 +536,9 @@ Rules:
 - CI builds the image for `linux/amd64` only, because Kata runs only on the amd64 nodes. CI builds and attests it on the ARC Kata runners, as `ghcr.io/coderpunch/h3xinfra-runner` (ADR-007; context.md).
 - CI checks that `plumbline.h3x.cat/renovate-version` equals the inherited `org.opencontainers.image.version` and the tag.
 - The CA certificate is part of the image. A new CA needs a new image digest. [Section 11.8](11-security.md) gives the CA lifetime and its rotation.
+- The Dockerfile takes the CA from the named build context `ca`, not from the main context (ADR-027). The build command has `--build-context ca=<directory>` and `--build-arg PLUMBLINE_CA_SHA256=<value>`. The directory holds the one file `plumbline-ca.crt`, or it is empty. With an empty directory, the value is `none`.
+- For coderpunch, the directory is `deploy/coderpunch/ca/` of the Plumbline repository, with the public certificate `plumbline-ca.crt`. [Section 12.2](12-h3xinfra-deployment.md) holds the same file in its layer.
+- CI computes the SHA-256 of the file before the build. After the build, CI checks that the label equals the SHA-256 of `/usr/local/share/ca-certificates/plumbline-ca.crt` in the image, or that the label is `none` and the file is absent.
 - A pool can use the full image `ghcr.io/coderpunch/plumbline-job:<version>-full` as an opt-in (EE-071). The same Dockerfile builds it from the `-full` upstream tag. The admission policy allows it only for the pools in its list (Section 5.8). Such a pool gets `binarySource: global` (Section 5.4).
 
 ### 5.3.2 Version check
@@ -538,11 +548,12 @@ One CLI version is pinned for each Plumbline release. It equals the `RENOVATE_VE
 The Dockerfile of Section 5.3.1 uses `45.3.2`, the newest CLI release on 2026-11-28 (Renovate spec Section 1). On that date, the CI pins an older version: `RENOVATE_VERSION=44.258.1` in `tests/tool-versions.env:L28` of h3xinfra-private. The Renovate spec names `44.261.1` for the CI of coderpunch. The first Plumbline release must make the two pins equal. Major version 45 is a new major for the CI. The controller checks each pool image before the first dispatch to it (EE-061, U-38):
 
 1. At start and after each change of the configuration, the controller reads three objects of each pool image. These are the OCI index, the `linux/amd64` manifest and the image configuration. It uses the registry API of `ghcr.io` with an optional read token from a Secret in `plumbline-system`.
-2. It reads the labels `plumbline.h3x.cat/job-protocol` and `plumbline.h3x.cat/renovate-version`.
-3. The pool is usable only if these three conditions are true:
+2. It reads the labels `plumbline.h3x.cat/job-protocol`, `plumbline.h3x.cat/renovate-version` and `plumbline.h3x.cat/ca-sha256`.
+3. The pool is usable only if these four conditions are true:
    - The job protocol equals the protocol of the release. Version `1` is the contract of this part.
    - The major CLI version is one that the release supports. The release notes name the supported majors.
    - The tag of the reference equals the label.
+   - The label `ca-sha256` equals the SHA-256 of the file `server.internalCaFile` of the controller ([Section 9.2](09-configuration.md)), in lower-case hex (ADR-027). The value `none` or an absent label never matches. A job of such an image cannot check the certificates of `depot-kv`, `depot-http` and the job API.
 4. Else the controller marks the pool `image-refused`. It claims no job for that pool and raises an alert. The jobs of the pool wait in the queue.
 5. The controller keeps the result for each digest in memory. The digest pins the content, so the result does not change.
 
@@ -550,7 +561,7 @@ The Dockerfile of Section 5.3.1 uses `45.3.2`, the newest CLI release on 2026-11
 
 ### 5.3.3 Wrapper steps and exit codes
 
-The wrapper is a bash script of approximately 170 lines. It does only these steps (ADR-006, ADR-007):
+The wrapper is a bash script of approximately 190 lines. It has two modes. The Pod `env` entry `PLUMBLINE_MODE` selects the mode: `job` (also when the name is absent) or `validate`. Any other value stops the container with exit code 80. In the mode `validate`, the wrapper does only the configuration check of Section 5.16 and stops. In both modes, the wrapper first sets `HOME` to `/tmp/home` and makes that directory (ADR-033). In the mode `job`, it does only these steps (ADR-006, ADR-007):
 
 1. It reads `/plumbline/job/env`. It exports the allowlisted names. It keeps the `PLUMBLINE_*` names as its own settings. Any other name stops the job with exit code 80.
 2. It waits until no IPv6 address is tentative, at most 10 s. It reads the flag `0x40` (`IFA_F_TENTATIVE`) in `/proc/net/if_inet6`.
@@ -566,8 +577,10 @@ Each upload has the header `Plumbline-Content-SHA256` with the SHA-256 of the de
 The allowlist of exported names is the I-01 list (design Part C.1):
 
 ```text
-^(LOG_LEVEL|LOG_FORMAT|LOG_FILE|LOG_FILE_LEVEL|LOG_CONTEXT|RENOVATE_CONFIG_FILE|RENOVATE_REDIS_URL|RENOVATE_X_[A-Z0-9_]+|URL_REPLACE_[0-9]+_(FROM|TO)|OSV_OFFLINE_[A-Z0-9_]+|NODE_OPTIONS|RENOVATE_NODE_OPTIONS|PIP_INDEX_URL|HTTP_PROXY|HTTPS_PROXY|NO_PROXY)$
+^(LOG_LEVEL|LOG_FORMAT|LOG_FILE|LOG_FILE_LEVEL|LOG_CONTEXT|RENOVATE_CONFIG_FILE|RENOVATE_REDIS_URL|RENOVATE_X_[A-Z0-9_]+|URL_REPLACE_[0-9]+_(FROM|TO)|OSV_OFFLINE_[A-Z0-9_]+|NODE_OPTIONS|RENOVATE_NODE_OPTIONS|RENOVATE_NODE_ARGS|PIP_INDEX_URL|HTTP_PROXY|HTTPS_PROXY|NO_PROXY)$
 ```
+
+`RENOVATE_NODE_ARGS` is a key of `pools[].env` (ADR-033). The launcher `/usr/local/sbin/renovate` of the image reads it and gives its values to Node.js as arguments (Renovate spec Section 5.1). EE sets it from the chart value `mendRnvWorkerNodeArgs` (Renovate spec Section 7.17).
 
 A new name needs a new wrapper, thus a new image digest. `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` are on the list for `pools[].outboundProxy` (EE-012, [Section 6.8](06-depot.md), [Section 9.2](09-configuration.md)). The CLI reads them (renovate/lib/proxy.ts:L7-L40). The controller writes them only for a pool with `outboundProxy`.
 
@@ -578,7 +591,7 @@ Exit codes of the container:
 | Code | Source | Meaning |
 | --- | --- | --- |
 | 0 to 8 | The CLI | Renovate spec Sections 2.7 and 2.25, with `exitCodeForErrors: true`. |
-| 80 | The wrapper | The job input is not usable. A file or a setting is absent, a line has no `=`, or a name is not on the allowlist. This is a Plumbline bug. |
+| 80 | The wrapper | The job input is not usable. A file or a setting is absent, a line has no `=`, a name is not on the allowlist, or `PLUMBLINE_MODE` is not `job` or `validate`. This is a Plumbline bug. |
 | 128 + N | Signal N stopped the CLI | For example 137 for SIGKILL after a guest OOM. |
 | 143 | The wrapper | Kubernetes sent SIGTERM: deadline, cancel, drain or eviction. |
 
@@ -594,7 +607,7 @@ set -u
 
 readonly JOB_DIR="${PLUMBLINE_JOB_DIR:?PLUMBLINE_JOB_DIR is not set}"
 readonly WORK=/tmp/plumbline
-readonly EXPORT_RE='^(LOG_LEVEL|LOG_FORMAT|LOG_FILE|LOG_FILE_LEVEL|LOG_CONTEXT|RENOVATE_CONFIG_FILE|RENOVATE_REDIS_URL|RENOVATE_X_[A-Z0-9_]+|URL_REPLACE_[0-9]+_(FROM|TO)|OSV_OFFLINE_[A-Z0-9_]+|NODE_OPTIONS|RENOVATE_NODE_OPTIONS|PIP_INDEX_URL|HTTP_PROXY|HTTPS_PROXY|NO_PROXY)$'
+readonly EXPORT_RE='^(LOG_LEVEL|LOG_FORMAT|LOG_FILE|LOG_FILE_LEVEL|LOG_CONTEXT|RENOVATE_CONFIG_FILE|RENOVATE_REDIS_URL|RENOVATE_X_[A-Z0-9_]+|URL_REPLACE_[0-9]+_(FROM|TO)|OSV_OFFLINE_[A-Z0-9_]+|NODE_OPTIONS|RENOVATE_NODE_OPTIONS|RENOVATE_NODE_ARGS|PIP_INDEX_URL|HTTP_PROXY|HTTPS_PROXY|NO_PROXY)$'
 readonly SETTING_RE='^PLUMBLINE_(JOB_ID|REPO_CACHE_FILE|REPORT_FILE|LOG_MAX_BYTES|REPORT_MAX_BYTES|CACHE_MAX_BYTES|DISK_WARN_THRESHOLD|DISK_FILTERS)$'
 
 # One JSON line on stdout in the bunyan shape of the CLI (30 info, 40 warn, 50 error).

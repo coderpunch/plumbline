@@ -1078,7 +1078,146 @@ The EE API contract does not change with the Plumbline version. The OpenAPI conf
 
 EE-246 has the status "not covered". Docker Compose is out of scope, because Plumbline runs only on Kubernetes (Q1 default). A developer uses a throwaway PostgreSQL and the stub job image instead.
 
-Sources: ADR-007, ADR-016, ADR-018, ADR-020; Q1; r1 EE-061, EE-238 to EE-247, U-38; Renovate spec Sections 5.1, 7.1, 7.17; Sections 12.3, 12.4, 12.7.1; `renovate/tools/docker/Dockerfile:L86-L89`, `:L121`; `renovate-ce-ee/helm-charts/mend-renovate-ee/Chart.yaml:L3-L4`; `renovate-ce-ee/.github/workflows/main.yml:L53`; `renovate-ce-ee/docs/installation-helm.md:L19`; `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/server-deployment.yaml:L21-L22`; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L40-L42 (no PodDisruptionBudget).
+### 10.9.4 Chart values reference (ADR-027)
+
+These tables give each value of the chart `plumbline`. The file `values.schema.json` of the chart has the same keys, types and defaults, with `additionalProperties: false` ([Section 9.8](09-configuration.md)). "Required" means that the chart render fails without a value. A component is one of `controller`, `api`, `webhook`, `ui`, `depotKv` and `depotHttp`. The examples of [Section 12.2](12-h3xinfra-deployment.md) and [Section 12.4](12-h3xinfra-deployment.md) use these values. (Design decision.)
+
+Values of the release:
+
+| Value | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `releaseName` | `string` | `""` | Value of the label `app.kubernetes.io/instance`. Empty: the name of the Helm release. |
+| `fullnameOverride` | `string` | `""` | Name prefix of the Plumbline roles. Empty: the release name. With `plumbline`, the names are `plumbline-controller`, `plumbline-api`, `plumbline-webhook` and `plumbline-ui`. The names `depot-kv`, `depot-http` and `depot-http-headless` have no prefix (ADR-019). |
+| `image.repository` | `string` | `ghcr.io/coderpunch/plumbline` | Image of all Plumbline roles |
+| `image.tag` | `string` | Required | `<version>@sha256:<index digest>`. The chart refuses a tag without a digest (Section 10.9.1). |
+| `config` | `object` | `{}` | The YAML file of [Section 9.2](09-configuration.md). The chart writes it into the ConfigMap `plumbline-config`, key `config.yaml`. |
+| `config.existingConfigMap` | `string` | `""` | Name of a ConfigMap that has the key `config.yaml`. With a value, the chart renders no ConfigMap and ignores the other keys of `config`. |
+| `config.checksum` | `string` | `""` | SHA-256 of the configuration file, for the Pod annotation `checksum/config`. Required with `config.existingConfigMap`. Else the chart computes it. |
+| `caConfigMap` | `string` | Required | ConfigMap with the key `ca.crt`, the internal CA. Each role mounts it at `/etc/plumbline/ca/` (`server.internalCaFile`). |
+| `postgres.host` | `string` | `plumbline-pg-rw.plumbline-system.svc` | `PGHOST` of each role with a database ([Section 3.1](03-data-model.md)) |
+| `postgres.port` | `int` | `5432` | `PGPORT` |
+| `postgres.database` | `string` | `plumbline` | `PGDATABASE` |
+| `postgres.sslMode` | `enum(verify-full, verify-ca)` | `verify-full` | `PGSSLMODE`. `PGSSLROOTCERT` is the file of `caConfigMap`. `PGUSER` is the fixed database role of the component (Section 3.2). |
+| `priorityClassName` | `string` | `""` | PriorityClass of each component that sets no own value |
+| `preferNonKataNodes` | `bool` | `false` | `true` gives each component a preferred node affinity away from the nodes with the label `h3xinfra.io/kata-ci=true` (Section 12.4). Initial: the label is fixed. |
+| `networkPolicies.enabled` | `bool` | `true` | The NetworkPolicies of the components |
+| `podDisruptionBudget.enabled` | `bool` | `false` | Section 10.9.2 |
+| `serviceMonitors.enabled` | `bool` | `false` | The ServiceMonitor `plumbline` for each Service with a port `metrics` (Section 10.4.1) |
+| `serviceMonitors.namespaces` | `list<string>` | The release namespace | Namespaces that the ServiceMonitor selects |
+| `prometheusRules.enabled` | `bool` | `false` | The PrometheusRules `plumbline` and `plumbline-ee-metric-names` (Section 10.5.2, Section 10.4.8) |
+| `prometheusRules.namespace` | `string` | The release namespace | Namespace of the two objects |
+| `prometheusRules.labels` | `map<string,string>` | `{}` | More labels of the two objects, for the rule selector of a Prometheus |
+| `grafanaDashboard.enabled` | `bool` | `false` | The ConfigMap `plumbline-dashboard` of Section 10.9.5 |
+| `grafanaDashboard.namespace` | `string` | The release namespace | Namespace of the ConfigMap |
+| `grafanaDashboard.folder` | `string` | `Plumbline` | Value of the annotation `grafana_folder` |
+| `webhookRoute.enabled` | `bool` | `false` | `true` renders the HTTPRoute `plumbline-webhook` for `POST /webhook` |
+| `webhookRoute.parentRefs` | `list<object>` | `[]` | Gateway references of the route. Required with `webhookRoute.enabled`. |
+| `webhookRoute.hostnames` | `list<string>` | `[]` | Host names of the route. Required with `webhookRoute.enabled`. |
+
+Values of each component:
+
+| Value | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `<component>.enabled` | `bool` | `true` for `controller`, `api`, `webhook`, `depotKv`, `depotHttp`. The value does not exist for `ui`. | `false` leaves out all objects of the component. |
+| `ui.separate` | `bool` | `false` | `true` adds the Deployment and the Service `plumbline-ui` and sets `PLUMBLINE_UI_SEPARATE=true` on `plumbline-api` ([Section 8.6](08-auth-rbac-ui.md)). |
+| `<component>.replicas` | `int` | `2`. The value does not exist for `depotKv`, which has 1 replica. | Replicas of the Deployment or the StatefulSet |
+| `<component>.resources` | `object` | Initial: the values of the examples in Section 12.2 and Section 12.4. `ui` uses the `api` values. | Kubernetes resources of the container |
+| `<component>.nodeSelector` | `map<string,string>` | `{}` | Node selector of the Pods |
+| `<component>.affinity` | `object` | `{}` | Affinity of the Pods. The chart adds the block of `preferNonKataNodes` to it. |
+| `<component>.priorityClassName` | `string` | The value of `priorityClassName` | PriorityClass of the Pods |
+| `<component>.caConfigMap` | `string` | The value of `caConfigMap` | For a release that sets the CA only for one component |
+| `<component>.podAnnotations` | `map<string,string>` | `{}` | More Pod annotations, for example the checksum of a Secret |
+| `<component>.env` | `map<string,string>` | `{}` | More variables of [Section 9.3](09-configuration.md) for the component, for example `PLUMBLINE_GITHUB_APP_ID`. No secret value. Not for `depotKv`. |
+| `<component>.secretMounts.<key>` | `string` | `""` | Name of a Secret that exists. The next table gives the keys. The chart renders no Secret (EE-242). |
+| `<component>.extraSecretMounts` | `list<object>` | `[]` | Entries `{secret, mountPath}` for files that the next table does not name, for example the Kafka files and the M7 platform tokens. |
+| `controller.dispatchEnabled` | `bool` | `true` | `PLUMBLINE_DISPATCH_ENABLED` (Section 9.3, Section 10.8.2) |
+| `depotKv.image.repository` | `string` | `docker.io/valkey/valkey` | Valkey image |
+| `depotKv.image.tag` | `string` | Required with `depotKv.enabled` | `<tag>@sha256:<index digest>` |
+| `depotKv.maxmemory` | `string` | `1gb` (initial) | Valkey `maxmemory` ([Section 6.2](06-depot.md)) |
+| `depotKv.aclSecret` | `string` | Required with `depotKv.enabled` | Secret with the ACL file of Valkey |
+| `depotKv.tlsSecret` | `string` | Required with `depotKv.enabled` | Secret with `tls.crt` and `tls.key` of `depot-kv` |
+| `depotKv.restartOnCertificateChange` | `bool` | `true` | The liveness check of Section 10.1.4 that restarts `depot-kv` after a certificate renewal |
+| `depotHttp.storage.storageClass` | `string` | `""` (the default class of the cluster) | Storage class of the cache volume of each replica |
+| `depotHttp.storage.size` | `quantity` | `20Gi` (initial) | Size of that volume. It must be larger than `depot.http.cacheMaxBytes`. |
+| `depotHttp.egressHosts` | `list<string>` | `[]` | Host names of the egress rule of the `depot-http` network policy. The list must cover `depot.http.hosts` and the Merge Confidence upstream. |
+
+Secret mounts. The chart mounts each key of a Secret at the default path of its configuration key in Section 9.2. Thus the configuration needs no path keys.
+
+| Value | Keys of the Secret | Mount path |
+| --- | --- | --- |
+| `controller.secretMounts.githubAppKey` | `private-key.pem` | `/etc/plumbline/secrets/github-app/private-key.pem` |
+| `<component>.secretMounts.pgpass` (`controller`, `api`, `webhook`, `ui`) | `pgpass` | `/etc/plumbline/secrets/pg/pgpass`. The chart sets `PGPASSFILE` to this path. |
+| `controller.secretMounts.depotKvAdmin` | `admin-password` | `/etc/plumbline/secrets/depot-kv/admin-password` |
+| `controller.secretMounts.tenants.<tenant id>` | The files of the tenant, for example `host-rules.json` | `/etc/plumbline/secrets/tenants/<tenant id>/` |
+| `api.secretMounts.apiSecrets`, `ui.secretMounts.apiSecrets` | `server-secret` (not mounted in `ui`), `session-key`, `encryption-key` | `/etc/plumbline/secrets/api/server-secret`, `/etc/plumbline/secrets/ui/session-key`, `/etc/plumbline/secrets/ui/encryption-key` |
+| `api.secretMounts.jobApiTls` | `tls.crt`, `tls.key` | `/etc/plumbline/tls/job-api/` |
+| `api.secretMounts.depotHttpAdmin`, `ui.secretMounts.depotHttpAdmin`, `depotHttp.secretMounts.adminToken` | `admin-token` | `/etc/plumbline/secrets/depot-http/admin-token` |
+| `api.secretMounts.oidcClientSecret`, `ui.secretMounts.oidcClientSecret` | `client-secret` | `/etc/plumbline/secrets/oidc/client-secret` |
+| `api.secretMounts.githubOauth`, `ui.secretMounts.githubOauth` | `client-secret` | `/etc/plumbline/secrets/github-oauth/client-secret` |
+| `api.secretMounts.s3`, `ui.secretMounts.s3` | `access-key-id`, `secret-access-key` | `/etc/plumbline/secrets/s3/` |
+| `api.secretMounts.eventsHttp` | `http-hmac` | `/etc/plumbline/secrets/events/http-hmac` |
+| `webhook.secretMounts.webhookSecret` | `secret` | `/etc/plumbline/secrets/webhook/secret` |
+| `depotHttp.secretMounts.tls` | `tls.crt`, `tls.key` | `/etc/plumbline/tls/depot-http/` |
+| `depotHttp.secretMounts.mergeConfidenceKey` | `key` | `/etc/plumbline/mc/key`. Empty: no mount (OD-4). |
+
+- A component mounts only the Secrets that its `secretMounts` name. No other Pod template names them (ADR-013).
+- The chart sets `enableServiceLinks: false` on each Pod (Section 9.3).
+- The job image of each pool is a value of `config.pools[].image`, not a chart value of its own (Section 10.7.3).
+
+### 10.9.5 Grafana dashboard (ADR-027)
+
+With `grafanaDashboard.enabled: true`, the chart renders the ConfigMap `plumbline-dashboard`. It has the key `plumbline.json`, the label `grafana_dashboard: "1"` and the annotation `grafana_folder`. The dashboard has one variable, `pool`. It uses only the metrics of Section 10.4 and the recording rules of this specification. (Design decision.)
+
+| Row | Panel | Metric or rule |
+| --- | --- | --- |
+| Control plane | Leader and lease changes | `plumbline_leader`, `plumbline_leader_changes_total` |
+| Control plane | Versions and configuration hash of each role | `plumbline_build_info`, `plumbline_config_info` |
+| Control plane | HTTP requests and `5xx` answers by role | `plumbline_http_requests_total`, `plumbline_http_request_duration_seconds` |
+| Queue | Queue size and oldest wait by queue type | `plumbline_queue_size`, `plumbline_queue_max_wait` |
+| Queue | Worker queues and their pools | `plumbline_worker_queue_size`, `plumbline_worker_queue_pools` |
+| Dispatch | Active jobs against the capacity | `plumbline_jobs_active`, `plumbline_job_capacity`, `plumbline_kata_nodes` |
+| Dispatch | Gates that hold, and the configuration check of each pool | `plumbline_dispatch_held`, `plumbline_config_check_state` |
+| Dispatch | Dispatch steps by result | `plumbline_dispatch_total` |
+| Jobs | Finished jobs by outcome, and outcome flags | `plumbline_jobs_total`, `plumbline_job_flags_total` |
+| Jobs | Job time and start time (p50, p95) | `plumbline_job_duration_seconds`, `plumbline_job_startup_seconds` |
+| Jobs | CPU and memory of the jobs | `plumbline:job_cpu_usage_cores:rate5m`, `plumbline:job_memory_working_set_bytes:max_by_class` |
+| Jobs | Work disk by class | `plumbline_job_peak_disk_bytes` |
+| Intake | Webhook deliveries by result, and the inbox age | `plumbline_webhook_deliveries_total`, `plumbline_webhook_inbox_oldest_seconds` |
+| Intake | Scheduler fires and App Sync | `plumbline_scheduler_fires_total`, `plumbline_app_sync_last_success_timestamp_seconds`, `plumbline_appsync_unassigned_installations` |
+| GitHub | Budget of each organization, and holds | `plumbline_github_rate_remaining`, `plumbline_github_rate_limit`, `plumbline_rate_hold_active` |
+| Depot | Hit ratio of `depot-http` by host, and the cache size | `plumbline:depot_http_hit_ratio:rate1h`, `plumbline_depot_http_cache_bytes`, `plumbline_depot_http_cache_limit_bytes` |
+| Depot | Hit ratio and memory of `depot-kv` | `plumbline:depot_kv_hit_ratio:rate1h`, `plumbline_depot_kv_used_memory_bytes`, `plumbline_depot_kv_evicted_keys_total` |
+| Events and database | Event backlog, lost events and table sizes | `plumbline_events_backlog`, `plumbline_events_dropped_total`, `plumbline_db_table_bytes` |
+
+### 10.9.6 Chart `plumbline-job-namespace` (ADR-027)
+
+The product repository has a second chart, `plumbline-job-namespace`, beside the chart `plumbline`. It has the objects of the job namespace. Its version equals the Plumbline version. Its OCI address is `oci://ghcr.io/coderpunch/charts/plumbline-job-namespace`. (Design decision.)
+
+| Object | Owner section |
+| --- | --- |
+| ValidatingAdmissionPolicy `plumbline-job-pods` and its binding, with the second shape for the configuration check Pod | [Section 5.8](05-execution.md), [Section 5.16](05-execution.md) |
+| ResourceQuota `plumbline-jobs` and PriorityClass `plumbline-job` | [Section 5.12](05-execution.md) |
+| ServiceAccount `plumbline-job`, without a token and without a binding | [Section 5.2](05-execution.md) |
+| Role and RoleBinding of the controller in the job namespace; ClusterRole and ClusterRoleBinding for the read of nodes | [Section 11.4](11-security.md) |
+| NetworkPolicies of the job Pods for the profiles `public443` and `allowlist` | [Section 5.7](05-execution.md) |
+| NetworkPolicy that denies all egress of a Pod with the label `plumbline.h3x.cat/kind: validate` | Section 5.16 |
+
+| Value | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `namespace` | `string` | `plumbline-jobs` | The job namespace (ADR-019). The chart does not make the namespace. |
+| `controller.serviceAccount.name` | `string` | `plumbline-controller` | Subject of the RoleBinding and the ClusterRoleBinding |
+| `controller.serviceAccount.namespace` | `string` | `plumbline-system` | Namespace of that ServiceAccount |
+| `apiNamespace` | `string` | `plumbline` | Namespace of `plumbline-api`, `depot-kv` and `depot-http`, for the egress rules of the job Pods |
+| `runtimeClassName` | `string` | `kata-ci` | RuntimeClass that the admission policy requires |
+| `fullImagePools` | `list<string>` | `[]` | Names of the pools with `imageVariant: full`, for the second image pattern of the policy (Section 5.8) |
+| `quota` | `map<string,quantity>` | The values of Section 5.12 | `hard` values of the ResourceQuota |
+| `priorityClass.value` | `int` | `1000` | Value of the PriorityClass `plumbline-job` |
+
+- The chart has no object of the namespaces of the Plumbline roles. A deployment installs it with rights for the job namespace and for the cluster-scope objects.
+- The `kind` tests of [Section 13.1](13-testing-milestones.md) install this chart. Thus the tests and each deployment use the same policy.
+- On h3xinfra, Terraform layer `35-plumbline` renders the chart and applies the output (Section 12.2). Argo CD does not install it. Thus the ownership split of ADR-020 stays.
+
+Sources: ADR-007, ADR-013, ADR-016, ADR-018, ADR-019, ADR-020, ADR-025, ADR-027; Q1; r1 EE-061, EE-238 to EE-247, U-38; Renovate spec Sections 5.1, 7.1, 7.17; Sections 12.3, 12.4, 12.7.1; `renovate/tools/docker/Dockerfile:L86-L89`, `:L121`; `renovate-ce-ee/helm-charts/mend-renovate-ee/Chart.yaml:L3-L4`; `renovate-ce-ee/.github/workflows/main.yml:L53`; `renovate-ce-ee/docs/installation-helm.md:L19`; `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/server-deployment.yaml:L21-L22`; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L40-L42 (no PodDisruptionBudget).
 
 ## 10.10 Runbooks
 
@@ -1121,14 +1260,19 @@ Actions by gate:
 | --- | --- |
 | `depot-http` | Section 10.10.9. |
 | `rate-hold`, `content-limit` | Section 10.10.8. |
-| `kube-api` | Check `KubeAPIServerQuorumLost`. Recover the control plane. |
-| `quota` | `kubectl -n plumbline-jobs describe resourcequota`. Delete Pods that stay after their job ended. |
+| `kube-api` | Check `KubeAPIServerQuorumLost`. Recover the control plane. The gate opens after one good probe of the job namespace (ADR-026). |
+| `quota` | `kubectl -n plumbline-jobs describe resourcequota`. Delete Pods that stay after their job ended. The gate opens when the quota status shows room. A released entry stays `pending` and has no failure (ADR-026). |
 | `paused` | The owner stopped dispatch. Set `PLUMBLINE_DISPATCH_ENABLED=true` again. |
 | `depot-kv-cold` | Normal after a Valkey restart. It ends after the first job of each trust domain. |
-| `job-image` | The pool image has a CLI version that this Plumbline version does not support. Set a supported digest (Section 10.7.3). |
-| `config-check` | The `validate` job of the pool failed. Read its log. Fix the pool configuration in Git. |
+| `job-image` | The pool image has a CLI version that this Plumbline version does not support, or a `ca-sha256` label that differs from the internal CA. Set a supported digest (Section 10.7.3). |
+| `config-check` (`PlumblineConfigCheckFailed`) | The configuration check of the pool did not pass ([Section 5.16](05-execution.md)). Read `state` and `message` with the query after this table. `failed`: the validator refused the configuration. Correct the pool configuration in Git. `error`: the check Pod did not end. Look at the Pod events in `plumbline-jobs`. A new checksum or a controller restart starts a new check. |
 | No gate, long waits | The caps are full. Compare the mean job time with Section 10.2.2. Raise the tenant cap or add a Kata node. |
 | No pool for a queue | Add the queue to a pool in the YAML file. Or remove the queue assignment through the System API. |
+
+```sql
+SELECT pool, state, attempts, exit_code, message, finished_at
+FROM pool_check ORDER BY created_at DESC LIMIT 10;
+```
 
 ### 10.10.3 No webhooks (`PlumblineNoValidWebhook`, `PlumblineWebhookInboxBacklog`)
 
@@ -1158,6 +1302,7 @@ Actions:
 1. If no leader exists, use Section 10.10.1.
 2. For App Sync, read the controller log for `app sync` errors. A GitHub `401` means a wrong App key or App ID. Section 11.3 gives the key change.
 3. The new leader does not replay a missed fire older than one interval (ADR-005). The next fire covers it.
+4. If `plumbline_appsync_unassigned_installations` is above 0, an installation has no tenant. Add its account to a `tenants[].orgs` list ([Section 9.2](09-configuration.md)). Until then, Plumbline runs no job for it (ADR-026).
 
 ### 10.10.5 Infrastructure failures and stuck jobs (`PlumblineJobInfraFailuresRepeated`, `PlumblineJobStuck`)
 
@@ -1179,6 +1324,7 @@ Actions:
 2. A Pod stuck in `Terminating` after a VM fault is a known Kata pattern (r3 §9, KATA-3542). Delete the Pod with `--grace-period=0 --force` only after the node is down or the VM process is gone.
 3. For a job without a Pod, cancel the job with `POST /plumbline/v1/jobs/{jobId}/cancel` of the extension API ([Section 7.4](07-api-reporting-events.md)). The controller revokes the token first.
 4. If one repository fails again on healthy nodes, check its size class (test T9). A `maxPending` failure often means that no node has room.
+5. For `PlumblineJobPodCreateDenied`, read the controller log for the refusal text of the API server. An admission denial names the rule of the policy `plumbline-job-pods`. The cause is a Pod template and a policy from different Plumbline versions, or a Plumbline bug. Install the chart `plumbline-job-namespace` of the same version (Section 10.9.6). A quota refusal does not raise this alert (Section 10.1.2).
 
 ### 10.10.6 Many failed jobs (`PlumblineJobFailureRatioHigh`)
 
@@ -1329,7 +1475,7 @@ Actions:
 2. If the Argo CD roles have the new hash, apply layer `35-plumbline`.
 3. If a Pod of one role has an old hash, Kubernetes did not restart it. Check the `checksum/config` annotation of its Deployment.
 
-Sources: ADR-005, ADR-008, ADR-009, ADR-015, ADR-016, ADR-019, ADR-022; r2 §7.4, §9; r3 §9; P1 §4.1, §13.1; P2 §9.4 (S5); Sections 6.3, 6.5, 6.10, 7.4, 12.2.4, 12.2.6; `renovate/lib/util/merge-confidence/index.ts:L284-L298`; `terraform/layers/22-monitoring/platform-health-rules.yaml`; `valkey-cli` variable `VALKEYCLI_AUTH` (https://valkey.io/topics/cli/, accessed 2026-11-28).
+Sources: ADR-005, ADR-008, ADR-009, ADR-015, ADR-016, ADR-019, ADR-022, ADR-025, ADR-026, ADR-027; r2 §7.4, §9; r3 §9; P1 §4.1, §13.1; P2 §9.4 (S5); Sections 6.3, 6.5, 6.10, 7.4, 12.2.4, 12.2.6; `renovate/lib/util/merge-confidence/index.ts:L284-L298`; `terraform/layers/22-monitoring/platform-health-rules.yaml`; `valkey-cli` variable `VALKEYCLI_AUTH` (https://valkey.io/topics/cli/, accessed 2026-11-28).
 
 ## 10.11 Parity rows of this section
 
