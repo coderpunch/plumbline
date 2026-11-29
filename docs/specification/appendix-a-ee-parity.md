@@ -282,7 +282,7 @@ The table has one row for each EE feature of r1 §1.
 | EE-206 | Server HTTPS listener | A | partial | all roles | [Section 11.8](11-security.md) | M4 | FR-OPS-013 | Go TLS subset of `ServerHttpsConfig`. Plumbline refuses the options that only Node.js knows. |
 | EE-207 | Plain HTTP off | A | covered | all roles | Section 11.8 | M4 | FR-OPS-014 | — |
 | EE-208 | Client HTTPS options | A | partial | all roles | Section 11.8 | M4 | FR-JOBCFG-008, FR-OPS-015 | CAs added; `replaceSystemCAs` gives EE behavior. Limit: `rejectUnauthorized` can only be `true`; `passphrase` and `pfx` are refused (Section 11.8, ADR-033). |
-| EE-209 | Worker to Server TLS | A | substitute | `plumbline-api` (job API TLS), `plumbline-job` | Section 11.8 | M1 | FR-EXEC-006, FR-OPS-016 | Job API over TLS. The job image contains the internal CA. |
+| EE-209 | Worker to Server TLS | A | substitute | `plumbline-api` (job API TLS), `plumbline-job` | Section 11.8 | M1 | FR-EXEC-006, FR-OPS-016 | Job API over TLS. Each job gets the internal CA at run time through its Secret (ADR-027). |
 | EE-210 | Web UI TLS | A | covered | `plumbline-api` | Section 11.8 | M4 | FR-OPS-017 | — |
 | EE-211 | TLS example | A | covered | documentation | Section 11.8 | M6 | FR-OPS-018 | cert-manager example |
 | EE-212 | Read-only root file system | A | covered | all roles, `plumbline-job` | Section 5.2 | M1 | FR-EXEC-022 | Default on for every role |

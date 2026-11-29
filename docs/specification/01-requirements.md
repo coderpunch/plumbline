@@ -204,7 +204,7 @@ There is no EE Worker process. The controller starts one Kata Pod for each run (
 | FR-JOBCFG-005 | Plumbline must give an `npmrc` value from a Secret to the job configuration. | EE-230 | Section 5.4 | Section 13 (integration) |
 | FR-JOBCFG-006 | Plumbline must give a `privateKey` from a Secret to the job configuration only if the owner configures `encrypted` values. | EE-237, ADR-008 | [Section 11.3](11-security.md) | Section 13 (integration) |
 | FR-JOBCFG-007 | Jobs must resolve presets, for example `github>mend/herodevs-replacements:all`, through normal CLI preset resolution with host rules from Secrets. | EE-222 | Section 5.4 | Section 13 (end-to-end) |
-| FR-JOBCFG-008 | Plumbline must offer no switch that turns off TLS verification; the CA bundle of the job image covers the internal hosts. | EE-208, EE-235 | [Section 11.8](11-security.md) | Section 13 (unit) |
+| FR-JOBCFG-008 | Plumbline must offer no switch that turns off TLS verification; the CA that each job gets at run time covers the internal hosts. | EE-208, EE-235, ADR-027 | [Section 11.8](11-security.md) | Section 13 (unit) |
 | FR-JOBCFG-009 | The job configuration must carry the tenant host rules (Phase 1: a read-only GHCR token); a Docker Hub token needs a measurement that shows `429`. | R5, R6, Q8, ADR-008 | Section 5.5 | Section 13 (integration) |
 | FR-JOBCFG-010 | The job configuration must set an own `prFooter` and the bot identity as `gitAuthor`. | R1, ADR-019 | Section 5.4 | Section 13 (unit) |
 | FR-JOBCFG-011 | Presets in another private repository must use a second token with only `contents: read` in a URL-prefix host rule. | ADR-008 | Section 5.5 | T13 |
@@ -395,7 +395,7 @@ The REST API is wire-compatible with all 35 operations of the MIT OpenAPI file (
 | FR-OPS-013 | Each role must offer an HTTPS listener with the Go TLS subset of `ServerHttpsConfig` and refuse the options that only Node.js knows. | EE-206 | Section 11.8 | Section 13 (unit) |
 | FR-OPS-014 | Each role must offer a switch that turns plain HTTP off. | EE-207 | Section 11.8 | Section 13 (unit) |
 | FR-OPS-015 | Client TLS options must add CAs to the system list; `replaceSystemCAs` gives the EE behavior. | EE-208 | Section 11.8 | Section 13 (unit) |
-| FR-OPS-016 | The job API must use TLS with the internal CA, and the job image trusts this CA. | EE-209 | Section 11.8 | Section 13 (integration) |
+| FR-OPS-016 | The job API must use TLS with the internal CA, and each job gets this CA at run time through its Secret. | EE-209, ADR-027 | Section 11.8 | Section 13 (integration) |
 | FR-OPS-017 | The Web UI must offer TLS with a certificate file and a key file. | EE-210 | Section 11.8 | Section 13 (integration) |
 | FR-OPS-018 | The documentation must give a TLS example with cert-manager. | EE-211 | Section 11.8 | Section 13 (inspection) |
 | FR-OPS-019 | All Plumbline Pods must run as non-root with `RuntimeDefault` seccomp, no privilege escalation and all capabilities dropped. | EE-213 | [Section 11.4](11-security.md) | Section 13 (integration) |

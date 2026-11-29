@@ -34,7 +34,7 @@ Each record has five parts: Status, Context, Decision, Alternatives and Conseque
 | ADR-024 | Merge Confidence pass-through | Accepted | 2026-11-28 | OD-4 (new record) | [Section 7.8](07-api-reporting-events.md), [Section 6.12](06-depot.md) |
 | ADR-025 | Configuration check job | Accepted (review default) | 2026-11-28 | — | [Section 5.16](05-execution.md), [Section 9.5](09-configuration.md) |
 | ADR-026 | Dispatch refusals, system stops, retries and outcome flags | Accepted (review default) | 2026-11-28 | — | [Section 4.9](04-discovery-scheduling.md), [Section 5.10](05-execution.md) |
-| ADR-027 | Product chart, job-namespace objects and the CA of the job image | Accepted (review default; long-term option of 2026-11-29) | 2026-11-29 | — | [Section 10.9](10-operations.md), [Section 5.3](05-execution.md) |
+| ADR-027 | Product chart, job-namespace objects and the CA of the jobs | Accepted (review default; long-term option of 2026-11-29) | 2026-11-29 | — | [Section 10.9](10-operations.md), [Section 5.3](05-execution.md) |
 | ADR-028 | Build inputs in the repository | Accepted (review default) | 2026-11-28 | — | [Section 2.8](02-architecture.md), [Section 7.11](07-api-reporting-events.md) |
 | ADR-029 | Webhook intake stores the raw body | Accepted (review default) | 2026-11-28 | — | [Section 3.2](03-data-model.md), [Section 4.5](04-discovery-scheduling.md) |
 | ADR-030 | Listener timeouts and `depot-http` request rules | Accepted (review default) | 2026-11-28 | — | [Section 7.1](07-api-reporting-events.md), [Section 6.6](06-depot.md) |
@@ -742,7 +742,7 @@ Sources: review (Section 4.9, Section 5.4, Section 9.5); ADR-002, ADR-016, ADR-0
 
 Sources: review (Section 4.2, Section 4.3, Section 4.9, Section 5.1, Section 5.9, Section 5.10); ADR-004, ADR-006, ADR-022.
 
-## B.30 ADR-027 Product chart, job-namespace objects and the CA of the job image
+## B.30 ADR-027 Product chart, job-namespace objects and the CA of the jobs
 
 - **Status.** Accepted (review default), 2026-11-28. The owner can change it.
 - **Context.**

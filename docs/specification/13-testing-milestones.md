@@ -580,7 +580,7 @@ The repository has the structure check `tools/spec_check.py` (ADR-028). Run it w
 These scripts ran on 2026-11-28:
 
 - `coverage.py` ran last before the review changes, after the addition of the tests MT-13, XT-12 and ET-19. It gave 196 tests, 74 test IDs in the index and 0 failed checks.
-- The review changes (ADR-031) then added SP-20 and SP-21, moved tests and requirements between milestones and added six test IDs to the index. `coverage.py` did not run after these changes.
+- The review changes (ADR-031) then added SP-20 and SP-21, moved tests and requirements between milestones and added eight test IDs to the index. `coverage.py` did not run after these changes.
 - `tools/spec_check.py` ran after the review changes.
 - A separate count, not `coverage.py`, gave the values below for checks 1, 2, 4, 5, 6, 7 and 8 after the review changes. Check 3 has no new run. The line for it keeps the result of the last `coverage.py` run.
 
@@ -592,7 +592,7 @@ requirements with a test at their verification level: 324 of 324
 requirements in the matrix, equal to the catalogue: 324 of 324
 tests per requirement: minimum 1, maximum 6
 kept IDs T1 to T14, V1 to V3, D1 to D4: present
-test IDs in the index of Section 13.2.15: 80, all in the catalogue: yes
+test IDs in the index of Section 13.2.15: 82, all in the catalogue: yes
 new security tests of Section 11.14: 19, equal to ST-01 to ST-19 in order: yes
 failed checks: 0
 ```
