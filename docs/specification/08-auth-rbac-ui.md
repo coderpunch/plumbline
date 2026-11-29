@@ -328,12 +328,12 @@ Answers of the GitHub calls that are not `200` (ADR-034):
 | `401` | Each call | The request gets `401`. The refused-token cache keeps the token (see "Caches"). |
 | `403` or `404` | Organization scope, repository scope | The scope is `none` for that organization or repository. This is not an error. The `rbac` cache keeps the scope. |
 | `403` or `404` | `GET /user` | The request gets `401`, because Plumbline cannot resolve the user. |
-| `429`, `5xx` or a timeout of 10 s (initial) | Each call | The request gets `503` with an `ErrorResponse`, `plumblineCode: rbac-unavailable` and `Retry-After`. The value is the `Retry-After` of GitHub, else `60` (initial). No cache keeps this answer. |
+| `429`, `5xx` or a timeout of 10 s (initial) | Each call | In the `strict` mode, the request gets `503` with an `ErrorResponse`, `plumblineCode: rbac-unavailable` and `Retry-After`. In the `ee` mode, it gets `500` with the EE `ErrorResponse` and the header `Retry-After`. The value is the `Retry-After` of GitHub, else `60` (initial). In both modes, no cache keeps this answer. |
 
-- The status `503` is not in the MIT OpenAPI file. Plumbline uses it in the `strict` and the `ee` mode. The table of allowed differences in [Section 7.11](07-api-reporting-events.md) lists it.
+- The status `503` is not in the MIT OpenAPI file. Plumbline uses it only in the `strict` mode, and the table of allowed differences in [Section 7.11](07-api-reporting-events.md) lists it. In the `ee` mode, the status `500` keeps each response inside that file (OD-3, ADR-034).
 - A `403` with the header `Retry-After` or with `x-ratelimit-remaining: 0` is a rate limit. It counts as `429` (GitHub REST documentation "Rate limits for the REST API").
 - A list call can have more than one page. Plumbline follows the `Link` header for at most 10 pages (initial), thus 1,000 memberships. If more pages exist, Plumbline logs one warning and ignores the rest.
-- A list filter (see "List filters") that gets `429`, `5xx` or a timeout for one item returns `503` for the full request. It never returns a partial list without a mark.
+- A list filter (see "List filters") that gets `429`, `5xx` or a timeout for one item returns the same answer for the full request: `503` in the `strict` mode, `500` in the `ee` mode. It never returns a partial list without a mark.
 
 Lookup method for the repository scope (ADR-034, spike SP-21):
 

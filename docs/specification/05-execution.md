@@ -549,9 +549,9 @@ The Dockerfile of Section 5.3.1 uses `45.3.2`, the newest CLI release on 2026-11
 
 ### 5.3.3 Wrapper steps and exit codes
 
-The wrapper is a bash script of approximately 190 lines. It has two modes. The Pod `env` entry `PLUMBLINE_MODE` selects the mode: `job` (also when the name is absent) or `validate`. Any other value stops the container with exit code 80. In the mode `validate`, the wrapper does only the configuration check of Section 5.16 and stops. In both modes, the wrapper first sets `HOME` to `/tmp/home` and makes that directory (ADR-033). In the mode `job`, it does only these steps (ADR-006, ADR-007):
+The wrapper is a bash script of approximately 200 lines. It has two modes. The Pod `env` entry `PLUMBLINE_MODE` selects the mode: `job` (also when the name is absent) or `validate`. Any other value stops the container with exit code 80. In the mode `validate`, the wrapper does only the configuration check of Section 5.16 and stops. In both modes, the wrapper first sets `HOME` to `/tmp/home` and makes that directory (ADR-033). In the mode `job`, it does only these steps (ADR-006, ADR-007):
 
-1. It reads `/plumbline/job/env`. It exports the allowlisted names. It keeps the `PLUMBLINE_*` names as its own settings. Any other name stops the job with exit code 80.
+1. It reads `/plumbline/job/env`. It exports the allowlisted names. It keeps the `PLUMBLINE_*` names as its own settings. Any other name stops the job with exit code 80. Then it makes the CA bundle and exports the five CA names (rules below, ADR-027).
 2. It waits until no IPv6 address is tentative, at most 10 s. It reads the flag `0x40` (`IFA_F_TENTATIVE`) in `/proc/net/if_inet6`.
 3. It opens a TCP connection to `depot-kv` with a timeout of 2 s. If the connection fails, it removes `RENOVATE_REDIS_URL` and logs one line. The job then runs with the file cache of the CLI ([Section 6.8](06-depot.md)).
 4. It gets the repository cache from `GET /job/v1/repo-cache` with a timeout of 30 s. It writes the file to the `local` path of the CLI (Renovate spec Section 5.7). A `404` means that no cache exists. Another error gives a warning, and the run starts cold. Without `PLUMBLINE_REPO_CACHE_FILE`, the wrapper skips this step and the cache upload ([Section 6.2](06-depot.md)).
@@ -569,6 +569,17 @@ The allowlist of exported names is the I-01 list (design Part C.1):
 ```
 
 `RENOVATE_NODE_ARGS` is a key of `pools[].env` (ADR-033). The launcher `/usr/local/sbin/renovate` of the image reads it and gives its values to Node.js as arguments (Renovate spec Section 5.1). EE sets it from the chart value `mendRnvWorkerNodeArgs` (Renovate spec Section 7.17).
+
+The internal CA comes at run time (ADR-027). The job image has no CA of a deployment. These rules apply:
+
+- Before its first connection, the wrapper writes the bundle `/tmp/plumbline-ca-bundle.crt`. The bundle is the system bundle `/etc/ssl/certs/ca-certificates.crt` of the image, then the Secret key `ca.crt`.
+- The wrapper exports `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO` and `REQUESTS_CA_BUNDLE` with the path of the bundle. It exports `NODE_EXTRA_CA_CERTS` with the path `/plumbline/job/ca.crt`.
+- These five names are fixed names of the wrapper. They are not on the allowlist, so `pools[].env` and a tenant file cannot set them.
+- Only these clients connect to an internal host and need the CA: the wrapper (`curl` to the job API), the CLI (Node.js: `depot-kv` and the Merge Confidence path of `depot-http`), the tool installs of Containerbase and the `osv-offline` download (`depot-http`).
+- Package managers connect to public hosts. They use the public CAs of the bundle or of the system store.
+- The CLI gives `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and `GIT_SSL_CAINFO` to its child processes (Renovate spec Section 5.9). Thus, a tool install gets the bundle. (Inference: the `curl` of a tool install reads `SSL_CERT_FILE`.)
+- The init container `prepare` connects to no host. It needs no CA.
+- A test must show that each of these clients completes the TLS handshake with the run-time CA ([Section 13.2](13-testing-milestones.md)). If a client ignores the settings, a new image release adds the setting of that client to the wrapper. (Design decision.)
 
 A new name needs a new wrapper, thus a new image digest. `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` are on the list for `pools[].outboundProxy` (EE-012, [Section 6.8](06-depot.md), [Section 9.2](09-configuration.md)). The CLI reads them (renovate/lib/proxy.ts:L7-L40). The controller writes them only for a pool with `outboundProxy`.
 
