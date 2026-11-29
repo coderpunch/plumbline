@@ -224,7 +224,7 @@ The bot identity has three values:
 | --- | --- | --- |
 | Login | `<App slug>[bot]` | prototype:internal/ghapp/ghapp.go:L145-L152; renovate/lib/modules/platform/github/readme.md:L126-L128 |
 | User ID | Numeric ID of the bot user. The loop guard matches it first, because it does not change when the App changes its name. | prototype:internal/hook/hook.go:L226-L240 |
-| `gitAuthor` | `<App name> <<user ID>+<login>@users.noreply.github.com>` | renovate/lib/modules/platform/github/readme.md:L130-L134 |
+| `gitAuthor` | `<login> <<user ID>+<login>@users.noreply.github.com>`. The name part is the bot login, as in [Section 5.4.1](05-execution.md), not the display name of the App. | renovate/lib/modules/platform/github/readme.md:L130-L134 |
 
 The GitHub calls of the server roles:
 

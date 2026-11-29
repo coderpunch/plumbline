@@ -1,5 +1,5 @@
 #!/bin/bash
-# /usr/local/bin/plumbline-job: the wrapper of one Plumbline job (Plumbline spec Section 5.3).
+# /usr/local/sbin/plumbline-job: the wrapper of one Plumbline job (Plumbline spec Section 5.3).
 # It runs as user 12021 under dumb-init (renovate-entrypoint.sh -> docker-entrypoint.sh).
 set -u
 

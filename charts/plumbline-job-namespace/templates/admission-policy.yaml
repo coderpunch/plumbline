@@ -119,7 +119,7 @@ spec:
       reason: Forbidden
     # Commands, env and volume mounts.
     - expression: >-
-        object.spec.containers[0].command == ['/usr/local/sbin/renovate-entrypoint.sh', '/usr/local/bin/plumbline-job'] &&
+        object.spec.containers[0].command == ['/usr/local/sbin/renovate-entrypoint.sh', '/usr/local/sbin/plumbline-job'] &&
         variables.init[0].command == ['/bin/chown', '12021:12021', '/tmp', '/opt/containerbase'] &&
         (object.spec.containers + variables.init).all(c,
           !has(c.args) && !has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) &&

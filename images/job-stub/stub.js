@@ -1,5 +1,5 @@
 // The fake CLI of the stub job image (Plumbline spec Section 2.8.3,
-// Section 13.1.3). The real wrapper /usr/local/bin/plumbline-job starts it in
+// Section 13.1.3). The real wrapper /usr/local/sbin/plumbline-job starts it in
 // place of the Renovate CLI.
 //
 // Mode "job" (/usr/local/sbin/renovate): it records config.json and the

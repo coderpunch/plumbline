@@ -230,7 +230,7 @@ Sources: r3 §4, §5.1 to §5.5, §5.10, §6; P1 §4.6; P2 §5.1 to §5.3; P3 §
 - **Decision.**
   - The job image is `ghcr.io/coderpunch/plumbline-job:<renovate-version>`, `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>` (slim, `binarySource=install`). It adds these items:
     - No CA of a deployment. ADR-027 changed this item on 2026-11-29: the internal CA comes to each job at run time. The CA issuer is the new cert-manager CA issuer of layer `35-plumbline` (Q14 default).
-    - The wrapper `/usr/local/bin/plumbline-job`.
+    - The wrapper `/usr/local/sbin/plumbline-job`.
     - `ENV RENOVATE_X_EXEC_GPID_HANDLE=true` (EE-072, `renovate/lib/util/exec/common.ts:L263`) and `NODE_EXTRA_CA_CERTS`.
     - OCI labels for the Renovate version and the Plumbline release.
   - The job image is linux/amd64 only. The ARC Kata runners build and attest it (P2 §5.4, P3 §5.5).

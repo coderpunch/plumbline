@@ -1050,7 +1050,7 @@ EE has three proprietary images (EE-238). Plumbline builds two own images. CI at
 
 | Item | `ghcr.io/coderpunch/plumbline` | `ghcr.io/coderpunch/plumbline-job` |
 | --- | --- | --- |
-| Content | The Plumbline binary for all roles | `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>` and the wrapper `/usr/local/bin/plumbline-job` (ADR-007). No CA of a deployment: the internal CA comes with the job Secret at run time (ADR-027). |
+| Content | The Plumbline binary for all roles | `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>` and the wrapper `/usr/local/sbin/plumbline-job` (ADR-007). No CA of a deployment: the internal CA comes with the job Secret at run time (ADR-027). |
 | Platforms | linux/amd64 and linux/arm64 | linux/amd64 only (Kata runs only on the MS-01 nodes) |
 | User | A non-root numeric user | `12021`, the user of the Renovate image (Renovate spec Section 5.1) |
 | Entrypoint | The binary. `PLUMBLINE_ROLE` selects `webhook`, `api`, `controller` or `depot-http`. The role `api` serves the Web UI ([Section 8.6](08-auth-rbac-ui.md)). | The wrapper. [Section 5.3](05-execution.md) gives its steps. `PLUMBLINE_MODE=validate` selects the configuration check ([Section 5.16](05-execution.md)). |

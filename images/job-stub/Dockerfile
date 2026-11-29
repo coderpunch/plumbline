@@ -7,7 +7,6 @@
 FROM ghcr.io/renovatebot/renovate:45.3.2@sha256:d0358088501c7665688673c8932474b02517941703a16e970e8b4fcf235299cb
 
 ARG PLUMBLINE_RELEASE=0.0.0
-COPY --chmod=0555 job/plumbline-job.sh /usr/local/bin/plumbline-job
 COPY --chmod=0555 job/plumbline-job.sh /usr/local/sbin/plumbline-job
 # /usr/local/sbin, not /usr/local/lib or /usr/local/bin: those are symlinks into
 # /opt/containerbase, which the emptyDir volume of the job Pod hides.

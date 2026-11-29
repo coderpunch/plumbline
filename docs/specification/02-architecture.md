@@ -130,7 +130,7 @@ The controller also reads Node objects. The cluster cap uses the count of ready 
 
 ### 2.2.5 `plumbline-job`
 
-One bare Pod (`restartPolicy: Never`, `runtimeClassName: kata-ci`) for each repository run. It runs one Renovate CLI process for one repository, then it stops. The wrapper `/usr/local/bin/plumbline-job` does these steps:
+One bare Pod (`restartPolicy: Never`, `runtimeClassName: kata-ci`) for each repository run. It runs one Renovate CLI process for one repository, then it stops. The wrapper `/usr/local/sbin/plumbline-job` does these steps:
 
 1. It waits for the IPv6 address to leave the DAD state. Before its first connection, it adds the internal CA of the job Secret to the trust settings of its clients ([Section 5.3](05-execution.md), ADR-027).
 2. It gets the repository cache from the job API.

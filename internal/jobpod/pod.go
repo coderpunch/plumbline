@@ -182,7 +182,7 @@ func buildPod(meta metav1.ObjectMeta, image string, deadline int64, grace time.D
 			Containers: []corev1.Container{{
 				Name:            ContainerName,
 				Image:           image,
-				Command:         []string{"/usr/local/sbin/renovate-entrypoint.sh", "/usr/local/bin/plumbline-job"},
+				Command:         []string{"/usr/local/sbin/renovate-entrypoint.sh", "/usr/local/sbin/plumbline-job"},
 				Env:             env,
 				SecurityContext: mergeContainerSecurityContext(nil),
 				Resources:       res.main,

@@ -329,7 +329,7 @@ spec:
   containers:
     - name: renovate
       image: ghcr.io/coderpunch/plumbline-job:<renovate-version>@sha256:<index digest>
-      command: ["/usr/local/sbin/renovate-entrypoint.sh", "/usr/local/bin/plumbline-job"]
+      command: ["/usr/local/sbin/renovate-entrypoint.sh", "/usr/local/sbin/plumbline-job"]
       env:
         - name: PLUMBLINE_JOB_DIR      # the only env entry; the wrapper reads the rest from the Secret
           value: /plumbline/job
@@ -510,7 +510,7 @@ FROM ghcr.io/renovatebot/renovate:45.3.2@sha256:<index digest>
 ARG PLUMBLINE_RELEASE
 # No CA of a deployment in the image. The wrapper reads the internal CA of
 # depot-kv, depot-http and the job API from the job Secret at run time (ADR-027).
-COPY --chmod=0555 job/plumbline-job.sh /usr/local/bin/plumbline-job
+COPY --chmod=0555 job/plumbline-job.sh /usr/local/sbin/plumbline-job
 ENV RENOVATE_X_EXEC_GPID_HANDLE=true
 LABEL plumbline.h3x.cat/renovate-version="45.3.2" \
       plumbline.h3x.cat/job-protocol="1" \
@@ -522,7 +522,7 @@ USER 12021
 | Addition | Reason | Source |
 | --- | --- | --- |
 | `RENOVATE_X_EXEC_GPID_HANDLE=true` | The CLI then stops the full process group of a child that it stops (EE-072). | renovate/lib/util/exec/common.ts:L261-L268 |
-| The wrapper `/usr/local/bin/plumbline-job` | Section 5.3.4. It changes only with a new image digest. | ADR-007 |
+| The wrapper `/usr/local/sbin/plumbline-job` | Section 5.3.4. It changes only with a new image digest. The wrapper is in `sbin`, not in `bin`: in the upstream image `/usr/local/bin` is a symbolic link to `/opt/containerbase/bin`, and the emptyDir volume `containerbase` of the job Pod (Section 5.2.2) hides that directory. (Docker test of the M1 job image, 2026-11-29.) | ADR-007 |
 | User `12021` again | The upstream image user. | renovate/tools/docker/Dockerfile:L120-L121 |
 
 Rules:
@@ -605,7 +605,7 @@ Job code can choose its own exit code, also 80 or 143. The effect is at most one
 
 ```bash
 #!/bin/bash
-# /usr/local/bin/plumbline-job: the wrapper of one Plumbline job (Plumbline spec Section 5.3).
+# /usr/local/sbin/plumbline-job: the wrapper of one Plumbline job (Plumbline spec Section 5.3).
 # It runs as user 12021 under dumb-init (renovate-entrypoint.sh -> docker-entrypoint.sh).
 set -u
 
@@ -1536,7 +1536,7 @@ spec:
       reason: Forbidden
     # Commands, env and volume mounts.
     - expression: >-
-        object.spec.containers[0].command == ['/usr/local/sbin/renovate-entrypoint.sh', '/usr/local/bin/plumbline-job'] &&
+        object.spec.containers[0].command == ['/usr/local/sbin/renovate-entrypoint.sh', '/usr/local/sbin/plumbline-job'] &&
         variables.init[0].command == ['/bin/chown', '12021:12021', '/tmp', '/opt/containerbase'] &&
         (object.spec.containers + variables.init).all(c,
           !has(c.args) && !has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) &&

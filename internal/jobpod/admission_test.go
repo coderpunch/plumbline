@@ -151,7 +151,7 @@ func admit(pod *corev1.Pod, fullImagePools []string) []string {
 			mountsOK = false
 		}
 	}
-	check(slices.Equal(c.Command, []string{"/usr/local/sbin/renovate-entrypoint.sh", "/usr/local/bin/plumbline-job"}) &&
+	check(slices.Equal(c.Command, []string{"/usr/local/sbin/renovate-entrypoint.sh", "/usr/local/sbin/plumbline-job"}) &&
 		slices.Equal(ic.Command, []string{"/bin/chown", "12021:12021", "/tmp", "/opt/containerbase"}) &&
 		plain && envOK && len(ic.Env) == 0 && mountsOK, "commands, env and mounts")
 
