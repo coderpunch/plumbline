@@ -537,12 +537,11 @@ One CLI version is pinned for each Plumbline release. It equals the `RENOVATE_VE
 The Dockerfile of Section 5.3.1 uses `45.3.2`, the newest CLI release on 2026-11-28 (Renovate spec Section 1). On that date, the CI pins an older version: `RENOVATE_VERSION=44.258.1` in `tests/tool-versions.env:L28` of h3xinfra-private. The Renovate spec names `44.261.1` for the CI of coderpunch. The first Plumbline release must make the two pins equal. Major version 45 is a new major for the CI. The controller checks each pool image before the first dispatch to it (EE-061, U-38):
 
 1. At start and after each change of the configuration, the controller reads three objects of each pool image. These are the OCI index, the `linux/amd64` manifest and the image configuration. It uses the registry API of `ghcr.io` with an optional read token from a Secret in `plumbline-system`.
-2. It reads the labels `plumbline.h3x.cat/job-protocol`, `plumbline.h3x.cat/renovate-version` and `plumbline.h3x.cat/ca-sha256`.
-3. The pool is usable only if these four conditions are true:
+2. It reads the labels `plumbline.h3x.cat/job-protocol` and `plumbline.h3x.cat/renovate-version`.
+3. The pool is usable only if these three conditions are true:
    - The job protocol equals the protocol of the release. Version `1` is the contract of this part.
    - The major CLI version is one that the release supports. The release notes name the supported majors.
    - The tag of the reference equals the label.
-   - The label `ca-sha256` equals the SHA-256 of the file `server.internalCaFile` of the controller ([Section 9.2](09-configuration.md)), in lower-case hex (ADR-027). The value `none` or an absent label never matches. A job of such an image cannot check the certificates of `depot-kv`, `depot-http` and the job API.
 4. Else the controller marks the pool `image-refused`. It claims no job for that pool and raises an alert. The jobs of the pool wait in the queue.
 5. The controller keeps the result for each digest in memory. The digest pins the content, so the result does not change.
 

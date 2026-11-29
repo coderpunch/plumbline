@@ -1556,7 +1556,7 @@ A gate holds an entry. A held entry stays `pending` with its priority and its `a
 | Content creation | `content-limit` | No hold from the content-creation counter. The dispatcher gives the claim the list of the held organizations (Section 4.9.5). | Organization | Section 6.7 |
 | Cold `depot-kv` | `depot-kv-cold` | After a new Valkey `run_id`, one job for each trust domain first | Tenant | Section 6.7 |
 | `depot-http` health | `depot-http` | No new claim while `depot-http` is down (fail closed) | All | [Section 6.9](06-depot.md) |
-| Job image | `job-image` | The pool image has a supported CLI version label (U-38) and the CA fingerprint label of the internal CA (ADR-027) | Pool | Section 5.3 |
+| Job image | `job-image` | The pool image has a supported CLI version label (U-38) | Pool | Section 5.3 |
 | Configuration check | `config-check` | The configuration check of the pool has the state `passed` for the current pool checksum (table `pool_check`). The states `failed` and `error`, and a check that did not end yet, hold the pool. | Pool | [Section 5.16](05-execution.md); [Section 9.5](09-configuration.md) |
 | Kubernetes API | `kube-api` | The gate is open. It closes after 3 failed calls in a row to the Kubernetes API server. Rules below. | All | [Section 10.1.2](10-operations.md) |
 | Pause | `paused` | `PLUMBLINE_DISPATCH_ENABLED` is `true`. The value `false` stops all new claims. Active jobs continue. | All | [Section 9.3](09-configuration.md) |

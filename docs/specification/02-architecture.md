@@ -657,16 +657,16 @@ Sources: design.md Part C.1, Part C.2; ADR-009, ADR-010, ADR-012, ADR-013, ADR-0
 | ADR-024 | Merge Confidence pass-through in `depot-http`; the Mend key never enters a job VM | OD-4 | [Section 7.8](07-api-reporting-events.md), [Section 6.12](06-depot.md) |
 | ADR-025 | Configuration check job: one `validate` run for each pool decides the gate `config-check` | Review default | [Section 5.16](05-execution.md) |
 | ADR-026 | Dispatch refusals, system stops, retries and outcome flags | Review default | [Section 3.3](03-data-model.md), [Section 5.9](05-execution.md), [Section 5.10](05-execution.md) |
-| ADR-027 | Product chart, job-namespace objects and the CA of the job image | Review default | [Section 10.9](10-operations.md), [Section 5.3](05-execution.md) |
+| ADR-027 | Product chart and job-namespace objects; the job gets the internal CA at run time from its Secret, not from the image; the controller update strategy is a chart value | Owner: long-term option | [Section 10.9](10-operations.md), [Section 5.3](05-execution.md) |
 | ADR-028 | Build inputs in the repository | Review default | Section 2.8 |
 | ADR-029 | Webhook intake stores the raw body | Review default | [Section 4.5](04-discovery-scheduling.md), [Section 3.2](03-data-model.md) |
 | ADR-030 | Listener timeouts and `depot-http` request rules | Review default | [Section 7.1](07-api-reporting-events.md), [Section 6.6](06-depot.md) |
 | ADR-031 | Acceptance rule and milestone corrections | Review default | [Section 13.3](13-testing-milestones.md), [Section 13.4](13-testing-milestones.md) |
-| ADR-032 | GitLab and Bitbucket Data Center: organizations, event maps and job credential | Review default | [Section 4.1](04-discovery-scheduling.md) |
+| ADR-032 | GitLab and Bitbucket Data Center: organizations and event maps; the default job credential is a short-lived token for one project, and the bot user token needs an explicit setting | Owner: long-term option | [Section 4.1](04-discovery-scheduling.md), [Section 5.5](05-execution.md) |
 | ADR-033 | Parity corrections | Review default | [Section 9.9](09-configuration.md), [Appendix A](appendix-a-ee-parity.md) |
-| ADR-034 | Security and access corrections | Review default | [Section 11.3](11-security.md), [Section 8.4](08-auth-rbac-ui.md) |
+| ADR-034 | Security and access corrections: a workflow change needs a review of the owner through a ruleset and `CODEOWNERS`; no separate UI role in version 1; an RBAC lookup failure gives `503` in `strict` mode and `500` in `ee` mode | Owner: long-term option | [Section 11.5](11-security.md), [Section 8.4](08-auth-rbac-ui.md), [Section 8.6](08-auth-rbac-ui.md) |
 
-ADR-025 to ADR-034 record the defaults of the specification review of 2026-11-28. The owner can change each of them.
+ADR-025 to ADR-034 record the defaults of the specification review of 2026-11-28. The owner can change each of them. For ADR-027, ADR-032 and ADR-034, the owner chose the long-term option after the review.
 
 Sources: ADR-001 to ADR-034; OD-1 to OD-4; design.md Part A, Part F; owner-decisions.md.
 
@@ -700,7 +700,7 @@ All libraries are pinned in `go.mod`. Renovate pull requests in the Plumbline re
 | VM runtime | Kata Containers 4.4.0 (runtime-rs and QEMU), RuntimeClass `kata-ci` | Only on `h3xsrv01` to `h3xsrv03` | ADR-006; ctx |
 | Build | CI on the ARC Kata runners; images attested | The image uses the output of a test stage: `gofmt`, `go vet`, `go test -race` | ADR-007; prototype:Dockerfile:L14-L25, L32-L34 |
 
-Sources: ADR-002, ADR-003, ADR-006, ADR-007, ADR-009, ADR-011, ADR-012, ADR-014, ADR-015, ADR-018, ADR-023, ADR-024, ADR-025, ADR-028; r4 §7; P2 §2.1; P3 §4.2, §7.1; ctx; prototype:go.mod:L1-L13.
+Sources: ADR-002, ADR-003, ADR-006, ADR-007, ADR-009, ADR-011, ADR-012, ADR-014, ADR-015, ADR-018, ADR-023, ADR-024, ADR-025, ADR-027, ADR-028; r4 §7; P2 §2.1; P3 §4.2, §7.1; ctx; prototype:go.mod:L1-L13.
 
 ## 2.8 Code sources and the prototype port map
 

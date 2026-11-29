@@ -56,7 +56,7 @@ Each role reads the libpq environment variables, as EE does (EE-092). With an em
 | `PGSSLMODE` | `verify-full` or `verify-ca` | Other values stop the start, except in the development mode of Section 9.3. |
 | `PGSSLROOTCERT` | Path of the CA file of the CNPG server certificate | Replaces `MEND_RNV_POSTGRES_SSL_PEM_PATH` (EE-092). |
 | `PGAPPNAME` | `plumbline-<role>` | Shows the role in `pg_stat_activity`. |
-| `PLUMBLINE_DB_MAX_CONNS` | Initial: controller 8, api 16, webhook 4, ui 8 | [Section 9.3](09-configuration.md) defines the variable. The prototype uses the job concurrency plus 4 (`prototype:internal/app/app.go:L245`), with a minimum of 4 (`prototype:internal/store/store.go:L91-L93`). |
+| `PLUMBLINE_DB_MAX_CONNS` | Initial: controller 8, api 16, webhook 4 | [Section 9.3](09-configuration.md) defines the variable. The prototype uses the job concurrency plus 4 (`prototype:internal/app/app.go:L245`), with a minimum of 4 (`prototype:internal/store/store.go:L91-L93`). |
 
 Pool rules:
 
@@ -97,8 +97,7 @@ Sources: ADR-003, ADR-016, OD-1, OD-4, Q1; P2 §3.1; P1 §3.1; P3 §3.1; r1 EE-0
 
 ### 3.2.2 Roles
 
-Terraform layer `35-plumbline` creates the four login roles in the CNPG `Cluster` ([Section 12.2](12-h3xinfra-deployment.md)). `plumbline_migrate` owns the database `plumbline`. Migration `0001` grants the table rights (Section 3.2.12). The grants put the trust boundaries of ADR-013 into the database. The optional role `ui` uses the database role `plumbline_api` ([Section 8.6](08-auth-rbac-ui.md)).
-
+Terraform layer `35-plumbline` creates the four login roles in the CNPG `Cluster` ([Section 12.2](12-h3xinfra-deployment.md)). `plumbline_migrate` owns the database `plumbline`. Migration `0001` grants the table rights (Section 3.2.12). The grants put the trust boundaries of ADR-013 into the database.
 | Role | Used by | Rights |
 | --- | --- | --- |
 | `plumbline_migrate` | The migration step of `plumbline-controller`, and `plumbline migrate` | Owner of the schema and all objects. DDL only. No runtime query uses it. |
