@@ -434,6 +434,10 @@ stringData:
     PLUMBLINE_DISK_FILTERS=/dev/**
   job-token: <256 random bits, base64url>
   job-api: https://plumbline-api.plumbline.svc:8444
+  ca.crt: |
+    -----BEGIN CERTIFICATE-----
+    <PEM text of the internal CA file of the controller; one or more certificates>
+    -----END CERTIFICATE-----
   redact: |
     <job token>
     <preset token, if the tenant has presetRepositories (Section 5.5.8)>
@@ -456,6 +460,7 @@ This is the job Secret contract I-01 (design Part C.1, U-13):
 | `env` | The wrapper | `KEY=VALUE` lines. The wrapper exports the allowlisted names and keeps the `PLUMBLINE_*` names for itself (Section 5.3). A value cannot contain a line break. |
 | `job-token` | The wrapper | The job API token. The table `job_token` keeps only its SHA-256 hash ([Section 3.2](03-data-model.md)). |
 | `job-api` | The wrapper | The base URL of the job API. |
+| `ca.crt` | The wrapper; Node.js through `NODE_EXTRA_CA_CERTS` | The PEM text of the internal CA file of the controller (`server.internalCaFile`, [Section 9.2](09-configuration.md)). The controller copies the file as it is at each dispatch. The file can hold more than one certificate: the old and the new CA during a change. It is public data. (ADR-027) |
 | `redact` | The wrapper | The exact secret values of this job, one for each line. The controller uses the same list for the stdout chunks (Section 5.11). The wrapper replaces these values in the debug log and the report before the upload (Section 5.3). |
 
 This table is the list of the job-internal `PLUMBLINE_*` names. The controller writes them into the `env` key, except three names that the table marks. They exist only in the job VM. They are not settings of the Plumbline roles. [Section 9.3](09-configuration.md) links to this table.
@@ -489,7 +494,7 @@ The order is Secret, Pod, then the patch (r3 §5.1):
 2. An ownerReference needs the UID of the Pod. Thus the patch comes after the Pod create.
 3. If the controller stops between step 1 and step 3, adoption finds a Secret without an owner. It revokes the token from that Secret and deletes the Secret (Section 5.10).
 
-Sources: design Part C.1, C.4; ADR-006, ADR-007, ADR-008, ADR-019, ADR-025, ADR-033; U-13; renovate-ce-ee/docs/read-only-fs.md:L17-L19; renovate/tools/docker/bin/renovate:L8-L11; r3 §2.1, §4.6, §5.1, §5.2; P2 §5.3, §5.5; renovate/tools/docker/bin/renovate-entrypoint.sh:L8-L14; renovate/tools/docker/Dockerfile:L93-L121; Renovate spec Section 5.2; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/kata.tf:L23-L26; h3xinfra@d70d0fb:playbooks/01-k3s/registries.yml:L1-L31; https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/, https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/ (accessed 2026-11-28); renovate/lib/util/cache/repository/common.ts:L6-L13; renovate/lib/util/stats.ts:L280-L676; renovate/lib/modules/platform/github/index.ts:L2061-L2064.
+Sources: design Part C.1, C.4; ADR-006, ADR-007, ADR-008, ADR-019, ADR-025, ADR-027, ADR-033; U-13; renovate-ce-ee/docs/read-only-fs.md:L17-L19; renovate/tools/docker/bin/renovate:L8-L11; r3 §2.1, §4.6, §5.1, §5.2; P2 §5.3, §5.5; renovate/tools/docker/bin/renovate-entrypoint.sh:L8-L14; renovate/tools/docker/Dockerfile:L93-L121; Renovate spec Section 5.2; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/kata.tf:L23-L26; h3xinfra@d70d0fb:playbooks/01-k3s/registries.yml:L1-L31; https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/, https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/ (accessed 2026-11-28); renovate/lib/util/cache/repository/common.ts:L6-L13; renovate/lib/util/stats.ts:L280-L676; renovate/lib/modules/platform/github/index.ts:L2061-L2064.
 
 ## 5.3 Job image and wrapper
 
@@ -1018,7 +1023,8 @@ Sources: design Part C.6; ADR-002, ADR-008, ADR-009, ADR-010, ADR-016, ADR-017, 
 | `privateKey` for `encrypted` values | A tenant Secret | Decrypts the values of that tenant (EE-237) | Long | `config.json` | Only if the tenant uses `encrypted` values ([Section 11.3](11-security.md)). |
 | Merge Confidence token | Not in the VM: `depot-http` holds the Mend key | — | — | A placeholder only | OD-4. |
 | Preset token for the repositories of `tenants[].presetRepositories` | The controller, in memory and in the job Secret | `contents: read` on those repositories only | At most 1 hour | `config.json` host rules with a URL prefix | Revoked with the job token (Section 5.5.8). |
-| Bot user token (GitLab and Bitbucket Data Center, M7) | The controller, from a mounted file | Each project of the bot account | Long | `config.json` | Never revoked ([Section 4.1](04-discovery-scheduling.md), ADR-032). |
+| Job token for one project (GitLab and Bitbucket Data Center, M7; `platform.jobCredential: project-token`, the default) | The controller, in memory and in the job Secret | The one project of the job | Until the job end; the platform expiry is one day | `config.json` `token` | Revoked at each point where a GitHub job token is revoked ([Section 4.1](04-discovery-scheduling.md), ADR-032). |
+| Bot user token (GitLab and Bitbucket Data Center, M7) | The controller, from a mounted file | Each project of the bot account | Long | Never, except with the explicit setting `platform.jobCredential: bot-token`: then `config.json` | Never revoked. The controller uses it to make and to revoke the project tokens (Section 4.1, ADR-032). |
 
 The controller reads each tenant Secret at each dispatch. A rotated value then reaches the next job without a restart. (Design decision.)
 
@@ -1070,6 +1076,8 @@ If a check fails, the controller revokes the token. The outcome is `access-token
 
 A network error after GitHub created a token leaves a token that nobody can revoke. It expires within one hour. This is the same accepted risk as a crash between the mint and the Secret create (ADR-008).
 
+On GitLab and Bitbucket Data Center (M7), the mint is the make call of [Section 4.1](04-discovery-scheduling.md) (Section 4.1.7) for the one project of the job, with the bot user token (ADR-032). The controller checks that the answer has a token value. A failure gives `access-token-error`. A token that stays after a crash has the name of the job, so the next revoke of that job finds it.
+
 ### 5.5.3 Revoke
 
 The controller revokes a job token with `DELETE /installation/token` and the job token as the bearer token. GitHub answers `204`, and "Once an installation token is revoked, the token is invalidated and cannot be used" (GitHub REST documentation).
@@ -1079,6 +1087,7 @@ Rules (ADR-008, ADR-022):
 - Revoke at the container end, on cancel, after `maxPending`, on node loss, before every retry and before every release (Section 5.1.5).
 - Revoke before the delete of the Pod and the Secret. Adoption reads the token from the Secret.
 - Each rule of this list applies also to the preset token of the job (Section 5.5.8).
+- On GitLab and Bitbucket Data Center (M7) with `platform.jobCredential: project-token`, the same revoke points apply. The revoke is the delete call of [Section 4.1](04-discovery-scheduling.md) with the bot user token. It finds the token by the name `plumbline-job-<jobId>`. An answer `404`, or no token with that name, means that the revoke is done. The platform expiry of one day is the backstop (ADR-032).
 - A `401` answer means that the token is already invalid or expired. The revoke is then done.
 - On a network error or a `5xx` answer, retry with a back-off from 5 s to 60 s until `expires_at`. The job does not wait for this. The counter `plumbline_token_operations_total{op="revoke",result="error"}` counts the failed revokes, and the alert `PlumblineTokenRevokeFailed` reports them ([Section 10.4](10-operations.md), [Section 10.5](10-operations.md)).
 
@@ -1146,10 +1155,11 @@ The GitHub adapter implements the `CredentialIssuer` part of the platform adapte
 ### 5.5.7 Limits and residual risks
 
 - The CLI reads its token one time at the start and has no refresh (r3 §5.5). Thus one run has a hard limit below one hour. Plumbline caps the run at 50 minutes (Section 5.6). The owner accepts this limit (Q9). EE allows 60 minutes, so EE-064 is partial.
-- Job code can read the token from the CLI process or from `config.json` (Renovate spec Section 5.14). The token can push to that repository, also to workflow files. One repository, one hour at most and the revoke limit the damage. [Section 11.6](11-security.md) gives the other controls.
+- Job code can read the token from the CLI process or from `config.json` (Renovate spec Section 5.14). The token can push to that repository, also to workflow files. One repository, one hour at most and the revoke limit the damage. A change of a workflow file needs a review of the owner before the merge ([Section 11.5](11-security.md), ADR-034). [Section 11.6](11-security.md) gives the other controls.
 - The job token gives no access to another private repository of the installation. An EE installation token covers all repositories of the installation. Thus, these items fail in a Plumbline job without one more credential: a preset in another private repository, a private Go module, a private Git submodule, and the tags or releases of another private repository.
 - For presets, Section 5.5.8 gives the preset token. For each other item, a tenant host rule from a Secret must give a credential (`tenants[].hostRulesFile`, [Section 9.2](09-configuration.md)). Plumbline mints no token for them. (Design decision.)
-- On GitLab and Bitbucket Data Center (M7), the job credential is the long-lived bot user token (Section 4.1, ADR-032). The revoke rules do not apply there.
+- On GitLab and Bitbucket Data Center (M7), the job credential is by default a token for the one project of the job (`platform.jobCredential: project-token`, ADR-032). The controller makes it in step 2 of Section 5.1.5 with the calls of Section 4.1 and revokes it at each revoke point of Section 5.5.3. The revoke finds the token by its name `plumbline-job-<jobId>`. If the platform cannot make the token, the outcome is `access-token-error`. Plumbline does not fall back to the bot user token.
+- Only the explicit setting `platform.jobCredential: bot-token` puts the long-lived bot user token into the job VM, as in EE. The revoke rules do not apply to it. [Section 11.7](11-security.md) records the residual risk of this setting.
 
 ### 5.5.8 Token for private preset repositories
 
@@ -1184,7 +1194,7 @@ Rules:
 - The preset token gives read access to the full content of the listed repositories. Job code can read it, as it can read the job token. Thus, the list must hold only repositories that each repository of the tenant can read.
 - If test T13 fails, the configuration load refuses the key at start, and a new ADR decides ([Section 13.2](13-testing-milestones.md)).
 
-Sources: ADR-008, ADR-011, ADR-013, ADR-019, ADR-032; OD-1, OD-2, OD-4; Q8, Q9, Q13; EE-003, EE-004, EE-005, EE-011, EE-064, EE-237; r1 EE-004; r3 §4.6, §5.5, §5.6; P1 §5.5; P3 §5.4; Renovate spec Sections 5.3, 5.4, 5.14, 10.4; prototype:internal/ghapp/ghapp.go:L24-L254; prototype:internal/httpx/httpx.go:L14-L63; prototype:docs/components/github.md:L118-L127; https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app and https://docs.github.com/en/rest/apps/installations#revoke-an-installation-access-token (accessed 2026-11-28).
+Sources: ADR-008, ADR-011, ADR-013, ADR-019, ADR-032, ADR-034; OD-1, OD-2, OD-4; Q8, Q9, Q13; EE-003, EE-004, EE-005, EE-011, EE-064, EE-237; r1 EE-004; r3 §4.6, §5.5, §5.6; P1 §5.5; P3 §5.4; Renovate spec Sections 5.3, 5.4, 5.14, 10.4; prototype:internal/ghapp/ghapp.go:L24-L254; prototype:internal/httpx/httpx.go:L14-L63; prototype:docs/components/github.md:L118-L127; https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app and https://docs.github.com/en/rest/apps/installations#revoke-an-installation-access-token (accessed 2026-11-28).
 
 ## 5.6 Size classes, resources and deadlines
 
@@ -2068,7 +2078,7 @@ Kata separates the job from the node. It does not stop the threats in this table
 
 | Threat | Why Kata does not stop it | Controls of this part |
 | --- | --- | --- |
-| Abuse of the job token by job code | `postUpgradeTasks`, install scripts and the commands of `allowedUnsafeExecutions` run as the same user and can read the token (Renovate spec Section 5.14). | One repository, one hour at most, revoke at the end (Section 5.5). Exec options only in pools (Section 5.4.5). Branch rulesets that require `ci-ok`, without a bypass for the App ([Section 12.8](12-h3xinfra-deployment.md)). |
+| Abuse of the job token by job code | `postUpgradeTasks`, install scripts and the commands of `allowedUnsafeExecutions` run as the same user and can read the token (Renovate spec Section 5.14). | One repository, one hour at most, revoke at the end (Section 5.5). Exec options only in pools (Section 5.4.5). Branch rulesets that require `ci-ok`, without a bypass for the App ([Section 12.8](12-h3xinfra-deployment.md)). A ruleset that requires a review of the code owners for each change of a workflow file ([Section 11.5](11-security.md), ADR-034). |
 | Exfiltration through allowed channels | Phase 1 allows public TCP 443, and the policy always allows GitHub. | The token scope. The `allowlist` profile after T6 (Section 5.7). |
 | Bad cache entries in `depot-kv` | A writable L1 is shared inside one trust domain. | Read-only users for pools with exec options and for untrusted repositories (Section 5.4.5; [Section 6.3](06-depot.md)). Residual risk Q6. |
 | Request forgery to internal hosts | Repository configuration can name internal hosts (Renovate spec Section 5.14). | The base profile allows only DNS, the depot and the job API. `internalHostAccess: block` (Section 5.7). |
@@ -2077,7 +2087,7 @@ Kata separates the job from the node. It does not stop the threats in this table
 | Resource abuse | A job can use its limits until its deadline. | Limits, deadline, quota and caps (Sections 5.6 and 5.12). A fork bomb stays in the guest. The kubelet of the amd64 nodes has `pod-max-pids=8192` (h3xinfra-private:inventory/production/hosts.yml:L103). (Inference: this limit counts only the QEMU, virtiofsd and shim processes on the node, r3 §6.) |
 | False results | The job controls its exit code, its log lines and its report. | The Kubernetes reasons come first (Section 5.9). The report is untrusted and scoped to one repository. |
 
-Sources: r3 §2.1, §6; Q6, Q7, Q18; ADR-008, ADR-009, ADR-010; Renovate spec Section 5.14; h3xinfra-private:inventory/production/hosts.yml:L103.
+Sources: r3 §2.1, §6; Q6, Q7, Q18; ADR-008, ADR-009, ADR-010, ADR-034; Renovate spec Section 5.14; h3xinfra-private:inventory/production/hosts.yml:L103.
 
 ## 5.14 EE rows and undocumented items of this file
 
@@ -2283,7 +2293,7 @@ stringData:
 
 Rules for the Secret:
 
-- It has the one key `config.json` with the check configuration of Section 5.16.2.
+- It has the one key `config.json` with the check configuration of Section 5.16.2. It has no key `ca.crt`, because the check Pod has no network (ADR-027).
 - Each secret value in it is the fixed text `redacted`. These are `token`, each `token` and `password` of a host rule, `privateKey`, `npmrc`, each value of `secrets` and the placeholder of Merge Confidence.
 - Thus, the Secret and the check Pod hold no secret value.
 - The create order is that of Section 5.2.6: Secret, Pod, then the patch.

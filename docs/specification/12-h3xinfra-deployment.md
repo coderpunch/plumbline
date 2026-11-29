@@ -119,7 +119,7 @@ The layer follows the file pattern of layer `34-gha-runners` (h3xinfra-private@e
 | `charts/plumbline-<version>.tgz` | The vendored chart from `oci://ghcr.io/coderpunch/charts/plumbline` (EE-245) |
 | `charts/plumbline-job-namespace-<version>.tgz` | The vendored second chart of the product, with the objects of the job namespace ([Section 10.9](10-operations.md), ADR-027). It has the same version as the chart `plumbline`. |
 | `plumbline-config.yaml` | The Plumbline configuration file (Section 12.10) |
-| `plumbline-ca.crt` | The public certificate of the internal CA. It is equal to `deploy/coderpunch/ca/plumbline-ca.crt` of the product repository (Section 12.2.5). |
+| `plumbline-ca.crt` | The public certificate of the internal CA. It can hold two certificates during a CA change (Section 12.2.5). |
 | `secrets.sops.yaml` | The secret values (Section 12.2.4) |
 | `main.tf` | Namespaces and ConfigMaps. The chart `plumbline-job-namespace` gives the ServiceAccount `plumbline-job` and the RBAC of the controller. |
 | `cnpg.tf` | CNPG `Cluster` `plumbline-pg` and its role Secrets |
@@ -224,7 +224,7 @@ The owner did not change the default of Q14: a new cert-manager CA issuer in lay
 
 These rules apply (design decision):
 
-1. The owner makes the CA key one time and keeps it in SOPS. The owner makes it in M0, before the first job image build ([Section 13.4.2](13-testing-milestones.md)). The public certificate `plumbline-ca.crt` is a file in the layer. The product repository has the same file at `deploy/coderpunch/ca/plumbline-ca.crt`. The job image build takes that file as the build context `ca` and writes its SHA-256 into the label `plumbline.h3x.cat/ca-sha256`. The build command has `--build-context ca=deploy/coderpunch/ca --build-arg PLUMBLINE_CA_SHA256=<sha256>` ([Section 5.3](05-execution.md), ADR-007, ADR-027). Test DT-09 compares the SHA-256 of the layer file with this label of each pool image. The controller refuses a pool image with another fingerprint (Section 5.3).
+1. The owner makes the CA key one time and keeps it in SOPS. The public certificate `plumbline-ca.crt` is a file in the layer. The job image has no CA of a deployment, and the product repository has no copy of this file (ADR-027). The controller reads the file from the ConfigMap `plumbline-ca` and writes its PEM text into each job Secret as the key `ca.crt`. The wrapper adds it to the CA bundle of the job at run time ([Section 5.3](05-execution.md), [Section 11.8.5](11-security.md)). Thus, a CA change needs no image build.
 2. A `ClusterIssuer` of type `ca` reads the Secret `cert-manager/plumbline-internal-ca`. Only cert-manager can read that namespace. No Plumbline identity can read the key ([Section 11.8.5](11-security.md)).
 3. No AppProject allows `Certificate` or `CertificateRequest`. Thus, only Terraform can ask this issuer for a certificate (h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L48-L99).
 4. The CA lifetime is 5 years and the leaf lifetime is 90 days (initial values of Section 11.8.5).
@@ -296,8 +296,6 @@ The CI of `h3xinfra-private` runs `plumbline config check --file terraform/layer
 2. The command is `docker run --rm --network none -v "$PWD/terraform/layers/35-plumbline:/cfg:ro" <plumbline_image> config check --file /cfg/plumbline-config.yaml`. The ARC Kata runners have `dockerd` ([Section 13.1.2](13-testing-milestones.md)).
 3. The image is private on GHCR. In the settings of the package `ghcr.io/coderpunch/plumbline`, "Manage Actions access" adds the repository `h3xinfra-private`. The CI job then signs in to GHCR with `GITHUB_TOKEN` and the permission `packages: read` (GitHub documentation "Configuring a package's access control and visibility", accessed 2026-11-28). The first CI run of M1 verifies the pull.
 4. Before the change merges, the same CI gate verifies the GitHub artifact attestation of two kinds of digests (ADR-034, [Section 11.10](11-security.md)). These are the controller image digest of `plumbline_image` and the job image digest of each `pools[].image` in `plumbline-config.yaml`. The command is `gh attestation verify oci://<image>@sha256:<digest> --repo coderpunch/plumbline --signer-workflow <image workflow of coderpunch/plumbline>`. The package `ghcr.io/coderpunch/plumbline-job` gets the same "Manage Actions access" entry. A digest without a valid attestation stops `ci-ok` (tests DT-01 and DT-09).
-5. The same gate reads the label `plumbline.h3x.cat/ca-sha256` of each pool image and compares it with the SHA-256 of `plumbline-ca.crt` (Section 12.2.5, test DT-09).
-
 ### 12.2.7 CNPG cluster `plumbline-pg`
 
 The cluster follows layer `20-openwebui` (terraform/layers/20-openwebui/main.tf:L62-L125):
@@ -368,6 +366,9 @@ controller:
         - topologyKey: kubernetes.io/hostname
           labelSelector:
             matchLabels: {app.kubernetes.io/name: plumbline-controller}
+  strategy:                          # two replicas, a required anti-affinity and two nodes: no surge Pod
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
   priorityClassName: h3xinfra-app-background
   resources:                         # initial; the pilot measures them
     requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 64Mi}
@@ -393,7 +394,7 @@ grafanaDashboard: {enabled: true, namespace: monitoring, folder: Plumbline}
 
 - The controller runs on the arm64 nodes, away from the Kata nodes. The ARC controller uses the same rule for its App key (h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/controller-values.yaml:L41-L44).
 - The arm64 agent nodes are `h3xpi04` and `h3xpi05` (inventory/production/hosts.yml:L24-L56). The server nodes `h3xpi01` to `h3xpi03` have the taint `CriticalAddonsOnly=true:NoSchedule` (inventory/production/group_vars/k3s_cluster/main.yml:L26-L27). The controller has no toleration. Thus, the anti-affinity puts one replica on `h3xpi04` and one on `h3xpi05`. If one of them is down, the second replica stays `Pending`. The leader on the other node continues.
-- The chart sets `strategy: RollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1` for the controller Deployment ([Section 10.9](10-operations.md), ADR-027). With the required anti-affinity and two nodes, a surge Pod has no node. Thus, an update stops one replica, starts its new Pod on the same node, and then does the same for the second replica.
+- The chart value `controller.strategy` is the Deployment `strategy` of the controller. Its default is the Kubernetes default rolling update ([Section 10.9](10-operations.md), ADR-027). This release sets it to `RollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1`. A deployment with a required anti-affinity and only as many controller nodes as replicas must set these values, or the update cannot finish. With the required anti-affinity and two nodes, a surge Pod has no node. Thus, an update stops one replica, starts its new Pod on the same node, and then does the same for the second replica.
 - The PriorityClass `h3xinfra-app-background` (value 10000) is above the job Pods (`plumbline-job`, value 1000, Section 12.6) (h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61). Under node pressure, the kubelet first evicts Pods whose use is above their requests. Then it uses the priority (Kubernetes documentation "Node-pressure Eviction"). Thus, between two Pods above their requests, the kubelet evicts the job Pod first.
 - The release has the chart parts for monitoring (Section 12.7). The AppProject of `plumbline` does not allow these kinds.
 
@@ -419,7 +420,7 @@ Sources: ADR-003, ADR-005, ADR-007, ADR-008, ADR-013, ADR-016, ADR-020, ADR-026,
 ```
 
 - The project `plumbline` is `restricted`. All Plumbline images run as non-root ([Section 11.4.3](11-security.md)).
-- The default Pod limit of 10 applies. The application has 7 Pods. The chart keeps the Kubernetes default strategy for the three Deployments of this namespace ([Section 10.9](10-operations.md), ADR-027). Thus, a rolling update adds one Pod for each Deployment at a time (`maxSurge` of 25 %, rounded up), and the namespace has at most 10 Pods. The StatefulSet `depot-http` adds no Pod. Only the controller Deployment in `plumbline-system` has `maxSurge: 0` (Section 12.2.8).
+- The default Pod limit of 10 applies. The application has 7 Pods. The chart keeps the Kubernetes default strategy for the three Deployments of this namespace ([Section 10.9](10-operations.md), ADR-027). Thus, a rolling update adds one Pod for each Deployment at a time (`maxSurge` of 25 %, rounded up), and the namespace has at most 10 Pods. The StatefulSet `depot-http` adds no Pod. Only the controller release of layer 35 sets `maxSurge: 0`, through the chart value `controller.strategy` (Section 12.2.8).
 - The hostname list is the only list of route names that the namespace can use. It also covers the UI route of layer 35, because the admission policy checks every client (README.md:L403-L406).
 
 ### 12.3.2 Code changes
@@ -1062,7 +1063,9 @@ After the registration:
 | Change | Repositories | Reason |
 | --- | --- | --- |
 | Add a `ci-ok` aggregate job to CI | `qb-natpmp`, `reports`, `warren` | The ruleset needs a check that each pull request gets |
-| Add a `main` ruleset that requires `ci-ok`, with no bypass for the Plumbline App | `decapcms-gateway`, `qb-natpmp`, `reports`, `warren` | The job token can push to the default branch (r3 §6). The ruleset stops a direct push without a passed check. It does not stop a workflow change that makes `ci-ok` pass (TM-28 of [Section 11.5](11-security.md), ADR-034; test SP-20). The alert `PlumblineSuspectPush` reports only a direct push of the bot to the default branch. A merged pull request of the bot with such a workflow change has no detection in version 1. |
+| Add a `main` ruleset that requires `ci-ok`, with no bypass for the Plumbline App | `decapcms-gateway`, `qb-natpmp`, `reports`, `warren` | The job token can push to the default branch (r3 §6). The ruleset stops a direct push without a passed check. The alert `PlumblineSuspectPush` reports a direct push of the bot to the default branch (TM-28 of [Section 11.5](11-security.md)). |
+| Make the `main` ruleset require a pull request and a review from the code owners, with no bypass for the Plumbline App | All 8 | A job token must not merge a workflow change that makes `ci-ok` pass (TM-28, ADR-034; test SP-20). This is a prerequisite for each repository that Plumbline serves. |
+| Add `.github/CODEOWNERS` with the owner as the code owner of `/.github/workflows/` and of `/.github/CODEOWNERS` | All 8 | The code owner review then applies to each workflow change and to a change of the file itself. The Plumbline App is not a code owner. |
 | Accept both bots in the actor check | `decapcms-gateway`, `qb-natpmp`, `h3xinfra-runner` | Renovate spec Section 10.4 R3. The cut-over and a rollback then need no workflow change. |
 | Change the texts that name the Mend portal | `h3xinfra-apps` (`renovate.json` L21, L59), `reports` (`renovate.json` L14) | The host rule moves to Plumbline (Section 12.9.6) |
 | No automerge of the Plumbline images | `h3xinfra-apps`, `h3xinfra-private` | A bad job image can break all jobs (ADR-007; P1 §13.1 R-7) |
@@ -1074,6 +1077,20 @@ The actor check during the cut-over:
 ```
 
 After the rollback window (Section 12.9.7), remove `renovate[bot]` from the check.
+
+The `CODEOWNERS` file and the ruleset for the code owner review (ADR-034, Section 11.5.7):
+
+```text
+# .github/CODEOWNERS
+/.github/workflows/   @<GitHub login of the owner>
+/.github/CODEOWNERS   @<GitHub login of the owner>
+```
+
+- The ruleset of `main` has the rule "Require a pull request before merging" with zero required approvals and with "Require review from Code Owners". It keeps the required check `ci-ok`. Its bypass list does not have the Plumbline App.
+- A pull request that changes no file of `CODEOWNERS` needs no review. Thus, the other bot pull requests automerge as before. (Inference from the GitHub documentation of rulesets and code owners. Test SP-20 confirms it.)
+- A pull request that changes a workflow file waits for an approval of the owner. This applies also to a GitHub Actions update of Renovate, in each automerge window.
+- The ruleset refuses a direct push to `main`. Thus, each repository must keep the pull request automerge of the CLI (`automergeType: pr`, the default), not `automergeType: branch`.
+- The owner checks both items before each move (CO-02 of [Section 13.5](13-testing-milestones.md)). A repository that the owner adds to the installation later needs the same two items first.
 
 The rule against automerge of the Plumbline images:
 
@@ -1174,6 +1191,7 @@ After the move, check these items:
 | Pull requests | The updates of the export come back as pull requests of `coderpunch-plumbline[bot]`, or a log line gives the reason. Newer versions are correct. |
 | Dependency Dashboard | A new issue of the Plumbline bot exists. |
 | Automerge | The next automerge update merges after `ci-ok`, inside its window. |
+| Workflow review | A pull request of the bot that changes a workflow file stays open until the owner approves it (Section 12.8.3). |
 | Auto-release | For the three repositories with `auto-release.yml`: the next merge of the bot starts the release workflow. |
 | Logs | Loki has the job stdout. The UI shows the log (from M4). |
 

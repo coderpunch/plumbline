@@ -29,7 +29,7 @@ The trust split of ADR-013 also splits the adapter. Each role builds only the pa
 | `WebhookVerifier` | `plumbline-webhook` | Webhook secret | HMAC `X-Hub-Signature-256` | Token or HMAC header (Section 4.1.4, 4.1.5) |
 | `EventMapper` | `plumbline-api` | None | Map of Section 4.5.4 | Maps of Section 4.5.10 (U-03) |
 | `Discoverer` | `plumbline-controller` | GitHub App key | App installations | Bot account (Section 4.2.9) |
-| `CredentialIssuer` | `plumbline-controller` | GitHub App key | Token for one repository (ADR-008) | The bot user token of the platform connection (ADR-032, Section 4.1.7) |
+| `CredentialIssuer` | `plumbline-controller` | GitHub App key | Token for one repository (ADR-008) | A token for the one project of the job; the bot user token only with `platform.jobCredential: bot-token` (ADR-032, Section 4.1.7) |
 | `RateLimiter` | `plumbline-controller` | GitHub App key | `GET /rate_limit` | None (empty snapshot) |
 | `HookReconciler` | `plumbline-controller` | Admin token (M7) | No operation | List, compare, repair (EE-010) |
 | `RBACLookup` | `plumbline-api` | The token of the caller | GitHub RBAC (M3) | Bitbucket DC RBAC (M7) |
@@ -118,8 +118,11 @@ type Discoverer interface {
 
 // CredentialIssuer runs in plumbline-controller.
 type CredentialIssuer interface {
-	MintJobToken(ctx context.Context, inst InstallationRef, repo Repository) (JobToken, error)
-	RevokeJobToken(ctx context.Context, t JobToken) error
+	// jobID gives the token name plumbline-job-<jobId> on GitLab and Bitbucket DC.
+	MintJobToken(ctx context.Context, inst InstallationRef, repo Repository, jobID string) (JobToken, error)
+	// RevokeJobToken uses t.Value on GitHub. On GitLab and Bitbucket DC it finds
+	// the token of repo by its name, so t.Value can be empty (Section 4.1.7).
+	RevokeJobToken(ctx context.Context, repo Repository, jobID string, t JobToken) error
 	JobPlatformConfig(repo Repository, bot Bot, t JobToken) JobPlatformConfig
 }
 
@@ -271,7 +274,7 @@ Rules for GHES:
 | Automatic webhooks | `PLUMBLINE_WEBHOOK_URL` and `PLUMBLINE_ADMIN_TOKEN_FILE` (default: the bot token, which needs Maintainer). GitLab 17.1 or later. | EE-010; Renovate spec Section 6.5 |
 | `suspended` | Always `false` | OA:L2586-L2593 |
 | Organization | The full group path of the project, for example `infrastructure/renovate` | ADR-032; Renovate spec Section 7.9; Section 4.1.7 |
-| Job credential | The bot user token of the platform connection, as in EE (Section 4.1.7). A token for one project is a later option. | ADR-032 |
+| Job credential | By default, a project access token for the one project of the job, with an expiry of one day. The controller makes it for each job and revokes it at the job end. The bot then needs the role Maintainer in the project. The bot user token only with `platform.jobCredential: bot-token` (Section 4.1.7). | ADR-032 |
 
 ### 4.1.5 Bitbucket Data Center (M7)
 
@@ -286,7 +289,7 @@ Rules for GHES:
 | Automatic webhooks | `PLUMBLINE_WEBHOOK_URL` and `PLUMBLINE_ADMIN_TOKEN_FILE` (necessary) | EE-010; Renovate spec Section 6.5 |
 | RBAC | Bitbucket DC permission map | EE-173; Section 8.4 |
 | Organization | The project key, for example `INFRA` | ADR-032; Section 4.1.7 |
-| Job credential | The bot user token, as on GitLab (Section 4.1.7) | ADR-032 |
+| Job credential | By default, an HTTP access token of the one repository of the job, with an expiry of one day. The bot then needs repository admin on that repository, not a global admin permission. The bot user token only with `platform.jobCredential: bot-token` (Section 4.1.7). | ADR-032 |
 
 ### 4.1.6 Platforms out of scope
 
@@ -314,14 +317,36 @@ Rules for the organizations:
 - A personal project of Bitbucket Data Center has a key that starts with `~`. App Sync skips its repositories and logs their count. (Design decision.)
 - No suspend state exists. The suspend steps of Section 4.3.4 never run on these platforms.
 
-The job credential is the bot user token of the platform connection, as in EE (ADR-032):
+The key `platform.jobCredential` selects the job credential on these two platforms ([Section 9.2](09-configuration.md), ADR-032). It has the values `project-token` (default) and `bot-token`. It does not apply to GitHub.
 
-- `MintJobToken` returns the bot token with an `ExpiresAt` of zero. `RevokeJobToken` does nothing. Thus, no revoke step of [Section 5.5](05-execution.md) has an effect on these platforms.
+With `project-token`, the controller makes one token for the one project of each job and revokes it at the job end:
+
+| Item | GitLab | Bitbucket Data Center |
+| --- | --- | --- |
+| Kind of token | A project access token | An HTTP access token of the repository |
+| Role that the bot needs | Maintainer in the project | Repository admin |
+| Make (`MintJobToken`), with the bot token | `POST /projects/<id>/access_tokens` with `name`, `scopes: ["api", "write_repository"]`, `access_level: 30` and `expires_at` | `PUT /rest/access-tokens/latest/projects/<key>/repos/<slug>` with `name`, `permissions: ["REPO_WRITE"]` and `expiryDays: 1` |
+| Name of the token | `plumbline-job-<jobId>` | `plumbline-job-<jobId>` |
+| Expiry | The shortest that GitLab allows: the next day | One day |
+| Revoke (`RevokeJobToken`), with the bot token | List the access tokens of the project. Delete each token with the name of the job: `DELETE /projects/<id>/access_tokens/<token id>`. | List the access tokens of the repository. Delete each token with the name of the job: `DELETE /rest/access-tokens/latest/projects/<key>/repos/<slug>/<token id>`. |
+| `JobPlatformConfig` | `platform: gitlab` and the key `token` | `platform: bitbucket-server` and the key `token` |
+
+(Inference from the public platform documentation. IT-26 and ET-17 confirm them in M7.)
+
+Rules for `project-token`:
+
+- `JobToken.ExpiresAt` is the expiry of the platform. The controller revokes the token at each point where it revokes a GitHub job token ([Section 5.5](05-execution.md)).
+- The revoke finds the token by its name. Thus, adoption needs no token value and no token ID from the job Secret.
 - The token is in `config.json` of the job Secret and in the `redact` list (Section 5.2).
-- On GitLab, `JobPlatformConfig` gives `platform: gitlab` and the key `token`. On Bitbucket Data Center, it gives `platform: bitbucket-server`, `username` and the key `password` with the token.
-- The token is long-lived, and it covers each project of the bot account. A job VM thus holds more than one repository needs. [Section 11.7](11-security.md) records this residual risk.
-- A token for one project is a later option. It needs a new ADR.
+- If the instance or the role of the bot cannot make such a token, the job fails with `access-token-error` (Section 5.9). Plumbline does not fall back to `bot-token` by itself.
+- The platform acts for such a token as a token user, not as the bot user. On GitLab, the username of this user starts with `project_<project ID>_bot`. On Bitbucket Data Center, the actor has the name of the token. The event maps of Section 4.5.10 treat such a sender as the bot. (Inference from the public platform documentation. IT-26 and ET-17 confirm it in M7.)
 - The deadline rules of Section 5.6 stay the same on all platforms.
+
+With `bot-token`, the job gets the token of the bot user, as in EE. It is an explicit setting:
+
+- `MintJobToken` returns the bot token with an `ExpiresAt` of zero. `RevokeJobToken` does nothing.
+- On GitLab, `JobPlatformConfig` gives the key `token`. On Bitbucket Data Center, it gives `username` and the key `password` with the token.
+- The token is long-lived, and it covers each project of the bot account. Thus, a job VM holds a token for each repository of the bot. Only this setting has this residual risk ([Section 11.7](11-security.md)).
 
 (Inference: the API paths and the field names of this subsection come from the public REST documentation of the two platforms. No file of this repository gives them. The adapter suite of M7 checks each call against a real test instance, [Section 13.2](13-testing-milestones.md).)
 
@@ -1205,6 +1230,7 @@ Notes on the GitLab map:
 - A GitLab push payload holds at most 20 commits. `total_commits_count` gives the real number. Thus, row G4 is the fail-open rule of row 19 of the GitHub map.
 - The EE trigger list has no pipeline hook (Section 4.1.4). Thus, no GitLab event gives `automerge` after a pipeline that passes. The schedulers cover this case.
 - A project or group webhook sends no event for a new or a removed project. App Sync finds these changes (Section 4.2.9).
+- With `platform.jobCredential: project-token`, a job acts as the user of its project access token. "Sender is the bot" is then also true for a sender whose username starts with `project_<project ID>_bot` (Section 4.1.7). Without this rule, the pushes of a job start new jobs without end.
 - The EE trigger list has no tag push hook. A `Tag Push Hook` matches row G20.
 
 Fields that the Bitbucket Data Center map reads:
@@ -1241,6 +1267,7 @@ Notes on the Bitbucket Data Center map:
 - The EE event list has no key for a merge or a decline of a pull request (Section 4.1.5). A merge shows as a push to the base branch (row B2). Thus, no Bitbucket event gives `manual-pr-merge`, `manual-pr-close` or `automerge`. The schedulers cover a decline.
 - Bitbucket Data Center has no issues and no pull request labels. Thus, no event gives `dependency-dashboard`, and the rebase label rule does not apply.
 - `app-sync` on these platforms is the full sync with the dedup key `app-sync:0` (Section 4.2.9).
+- With `platform.jobCredential: project-token`, a job acts with its repository access token. "Sender is the bot" is then also true for an actor whose name starts with `plumbline-job-` (Section 4.1.7).
 
 (Inference: the header names and the payload fields of both maps come from the public webhook documentation of the two platforms. No file of this repository gives them. The adapter suite of M7 checks them against real payloads, [Section 13.2](13-testing-milestones.md).)
 
