@@ -624,7 +624,8 @@ elif [ "$MODE" != job ]; then
 fi
 
 # 1. Read the job input. Export only allowlisted names.
-if [ ! -r "$JOB_DIR/env" ] || [ ! -r "$JOB_DIR/config.json" ] || [ ! -r "$JOB_DIR/job-token" ] || [ ! -r "$JOB_DIR/job-api" ]; then
+if [ ! -r "$JOB_DIR/env" ] || [ ! -r "$JOB_DIR/config.json" ] || [ ! -r "$JOB_DIR/job-token" ] || \
+   [ ! -r "$JOB_DIR/job-api" ] || [ ! -r "$JOB_DIR/ca.crt" ]; then
   say 50 "job input is not readable"; exit 80
 fi
 while IFS= read -r line || [ -n "$line" ]; do
@@ -648,6 +649,16 @@ JOB_API="$(cat "$JOB_DIR/job-api")"
 readonly JOB_API
 auth() { printf 'Authorization: Bearer %s\n' "$(cat "$JOB_DIR/job-token")"; }
 mkdir -p "$WORK"
+
+# 1b. CA bundle, before the first connection (ADR-027): the public CAs of the image
+#     plus the internal CA of the deployment from the job Secret. The env file cannot
+#     set these five names, because they are not on the allowlist.
+readonly CA_BUNDLE=/tmp/plumbline-ca-bundle.crt
+{ cat /etc/ssl/certs/ca-certificates.crt; printf '\n'; cat "$JOB_DIR/ca.crt"; } > "$CA_BUNDLE" \
+  || { say 50 "CA bundle is not written"; exit 80; }
+export SSL_CERT_FILE="$CA_BUNDLE" CURL_CA_BUNDLE="$CA_BUNDLE"
+export GIT_SSL_CAINFO="$CA_BUNDLE" REQUESTS_CA_BUNDLE="$CA_BUNDLE"
+export NODE_EXTRA_CA_CERTS="$JOB_DIR/ca.crt"
 
 # 2. Wait for the end of IPv6 DAD (IFA_F_TENTATIVE = 0x40), at most 10 s.
 dad_wait() {

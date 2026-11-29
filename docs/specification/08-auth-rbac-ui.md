@@ -567,25 +567,8 @@ Sources: ADR-002; ADR-012; ADR-014; ADR-017; ADR-034; Q15; r1 EE-168, EE-178, EE
 - The UI loads nothing from a CDN, and the browser does not transpile code. The mogenius UI loads Tailwind and Babel from CDNs and transpiles JSX in the browser (r4 §2.9). Plumbline does not take this approach.
 - Static files have a content hash in the name, for example `/ui/static/app.3f9c0a7e.js`. They get `Cache-Control: public, max-age=31536000, immutable`.
 - The UI handlers call the service layer in the same process with the session principal (EE-179). There is no backend address and no backend secret.
-- `PLUMBLINE_ROLE=ui` runs the UI as its own Deployment (EE-178). This role serves only `/ui`, `/oauth`, `/livez` and `/readyz`. It runs no task worker and no job API. The default is the UI in the `api` role. "Role `ui`" after this list gives the rules.
-- Probes: `/readyz` and `/livez` on port 8080 (EE-193). The chart Service is the Service of `plumbline-api` ([Section 10.9](10-operations.md)). With the role `ui`, it is the Service `plumbline-ui`.
-
-Role `ui` (ADR-034):
-
-| Item | Rule |
-| --- | --- |
-| Chart value | `ui.separate`, default `false`. `true` adds the Deployment `plumbline-ui` and the Service `plumbline-ui` (Section 10.9). |
-| The `api` role | With `ui.separate: true`, the chart sets `PLUMBLINE_UI_SEPARATE=true` on `plumbline-api` ([Section 9.3](09-configuration.md)). The `api` role then serves no `/ui` and no `/oauth` path. These paths return `404` there. |
-| Ports | 8080 for `/ui`, `/oauth`, `/livez` and `/readyz`; 9090 for the metrics, with the label `role="ui"` |
-| Database | The database role `plumbline_api`, with its own `PGPASSFILE` mount of the same Secret. No new database role exists. |
-| Secret files | The files of the role `api` in Section 9.3, without the server API secret, the job API TLS files, the event sink keys and the `depot-http` admin token |
-| Depot actions | Port 8445 of `depot-http` accepts only `plumbline-api` ([Section 6.3](06-depot.md), rule I10). Thus the role `ui` cannot call `depot-http`. With `ui.separate: true`, the Web UI does not show the depot purge action and the depot statistics. An administrator uses the extension API of `plumbline-api` with an API key for them (Section 7.4). The role `ui` gets no new credential form. (Design decision, ADR-034.) |
-| Configuration | The sections of `plumbline-api`, without `events` (Section 9.1). `ui.signInModes` must have a mode. |
-| Tasks | None. The task `session-expire` and all other `api` tasks stay in the role `api`. |
-| Route | The UI route of Section 8.8 points to the Service `plumbline-ui`, port 8080. The paths and the authentication do not change. |
-| Network policy | Ingress: port 8080 as the UI path of `plumbline-api` (Section 8.8), and port 9090 from Prometheus. Egress: as `plumbline-api`, without port 8445 of `depot-http`, and with port 8080 of `plumbline-api`. The policy of `plumbline-api` names `plumbline-ui` as a client of port 8080. |
-| Sessions | The same `ui_session` rows. A session is valid on each replica, because PostgreSQL holds it. |
-| Test | Test IT-23 of [Section 13.2](13-testing-milestones.md) runs its checks also with `ui.separate: true` (M4). |
+- Version 1 has no separate UI role (design decision, ADR-034). The role `api` always serves `/ui`. A later version can add a separate UI role with its own design.
+- Probes: `/readyz` and `/livez` on port 8080 (EE-193). The chart Service is the Service of `plumbline-api` ([Section 10.9](10-operations.md)).
 
 ### Screens
 
