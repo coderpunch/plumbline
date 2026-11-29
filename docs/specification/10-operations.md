@@ -180,7 +180,7 @@ The default values are the defaults of Q16. They are initial values. Tune them a
 | GitHub concurrent requests | `concurrentRequestLimit` for `api.github.com` = `max(1, min(16, floor(B / active jobs of the installation)))` | The `api.github.com` entry of `rateLimits.hostBudgets` (B = 50, scope `installation`) | Computed host rule in each job configuration (ADR-009, [Section 6.7](06-depot.md)) |
 | GitHub budget hold | Hold at or below 10 % of `core` or `graphql` | `rateLimits.github.lowPercent`, `rateLimits.github.holdEnabled` | Dispatch gate `rate-hold` (EE-013, ADR-009) |
 | GitHub content creation | 80 each minute, 500 each hour | `rateLimits.github.contentCreation.perMinute`, `.perHour` | Dispatch gate `content-limit` (ADR-009, r2 §4) |
-| Supported job image | The pool image has a supported CLI version label (U-38). Its `ca-sha256` label agrees with the internal CA of the controller (ADR-027, [Section 5.3](05-execution.md)). | Pool image | Dispatch gate `job-image` |
+| Supported job image | The pool image has a supported CLI version label (U-38) | Pool image | Dispatch gate `job-image` |
 | Configuration check | The configuration check job of the pool has the state `passed` ([Section 5.16](05-execution.md), [Section 9.5](09-configuration.md), ADR-025) | Fixed | Dispatch gate `config-check` |
 | Pods that wait for a node | 300 s | `limits.maxPending` | Controller: `infra-failure` after the limit (ADR-006) |
 
@@ -907,12 +907,12 @@ Sources: ADR-023; OD-1; r1 EE-101, EE-102, §4; r3 §5.12; Renovate spec Section
 The schema rules are in [Section 3.7](03-data-model.md) (U-39): forward-only migrations, expand and contract, and a binary that refuses a schema older than it needs. A binary works with a schema one version newer. The owner does all deploys (context.md).
 
 1. Read the release notes of the new version. Check the migration notes and the CLI version.
-2. Apply Terraform layer `35-plumbline` with the new controller image ([Section 12.2](12-h3xinfra-deployment.md)). The rolling update stops one controller Pod and then starts its replacement (the strategy after this list). The new Pod runs the migrations at start, under an advisory lock that lives only for the migration (U-39). Then the update does the same for the second Pod.
+2. Apply Terraform layer `35-plumbline` with the new controller image ([Section 12.2](12-h3xinfra-deployment.md)). On h3xinfra, the rolling update stops one controller Pod and then starts its replacement (the strategy after this list). The new Pod runs the migrations at start, under an advisory lock that lives only for the migration (U-39). Then the update does the same for the second Pod.
 3. Wait until both controller Pods are ready. Check `plumbline_schema_version` on all roles.
 4. Merge the update of the Argo CD application `apps/plumbline` in `h3xinfra-apps`. Argo CD then updates `plumbline-api`, `plumbline-webhook` and `depot-http` with a rolling update (ADR-020).
 5. Check the alerts of Section 10.5 and one job of the canary pool.
 
-Controller update strategy (ADR-027): the chart sets `strategy: RollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1` on the controller Deployment. The reason: the two replicas use a required anti-affinity on the node, and a deployment can have only two nodes for them ([Section 12.2](12-h3xinfra-deployment.md)). A surge Pod then has no node, and an update with the Kubernetes default never ends. With this strategy, one replica runs during the update. If the update stops the leader, the other replica takes the lease (Section 10.1.1). The other Deployments keep the Kubernetes default strategy.
+Controller update strategy (ADR-027): the chart value `controller.strategy` gives the `strategy` of the controller Deployment (Section 10.9.4). Its default is the Kubernetes default rolling update. The chart sets no fixed `maxSurge: 0`. A deployment that has a required anti-affinity and only as many nodes for the controller as replicas must set `maxSurge: 0` and `maxUnavailable: 1`. Else a surge Pod has no node, and the update cannot finish. h3xinfra sets these values in the release of layer 35 ([Section 12.2](12-h3xinfra-deployment.md)). With these values, one replica runs during the update. If the update stops the leader, the other replica takes the lease (Section 10.1.1). The other Deployments keep the Kubernetes default strategy.
 
 A rolling update of the controller does not stop job VMs (U-15). The new leader adopts the job Pods (Section 10.1.1).
 
@@ -957,10 +957,10 @@ To roll back a CLI version, set the old digest on the pool again. The owner can 
 
 | Image | Rebuild when | How |
 | --- | --- | --- |
-| `ghcr.io/coderpunch/plumbline-job` | A new CLI version; a new digest of the same base tag; a new wrapper in a Plumbline version; a new internal CA certificate | CI of `coderpunch/plumbline` on the ARC Kata runners (ADR-007). Renovate tracks the `FROM` digest. |
+| `ghcr.io/coderpunch/plumbline-job` | A new CLI version; a new digest of the same base tag; a new wrapper in a Plumbline version | CI of `coderpunch/plumbline` on the ARC Kata runners (ADR-007). Renovate tracks the `FROM` digest. |
 | `ghcr.io/coderpunch/plumbline` | A Plumbline version; a Go update; a module update with a security fix; a new base image digest | Same CI. Multi-arch index for amd64 and arm64 (ADR-007). |
 
-The internal CA certificate is in the job image (ADR-007). Thus a CA change needs a new job image. [Section 11.8](11-security.md) gives the CA change order. A change of the internal CA does not use the canary step of Section 10.7.3 (Section 11.8).
+The job image has no CA of a deployment (ADR-027). One image works for each deployment. The controller writes the PEM text of its internal CA file into each job Secret as the key `ca.crt`, and the wrapper makes the CA bundle at run time ([Section 5.3](05-execution.md)). Thus a CA change needs no image build. The owner puts the old and the new certificate into the CA file of the controller, changes the leaf certificates and then removes the old certificate. [Section 11.8](11-security.md) gives the CA change order.
 
 ### 10.7.5 Updates of the platform parts
 
@@ -1052,13 +1052,13 @@ EE has three proprietary images (EE-238). Plumbline builds two own images. CI at
 
 | Item | `ghcr.io/coderpunch/plumbline` | `ghcr.io/coderpunch/plumbline-job` |
 | --- | --- | --- |
-| Content | The Plumbline binary for all roles | `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>`, the internal CA, the wrapper `/usr/local/bin/plumbline-job` (ADR-007) |
+| Content | The Plumbline binary for all roles | `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>` and the wrapper `/usr/local/bin/plumbline-job` (ADR-007). No CA of a deployment: the internal CA comes with the job Secret at run time (ADR-027). |
 | Platforms | linux/amd64 and linux/arm64 | linux/amd64 only (Kata runs only on the MS-01 nodes) |
 | User | A non-root numeric user | `12021`, the user of the Renovate image (Renovate spec Section 5.1) |
 | Entrypoint | The binary. `PLUMBLINE_ROLE` selects `webhook`, `api`, `controller`, `depot-http` or the optional `ui` ([Section 8.6](08-auth-rbac-ui.md)). | The wrapper. [Section 5.3](05-execution.md) gives its steps. `PLUMBLINE_MODE=validate` selects the configuration check ([Section 5.16](05-execution.md)). |
 | Ports | 8080, 8443, 8444, 8445, 9090 by role | None |
-| Labels | `org.opencontainers.image.version`, `.revision`, `.source`, `.licenses` (`MIT`) | The same keys, `org.opencontainers.image.licenses=AGPL-3.0-only` from the base image, and `plumbline.h3x.cat/renovate-version`, `plumbline.h3x.cat/job-protocol` and `plumbline.h3x.cat/ca-sha256` ([Section 5.3](05-execution.md), ADR-027) |
-| Variables | None that carry a secret | `RENOVATE_X_EXEC_GPID_HANDLE=true`, `NODE_EXTRA_CA_CERTS` (ADR-007) |
+| Labels | `org.opencontainers.image.version`, `.revision`, `.source`, `.licenses` (`MIT`) | The same keys, `org.opencontainers.image.licenses=AGPL-3.0-only` from the base image, and `plumbline.h3x.cat/renovate-version` and `plumbline.h3x.cat/job-protocol` ([Section 5.3](05-execution.md)) |
+| Variables | None that carry a secret | `RENOVATE_X_EXEC_GPID_HANDLE=true` (ADR-007). The wrapper sets the five CA names at run time ([Section 9.2](09-configuration.md), ADR-027). |
 
 The job image reports its CLI version in a label, so the controller can check it (EE-061, U-38). EE-239 is a substitute: the images are new, but the job image keeps the Renovate user `12021`.
 
@@ -1280,7 +1280,7 @@ Actions by gate:
 | `quota` | `kubectl -n plumbline-jobs describe resourcequota`. Delete Pods that stay after their job ended. The gate opens when the quota status shows room. A released entry stays `pending` and has no failure (ADR-026). If a follow-up entry exists, the release uses case B of the retry with the outcome `infra-failure` and writes a history row ([Section 5.1](05-execution.md)). |
 | `paused` | The owner stopped dispatch. Set `PLUMBLINE_DISPATCH_ENABLED=true` again. |
 | `depot-kv-cold` | Normal after a Valkey restart. It ends after the first job of each trust domain. |
-| `job-image` | The pool image has a CLI version that this Plumbline version does not support, or a `ca-sha256` label that differs from the internal CA. Set a supported digest (Section 10.7.3). |
+| `job-image` | The pool image has a CLI version that this Plumbline version does not support. Set a supported digest (Section 10.7.3). |
 | `config-check` (`PlumblineConfigCheckFailed`) | The configuration check of the pool did not pass ([Section 5.16](05-execution.md)). Read `state` and `message` with the query after this table. `failed`: the validator refused the configuration. Correct the pool configuration in Git. `error`: the check Pod ran and did not end with the exit code 0 or 1. Look at the Pod events in `plumbline-jobs`. A new checksum or a controller restart starts a new check. `pending` for a long time: the quota or the API server refuses the check Pod. The controller tries again every 30 s (initial), and this state is not an `error`. |
 | No gate, long waits | The caps are full. Compare the mean job time with Section 10.2.2. Raise the tenant cap or add a Kata node. |
 | No pool for a queue | Add the queue to a pool in the YAML file. Or remove the queue assignment through the System API. |

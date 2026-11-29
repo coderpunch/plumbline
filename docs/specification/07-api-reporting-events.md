@@ -34,7 +34,7 @@ The repository `coderpunch/plumbline` has copies of OA, GQL, RGQL, PKG and EV in
 | `plumbline-webhook`, `plumbline-controller` | 9090 | None | `/metrics`, `/livez`, `/readyz` | Prometheus, kubelet | Cluster. |
 | `depot-http` | 8443, 8445 | TLS | Mirror, Merge Confidence pass-through and admin paths | Job Pods; `plumbline-api` | [Section 6.6](06-depot.md). |
 
-`plumbline-api` serves the Web UI on port 8080 ([Section 8.6](08-auth-rbac-ui.md)). The optional role `ui` serves `/ui/` and `/oauth/` on port 8080 when the chart value `ui.separate` is `true` (Section 8.6, EE-178). Then `plumbline-api` does not serve `/ui/`. [Section 12.5](12-h3xinfra-deployment.md) gives the routes of the coderpunch deployment.
+`plumbline-api` serves the Web UI on port 8080 ([Section 8.6](08-auth-rbac-ui.md)). [Section 12.5](12-h3xinfra-deployment.md) gives the routes of the coderpunch deployment.
 
 ### HTTP server limits
 
@@ -43,7 +43,7 @@ Plumbline ports the server timeouts of the prototype for `plumbline-webhook` (OD
 | Role | `ReadHeaderTimeout` | `ReadTimeout` | `WriteTimeout` | `IdleTimeout` | Write deadline that the handler sets |
 | --- | --- | --- | --- | --- | --- |
 | `plumbline-webhook`, `plumbline-controller` | 10 s | 60 s | 30 s | 90 s | None |
-| `plumbline-api`, and the optional role `ui` | 10 s | 60 s. The upload routes of the job API: a read deadline of 300 s (initial). | None | 90 s | 30 s for the full response. A log download and the live log stream are the exceptions: 30 s for each write. |
+| `plumbline-api` | 10 s | 60 s. The upload routes of the job API: a read deadline of 300 s (initial). | None | 90 s | 30 s for the full response. A log download and the live log stream are the exceptions: 30 s for each write. |
 | `depot-http` | 10 s | None | None | 90 s | 60 s (initial) for each write |
 
 These rules apply to the table:
@@ -179,7 +179,7 @@ The `409` errors have one more rule. OA gives no example for its `ConflictError`
 | `413`, `415`, `422` | `ErrorResponse` | The HTTP reason phrase | Job API only: an upload that the API refuses (Section 7.5). |
 | `500` | `ErrorResponse` with message `internal error` | `Internal Server Error` | Any internal fault, for example a database that is not reachable. |
 | `502` | `ErrorResponse` with the list `replicas` | `Bad Gateway` | Extension API only: a `depot-http` replica did not answer (Section 7.4). |
-| `503` | `ErrorResponse`, with the header `Retry-After` | `Service Unavailable` | The platform does not answer the permission lookup of an RBAC caller (Section 8.4). OA has no `503`. Both modes send it (Section 7.11). |
+| `503` | `ErrorResponse`, with the header `Retry-After` | `Service Unavailable` | Only in `strict` mode: the platform does not answer the permission lookup of an RBAC caller (Section 8.4). OA has no `503`. In `ee` mode, the same case gets `500` with `Retry-After` ("Compatibility modes", Section 7.11). |
 
 `url` is the URL of the request as the server received it: the scheme, the `Host` header and the escaped path. It has no query string. (Design decision.)
 
@@ -206,7 +206,7 @@ The `409` errors have one more rule. OA gives no example for its `ConflictError`
 | `repo-not-installed` | `404` | The repository is not in the database, or its row has a `removed_at` time. |
 | `installation-suspended` | `404` | The installation of the organization is suspended. |
 | `org-not-found` | `404` | The organization is not in the database. Only for a caller with the server API secret or a `system` grant, and only on an operation whose OA entry has a `404` (rule 5 of the `org` rules). |
-| `rbac-unavailable` | `503` | The platform does not answer the permission lookup of an RBAC caller (`429`, `5xx` or a timeout). The response has `Retry-After` (Section 8.4). |
+| `rbac-unavailable` | `503` in `strict` mode; `500` in `ee` mode | The platform does not answer the permission lookup of an RBAC caller (`429`, `5xx` or a timeout). The response has `Retry-After` in both modes. No cache keeps the result (Section 8.4, ADR-034). |
 | `queue-not-found` | `404` | The worker queue does not exist. |
 | `reserved-queue-name` | `400` | The name is `main`, `all` or `null` where OA refuses it. |
 | `queue-exists` | `409` | A queue with this name exists. |
@@ -322,6 +322,7 @@ The API escapes `%`, `_` and `\` in `q` before it builds the `LIKE` pattern.
 | GraphQL parse or validation error with the response media type `application/json` | `400` with `GraphqlResponse` | `200` with `GraphqlResponse` | OA:L2130-L2141; EE-164 |
 | Header `Renovate-EE-Version` | Not sent | Sent | EE-110 |
 | `reason` of a `409` body | The machine code, for example `declared-in-config` | `Conflict` | ADR-016; U-21; OA:L2167-L2172 |
+| The platform does not answer the permission lookup of an RBAC caller | `503` with `rbac-unavailable` and `Retry-After` | `500` with the `ErrorResponse` and `Retry-After`, because OA has no `503` (OD-3) | ADR-034; Section 8.4 |
 
 All other behavior is the same in both modes:
 
@@ -1775,7 +1776,7 @@ In `ee` mode, each response must match OA except the differences that this table
 | `createWorkerQueue`, `deleteWorkerQueue` and the operations of the two rows above | The machine code in `reason` of a `409` (Section 7.2). The body still passes the `ErrorResponse` schema. | `strict` |
 | `getTaskQueue`, `getJobQueue`, `downloadJobLogs` | Extension query parameters and headers | Both |
 | `Status` | `license: {}` and the extension `build`. The test must show that `{}` passes the schema (ADR-011). | Both |
-| Each operation with an RBAC scheme (rows 19 to 35 of Section 7.3.1) | `503` with `rbac-unavailable` and `Retry-After`, when the platform does not answer the permission lookup ([Section 8.4](08-auth-rbac-ui.md)). OA documents no `503`. | Both; only for a caller that needs the lookup |
+| Each operation with an RBAC scheme (rows 19 to 35 of Section 7.3.1) | `503` with `rbac-unavailable` and `Retry-After`, when the platform does not answer the permission lookup ([Section 8.4](08-auth-rbac-ui.md)). OA documents no `503`. In `ee` mode, the answer is `500`, which OA documents. | `strict`; only for a caller that needs the lookup |
 
 A failure of the conformance test stops the merge of the pull request in `coderpunch/plumbline`.
 

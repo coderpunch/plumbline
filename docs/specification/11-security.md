@@ -113,7 +113,8 @@ Sources: ADR-008, ADR-010, ADR-012, ADR-013, ADR-014; Q15; r1 EE-177; P1 §9.2; 
 | Per-job Valkey password | The CLI; the controller makes it. Valkey gets only its SHA-256 hash (`#<hash>`, [Section 6.3](06-depot.md)). | Job Secret, `RENOVATE_REDIS_URL` in the `env` file (I-01) | Until the job ends. The controller then deletes the ACL user (ADR-009). | Yes |
 | Valkey admin password | Controller. `depot-kv` gets only its SHA-256 hash in `users.acl`. | Terraform Secrets: `plumbline-depot-kv-admin` in `plumbline-system`, `plumbline-depot-kv-acl` (hash only) in `plumbline` ([Section 12.2.4](12-h3xinfra-deployment.md)) | Until the owner changes it | No |
 | Tenant host-rule secrets: the GHCR read-only token; a Docker Hub token only after a measurement shows `429` (Q8) | Controller; the CLI | Terraform Secret in `plumbline-system`; copied into each job `config.json` | Until the owner changes it. The owner sets the interval. | Yes (Q8) |
-| Bot user token of the platform connection on GitLab or Bitbucket Data Center (M7, ADR-032) | Controller; the CLI | Terraform Secret (`gitlab.patFile`, `bitbucket.patFile`, [Section 9.3](09-configuration.md)); copied into each job `config.json` of that platform; in the `redact` list | Until the owner changes it. It is not a token for one job (Section 11.7). | Yes (ADR-032) |
+| Job token for one project on GitLab or Bitbucket Data Center (M7; `platform.jobCredential: project-token`, the default; ADR-032) | Controller (it makes the token for each job and revokes it at the job end); the CLI | Job Secret, key `config.json`; in the `redact` list | Until the job ends. The platform expiry is one day ([Section 5.5](05-execution.md)). | Yes |
+| Bot user token of the platform connection on GitLab or Bitbucket Data Center (M7, ADR-032) | Controller. The CLI only with the explicit setting `platform.jobCredential: bot-token`. | Terraform Secret (`gitlab.patFile`, `bitbucket.patFile`, [Section 9.3](09-configuration.md)). With `bot-token`, the controller copies it into each job `config.json` of that platform and into the `redact` list. | Until the owner changes it | No with `project-token`. Yes with `bot-token` (Section 11.7). |
 | `privateKey` (only if the owner uses `encrypted` values) | Controller; the CLI | Terraform Secret; job `config.json` | Until the owner changes it. Use `privateKeyOld` during a change (Renovate spec Section 5.4). | Yes (EE-237) |
 | Webhook secret | `plumbline-webhook` | SealedSecret `plumbline-webhook-secret` in `plumbline`; the App settings | Until the owner changes it | No |
 | EE API secret | `plumbline-api` | SealedSecret `plumbline-api-secrets`, a file (`PLUMBLINE_API_SERVER_SECRET_FILE`) | Until the owner changes it | No |
@@ -122,10 +123,10 @@ Sources: ADR-008, ADR-010, ADR-012, ADR-013, ADR-014; Q15; r1 EE-177; P1 §9.2; 
 | OIDC client secret | `plumbline-api` in the `oidc` mode; Envoy Gateway in the `gateway` mode ([Section 8.5](08-auth-rbac-ui.md)) | h3xinfra: Terraform Secret `plumbline-ui-oidc` for Envoy Gateway ([Section 12.2.4](12-h3xinfra-deployment.md)); Keycloak | Until the owner changes it | No |
 | GitHub OAuth client secret (only if the owner uses it) | `plumbline-api` | SealedSecret; GitHub | Until the owner changes it | No |
 | GitHub tokens of UI users | `plumbline-api` | `ui_session`, encrypted with AES-256-GCM ([Section 8.5](08-auth-rbac-ui.md); P2 §3.2) | The session lifetime, 12 h by default (U-35) | No |
-| `depot-http` admin token | `plumbline-api`, `depot-http`. The optional role `ui` does not get it ([Section 8.6](08-auth-rbac-ui.md)). | SealedSecret `plumbline-depot-http-admin` | Until the owner changes it | No |
+| `depot-http` admin token | `plumbline-api`, `depot-http` | SealedSecret `plumbline-depot-http-admin` | Until the owner changes it | No |
 | Mend Merge Confidence key | `depot-http` only | SealedSecret `plumbline-mc-key` in `plumbline`, a file mounted only into `depot-http` (`depot.mergeConfidence.keyFile`, `PLUMBLINE_MC_KEY_FILE`, Section 11.12) | Until the owner changes it | No |
 | PostgreSQL role passwords | Each role | The SOPS file of layer `35-plumbline`. Terraform writes the CNPG role Secrets and one `pgpass` Secret for each role ([Section 12.2.4](12-h3xinfra-deployment.md), ADR-020). | Until the owner changes them | No |
-| Internal CA private key | cert-manager | The SOPS file of layer `35-plumbline` (key `ca.key`); the Secret `plumbline-internal-ca` in `cert-manager`, which only cert-manager reads (Section 11.8.5) | The CA lifetime | No. Only the CA certificate is in the job image. |
+| Internal CA private key | cert-manager | The SOPS file of layer `35-plumbline` (key `ca.key`); the Secret `plumbline-internal-ca` in `cert-manager`, which only cert-manager reads (Section 11.8.5) | The CA lifetime | No. Only the CA certificate is in the job Secret, as the key `ca.crt`. |
 | S3 credentials, event sink credentials (optional) | `plumbline-api` | SealedSecret | Until the owner changes them | No (EE-099) |
 
 ### 11.3.2 Rules for secrets
@@ -535,8 +536,8 @@ EE-235 has the status "not covered" by design. EE has chart switches that turn o
 
 ### 11.8.4 Job, UI and example (EE-209 to EE-211)
 
-- EE-209 (substitute): the job API on port 8444 always uses TLS. The job image adds the internal CA with `update-ca-certificates` and sets `NODE_EXTRA_CA_CERTS` (ADR-007). The wrapper and the CLI verify the certificates of the job API, `depot-kv` and `depot-http`. No job VM holds an orchestrator-wide secret (EE-060).
-- EE-210: the UI is part of `plumbline-api` (ADR-014). It uses the server HTTPS options of Section 11.8.2. A UI on its own Deployment (EE-178) uses the same variables. Plumbline has no separate names for the EE UI variables `MEND_RNV_HTTPS_ENABLED`, `MEND_RNV_CERT_FILE`, `MEND_RNV_KEY_FILE` and `MEND_RNV_CLIENT_CA_CERT`. Thus one name exists for each setting (r1 §4).
+- EE-209 (substitute): the job API on port 8444 always uses TLS. The job gets the internal CA at run time, as the key `ca.crt` of the job Secret. The wrapper adds it to the CA bundle of the job and sets `NODE_EXTRA_CA_CERTS` (Section 11.8.5, ADR-027). The wrapper and the CLI verify the certificates of the job API, `depot-kv` and `depot-http`. These clients need the CA: the wrapper (`curl` to the job API), the CLI (`depot-kv` and the Merge Confidence path of `depot-http`), the tool installs of Containerbase and the `osv-offline` download. The tests of [Section 13.2](13-testing-milestones.md) show that each one completes the TLS handshake with the run-time CA. If a client ignores the settings, a new image release adds the setting of that client to the wrapper. (Design decision.) No job VM holds an orchestrator-wide secret (EE-060).
+- EE-210: the UI is part of `plumbline-api` (ADR-014). It uses the server HTTPS options of Section 11.8.2. Version 1 has no separate UI role ([Section 8.6](08-auth-rbac-ui.md), ADR-034). Plumbline has no separate names for the EE UI variables `MEND_RNV_HTTPS_ENABLED`, `MEND_RNV_CERT_FILE`, `MEND_RNV_KEY_FILE` and `MEND_RNV_CLIENT_CA_CERT`. Thus one name exists for each setting (r1 §4).
 - EE-211: the documentation gives a cert-manager example instead of the EE script:
 
 ```yaml
@@ -576,19 +577,19 @@ Layer `35-plumbline` makes a new cert-manager CA issuer, the `ClusterIssuer` `pl
 1. The owner keeps the CA private key in the SOPS file of layer `35-plumbline`. In the cluster, only cert-manager can read it, in the Secret `cert-manager/plumbline-internal-ca`. No Plumbline ServiceAccount can read it.
 2. The CA lifetime is 5 years (initial). Leaf certificates last 90 days and renew 30 days before the end (initial).
 3. The Go roles read a certificate file again when it changes. They need no restart. This rule is for TLS files only. The controller also reads the tenant files again at each dispatch ([Section 5.5.1](05-execution.md)). The configuration file and the other secret files need a restart (ADR-016). `depot-kv` reads its certificate only at start. Its liveness probe restarts it after each renewal ([Section 12.4.2](12-h3xinfra-deployment.md), [Section 10.10.12](10-operations.md)). Valkey 9.1.0 and later have the directive `tls-auto-reload-interval` (default `0`, no reload). With a pin of 9.1 or later and a value above `0`, the restart can go ([Section 12.2.5](12-h3xinfra-deployment.md)).
-4. The job image contains the CA certificate (ADR-007). The image build takes it from the build context `ca`. For coderpunch, this is the file `deploy/coderpunch/ca/plumbline-ca.crt` of the product repository (ADR-027). The image label `plumbline.h3x.cat/ca-sha256` has the SHA-256 of the certificate file. The controller refuses a pool image whose label differs from the fingerprint of its internal CA file ([Section 5.3](05-execution.md)). The controller and the API get the CA certificate from a mounted file.
+4. The job image has no CA of a deployment. One image works for each deployment (ADR-027). The controller and the API get the CA certificate from a mounted file (`server.internalCaFile`). The file can hold more than one certificate. The controller writes its PEM text into each job Secret as the key `ca.crt`. Before its first connection, the wrapper makes the bundle `/tmp/plumbline-ca-bundle.crt` from the system bundle and `ca.crt`. It exports `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO` and `REQUESTS_CA_BUNDLE` with the bundle path, and `NODE_EXTRA_CA_CERTS` with the path of `ca.crt` ([Section 5.3](05-execution.md)). `pools[].env` cannot set these five names. `ca.crt` is public data. The check Pod of Section 5.16 has no network and gets no `ca.crt`.
 5. `plumbline_tls_certificate_expiry_timestamp_seconds` reports each certificate in use ([Section 10.4.2](10-operations.md)).
 
 To change the CA, do these steps in this order:
 
 1. Make the new CA in layer `35-plumbline`. Keep the old CA.
-2. Put both CA certificates into one file. Change `deploy/coderpunch/ca/plumbline-ca.crt` and the file of layer 35 to this file. Build a job image with it.
-3. In one apply of layer 35, give this file to the controller and the API and set the new image digest on all pools. The label of the image and the fingerprint of the controller file must agree (rule 4). Thus, the canary step of [Section 10.7.3](10-operations.md) does not apply to this change.
-4. Switch the issuer to the new CA. Let cert-manager issue new leaf certificates.
+2. Put the old and the new CA certificate into the CA file of layer 35.
+3. Apply layer 35. It gives this file to the controller and the API. Each new job then gets both certificates in `ca.crt`. The change needs no image build.
+4. Wait until each job that started before step 3 ended. Then switch the issuer to the new CA. Let cert-manager issue new leaf certificates.
 5. Restart `depot-kv`.
-6. Remove the old CA certificate from the file and from the next job image, with the one apply of step 3. Then delete the old CA.
+6. Remove the old CA certificate from the file and apply layer 35. Then delete the old CA.
 
-Sources: ADR-007, ADR-009, ADR-014, ADR-016, ADR-027; Q14; r1 EE-060, EE-178, EE-206 to EE-211, EE-235, U-45, §4; Renovate spec Sections 6.12, 7.3; I-01; Sections 5.3, 9.2, 9.3, 10.7.3, 12.2.5; `renovate-ce-ee/docs/tls.md` (variables, precedence of the JSON variables, `ServerHttpsConfig`, `file://` and `base64://`, the `ca` caution); `renovate-ce-ee/docs/web-ui.md:L124-L130` (UI TLS variables); `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/_worker-pod.tpl:L199-L206`.
+Sources: ADR-007, ADR-009, ADR-014, ADR-016, ADR-027; Q14; r1 EE-060, EE-178, EE-206 to EE-211, EE-235, U-45, §4; Renovate spec Sections 6.12, 7.3; I-01; Sections 5.3, 5.16, 9.2, 9.3, 12.2.5, 13.2; `renovate-ce-ee/docs/tls.md` (variables, precedence of the JSON variables, `ServerHttpsConfig`, `file://` and `base64://`, the `ca` caution); `renovate-ce-ee/docs/web-ui.md:L124-L130` (UI TLS variables); `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/_worker-pod.tpl:L199-L206`.
 
 ## 11.9 Privacy and personal data
 
@@ -830,7 +831,7 @@ This section owns these EE rows. Appendix A gives the full map.
 | EE-206 | Server HTTPS listener | partial | Go subset of `ServerHttpsConfig`; Node.js-only options refused | 11.8.2 |
 | EE-207 | Plain HTTP off | covered | `PLUMBLINE_HTTP_SERVER_DISABLED` | 11.8.2 |
 | EE-208 | Client HTTPS options | partial | CAs added to the system roots; `replaceSystemCAs` gives the EE behavior; `rejectUnauthorized` only `true`, `passphrase` and `pfx` refused (ADR-033) | 11.8.3 |
-| EE-209 | Worker to Server TLS | substitute | Job API over TLS with the internal CA in the job image | 11.8.4 |
+| EE-209 | Worker to Server TLS | substitute | Job API over TLS with the internal CA, which the job gets at run time | 11.8.4 |
 | EE-210 | Web UI TLS | covered | The UI uses the server HTTPS options | 11.8.4 |
 | EE-211 | TLS example | covered | cert-manager example | 11.8.4 |
 | EE-213 | Pod security defaults | covered | Stricter defaults; the VAP for job Pods | 11.4.3 |

@@ -151,7 +151,7 @@ retention: {}
 | `server.httpDisabled` | `bool` | `false` | `PLUMBLINE_HTTP_SERVER_DISABLED` | `true` needs an HTTPS configuration (EE-207, U-45) |
 | `server.httpsConfigFile` | `path` | `""` | `PLUMBLINE_SERVER_HTTPS_CONFIG_PATH` | JSON subset of the EE `ServerHttpsConfig` (Section 11.8). `PLUMBLINE_SERVER_HTTPS_CONFIG` wins over it (Section 9.3). |
 | `server.clientHttpsConfigFile` | `path` | `""` | `PLUMBLINE_CLIENT_HTTPS_CONFIG_PATH` | JSON subset of `ClientHttpsOptions`. It adds CAs to the system list (EE-208). `PLUMBLINE_CLIENT_HTTPS_CONFIG` wins over it. |
-| `server.internalCaFile` | `path` | `/etc/plumbline/ca/ca.crt` | `PLUMBLINE_SERVER_INTERNAL_CA_FILE` | The internal CA of `depot-kv`, `depot-http` and the job API (Q14) |
+| `server.internalCaFile` | `path` | `/etc/plumbline/ca/ca.crt` | `PLUMBLINE_SERVER_INTERNAL_CA_FILE` | The internal CA of `depot-kv`, `depot-http` and the job API (Q14). The file can hold more than one certificate, for a CA change. The controller writes its PEM text into each job Secret as the key `ca.crt` (ADR-027, [Section 5.2](05-execution.md)). |
 | `server.metricsPort` | `int` | `9090` | `PLUMBLINE_SERVER_METRICS_PORT` | Each role ([Section 10.4](10-operations.md)) |
 | `server.jobApiPort` | `int` | `8444` | `PLUMBLINE_SERVER_JOB_API_PORT` | `plumbline-api`, TLS only ([Section 7.5](07-api-reporting-events.md)) |
 | `server.jobApiCertFile` | `path` | `/etc/plumbline/tls/job-api/tls.crt` | `PLUMBLINE_SERVER_JOB_API_CERT_FILE` | Certificate of the job API |
@@ -267,6 +267,8 @@ A pool runs jobs in Kata microVMs. It replaces the EE Worker subscription (EE-05
 | `dryRun` | `enum(full)` | not set | `full`: the controller writes the fixed key `dryRun: full` into `config.json` of each job of the pool ([Section 5.4.1](05-execution.md)). Only for the measurement pools of the dry-run stage before a cut-over ([Section 12.9.3](12-h3xinfra-deployment.md)). No `renovateConfig` layer can set `dryRun`. A dry-run job writes no repository cache, so the wrapper skips the upload ([Section 6.2](06-depot.md)). |
 
 Plumbline refuses the names `RENOVATE_X_EXEC_GPID_HANDLE` and `RENOVATE_X_MERGE_CONFIDENCE_API_BASE_URL` in `env`. The job image sets the first one (ADR-007). The controller sets the Merge Confidence endpoint (ADR-024).
+
+The wrapper sets five names for the internal CA at run time: `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS` (ADR-027, [Section 5.3](05-execution.md)). They are fixed names of the wrapper. They are not on the allowlist, so `env` and `tenants[].jobEnvFile` cannot set them.
 
 Plumbline also refuses, in `env` and in `tenants[].jobEnvFile`, each `RENOVATE_X_*` name that the pinned CLI converts to a configuration option. In the current CLI, these names are `RENOVATE_X_AUTODISCOVER_REPO_SORT`, `RENOVATE_X_AUTODISCOVER_REPO_ORDER`, `RENOVATE_X_DOCKER_MAX_PAGES`, `RENOVATE_X_DELETE_CONFIG_FILE`, `RENOVATE_X_S3_ENDPOINT`, `RENOVATE_X_S3_PATH_STYLE`, `RENOVATE_X_MERGE_CONFIDENCE_API_BASE_URL`, `RENOVATE_X_MERGE_CONFIDENCE_SUPPORTED_DATASOURCES` and `RENOVATE_X_REPO_CACHE_FORCE_LOCAL` (renovate/lib/workers/global/config/parse/env.ts:L159-L189). The reason: the CLI merges the environment configuration over the file configuration (renovate/lib/workers/global/config/parse/index.ts:L109-L123). Thus, such a name can change a key of `config.json` that Section 5.4 fixes. Set such an option in `pools[].renovateConfig` instead, if Section 9.5 allows it. The CI test of Section 9.5 checks the list at each CLI update.
 
@@ -579,7 +581,7 @@ Test-only variables:
 | --- | --- | --- |
 | `PLUMBLINE_TEST_DATABASE_URL` | The Go test helper (port of `prototype:internal/dbtest`) | URL of the PostgreSQL test server. In CI, the tests fail if it is absent. Local runs skip the tests ([Section 3.7](03-data-model.md), [Section 13.1](13-testing-milestones.md)). |
 
-Job names. The controller writes them into the job Pod or into the `env` file of the job Secret. The wrapper reads them. They are not settings of the Plumbline roles. `PLUMBLINE_RELEASE` and `PLUMBLINE_CA_SHA256` are build arguments of the job image. They are not runtime variables of a role or of a job. The table of job-internal `PLUMBLINE_*` names in [Section 5.2.5](05-execution.md) owns them and their values. This copy is for the search only.
+Job names. The controller writes them into the job Pod or into the `env` file of the job Secret. The wrapper reads them. They are not settings of the Plumbline roles. `PLUMBLINE_RELEASE` is a build argument of the job image. It is not a runtime variable of a role or of a job. The table of job-internal `PLUMBLINE_*` names in [Section 5.2.5](05-execution.md) owns them and their values. This copy is for the search only.
 
 | Name | Where | Source of the value |
 | --- | --- | --- |
@@ -587,7 +589,6 @@ Job names. The controller writes them into the job Pod or into the `env` file of
 | `PLUMBLINE_MODE` | Pod `env` of a configuration check Pod, not a line of the `env` file | `validate` selects the check mode of the wrapper ([Section 5.16](05-execution.md), ADR-025). A job Pod does not have the name, and the wrapper then uses the mode `job`. |
 | `PLUMBLINE_JOB_ID` | `env` file | The job ID |
 | `PLUMBLINE_RELEASE` | Build argument and label of the job image, not an `env` line | The Plumbline release |
-| `PLUMBLINE_CA_SHA256` | Build argument of the job image, not an `env` line | SHA-256 of the CA certificate file of the image, or `none`. It gives the label `plumbline.h3x.cat/ca-sha256` (Section 5.3, ADR-027). |
 | `PLUMBLINE_REPORT_FILE` | `env` file | Fixed path of the CLI report |
 | `PLUMBLINE_REPO_CACHE_FILE` | `env` file | The `local` path of the repository cache; not set with `pools[].depot.state: false` |
 | `PLUMBLINE_LOG_MAX_BYTES` | `env` file | `limits.uploads.logMaxBytes` |

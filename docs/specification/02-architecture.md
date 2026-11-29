@@ -69,7 +69,7 @@ Sources: ADR-012, ADR-013, ADR-019, ADR-020, ADR-024; P1 §2.1, §2.3; P2 §2.2;
 
 ## 2.2 Component catalogue
 
-All Plumbline roles are one Go binary in one multi-arch image `ghcr.io/coderpunch/plumbline`. The environment variable `PLUMBLINE_ROLE` selects the role: `webhook`, `api`, `controller` or `depot-http`. The optional role `ui` runs the Web UI in its own Deployment. By default, the `api` role serves the UI ([Section 8.6](08-auth-rbac-ui.md), EE-178). The job image `ghcr.io/coderpunch/plumbline-job` is a separate image (ADR-007). Replica counts are initial values. In the tables of this file, the column Requirements gives the main FR and NFR IDs of [Section 1.3](01-requirements.md) and [Section 1.4](01-requirements.md). The list is not complete.
+All Plumbline roles are one Go binary in one multi-arch image `ghcr.io/coderpunch/plumbline`. The environment variable `PLUMBLINE_ROLE` selects the role: `webhook`, `api`, `controller` or `depot-http`. The `api` role always serves the Web UI. Version 1 has no separate UI role ([Section 8.6](08-auth-rbac-ui.md), EE-178, ADR-034). The job image `ghcr.io/coderpunch/plumbline-job` is a separate image (ADR-007). Replica counts are initial values. In the tables of this file, the column Requirements gives the main FR and NFR IDs of [Section 1.3](01-requirements.md) and [Section 1.4](01-requirements.md). The list is not complete.
 
 ### 2.2.1 Summary
 
@@ -132,7 +132,7 @@ The controller also reads Node objects. The cluster cap uses the count of ready 
 
 One bare Pod (`restartPolicy: Never`, `runtimeClassName: kata-ci`) for each repository run. It runs one Renovate CLI process for one repository, then it stops. The wrapper `/usr/local/bin/plumbline-job` does these steps:
 
-1. It waits for the IPv6 address to leave the DAD state.
+1. It waits for the IPv6 address to leave the DAD state. Before its first connection, it adds the internal CA of the job Secret to the trust settings of its clients ([Section 5.3](05-execution.md), ADR-027).
 2. It gets the repository cache from the job API.
 3. It runs `renovate` with the fixed `config.json`.
 4. It records the disk use.
@@ -175,7 +175,7 @@ Each part of the adapter runs only in one role. The split keeps the trust bounda
 
 The binary contains all packages. The protection is the mount: only the controller Pod mounts the App key file (ADR-013).
 
-Sources: ADR-003, ADR-006, ADR-007, ADR-009, ADR-013, ADR-017, ADR-024, ADR-025, ADR-029; design.md Part B; P1 §2.2; P2 §2.1, §2.3; r3 §5.9; `terraform/layers/32-gitops/README.md:L50-L51`.
+Sources: ADR-003, ADR-006, ADR-007, ADR-009, ADR-013, ADR-017, ADR-024, ADR-025, ADR-027, ADR-029, ADR-034; design.md Part B; P1 §2.2; P2 §2.1, §2.3; r3 §5.9; `terraform/layers/32-gitops/README.md:L50-L51`.
 
 ## 2.3 Trust boundaries and the credential map
 
@@ -268,7 +268,9 @@ Before it stores a stdout chunk, the controller replaces the exact bytes of the 
 | `privateKey` for `encrypted` values (optional) | Job VM | Secret | Owner | Long | Yes, only if the owner uses it (EE-237) | Owner |
 | Database role passwords | Each component | Secrets that Terraform writes into each namespace | Terraform | Long | Never | Terraform |
 | S3 log store and event sink credentials (optional) | `plumbline-api` | SealedSecret | Owner | Long | Never | Owner |
-| Internal CA certificate (public) | Job image and all clients | cert-manager CA issuer in layer 35 (Q14 default) | Terraform | Life of the CA | Yes, public data | Terraform |
+| Internal CA certificate (public) | All clients. A job VM gets it at run time as the key `ca.crt` of its job Secret. The job image holds no CA of a deployment (ADR-027). | cert-manager CA issuer in layer 35 (Q14 default). The controller copies the PEM text of its CA file (`server.internalCaFile`) into each job Secret. | Terraform | Life of the CA | Yes, public data | Terraform. During a change, the CA file holds the old and the new certificate. No image build ([Section 11.8](11-security.md)). |
+| Job token for one project on GitLab and Bitbucket Data Center (M7) | Job VM (`config.json`) | Job Secret only; not in PostgreSQL | Controller, with the token of the bot user. This is the default `project-token` of `platform.jobCredential` (ADR-032, [Section 5.5](05-execution.md)). | One day at most | Yes | The controller revokes it at the job end. |
+| Token of the bot user on GitLab and Bitbucket Data Center (M7) | `plumbline-controller` | Secret in `plumbline-system` | Owner | Long | Only with the explicit setting `platform.jobCredential: bot-token`, as in EE (residual risk, [Section 11.7](11-security.md)) | Owner |
 | TLS server keys of `depot-kv`, `depot-http` and the job API | Those listeners | cert-manager `Certificate` objects | cert-manager | Certificate life | Never | cert-manager |
 | ServiceAccount token | `plumbline-controller` only | Projected token | Kubernetes | Short | Never | Kubernetes |
 
@@ -295,7 +297,7 @@ A crash between the token mint and the Secret create leaves a token that nobody 
 
 [Section 3.2](03-data-model.md) gives the writer role of each table. [Section 11.4](11-security.md) gives the full grants.
 
-Sources: ADR-008, ADR-009, ADR-010, ADR-012, ADR-013, ADR-020, ADR-023, ADR-024, ADR-025, ADR-026; design.md Part B, Part C.1; P1 §1.2 K5, §5.5, §9.2; P2 §2.3, §9.2, §9.3; r3 §5.6, §5.9, §6; J §3.2.
+Sources: ADR-008, ADR-009, ADR-010, ADR-012, ADR-013, ADR-020, ADR-023, ADR-024, ADR-025, ADR-026, ADR-027, ADR-032; design.md Part B, Part C.1; P1 §1.2 K5, §5.5, §9.2; P2 §2.3, §9.2, §9.3; r3 §5.6, §5.9, §6; J §3.2.
 
 ## 2.4 Runtime flows
 
@@ -577,7 +579,7 @@ Sources: ADR-004, ADR-005, ADR-006, ADR-008, ADR-009, ADR-013, ADR-021, ADR-022,
 
 | ID | Interface | From and to | Transport and authentication | Content | Contract | Requirements |
 | --- | --- | --- | --- | --- | --- | --- |
-| I-01 | Job Secret contract | Controller to job VM | Secret `plumbline-job-<jobId>`, mounted read-only at `/plumbline/job` | `config.json` (fixed keys of [Section 5.4](05-execution.md)), `env` (allowlisted `KEY=VALUE` lines), `job-token`, `job-api` URL | [Section 5.2](05-execution.md) | FR-EXEC-004, FR-JOBCFG-001, FR-JOBCFG-004 |
+| I-01 | Job Secret contract | Controller to job VM | Secret `plumbline-job-<jobId>`, mounted read-only at `/plumbline/job` | `config.json` (fixed keys of [Section 5.4](05-execution.md)), `env` (allowlisted `KEY=VALUE` lines), `job-token`, `job-api` URL, `ca.crt` (the internal CA as PEM text, ADR-027) | [Section 5.2](05-execution.md) | FR-EXEC-004, FR-JOBCFG-001, FR-JOBCFG-004 |
 | I-02 | Job API | Job VM to `plumbline-api:8444` | HTTPS with the internal CA; `Authorization: Bearer <job token>`; valid until the job ends plus the grace period; size cap for each upload | `GET /job/v1/repo-cache` (`404` = none), `PUT /job/v1/repo-cache`, `PUT /job/v1/log`, `PUT /job/v1/report`, `PUT /job/v1/stats` | [Section 7.5](07-api-reporting-events.md) | FR-EXEC-005, FR-API-021, FR-API-022 |
 | I-03 | `depot-kv` | Job VM to `depot-kv:6379`; controller to `depot-kv` as admin | `rediss://` with the internal CA; ACL user for one job; admin user for the controller | Renovate package cache keys `plb:<tenant>:<namespace>-<key>` (Plumbline never parses them); `ACL SETUSER`, `ACL DELUSER`, `INFO` (`run_id` for the cold-L1 rule) | [Section 6.4](06-depot.md) | FR-DEPOT-001 to FR-DEPOT-003 |
 | I-04 | `depot-http` | Job VM to `depot-http:8443`; controller to `depot-http:8443` (`/readyz`); `plumbline-api` to `depot-http:8443` (OSV data, [Section 4.11](04-discovery-scheduling.md)) and to `depot-http:8445` | HTTPS with the internal CA. Admin port: bearer token from a Secret; network policy to `plumbline-api` only. `plumbline-api` and the controller reach each replica through the headless Service `depot-http-headless` (ADR-027). | `GET` and `HEAD /m/<host>/<path>`; `GET /mc/api/mc/availability`; `GET /mc/api/mc/json/<datasource>/<package>/<current>/<new>`; `GET /readyz`; `GET /admin/v1/stats`; `POST /admin/v1/purge` (URL or host) | [Section 6.6](06-depot.md), [Section 6.12](06-depot.md); ADR-024 | FR-DEPOT-006 to FR-DEPOT-011, FR-SUB-008 |
@@ -693,7 +695,7 @@ All libraries are pinned in `go.mod`. Renovate pull requests in the Plumbline re
 | Cron parser | Chosen in M0 by a conformance list; candidate `netresearch/go-cron` v0.19.0 | EE-029 is partial without `L`, `#`, `W` | ADR-002; P3 §4.2 |
 | Renovate configuration checks | The Renovate JSON schema as data; `renovate-config-validator` in a Kata job of mode `validate` | No Renovate code in the server. [Section 5.16](05-execution.md) specifies the job. | ADR-002, ADR-018, ADR-025 |
 | Web UI | Go `html/template` and small TypeScript modules, compiled in CI and embedded | Strict CSP; no CDN | ADR-014 |
-| Job image | `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>` (slim), plus the CA and the wrapper | linux/amd64 only | ADR-007 |
+| Job image | `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>` (slim), plus the wrapper. The image holds no CA of a deployment. The job gets the internal CA at run time from its job Secret. | linux/amd64 only | ADR-007, ADR-027 |
 | Database | PostgreSQL 18.x through CNPG; PostgreSQL 19 is blocked | Two instances on Longhorn | ADR-003; ctx |
 | VM runtime | Kata Containers 4.4.0 (runtime-rs and QEMU), RuntimeClass `kata-ci` | Only on `h3xsrv01` to `h3xsrv03` | ADR-006; ctx |
 | Build | CI on the ARC Kata runners; images attested | The image uses the output of a test stage: `gofmt`, `go vet`, `go test -race` | ADR-007; prototype:Dockerfile:L14-L25, L32-L34 |

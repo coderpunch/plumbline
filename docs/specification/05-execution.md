@@ -495,7 +495,7 @@ Sources: design Part C.1, C.4; ADR-006, ADR-007, ADR-008, ADR-019, ADR-025, ADR-
 
 ### 5.3.1 Image
 
-The job image is `ghcr.io/coderpunch/plumbline-job:<renovate-version>` (ADR-007). It is the default (slim) Renovate image with five additions. The Dockerfile lives in the Plumbline repository.
+The job image is `ghcr.io/coderpunch/plumbline-job:<renovate-version>` (ADR-007). It is the default (slim) Renovate image with two additions. It has no CA of a deployment, so one image works for each deployment (ADR-027). The Dockerfile lives in the Plumbline repository.
 
 ```dockerfile
 # syntax=docker/dockerfile:1
@@ -503,20 +503,12 @@ The job image is `ghcr.io/coderpunch/plumbline-job:<renovate-version>` (ADR-007)
 FROM ghcr.io/renovatebot/renovate:45.3.2@sha256:<index digest>
 
 ARG PLUMBLINE_RELEASE
-# SHA-256 of the file plumbline-ca.crt of the build context "ca", or "none".
-ARG PLUMBLINE_CA_SHA256=none
-USER root
-# The internal CA of depot-kv, depot-http and the job API (Q14). Public data.
-# The named build context "ca" holds plumbline-ca.crt, or it is empty (ADR-027).
-COPY --from=ca / /usr/local/share/ca-certificates/
-RUN update-ca-certificates
+# No CA of a deployment in the image. The wrapper reads the internal CA of
+# depot-kv, depot-http and the job API from the job Secret at run time (ADR-027).
 COPY --chmod=0555 job/plumbline-job.sh /usr/local/bin/plumbline-job
-ENV RENOVATE_X_EXEC_GPID_HANDLE=true \
-    NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
-    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+ENV RENOVATE_X_EXEC_GPID_HANDLE=true
 LABEL plumbline.h3x.cat/renovate-version="45.3.2" \
       plumbline.h3x.cat/job-protocol="1" \
-      plumbline.h3x.cat/ca-sha256="${PLUMBLINE_CA_SHA256}" \
       plumbline.h3x.cat/release="${PLUMBLINE_RELEASE}" \
       plumbline.h3x.cat/dockerfile="https://github.com/coderpunch/plumbline/blob/main/job/Dockerfile"
 USER 12021
@@ -524,9 +516,6 @@ USER 12021
 
 | Addition | Reason | Source |
 | --- | --- | --- |
-| The internal CA in the system store with `update-ca-certificates` | Containerbase wants the CA in the image store, not a mount over `/etc/ssl/certs`. The image runs Node.js with `--use-openssl-ca`, so the CLI uses the system store. | r2 §8.8; Renovate spec Section 5.8; renovate/tools/docker/bin/renovate:L13 |
-| `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` | The Renovate guide names both for a private CA. Both name the system bundle, which `update-ca-certificates` builds. Thus, the path exists also for a build with an empty `ca` context. (Design decision.) | Renovate spec Section 5.8; ADR-027 |
-| The label `plumbline.h3x.cat/ca-sha256` | The SHA-256 of the file `plumbline-ca.crt` in lower-case hex, or `none`. The controller compares it with its own CA (Section 5.3.2). | ADR-027 |
 | `RENOVATE_X_EXEC_GPID_HANDLE=true` | The CLI then stops the full process group of a child that it stops (EE-072). | renovate/lib/util/exec/common.ts:L261-L268 |
 | The wrapper `/usr/local/bin/plumbline-job` | Section 5.3.4. It changes only with a new image digest. | ADR-007 |
 | User `12021` again | The upstream image user. | renovate/tools/docker/Dockerfile:L120-L121 |
@@ -536,10 +525,9 @@ Rules:
 - The image keeps the upstream labels `org.opencontainers.image.source`, `org.opencontainers.image.licenses` and `org.opencontainers.image.version` (renovate/tools/docker/Dockerfile:L87-L89, L116-L118). The CLI stays AGPL-3.0 and unchanged (ADR-018).
 - CI builds the image for `linux/amd64` only, because Kata runs only on the amd64 nodes. CI builds and attests it on the ARC Kata runners, as `ghcr.io/coderpunch/h3xinfra-runner` (ADR-007; context.md).
 - CI checks that `plumbline.h3x.cat/renovate-version` equals the inherited `org.opencontainers.image.version` and the tag.
-- The CA certificate is part of the image. A new CA needs a new image digest. [Section 11.8](11-security.md) gives the CA lifetime and its rotation.
-- The Dockerfile takes the CA from the named build context `ca`, not from the main context (ADR-027). The build command has `--build-context ca=<directory>` and `--build-arg PLUMBLINE_CA_SHA256=<value>`. The directory holds the one file `plumbline-ca.crt`, or it is empty. With an empty directory, the value is `none`.
-- For coderpunch, the directory is `deploy/coderpunch/ca/` of the Plumbline repository, with the public certificate `plumbline-ca.crt`. [Section 12.2](12-h3xinfra-deployment.md) holds the same file in its layer.
-- CI computes the SHA-256 of the file before the build. After the build, CI checks that the label equals the SHA-256 of `/usr/local/share/ca-certificates/plumbline-ca.crt` in the image, or that the label is `none` and the file is absent.
+- The image holds no CA of a deployment (ADR-027). The internal CA comes to each job at run time, in the key `ca.crt` of the job Secret (Section 5.2.5). The wrapper makes the CA bundle from it (Section 5.3.3).
+- A change of the internal CA needs no image build. The owner puts the old and the new certificate into the CA file of the controller, changes the leaf certificates and then removes the old certificate. [Section 11.8](11-security.md) gives the CA lifetime and the steps.
+- The system trust store of the image stays that of the upstream image. It holds only public CAs.
 - A pool can use the full image `ghcr.io/coderpunch/plumbline-job:<version>-full` as an opt-in (EE-071). The same Dockerfile builds it from the `-full` upstream tag. The admission policy allows it only for the pools in its list (Section 5.8). Such a pool gets `binarySource: global` (Section 5.4).
 
 ### 5.3.2 Version check
