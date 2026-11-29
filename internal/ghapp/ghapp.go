@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"renovate-orchestrator/internal/httpx"
+	"github.com/coderpunch/plumbline/internal/httpx"
 )
 
 const (

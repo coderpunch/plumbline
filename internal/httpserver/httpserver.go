@@ -24,9 +24,9 @@ import (
 	"strconv"
 	"strings"
 
-	"renovate-orchestrator/internal/app"
-	"renovate-orchestrator/internal/hook"
-	"renovate-orchestrator/internal/store"
+	"github.com/coderpunch/plumbline/internal/app"
+	"github.com/coderpunch/plumbline/internal/hook"
+	"github.com/coderpunch/plumbline/internal/store"
 )
 
 const maxBodyBytes = 25 << 20 // GitHub's maximum webhook payload size

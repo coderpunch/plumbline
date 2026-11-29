@@ -28,7 +28,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"renovate-orchestrator/internal/queue"
+	"github.com/coderpunch/plumbline/internal/queue"
 )
 
 // Job statuses. pending/running are queue states; the rest are history.

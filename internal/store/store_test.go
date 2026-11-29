@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"renovate-orchestrator/internal/dbtest"
-	"renovate-orchestrator/internal/queue"
-	"renovate-orchestrator/internal/store"
+	"github.com/coderpunch/plumbline/internal/dbtest"
+	"github.com/coderpunch/plumbline/internal/queue"
+	"github.com/coderpunch/plumbline/internal/store"
 )
 
 var ctx = context.Background()

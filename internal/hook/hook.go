@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"renovate-orchestrator/internal/queue"
+	"github.com/coderpunch/plumbline/internal/queue"
 )
 
 // Push trigger modes (PUSH_TRIGGER): which default-branch pushes start a run.

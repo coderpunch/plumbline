@@ -30,8 +30,8 @@ import (
 	"sync"
 	"time"
 
-	"renovate-orchestrator/internal/queue"
-	"renovate-orchestrator/internal/store"
+	"github.com/coderpunch/plumbline/internal/queue"
+	"github.com/coderpunch/plumbline/internal/store"
 )
 
 // Options tune the queue's timers; zero values take the defaults below

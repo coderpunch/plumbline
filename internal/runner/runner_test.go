@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"renovate-orchestrator/internal/config"
-	"renovate-orchestrator/internal/registry"
+	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/registry"
 )
 
 var silent = slog.New(slog.NewTextHandler(io.Discard, nil))

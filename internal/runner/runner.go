@@ -25,10 +25,10 @@ import (
 	"syscall"
 	"time"
 
-	"renovate-orchestrator/internal/acr"
-	"renovate-orchestrator/internal/config"
-	"renovate-orchestrator/internal/ghapp"
-	"renovate-orchestrator/internal/registry"
+	"github.com/coderpunch/plumbline/internal/acr"
+	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/ghapp"
+	"github.com/coderpunch/plumbline/internal/registry"
 )
 
 // MergeHostRules appends extra rules to a user-provided JSON array of

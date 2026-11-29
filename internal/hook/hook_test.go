@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"renovate-orchestrator/internal/queue"
+	"github.com/coderpunch/plumbline/internal/queue"
 )
 
 var bot = Bot{Login: "my-renovate[bot]", ID: 4242}

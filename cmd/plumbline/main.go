@@ -19,9 +19,9 @@ import (
 	"syscall"
 	"time"
 
-	"renovate-orchestrator/internal/app"
-	"renovate-orchestrator/internal/config"
-	"renovate-orchestrator/internal/httpserver"
+	"github.com/coderpunch/plumbline/internal/app"
+	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/httpserver"
 )
 
 const usage = `Usage: renovate-orchestrator [serve]

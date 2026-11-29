@@ -1,4 +1,4 @@
-module renovate-orchestrator
+module github.com/coderpunch/plumbline
 
 go 1.26
 
