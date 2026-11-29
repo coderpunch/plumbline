@@ -754,7 +754,7 @@ EE rows that this part owns:
 | EE-174 Token types | Fine-grained and classic tokens; `ghs_` refused | 8.2 | M3 | FR-AUTH-009 |
 | EE-175 RBAC caches | Token-hash key; `rbac` 5 min; identity 1 h; override map | 8.4 | M3 | FR-AUTH-010 |
 | EE-176 Chart gap for RBAC variables | First-class keys and chart values | 8.4, [Section 9.2](09-configuration.md) | M3 | FR-AUTH-012 |
-| EE-178 Web UI component | Embedded in `plumbline-api`; role `ui` for an own Deployment | 8.6 | M4 | FR-UI-001 |
+| EE-178 Web UI component | Embedded in `plumbline-api`; no separate UI Deployment in version 1 (ADR-034) | 8.6 | M4 | FR-UI-001 |
 | EE-179 Backend connection | Substitute: in-process calls with the user identity; no server API secret in the UI | 8.6 | M4 | FR-UI-002 |
 | EE-180 Native GitHub sign-in | Mode `github`; plus OIDC | 8.5 | M4 | FR-UI-003 |
 | EE-181 `noauth` mode | Substitute: mode `gateway` with ID token verification | 8.5 | M4 | FR-UI-005 |

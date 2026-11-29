@@ -34,8 +34,6 @@ Rules:
 | `api`, `rbac`, `ui`, `events` | — | yes | — | — |
 | `logStore`, `retention` | — | yes | yes | — |
 
-The role `ui` (EE-178) uses the sections of `plumbline-api`, without `events` and the job API keys. [Section 8.6](08-auth-rbac-ui.md) gives its database role, its secret files and the chart value `ui.separate` (ADR-034).
-
 ### Code reuse from the owner's prototype (OD-1)
 
 The owner decided on 2026-11-28 to reuse the code of the prototype `h3xcat/renovate-orchestrator` (OD-1). For the package `internal/config`, Plumbline does this:
@@ -55,7 +53,7 @@ The owner decided on 2026-11-28 to reuse the code of the prototype `h3xcat/renov
 | `TRIGGER_TOKEN` | Drop: the server API secret and API keys ([Section 8.2](08-auth-rbac-ui.md)). |
 | `SCHEDULE_EVERY_MINUTES`, `RUN_FULL_ON_STARTUP`, `WORKER_CONCURRENCY`, `JOB_TIMEOUT_MINUTES` | Drop: `schedulers`, `sync.enqueueOnStartup`, `limits`. |
 
-Sources: ADR-011; ADR-013; ADR-016; ADR-027; ADR-034; OD-1; P2 Appendix B.1; prototype:internal/config/config.go:L1-L471; design.md Part C.5.
+Sources: ADR-011; ADR-013; ADR-016; ADR-027; OD-1; P2 Appendix B.1; prototype:internal/config/config.go:L1-L471; design.md Part C.5.
 
 ## 9.2 YAML file schema
 
@@ -123,6 +121,7 @@ retention: {}
 | `platform.type` | `enum(github, gitlab, bitbucket-server)` | `github` | `PLUMBLINE_PLATFORM` | EE values (EE-002). Before M7, only `github` starts (OD-2). |
 | `platform.endpoint` | `url` | `https://api.github.com/` | `PLUMBLINE_ENDPOINT` | Must end with `/` (EE-002). GHES: `https://<host>/api/v3/` (M7). |
 | `platform.webUrl` | `url` | Derived from `platform.endpoint` | — | Base of the platform links in the UI. The prototype rule `DeriveGitHost` derives it. |
+| `platform.jobCredential` | `enum(project-token, bot-token)` | `project-token` | `PLUMBLINE_PLATFORM_JOB_CREDENTIAL` | M7. Only for `gitlab` and `bitbucket-server`; GitHub ignores it. `project-token`: for each job, the controller makes a short-lived token for the one project and revokes it at the job end. If the platform or the role of the bot cannot make the token, the job ends with `access-token-error`. Plumbline does not fall back by itself. `bot-token`: the job gets the token of the bot user, as in EE ([Section 5.5](05-execution.md), ADR-032). |
 
 ### `github`
 
@@ -138,9 +137,9 @@ retention: {}
 
 | Key | Type | Default | Environment | Rule |
 | --- | --- | --- | --- | --- |
-| `gitlab.patFile` | `path` | `""` | `PLUMBLINE_GITLAB_PAT_FILE` | GitLab bot token (EE-008). M7 must check short-lived tokens first (ADR-017). |
+| `gitlab.patFile` | `path` | `""` | `PLUMBLINE_GITLAB_PAT_FILE` | GitLab bot token (EE-008). With `platform.jobCredential: project-token`, only the controller uses it, to make and revoke the token of each job. With `bot-token`, each job gets it (ADR-032). |
 | `bitbucket.user` | `string` | `""` | `PLUMBLINE_BITBUCKET_USER` | Bitbucket Data Center bot user (EE-009) |
-| `bitbucket.patFile` | `path` | `""` | `PLUMBLINE_BITBUCKET_PAT_FILE` | HTTP token of the bot user (EE-009) |
+| `bitbucket.patFile` | `path` | `""` | `PLUMBLINE_BITBUCKET_PAT_FILE` | HTTP token of the bot user (EE-009). The rule of `gitlab.patFile` for `platform.jobCredential` applies (ADR-032). |
 
 ### `server`
 
@@ -168,7 +167,7 @@ The connection uses the libpq names `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, 
 
 | Key | Type | Default | Environment | Rule |
 | --- | --- | --- | --- | --- |
-| `database.maxConnections` | `int` | Initial: controller 8, api 16, webhook 4, ui 8 | `PLUMBLINE_DB_MAX_CONNS` | Pool size of each process (Section 3.1) |
+| `database.maxConnections` | `int` | Initial: controller 8, api 16, webhook 4 | `PLUMBLINE_DB_MAX_CONNS` | Pool size of each process (Section 3.1) |
 | `database.iamAuth` | `bool` | `false` | `PLUMBLINE_POSTGRES_IAM_AUTH_ENABLED` | M7 only (EE-093, partial). `true` stops the start before M7. |
 
 `PGSSLMODE` must be `verify-full` or `verify-ca`. Other values stop the start, except with `PLUMBLINE_DEV_MODE=true`.
@@ -541,7 +540,7 @@ The key names and the aliases are those of the `librdkafka` configuration list (
 
 [Section 3.6](03-data-model.md) gives the cleanup of each table.
 
-Sources: ADR-004 to ADR-011; ADR-013; ADR-015; ADR-016; ADR-017; ADR-021; ADR-023; ADR-024; ADR-027; ADR-033; ADR-034; OD-1; OD-2; OD-4; Q5; Q6; Q8; Q9; Q14; Q16; Q17; TM-23; P2 §3.5, Appendix B; r2 §4, §8.2; r3 §5.5; Renovate spec Appendix C; renovate/lib/config/options/index.ts:L163-L182; renovate/lib/util/merge-confidence/index.ts:L37-L51; renovate/lib/config/presets/internal/merge-confidence.preset.ts:L3-L11; renovate/lib/workers/repository/process/vulnerabilities.ts:L764-L796; renovate/lib/workers/global/config/parse/env.ts:L159-L189; renovate/lib/workers/global/config/parse/index.ts:L109-L123; renovate-ce-ee/docs/events.md:L20-L58; https://raw.githubusercontent.com/confluentinc/librdkafka/6d8ce88c6a2d02881e6c93f405c4518dcec9570a/CONFIGURATION.md (accessed 2026-11-28); https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api (accessed 2026-11-28); Section 3.2; Section 3.3; Section 3.5; Section 5.3; Section 5.6; Section 6.3; Section 7.5; Section 7.9.
+Sources: ADR-004 to ADR-011; ADR-013; ADR-015; ADR-016; ADR-017; ADR-021; ADR-023; ADR-024; ADR-027; ADR-032; ADR-033; ADR-034; OD-1; OD-2; OD-4; Q5; Q6; Q8; Q9; Q14; Q16; Q17; TM-23; P2 §3.5, Appendix B; r2 §4, §8.2; r3 §5.5; Renovate spec Appendix C; renovate/lib/config/options/index.ts:L163-L182; renovate/lib/util/merge-confidence/index.ts:L37-L51; renovate/lib/config/presets/internal/merge-confidence.preset.ts:L3-L11; renovate/lib/workers/repository/process/vulnerabilities.ts:L764-L796; renovate/lib/workers/global/config/parse/env.ts:L159-L189; renovate/lib/workers/global/config/parse/index.ts:L109-L123; renovate-ce-ee/docs/events.md:L20-L58; https://raw.githubusercontent.com/confluentinc/librdkafka/6d8ce88c6a2d02881e6c93f405c4518dcec9570a/CONFIGURATION.md (accessed 2026-11-28); https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api (accessed 2026-11-28); Section 3.2; Section 3.3; Section 3.5; Section 5.3; Section 5.6; Section 6.3; Section 7.5; Section 7.9.
 
 ## 9.3 Environment variables and secret files
 
@@ -603,11 +602,10 @@ The kubelet adds `{SVCNAME}_SERVICE_HOST`, `{SVCNAME}_SERVICE_PORT` and more var
 
 | Name | Default | Roles | Rule |
 | --- | --- | --- | --- |
-| `PLUMBLINE_ROLE` | required | all | `webhook`, `api`, `ui`, `controller` or `depot-http` (design.md Part C.5; `ui` from EE-178) |
+| `PLUMBLINE_ROLE` | required | all | `webhook`, `api`, `controller` or `depot-http` (design.md Part C.5) |
 | `PLUMBLINE_CONFIG_FILE` | `/etc/plumbline/config.yaml` | all | Path of the YAML file |
-| `PLUMBLINE_UI_SEPARATE` | `false` | api | `true`: the `api` role serves no `/ui` and no `/oauth` path, because the role `ui` serves them. The chart sets it from the chart value `ui.separate` ([Section 8.6](08-auth-rbac-ui.md), ADR-034). |
 | `PLUMBLINE_DISPATCH_ENABLED` | `true` | controller | `false` stops new dispatch. Active jobs continue. The owner uses it for restore and incident steps ([Section 10.8](10-operations.md), [Section 11.3](11-security.md)). |
-| `PLUMBLINE_SERVER_HTTPS_CONFIG` | not set | webhook, api, ui | JSON `ServerHttpsConfig`. It wins over `server.httpsConfigFile`. The `key` value must be a `file://` value (Section 11.8). |
+| `PLUMBLINE_SERVER_HTTPS_CONFIG` | not set | webhook, api | JSON `ServerHttpsConfig`. It wins over `server.httpsConfigFile`. The `key` value must be a `file://` value (Section 11.8). |
 | `PLUMBLINE_CLIENT_HTTPS_CONFIG` | not set | all | JSON `ClientHttpsOptions`. It wins over `server.clientHttpsConfigFile` (Section 11.8). |
 | `PLUMBLINE_DEV_MODE` | `false` | all | `true` allows `http://` URLs, `webhook.skipSignatureVerification` and a `PGSSLMODE` without verification. The process logs one warning each minute. The chart must not set it. |
 | `PLUMBLINE_LOG_LEVEL` | `info` | all | `debug`, `info`, `warn` or `error`. Component logs only ([Section 10.6](10-operations.md)). |
@@ -624,19 +622,19 @@ All secrets come from files. No environment variable and no YAML key holds a sec
 | GitHub App key | `github.appKeyFile` | `PLUMBLINE_GITHUB_APP_KEY_FILE` | controller | PEM RSA key | Terraform |
 | Webhook secret | `webhook.secretFile` | `PLUMBLINE_WEBHOOK_SECRET_FILE` | webhook | 32 bytes or more | SealedSecret |
 | Server API secret | `api.serverSecretFile` | `PLUMBLINE_API_SERVER_SECRET_FILE` | api | One or two lines of 32 bytes or more | SealedSecret |
-| Session key | `ui.sessionKeyFile` | `PLUMBLINE_SESSION_KEY_FILE` | api, ui | 64 hexadecimal characters | SealedSecret |
-| Encryption key | `ui.encryptionKeyFile` | `PLUMBLINE_ENCRYPTION_KEY_FILE` | api, ui | One or two lines of 64 hexadecimal characters | SealedSecret |
-| OIDC client secret | `ui.oidc.clientSecretFile` | `PLUMBLINE_OIDC_CLIENT_SECRET_FILE` | api, ui | String | SealedSecret |
-| GitHub OAuth client secret | `ui.github.clientSecretFile` | `PLUMBLINE_UI_GITHUB_CLIENT_SECRET_FILE` | api, ui | String | SealedSecret |
+| Session key | `ui.sessionKeyFile` | `PLUMBLINE_SESSION_KEY_FILE` | api | 64 hexadecimal characters | SealedSecret |
+| Encryption key | `ui.encryptionKeyFile` | `PLUMBLINE_ENCRYPTION_KEY_FILE` | api | One or two lines of 64 hexadecimal characters | SealedSecret |
+| OIDC client secret | `ui.oidc.clientSecretFile` | `PLUMBLINE_OIDC_CLIENT_SECRET_FILE` | api | String | SealedSecret |
+| GitHub OAuth client secret | `ui.github.clientSecretFile` | `PLUMBLINE_UI_GITHUB_CLIENT_SECRET_FILE` | api | String | SealedSecret |
 | Valkey admin password | `depot.kv.adminPasswordFile` | `PLUMBLINE_VALKEY_ADMIN_PASSWORD_FILE` | controller | String | Terraform |
 | depot-http admin token | `depot.http.adminTokenFile` | `PLUMBLINE_DEPOT_HTTP_ADMIN_TOKEN_FILE` | api, depot-http | One or two lines of 32 bytes or more. `plumbline-api` sends line 1. `depot-http` accepts each line (ADR-034). | SealedSecret |
 | Mend Merge Confidence key | `depot.mergeConfidence.keyFile` | `PLUMBLINE_MC_KEY_FILE` | depot-http | String | SealedSecret, after the owner adds a key (OD-4) |
 | Tenant files | `tenants[].hostRulesFile`, `renovateSecretsFile`, `privateKeyFile`, `npmrcFile`, `jobEnvFile`; `repositoryRules[].hostRulesFiles` | — | controller | JSON or text | Terraform |
-| S3 keys | `logStore.s3.accessKeyIdFile`, `secretAccessKeyFile` | `PLUMBLINE_S3_ACCESS_KEY_ID_FILE`, `PLUMBLINE_S3_SECRET_ACCESS_KEY_FILE` | api, ui | String | SealedSecret |
+| S3 keys | `logStore.s3.accessKeyIdFile`, `secretAccessKeyFile` | `PLUMBLINE_S3_ACCESS_KEY_ID_FILE`, `PLUMBLINE_S3_SECRET_ACCESS_KEY_FILE` | api | String | SealedSecret |
 | HTTP event sink key | `events.http.hmacSecretFile` | `PLUMBLINE_EVENTS_HTTP_HMAC_SECRET_FILE` | api | 32 bytes or more | SealedSecret |
 | Kafka files | `file://` values in `events.kafka.*` | — | api | As the key needs | SealedSecret |
 | M7 platform tokens | `github.githubComTokenFile`, `gitlab.patFile`, `bitbucket.patFile`, `webhook.adminTokenFile` | Section 9.2 | controller | String | Terraform |
-| Database password | `PGPASSFILE` | `PGPASSFILE` | each role, own role; the role `ui` uses the database role of `api` | libpq password file | Terraform (CNPG roles) |
+| Database password | `PGPASSFILE` | `PGPASSFILE` | each role, own role | libpq password file | Terraform (CNPG roles) |
 
 The TLS files `server.jobApiCertFile`, `server.jobApiKeyFile`, `depot.http.tlsCertFile` and `depot.http.tlsKeyFile` come from cert-manager certificates of the internal CA (Q14). The CA file `server.internalCaFile` is not secret.
 

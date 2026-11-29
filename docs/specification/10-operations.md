@@ -21,7 +21,6 @@ Plumbline keeps all durable control state in one PostgreSQL database, `plumbline
 | --- | --- | --- | --- |
 | `plumbline-webhook` | 2 | Stateless. The Service sends each delivery to one ready replica. | None. The other replica answers. |
 | `plumbline-api` | 2 | Stateless. Task workers claim rows with `FOR UPDATE SKIP LOCKED`. The event publisher holds the lease row `events` (ADR-015). | None for requests. The `events` lease moves to the other replica after its TTL. |
-| `plumbline-ui` (optional, [Section 8.6](08-auth-rbac-ui.md)) | 2 | Stateless. PostgreSQL holds the sessions. | None. The other replica answers. |
 | `plumbline-controller` | 2, one leader | Lease row `controller` with a holder, an epoch and an expiry (ADR-005). | The standby takes the lease and adopts the job Pods. |
 | `depot-kv` | 1 | Valkey without persistence (ADR-009). | Fail open. See [Section 6.9](06-depot.md). |
 | `depot-http` | 2 | Each replica has its own Longhorn volume (ADR-009). | None. The other replica answers. |
@@ -130,7 +129,6 @@ EE needs a load balancer for more than one Server (EE-089). Plumbline uses Kuber
 | `plumbline-api` | 8080 (API, UI), 8444 (job API, TLS) | Envoy Gateway UI route; API clients that the network policy names, or a LAN route ([Section 12.4.5](12-h3xinfra-deployment.md)); job Pods (8444 only) |
 | `depot-http` | 8443 (mirror, TLS), 8445 (admin, TLS) | Job Pods (8443), `plumbline-controller` (8443, health check), `plumbline-api` (8443 for OSV, 8445) |
 | `depot-http-headless` (headless, `depot.http.replicaService`) | 8443, 8445 | `plumbline-api` and `plumbline-controller`. Its DNS records give the address of each replica for the purge, the statistics and the health check of each replica (ADR-027, [Section 6.6](06-depot.md)). |
-| `plumbline-ui` (only with the chart value `ui.separate: true`) | 8080 (UI) | Envoy Gateway UI route ([Section 8.6](08-auth-rbac-ui.md)) |
 | `depot-kv` | 6379 (TLS) | Job Pods, `plumbline-controller` |
 | Each role | 9090 (metrics) | Prometheus |
 
@@ -138,7 +136,7 @@ Probes (U-44 gives the endpoint rules; [Section 7.10](07-api-reporting-events.md
 
 | Role | Liveness | Readiness |
 | --- | --- | --- |
-| `plumbline-webhook`, `plumbline-api`, optional `plumbline-ui` | `/livez`: the process is alive. | `/readyz`: the database answers in 2 s and the schema is current. `plumbline-api` and `plumbline-webhook` also serve `/health` on port 8080 with the same check, for the EE probe path (EE-111, ADR-033). |
+| `plumbline-webhook`, `plumbline-api` | `/livez`: the process is alive. | `/readyz`: the database answers in 2 s and the schema is current. `plumbline-api` and `plumbline-webhook` also serve `/health` on port 8080 with the same check, for the EE probe path (EE-111, ADR-033). |
 | `plumbline-controller` | `/livez` | `/readyz`: the database answers. A standby is also ready. |
 | `depot-http` | `/livez` | `/readyz`: the cache volume is mounted and writable. Upstream state does not change readiness. |
 | `depot-kv` | Exec check `cmp -s /tls/tls.crt /run/depot-kv/tls.crt.loaded` each 60 s, `failureThreshold: 3`. It fails after a certificate renewal, and the kubelet restarts the container ([Section 12.4.2](12-h3xinfra-deployment.md)). | TCP check on 6379 |
@@ -448,7 +446,7 @@ The controller reads Valkey `INFO` itself with its admin connection (I-03). Plum
 
 | Label | Values |
 | --- | --- |
-| `role` | `webhook`, `api`, `controller`, `depot-http`; `ui` if the chart runs the optional UI role |
+| `role` | `webhook`, `api`, `controller`, `depot-http` |
 | `listener` | `api` (8080), `job-api` (8444), `https` (EE-206 listener), `mirror` (8443), `admin` (8445), `metrics` (9090) |
 | `queue_type`, `schedule` | `schedule-all`, `schedule-hot`, `schedule-cold`, `schedule-capped`, `requested` (EE-035). The four `schedule-*` reasons map to their own value. All other reasons map to `requested`. |
 | `queue` | Worker queue names ([Section 4.8](04-discovery-scheduling.md)); the effective queue of each job (U-24) |
@@ -602,7 +600,7 @@ The thresholds and `for` values are initial. The owner sets the final values (P2
 | `PlumblineTlsCertificateExpiring` | A Plumbline TLS certificate expires in less than 14 days, for 1 h. | warning | Section 10.10.12 |
 | `PlumblineMergeConfidenceErrors` | The Mend API gave a `403` or a `5xx` through the proxy in the last 15 min. | warning | Section 10.10.13 |
 | `PlumblineJobApiAuthFailures` | More than 10 failed job-token checks in 15 min ([Section 11.5](11-security.md)). | warning | Section 10.10.14 |
-| `PlumblineSuspectPush` | The Plumbline bot pushed to a default branch without a merged pull request of the bot, in the last 1 h (TM-28, Section 11.5, ADR-034). The alert fires on the first push. It detects only a direct push. It does not detect a merged pull request of the bot whose check a workflow of the same pull request made pass. | critical | Section 10.10.18 |
+| `PlumblineSuspectPush` | The Plumbline bot pushed to a default branch without a merged pull request of the bot, in the last 1 h (TM-28, Section 11.5, ADR-034). The alert fires on the first push. It is the detection for the direct push path. The ruleset of Section 11.5 closes the pull request path: a change of a workflow file needs a review of the owner. | critical | Section 10.10.18 |
 
 These current alerts of the cluster also cover Plumbline. Plumbline adds no copy of them:
 
@@ -847,7 +845,7 @@ spec:
           labels: {severity: critical}
           annotations:
             summary: The Plumbline bot pushed to a default branch without a merged pull request
-            description: 'A job token can be in wrong hands, or a branch automerge ran. The alert covers only a direct push, not a merged pull request of the bot. Runbook: Section 10.10.18.'
+            description: 'A job token can be in wrong hands, or a branch automerge ran. The alert covers the direct push path. The ruleset of Section 11.5 closes the pull request path. Runbook: Section 10.10.18.'
 ```
 
 Sources: ADR-009, ADR-013, ADR-015, ADR-022, ADR-025, ADR-026, ADR-034; OD-4; r1 EE-043, EE-057; r3 §5.5; P1 §10.4; P2 §10.5; P3 §10.5; Renovate spec Section 10.1; Sections 6.9, 6.10, 12.2.6, 12.7.1; `terraform/layers/22-monitoring/gha-runners-rules.yaml:L1-L12`, `cnpg-replication-rules.yaml`, `cnpg-monitoring.tf:L1-L40`, `postgres-backup-rules.yaml`, `backup-rules.yaml`, `platform-health-rules.yaml`, `node-health-rules.yaml`; `tests/monitoring/backup.test.yaml`; ServiceMonitor `jobLabel` default (https://docs.okd.io/4.12/rest_api/monitoring_apis/servicemonitor-monitoring-coreos-com-v1.html, accessed 2026-11-28).
@@ -1055,7 +1053,7 @@ EE has three proprietary images (EE-238). Plumbline builds two own images. CI at
 | Content | The Plumbline binary for all roles | `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>` and the wrapper `/usr/local/bin/plumbline-job` (ADR-007). No CA of a deployment: the internal CA comes with the job Secret at run time (ADR-027). |
 | Platforms | linux/amd64 and linux/arm64 | linux/amd64 only (Kata runs only on the MS-01 nodes) |
 | User | A non-root numeric user | `12021`, the user of the Renovate image (Renovate spec Section 5.1) |
-| Entrypoint | The binary. `PLUMBLINE_ROLE` selects `webhook`, `api`, `controller`, `depot-http` or the optional `ui` ([Section 8.6](08-auth-rbac-ui.md)). | The wrapper. [Section 5.3](05-execution.md) gives its steps. `PLUMBLINE_MODE=validate` selects the configuration check ([Section 5.16](05-execution.md)). |
+| Entrypoint | The binary. `PLUMBLINE_ROLE` selects `webhook`, `api`, `controller` or `depot-http`. The role `api` serves the Web UI ([Section 8.6](08-auth-rbac-ui.md)). | The wrapper. [Section 5.3](05-execution.md) gives its steps. `PLUMBLINE_MODE=validate` selects the configuration check ([Section 5.16](05-execution.md)). |
 | Ports | 8080, 8443, 8444, 8445, 9090 by role | None |
 | Labels | `org.opencontainers.image.version`, `.revision`, `.source`, `.licenses` (`MIT`) | The same keys, `org.opencontainers.image.licenses=AGPL-3.0-only` from the base image, and `plumbline.h3x.cat/renovate-version` and `plumbline.h3x.cat/job-protocol` ([Section 5.3](05-execution.md)) |
 | Variables | None that carry a secret | `RENOVATE_X_EXEC_GPID_HANDLE=true` (ADR-007). The wrapper sets the five CA names at run time ([Section 9.2](09-configuration.md), ADR-027). |
@@ -1066,7 +1064,7 @@ The job image reports its CLI version in a label, so the controller can check it
 
 | Row | EE | Plumbline |
 | --- | --- | --- |
-| EE-240 | One Deployment each for Server, Worker and Web UI, each with the `Recreate` strategy; one optional RWO PVC for all | One chart `plumbline`. Deployments `plumbline-webhook`, `plumbline-api`, `plumbline-controller`, `depot-kv` and the optional `plumbline-ui` ([Section 8.6](08-auth-rbac-ui.md)); StatefulSet `depot-http` with one volume for each replica; Services, with the headless Service `depot-http-headless` for the replicas of `depot-http` (ADR-027); ConfigMap; NetworkPolicies; an optional ServiceMonitor; the PrometheusRules of Sections 10.4.8 and 10.5.2, with the rule groups `plumbline-depot` and `plumbline-job-resources`; an optional Grafana dashboard (Section 10.9.5). No shared PVC. The chart value `controller.strategy` gives the update strategy of the controller Deployment; its default is the Kubernetes default (Section 10.7.1, ADR-027). The other Deployments keep the Kubernetes default strategy. Section 10.9.4 gives the values. A second chart, `plumbline-job-namespace`, has the objects of the job namespace (Section 10.9.6). Each part has an `enabled` value, so the h3xinfra split can install the controller through Terraform and the rest through Argo CD (ADR-020). The AppProject of `apps/plumbline` allows no monitoring kinds. Thus the controller release of layer 35 installs the ServiceMonitor and the PrometheusRules ([Section 12.7.1](12-h3xinfra-deployment.md)). |
+| EE-240 | One Deployment each for Server, Worker and Web UI, each with the `Recreate` strategy; one optional RWO PVC for all | One chart `plumbline`. Deployments `plumbline-webhook`, `plumbline-api`, `plumbline-controller` and `depot-kv`; StatefulSet `depot-http` with one volume for each replica; Services, with the headless Service `depot-http-headless` for the replicas of `depot-http` (ADR-027); ConfigMap; NetworkPolicies; an optional ServiceMonitor; the PrometheusRules of Sections 10.4.8 and 10.5.2, with the rule groups `plumbline-depot` and `plumbline-job-resources`; an optional Grafana dashboard (Section 10.9.5). No shared PVC. The chart value `controller.strategy` gives the update strategy of the controller Deployment; its default is the Kubernetes default (Section 10.7.1, ADR-027). The other Deployments keep the Kubernetes default strategy. Section 10.9.4 gives the values. A second chart, `plumbline-job-namespace`, has the objects of the job namespace (Section 10.9.6). Each part has an `enabled` value, so the h3xinfra split can install the controller through Terraform and the rest through Argo CD (ADR-020). The AppProject of `apps/plumbline` allows no monitoring kinds. Thus the controller release of layer 35 installs the ServiceMonitor and the PrometheusRules ([Section 12.7.1](12-h3xinfra-deployment.md)). |
 | EE-241 | `renovateWorker.pools`, one Deployment for each pool | `pools` in the values. The chart writes them into the YAML configuration file ([Section 9.2](09-configuration.md)). A pool is a dispatch rule, not a Deployment. Names must be unique. |
 | EE-242 | Secrets `mend-renovate-*` or `existingSecret` | The chart renders no Secret from values. Each part names a Secret that exists. h3xinfra makes them with Sealed Secrets or Terraform ([Section 12.2](12-h3xinfra-deployment.md)). |
 | EE-243 | Values that do not render `false` or `0`; YAML `y` and `off` coercion | `values.schema.json` with types and `additionalProperties: false`. The templates render booleans and numbers as typed values, also `false` and `0`. An unknown key stops the start of the role (ADR-016). |
@@ -1090,14 +1088,14 @@ EE-246 has the status "not covered". Docker Compose is out of scope, because Plu
 
 ### 10.9.4 Chart values reference (ADR-027)
 
-These tables give each value of the chart `plumbline`. The file `values.schema.json` of the chart has the same keys, types and defaults, with `additionalProperties: false` ([Section 9.8](09-configuration.md)). "Required" means that the chart render fails without a value. A component is one of `controller`, `api`, `webhook`, `ui`, `depotKv` and `depotHttp`. The examples of [Section 12.2](12-h3xinfra-deployment.md) and [Section 12.4](12-h3xinfra-deployment.md) use these values. (Design decision.)
+These tables give each value of the chart `plumbline`. The file `values.schema.json` of the chart has the same keys, types and defaults, with `additionalProperties: false` ([Section 9.8](09-configuration.md)). "Required" means that the chart render fails without a value. A component is one of `controller`, `api`, `webhook`, `depotKv` and `depotHttp`. The examples of [Section 12.2](12-h3xinfra-deployment.md) and [Section 12.4](12-h3xinfra-deployment.md) use these values. (Design decision.)
 
 Values of the release:
 
 | Value | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `releaseName` | `string` | `""` | Value of the label `app.kubernetes.io/instance`. Empty: the name of the Helm release. |
-| `fullnameOverride` | `string` | `""` | Name prefix of the Plumbline roles. Empty: the release name. With `plumbline`, the names are `plumbline-controller`, `plumbline-api`, `plumbline-webhook` and `plumbline-ui`. The names `depot-kv`, `depot-http` and `depot-http-headless` have no prefix (ADR-019). |
+| `fullnameOverride` | `string` | `""` | Name prefix of the Plumbline roles. Empty: the release name. With `plumbline`, the names are `plumbline-controller`, `plumbline-api` and `plumbline-webhook`. The names `depot-kv`, `depot-http` and `depot-http-headless` have no prefix (ADR-019). |
 | `image.repository` | `string` | `ghcr.io/coderpunch/plumbline` | Image of all Plumbline roles |
 | `image.tag` | `string` | Required | `<version>@sha256:<index digest>`. The chart refuses a tag without a digest (Section 10.9.1). |
 | `config` | `object` | `{}` | The YAML file of [Section 9.2](09-configuration.md). The chart writes it into the ConfigMap `plumbline-config`, key `config.yaml`. |
@@ -1128,10 +1126,9 @@ Values of each component:
 
 | Value | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `<component>.enabled` | `bool` | `true` for `controller`, `api`, `webhook`, `depotKv`, `depotHttp`. The value does not exist for `ui`. | `false` leaves out all objects of the component. |
-| `ui.separate` | `bool` | `false` | `true` adds the Deployment and the Service `plumbline-ui` and sets `PLUMBLINE_UI_SEPARATE=true` on `plumbline-api` ([Section 8.6](08-auth-rbac-ui.md)). |
+| `<component>.enabled` | `bool` | `true` | `false` leaves out all objects of the component. |
 | `<component>.replicas` | `int` | `2`. The value does not exist for `depotKv`, which has 1 replica. | Replicas of the Deployment or the StatefulSet. The chart also writes `depotHttp.replicas` into the key `depot.http.replicas` (Section 9.2). |
-| `<component>.resources` | `object` | Initial: the values of the examples in Section 12.2 and Section 12.4. `ui` uses the `api` values. | Kubernetes resources of the container |
+| `<component>.resources` | `object` | Initial: the values of the examples in Section 12.2 and Section 12.4 | Kubernetes resources of the container |
 | `<component>.nodeSelector` | `map<string,string>` | `{}` | Node selector of the Pods |
 | `<component>.affinity` | `object` | `{}` | Affinity of the Pods. The chart adds the block of `preferNonKataNodes` to it. |
 | `<component>.priorityClassName` | `string` | The value of `priorityClassName` | PriorityClass of the Pods |
@@ -1157,15 +1154,15 @@ Secret mounts. The chart mounts each key of a Secret at the default path of its 
 | Value | Keys of the Secret | Mount path |
 | --- | --- | --- |
 | `controller.secretMounts.githubAppKey` | `private-key.pem` | `/etc/plumbline/secrets/github-app/private-key.pem` |
-| `<component>.secretMounts.pgpass` (`controller`, `api`, `webhook`, `ui`) | `pgpass` | `/etc/plumbline/secrets/pg/pgpass`. The chart sets `PGPASSFILE` to this path. |
+| `<component>.secretMounts.pgpass` (`controller`, `api`, `webhook`) | `pgpass` | `/etc/plumbline/secrets/pg/pgpass`. The chart sets `PGPASSFILE` to this path. |
 | `controller.secretMounts.depotKvAdmin` | `admin-password` | `/etc/plumbline/secrets/depot-kv/admin-password` |
 | `controller.secretMounts.tenants.<tenant id>` | The files of the tenant, for example `host-rules.json` | `/etc/plumbline/secrets/tenants/<tenant id>/` |
-| `api.secretMounts.apiSecrets`, `ui.secretMounts.apiSecrets` | `server-secret` (not mounted in `ui`), `session-key`, `encryption-key` | `/etc/plumbline/secrets/api/server-secret`, `/etc/plumbline/secrets/ui/session-key`, `/etc/plumbline/secrets/ui/encryption-key` |
+| `api.secretMounts.apiSecrets` | `server-secret`, `session-key`, `encryption-key` | `/etc/plumbline/secrets/api/server-secret`, `/etc/plumbline/secrets/ui/session-key`, `/etc/plumbline/secrets/ui/encryption-key` |
 | `api.secretMounts.jobApiTls` | `tls.crt`, `tls.key` | `/etc/plumbline/tls/job-api/` |
-| `api.secretMounts.depotHttpAdmin`, `depotHttp.secretMounts.adminToken` | `admin-token` | `/etc/plumbline/secrets/depot-http/admin-token`. The role `ui` does not get this Secret (Section 8.6). |
-| `api.secretMounts.oidcClientSecret`, `ui.secretMounts.oidcClientSecret` | `client-secret` | `/etc/plumbline/secrets/oidc/client-secret` |
-| `api.secretMounts.githubOauth`, `ui.secretMounts.githubOauth` | `client-secret` | `/etc/plumbline/secrets/github-oauth/client-secret` |
-| `api.secretMounts.s3`, `ui.secretMounts.s3` | `access-key-id`, `secret-access-key` | `/etc/plumbline/secrets/s3/` |
+| `api.secretMounts.depotHttpAdmin`, `depotHttp.secretMounts.adminToken` | `admin-token` | `/etc/plumbline/secrets/depot-http/admin-token` |
+| `api.secretMounts.oidcClientSecret` | `client-secret` | `/etc/plumbline/secrets/oidc/client-secret` |
+| `api.secretMounts.githubOauth` | `client-secret` | `/etc/plumbline/secrets/github-oauth/client-secret` |
+| `api.secretMounts.s3` | `access-key-id`, `secret-access-key` | `/etc/plumbline/secrets/s3/` |
 | `api.secretMounts.eventsHttp` | `http-hmac` | `/etc/plumbline/secrets/events/http-hmac` |
 | `webhook.secretMounts.webhookSecret` | `secret` | `/etc/plumbline/secrets/webhook/secret` |
 | `depotHttp.secretMounts.tls` | `tls.crt`, `tls.key` | `/etc/plumbline/tls/depot-http/` |
@@ -1498,7 +1495,7 @@ Actions:
 
 The Plumbline bot pushed to a default branch, and the commit is not the merge of a pull request of the bot ([Section 11.5](11-security.md), TM-28). Code in a job can have used the job token for this push.
 
-Limit of the alert: it detects only a direct push of the bot to a default branch. It does not detect a merged pull request of the bot whose check a workflow of the same pull request made pass. That path has no detection in version 1 (Section 11.5, TM-28).
+Scope of the alert: it is the detection for a direct push of the bot to a default branch. The pull request path is closed by the ruleset of Section 11.5 (TM-28, ADR-034). With that ruleset and the `CODEOWNERS` file, a pull request that changes a workflow file waits for an approval of the owner. A repository without the ruleset is the residual risk. A deployment check must find such a repository (Section 11.5).
 
 Checks:
 
