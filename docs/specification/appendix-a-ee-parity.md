@@ -251,7 +251,7 @@ The table has one row for each EE feature of r1 §1.
 | EE-175 | RBAC caches | A | covered | `plumbline-api` | Section 8.4 | M3 | FR-AUTH-010 | Token-hash key; shorter revocation path |
 | EE-176 | Chart gap for RBAC variables | A | covered | chart, Terraform | Section 8.4 | M3 | FR-AUTH-012 | First-class values |
 | EE-177 | API exposure warning | A | covered | chart, Terraform | [Section 11.2](11-security.md) | M1 | FR-OPS-004 | Public route for `/webhook` only |
-| EE-178 | Web UI component | A | covered | `plumbline-api` | [Section 8.6](08-auth-rbac-ui.md) | M4 | FR-UI-001 | Embedded; own Deployment by role flag |
+| EE-178 | Web UI component | A | covered | `plumbline-api` | [Section 8.6](08-auth-rbac-ui.md) | M4 | FR-UI-001 | Embedded in `plumbline-api`. No separate UI Deployment in version 1 (ADR-034). |
 | EE-179 | Backend connection | A | substitute | `plumbline-api` | Section 8.6 | M4 | FR-UI-002 | User identity. No admin secret in the UI. |
 | EE-180 | Native GitHub sign-in | A | covered | `plumbline-api` | [Section 8.5](08-auth-rbac-ui.md) | M4 | FR-UI-003 | Plus OIDC |
 | EE-181 | `noauth` mode | A | substitute | `plumbline-api` | Section 8.5 | M4 | FR-UI-005 | OIDC through Keycloak and gateway mode. No unauthenticated admin mode. |

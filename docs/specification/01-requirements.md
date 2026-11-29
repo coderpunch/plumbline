@@ -76,7 +76,7 @@ GitHub.com comes first, behind an adapter interface. The other EE platforms foll
 | FR-PLAT-009 | On GitLab and Bitbucket Data Center, the controller must add, check and repair the repository webhooks at each App Sync. | EE-010 | [Section 4.2](04-discovery-scheduling.md) | Section 13 (integration) |
 | FR-PLAT-010 | The Plumbline roles must send the user agent `plumbline/<version>`, and the CLI keeps its default user agent. | EE-011, ADR-019 | Section 4.1 | Section 13 (unit) |
 | FR-PLAT-011 | All roles and jobs must accept `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, and jobs accept the CLI option `enableHttp2`. | EE-012 | [Section 6.8](06-depot.md) | Section 13 (integration) |
-| FR-PLAT-012 | Milestone M7 must record if GitLab and Bitbucket Data Center can give a short-lived job token for one project; the job credential of version 1 is the bot user token. | ADR-017, ADR-032, OD-2 | Section 4.1 | Section 13 (end-to-end) |
+| FR-PLAT-012 | On GitLab and Bitbucket Data Center, each job must get a short-lived token for its one project by default; the bot user token is an explicit setting. | ADR-017, ADR-032, OD-2 | Section 4.1 | Section 13 (end-to-end) |
 
 ### 1.3.2 App Sync and repository discovery
 
@@ -347,7 +347,7 @@ The REST API is wire-compatible with all 35 operations of the MIT OpenAPI file (
 
 | ID | Requirement | Trace | Owner | Verification |
 | --- | --- | --- | --- | --- |
-| FR-UI-001 | `plumbline-api` must serve the Web UI under `/ui` as server-rendered pages; a role flag can run the UI as its own Deployment. | EE-178, ADR-014 | [Section 8.6](08-auth-rbac-ui.md) | Section 13 (integration) |
+| FR-UI-001 | `plumbline-api` must serve the Web UI under `/ui` as server-rendered pages. | EE-178, ADR-014, ADR-034 | [Section 8.6](08-auth-rbac-ui.md) | Section 13 (integration) |
 | FR-UI-002 | The UI must call the API in process with the user identity, never with an admin secret. | EE-179, U-35 | Section 8.6 | Section 13 (integration) |
 | FR-UI-003 | The UI must offer OIDC sign-in through Keycloak with PKCE and the native GitHub sign-in, and let an OIDC user link a GitHub login. | EE-180, ADR-012 | [Section 8.5](08-auth-rbac-ui.md) | Section 13 (end-to-end) |
 | FR-UI-004 | UI sessions must live in PostgreSQL with a default lifetime of 12 h and with `HttpOnly`, `Secure` and `SameSite=Lax` cookies. | U-35, ADR-012 | Section 8.5 | Section 13 (integration) |
@@ -597,6 +597,7 @@ Plumbline does not offer these items. The owner can change a default decision.
 | Kubernetes TokenReview for callers in the cluster | Not in version 1. | ADR-012 |
 | Release timestamps for registries that have none, for example `lscr.io` | No design decision covers it. Age gates do not apply to these tags. | ctx; r1 §1.15 (EE-161) |
 | Job VMs on arm64 (part of EE-071 and EE-238) | Kata runs only on the amd64 nodes. The job image is linux/amd64 only. | ADR-006; ADR-033 |
+| A separate Deployment for the Web UI (part of EE-178) | The role `api` serves the Web UI. A later version can add a separate UI role with its own design. | ADR-034 |
 | Free Pod settings of a pool, for example `nodeSelector`, `tolerations`, `affinity`, extra volumes and init containers (part of EE-241) | The pool keys are a closed set, and the admission policy pins the Pod shape. | ADR-016; ADR-033 |
 | The one-line and `base64://` forms of the App key, and the client HTTPS options `passphrase` and `pfx` (parts of EE-003 and EE-208) | The key is a PEM file in one role. The TLS options are a safe subset. | ADR-008; ADR-033 |
 

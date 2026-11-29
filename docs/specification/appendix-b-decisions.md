@@ -34,16 +34,16 @@ Each record has five parts: Status, Context, Decision, Alternatives and Conseque
 | ADR-024 | Merge Confidence pass-through | Accepted | 2026-11-28 | OD-4 (new record) | [Section 7.8](07-api-reporting-events.md), [Section 6.12](06-depot.md) |
 | ADR-025 | Configuration check job | Accepted (review default) | 2026-11-28 | — | [Section 5.16](05-execution.md), [Section 9.5](09-configuration.md) |
 | ADR-026 | Dispatch refusals, system stops, retries and outcome flags | Accepted (review default) | 2026-11-28 | — | [Section 4.9](04-discovery-scheduling.md), [Section 5.10](05-execution.md) |
-| ADR-027 | Product chart, job-namespace objects and the CA of the job image | Accepted (review default) | 2026-11-28 | — | [Section 10.9](10-operations.md), [Section 5.3](05-execution.md) |
+| ADR-027 | Product chart, job-namespace objects and the CA of the job image | Accepted (review default; long-term option of 2026-11-29) | 2026-11-29 | — | [Section 10.9](10-operations.md), [Section 5.3](05-execution.md) |
 | ADR-028 | Build inputs in the repository | Accepted (review default) | 2026-11-28 | — | [Section 2.8](02-architecture.md), [Section 7.11](07-api-reporting-events.md) |
 | ADR-029 | Webhook intake stores the raw body | Accepted (review default) | 2026-11-28 | — | [Section 3.2](03-data-model.md), [Section 4.5](04-discovery-scheduling.md) |
 | ADR-030 | Listener timeouts and `depot-http` request rules | Accepted (review default) | 2026-11-28 | — | [Section 7.1](07-api-reporting-events.md), [Section 6.6](06-depot.md) |
 | ADR-031 | Acceptance rule and milestone corrections | Accepted (review default) | 2026-11-28 | — | [Section 13.3](13-testing-milestones.md), [Section 13.4](13-testing-milestones.md) |
-| ADR-032 | GitLab and Bitbucket Data Center: organizations, event maps and job credential | Accepted (review default) | 2026-11-28 | OD-2 | [Section 4.1](04-discovery-scheduling.md), [Section 4.5](04-discovery-scheduling.md) |
+| ADR-032 | GitLab and Bitbucket Data Center: organizations, event maps and job credential | Accepted (review default; long-term option of 2026-11-29) | 2026-11-29 | OD-2 | [Section 4.1](04-discovery-scheduling.md), [Section 4.5](04-discovery-scheduling.md) |
 | ADR-033 | Parity corrections | Accepted (review default) | 2026-11-28 | — | [Appendix A](appendix-a-ee-parity.md), [Section 9.9](09-configuration.md) |
-| ADR-034 | Security and access corrections | Accepted (review default) | 2026-11-28 | — | [Section 11.5](11-security.md), [Section 8.4](08-auth-rbac-ui.md) |
+| ADR-034 | Security and access corrections | Accepted (review default; long-term option of 2026-11-29) | 2026-11-29 | — | [Section 11.5](11-security.md), [Section 8.4](08-auth-rbac-ui.md) |
 
-ADR-025 to ADR-034 record the resolutions of the specification review of 2026-11-28. Their status "Accepted (review default)" means that the owner did not confirm them yet. The owner can change each of them.
+ADR-025 to ADR-034 record the resolutions of the specification review of 2026-11-28. Their status "Accepted (review default)" means that the owner did not confirm them yet. The owner can change each of them. On 2026-11-29, the owner asked for the long-term option in each decision. Six decisions changed: the CA of the job image and the update strategy (ADR-027), the job credential on GitLab and Bitbucket Data Center (ADR-032), and the workflow rule, the UI role and the RBAC failure status (ADR-034).
 
 A change of a decision gets a new record, or a status change in this table with the date and the reason. The status "Superseded by ADR-nnn" then replaces "Accepted".
 
@@ -756,13 +756,12 @@ Sources: review (Section 4.2, Section 4.3, Section 4.9, Section 5.1, Section 5.9
   - The product repository has a second chart, `plumbline-job-namespace`. It has the admission policy, the ResourceQuota, the PriorityClass, the RBAC objects and the network policies of the job namespace.
   - The two charts have the same version. The second chart does not make the namespace.
   - The kind tests install both charts. On h3xinfra, Terraform layer `35-plumbline` applies the rendered output of the second chart. Thus the ownership split of ADR-020 stays.
-  - The controller Deployment uses a rolling update with `maxSurge: 0` and `maxUnavailable: 1`.
+  - The chart value `controller.strategy` gives the update strategy of the controller Deployment. Its default is the Kubernetes default. A deployment with a required anti-affinity and only as many controller nodes as replicas must set `maxSurge: 0` and `maxUnavailable: 1`. h3xinfra sets these values.
   - The chart has the headless Service `depot-http-headless` with `publishNotReadyAddresses: true`. The key `depot.http.replicaService` names it. The expected replicas are the ordinals of the StatefulSet up to the key `depot.http.replicas`, so a replica that is down counts as failed. The API and the controller find each replica through it ([Section 6.6](06-depot.md)).
-  - The Dockerfile of the job image takes the CA certificate from a named build context `ca`. The image label `plumbline.h3x.cat/ca-sha256` gives the fingerprint, or `none`.
-  - The controller refuses a pool image whose fingerprint label is different from the fingerprint of its internal CA ([Section 5.3](05-execution.md)).
-  - The public certificate of coderpunch is the file `deploy/coderpunch/ca/plumbline-ca.crt` in the product repository. The owner makes the CA before the first image build of M0.
-- **Alternatives.** The CA only at run time, through the job Secret: rejected for version 1, because each tool in the image has its own trust setting. One chart with all objects: rejected, because the Argo CD application must not own cluster-wide policy (ADR-020).
-- **Consequences.** A change of the internal CA needs a new job image. During a controller update, one replica runs. A release without the build context trusts only the public CAs.
+  - The job image has no CA of a deployment. The controller writes its internal CA into each job Secret as the key `ca.crt`. The wrapper adds it to a CA bundle and sets the trust variables before the first connection ([Section 5.3](05-execution.md)).
+  - Tests show that each client that connects to an internal host accepts the run-time CA. If a client does not, a new image release adds the setting of that client to the wrapper.
+- **Alternatives.** The CA in the image at build time, with a fingerprint label: the review default of 2026-11-28. The owner changed it on 2026-11-29, because each deployment then needs its own job image. One chart with all objects: rejected, because the Argo CD application must not own cluster-wide policy (ADR-020). A fixed `maxSurge: 0` in the chart: changed, because it comes from the node count of one deployment.
+- **Consequences.** One job image works for each deployment, and a change of the internal CA needs no image build. Only the wrapper knows the trust settings, so a new client in the image needs a check. On h3xinfra, one controller replica runs during an update.
 
 Sources: review (Section 5.3, Section 6.6, Section 10.7, Section 10.9, Section 12.2, Section 12.4); ADR-007, ADR-016, ADR-020.
 
@@ -847,12 +846,13 @@ Sources: review (Section 13.3, Section 13.4); ADR-011; OD-3.
 - **Decision.**
   - On GitLab, an organization is the full group path of a repository. On Bitbucket Data Center, it is the project key (Renovate spec Section 6.5, Section 7.5).
   - [Section 4.1](04-discovery-scheduling.md), [Section 4.2](04-discovery-scheduling.md) and [Section 4.5](04-discovery-scheduling.md) give the discovery steps and the event maps of the two platforms.
-  - The job credential is the token of the bot user of the platform connection, as in EE. It is in the job Secret and in the `redact` list.
+  - The default job credential is a short-lived token for the one project of the job. The controller makes it for each job and revokes it at the job end. The key `jobCredential` of the platform connection has the default `project-token` ([Section 9.2](09-configuration.md)).
+  - The value `bot-token` gives the job the token of the bot user, as in EE. It is an explicit setting. Plumbline does not fall back to it by itself.
   - Plumbline maps only the event set of EE. Thus some job reasons of GitHub have no source on these platforms. Personal projects of Bitbucket Data Center are not organizations.
   - The API paths and the payload fields of the two platforms come from the public platform documentation. (Inference. The tests IT-26 and ET-17 confirm them in M7.)
   - The EE paths accept an organization value with `/` in the percent-encoded form ([Section 7.2](07-api-reporting-events.md)).
-- **Alternatives.** A project access token for each job on GitLab: a later option. It needs a role and a product tier that not each instance has.
-- **Consequences.** On these platforms, a job VM holds a token that can reach each repository of the bot user. [Section 11.7](11-security.md) records this residual risk.
+- **Alternatives.** The bot user token as the default: the review default of 2026-11-28. The owner changed it on 2026-11-29, because it breaks the rule that a job credential works for one repository only (NFR-SEC-003).
+- **Consequences.** The bot user needs a role that can make project tokens, and not each instance or product tier allows them. With `bot-token`, a job VM holds a token that can reach each repository of the bot user. [Section 11.7](11-security.md) records this residual risk for that setting only.
 
 Sources: review (Section 4.1, Section 4.5); OD-2; ADR-008, ADR-017; Renovate spec Section 6.4, Section 6.5.
 
@@ -884,19 +884,20 @@ Sources: review (Appendix A); Renovate spec Section 6, Section 7, Section 9, App
   - The GitHub permission lookup had no rule for errors, for pages and for public repositories.
   - The default CSP stopped the redirect of the sign-out to the identity provider.
 - **Decision.**
-  - TM-28 and [Section 11.7](11-security.md) state the real limit of the ruleset. Spike SP-20 tests it in M0.
+  - Each repository that Plumbline serves must have a ruleset that requires a pull request and a review from the code owners. The owner is the code owner of `/.github/workflows/` and of the `CODEOWNERS` file. The Plumbline App is not a code owner and not a bypass actor ([Section 11.5](11-security.md), [Section 12.8](12-h3xinfra-deployment.md)).
+  - Thus a pull request that changes a workflow file waits for an approval of the owner. Other pull requests automerge as before. Spike SP-20 confirms the control in M0.
   - The inbox worker counts a suspect push. This is a `push` event on the default branch from the bot. Its commit is not the merge commit of a pull request of the bot. An alert fires on the first one ([Section 11.5](11-security.md)).
-  - This detection covers only a direct push. A pull request of the bot whose own workflow makes `ci-ok` pass has no detection in version 1. The result of SP-20 decides the mitigation.
+  - This detection covers the direct push path. The ruleset closes the pull request path.
   - The admin token file of `depot-http` can have two lines, so a token change has no gap.
   - The CI gate of `h3xinfra-private` verifies the attestation of the two image digests ([Section 12.2](12-h3xinfra-deployment.md)).
   - [Section 11.3](11-security.md) gives a change procedure for each secret.
-  - [Section 8.4](08-auth-rbac-ui.md) gives the error map and the page rule of the permission lookup. If GitHub does not answer the lookup, the API answers `503` with the code `rbac-unavailable`. The EE OpenAPI file does not have this status ([Section 7.11](07-api-reporting-events.md)).
-  - The role `ui` does not get the admin token of `depot-http`. With `ui.separate: true`, the Web UI does not show the depot actions. An administrator uses the extension API for them. The column `repo.private` tells if a repository is public. Spike SP-21 confirms the lookup call before M3.
+  - [Section 8.4](08-auth-rbac-ui.md) gives the error map and the page rule of the permission lookup. The column `repo.private` tells if a repository is public. Spike SP-21 confirms the lookup call before M3.
+  - If GitHub does not answer the lookup, the `strict` mode answers `503` with the code `rbac-unavailable`. The `ee` mode answers `500`, so each response stays inside the EE OpenAPI file (OD-3, [Section 7.11](07-api-reporting-events.md)).
   - The server adds the origin of the sign-out endpoint to the CSP directive `form-action`. The UI encryption key file can have two lines for a key change.
   - A bypass token with RBAC off gets `403`. Step 5 of the check order gives `401` only when both user lists are empty ([Section 8.2](08-auth-rbac-ui.md)).
   - A configuration key without an environment name in [Section 9.2](09-configuration.md) has none. A `PLUMBLINE_*` name for such a key stops the start.
-  - [Section 8.6](08-auth-rbac-ui.md) specifies the optional role `ui`. The chart value `ui.separate` and the variable `PLUMBLINE_UI_SEPARATE` turn it on.
-- **Alternatives.** A ruleset that refuses each change of a workflow file by the App: rejected for now, because Renovate must update the actions in those files.
-- **Consequences.** The owner accepts the residual risk of TM-28 until the result of SP-20.
+  - Version 1 has no separate UI role. The role `api` always serves the Web UI ([Section 8.6](08-auth-rbac-ui.md)). A later version can add a separate UI role with its own design.
+- **Alternatives.** An accepted risk until the result of SP-20: the review default of 2026-11-28, changed by the owner on 2026-11-29. A job token without the Workflows permission: rejected, because Renovate then cannot update workflow files at all. A separate UI role: the four sentences of Draft 0.1 gave no design, and the depot admin port accepts only the role `api`.
+- **Consequences.** A GitHub Actions update of Renovate needs one approval of the owner and does not automerge. A repository without the ruleset keeps the risk of TM-28; a deployment check finds it. EE has a separate Web UI Deployment; Plumbline has none in version 1.
 
 Sources: review (Section 8.4, Section 8.5, Section 8.6, Section 11.3, Section 11.5, Section 11.7, Section 11.10); ADR-008, ADR-012.
