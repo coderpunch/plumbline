@@ -1,7 +1,11 @@
-// Package httpx: small HTTP helpers shared by the GitHub and Azure clients.
+// Package httpx: small HTTP helpers shared by the GitHub clients of the
+// controller and of plumbline-api (Spec 2.8.3). The prototype package
+// (prototype:internal/httpx/httpx.go:L14-L100) with one change: the context
+// deadline bounds the total wait of the retries (Spec 6.13).
 package httpx
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,23 +26,35 @@ const maxRetryAfter = 60 * time.Second
 // configuration errors). Rate-limit responses (429) honor Retry-After per the
 // GitHub/AAD contracts. build is called once per attempt so request bodies
 // are safe.
+//
+// The context deadline of the request bounds the total wait of the retries
+// (Spec 2.8.3, Spec 6.13): a retry whose wait would end at or after the
+// deadline is not made, and the caller gets the last answer (or the last
+// network error) at once. A cancelled context ends a wait with ctx.Err().
 func DoWithRetry(client *http.Client, build func() (*http.Request, error), log *slog.Logger) (*http.Response, error) {
 	const retries = 2
 	var lastErr error
 	delay := time.Duration(0)
+	ctx := context.Background()
 	for attempt := 0; attempt <= retries; attempt++ {
 		if attempt > 0 {
 			log.Debug("retrying request", "attempt", attempt, "delay", delay, "error", fmt.Sprint(lastErr))
-			time.Sleep(delay)
+			if err := wait(ctx, delay); err != nil {
+				return nil, fmt.Errorf("%w (last error: %v)", err, lastErr)
+			}
 		}
 		req, err := build()
 		if err != nil {
 			return nil, err
 		}
+		ctx = req.Context()
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
 			delay = 500 * time.Millisecond << attempt
+			if !fitsDeadline(ctx, delay) {
+				return nil, lastErr // Spec 6.13: no wait past the deadline
+			}
 			continue
 		}
 		if !retryableStatus[resp.StatusCode] || attempt == retries {
@@ -54,12 +70,34 @@ func DoWithRetry(client *http.Client, build func() (*http.Request, error), log *
 				delay = retryAfter
 			}
 		}
+		if !fitsDeadline(ctx, delay) {
+			return resp, nil // Spec 6.13: no wait past the deadline — surface the answer
+		}
 		lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, req.URL.Host)
 		// Drain so the connection can be reused.
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
 	}
 	return nil, lastErr
+}
+
+// fitsDeadline reports whether a wait of d ends before the deadline of ctx
+// (Spec 6.13). A context without a deadline fits any wait.
+func fitsDeadline(ctx context.Context, d time.Duration) bool {
+	deadline, ok := ctx.Deadline()
+	return !ok || time.Now().Add(d).Before(deadline)
+}
+
+// wait sleeps for d, or until ctx is done.
+func wait(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // parseRetryAfter handles the delta-seconds and HTTP-date forms; 0 means

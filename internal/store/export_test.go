@@ -1,0 +1,17 @@
+package store
+
+import (
+	"context"
+	"io/fs"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// LoadMigrations exposes loadMigrations to the external tests.
+func LoadMigrations(fsys fs.FS) ([]Migration, error) { return loadMigrations(fsys) }
+
+// RunMigrations exposes the runner steps with a chosen file set and binary
+// schema version.
+func RunMigrations(ctx context.Context, conn *pgx.Conn, migs []Migration, appliedBy string, binarySchema int) (MigrateResult, error) {
+	return runMigrations(ctx, conn, migs, appliedBy, binarySchema)
+}

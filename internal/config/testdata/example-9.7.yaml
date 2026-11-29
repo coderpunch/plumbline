@@ -1,0 +1,72 @@
+# Spec 9.7 with the placeholders replaced by test values.
+schemaVersion: 1
+platform:
+  type: github
+  endpoint: https://api.github.com/
+github:
+  appId: 123456         # Q13 placeholder name
+timeZone: UTC
+schedulers:
+  hot: "0 * * * *"
+  cold: "5 * * * *"                               # hourly (Renovate spec Section 10.4 R7)
+  capped: "20 0 * * 0"                            # EE default
+  all: "30 0 1 * *"                               # EE default
+  remediate:
+    enabled: true                                 # Q5
+    minSeverity: HIGH                             # Q5
+webhook:
+  debounce: 10s
+tenants:
+  - id: coderpunch
+    orgs: [coderpunch]
+    trustTier: trusted                            # Q6
+    maxConcurrentJobs: 2                          # Q16
+    hostRulesFile: /etc/plumbline/secrets/tenants/coderpunch/host-rules.json   # GHCR read-only token (Q8)
+    mergeConfidence: false                        # OD-4
+pools:
+  - name: default
+    queues: [main]                                # not [all]: the canary and dry-run queues have their own pools (Section 12.10)
+    class: m
+    image: ghcr.io/coderpunch/plumbline-job:45.3.2@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    maxConcurrentJobs: 6
+    jobTimeoutMinutes: 50                         # Q9: maximum; M0 and M1 measure the run times
+    depot:
+      kv: rw
+      http: true
+      state: true
+      mergeConfidence: false
+    egress: public443                             # Q7
+rateLimits:
+  github:
+    monitoringEnabled: true
+    holdEnabled: true
+limits:
+  clusterMaxJobs: 6                               # Q16
+  perNodeMaxJobs: 2
+  tenantStartsPerMinute: 2
+depot:
+  mergeConfidence:
+    enabled: false                                # OD-4: off until the owner adds a Mend key
+api:
+  enabled: true
+  enableSystem: true
+  enableJobs: true
+  enableReporting: true
+  betaPackagesEnabled: true
+  enablePrometheusMetrics: false                  # port 9090 serves the metrics (Section 7.1)
+  enableExtension: true
+  compatMode: strict
+rbac:
+  enabled: true
+  oidcGroups:
+    k8s-admins: admin
+ui:
+  signInModes: [gateway]                          # Q15
+  publicUrl: https://plumbline.app.h3x.cat
+  gateway:
+    issuerUrl: https://auth.app.h3x.cat/realms/h3xinfra
+    audience: plumbline
+events:
+  sinks: []                                       # Q17: none, Loki reads stdout
+logStore:
+  type: postgres

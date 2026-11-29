@@ -1,6 +1,8 @@
 package httpx
 
 import (
+	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -103,5 +105,89 @@ func TestParseRetryAfter(t *testing.T) {
 	future := time.Now().Add(30 * time.Second).UTC().Format(http.TimeFormat)
 	if d := parseRetryAfter(future); d < 25*time.Second || d > 31*time.Second {
 		t.Errorf("http-date form = %s", d)
+	}
+}
+
+// TestDeadlineBoundsTotalWait: the context deadline bounds the total wait of
+// the retries (Spec 2.8.3, Spec 6.13). A retry whose wait would pass the
+// deadline is not made: the caller gets the last answer or network error at
+// once. A cancelled context ends a wait.
+func TestDeadlineBoundsTotalWait(t *testing.T) {
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closed.URL
+	closed.Close()
+
+	tests := []struct {
+		name       string
+		status     int    // answer of the server; 0 for a network error
+		retryAfter string // Retry-After of the answer
+		timeout    time.Duration
+		cancel     time.Duration // cancel the context after this time; 0 for none
+		wantStatus int           // 0 for an error
+		wantErr    error
+		wantCalls  int32
+		maxElapsed time.Duration
+	}{
+		{name: "429 with Retry-After past the deadline", status: http.StatusTooManyRequests, retryAfter: "2",
+			timeout: 500 * time.Millisecond, wantStatus: http.StatusTooManyRequests, wantCalls: 1, maxElapsed: 400 * time.Millisecond},
+		{name: "503 backoff past the deadline", status: http.StatusServiceUnavailable,
+			timeout: 300 * time.Millisecond, wantStatus: http.StatusServiceUnavailable, wantCalls: 1, maxElapsed: 250 * time.Millisecond},
+		{name: "second backoff past the deadline", status: http.StatusBadGateway,
+			timeout: 1200 * time.Millisecond, wantStatus: http.StatusBadGateway, wantCalls: 2, maxElapsed: 1100 * time.Millisecond},
+		{name: "network error backoff past the deadline", status: 0,
+			timeout: 300 * time.Millisecond, wantCalls: 1, maxElapsed: 250 * time.Millisecond},
+		{name: "cancel during the wait", status: http.StatusBadGateway,
+			timeout: time.Minute, cancel: 100 * time.Millisecond, wantErr: context.Canceled, wantCalls: 1, maxElapsed: 400 * time.Millisecond},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+			url := srv.URL
+			if tc.status == 0 {
+				url = closedURL
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), tc.timeout)
+			defer cancel()
+			if tc.cancel > 0 {
+				time.AfterFunc(tc.cancel, cancel)
+			}
+			build := func() (*http.Request, error) {
+				if tc.status == 0 {
+					calls.Add(1) // the closed server counts no call
+				}
+				return http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			}
+
+			start := time.Now()
+			resp, err := DoWithRetry(srv.Client(), build, silent)
+			elapsed := time.Since(start)
+			if resp != nil {
+				defer resp.Body.Close()
+			}
+			switch {
+			case tc.wantStatus != 0:
+				if err != nil || resp == nil || resp.StatusCode != tc.wantStatus {
+					t.Fatalf("resp=%v err=%v, want status %d", resp, err, tc.wantStatus)
+				}
+			case err == nil:
+				t.Fatalf("resp=%v, want an error", resp)
+			case tc.wantErr != nil && !errors.Is(err, tc.wantErr):
+				t.Fatalf("err=%v, want %v", err, tc.wantErr)
+			}
+			if got := calls.Load(); got != tc.wantCalls {
+				t.Errorf("calls = %d, want %d", got, tc.wantCalls)
+			}
+			if elapsed > tc.maxElapsed {
+				t.Errorf("returned after %s, want at most %s", elapsed, tc.maxElapsed)
+			}
+		})
 	}
 }

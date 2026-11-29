@@ -1,0 +1,435 @@
+package config
+
+import (
+	"fmt"
+	"path"
+	"reflect"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	_ "time/tzdata" // the binary embeds the zone database (Spec 4.4.4)
+)
+
+// validateTags applies the key rules of the struct tags (Spec 9.2): enum,
+// pattern, min, max; the checks of the types URL, Path, Cron, Scheduler and
+// OffOrCron. It walks the whole tree, the lists and maps too.
+func validateTags(cfg *Config, devMode bool) []Problem {
+	w := &tagWalker{devMode: devMode}
+	w.walkStruct(reflect.ValueOf(cfg).Elem(), "")
+	return w.problems
+}
+
+type tagWalker struct {
+	devMode  bool
+	problems []Problem
+}
+
+func (w *tagWalker) fail(path, format string, args ...any) {
+	w.problems = append(w.problems, Problem{Path: path, Message: fmt.Sprintf(format, args...)})
+}
+
+func (w *tagWalker) walkStruct(v reflect.Value, base string) {
+	t := v.Type()
+	for i := range t.NumField() {
+		f := t.Field(i)
+		key := yamlKey(f)
+		if !f.IsExported() || key == "" || key == "-" {
+			continue
+		}
+		w.walkValue(v.Field(i), f.Tag, joinPath(base, key))
+	}
+}
+
+func (w *tagWalker) walkValue(v reflect.Value, tag reflect.StructTag, p string) {
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return
+		}
+		w.walkValue(v.Elem(), tag, p)
+		return
+	}
+	if tag.Get("optional") == "true" && v.IsZero() {
+		return
+	}
+	switch v.Type() {
+	case reflect.TypeOf(URL("")):
+		if err := URL(v.String()).check(w.devMode); err != nil {
+			w.fail(p, "%v", err)
+		}
+		return
+	case reflect.TypeOf(Path("")):
+		if err := Path(v.String()).check(); err != nil {
+			w.fail(p, "%v", err)
+		}
+		return
+	case reflect.TypeOf(Cron("")):
+		if err := Cron(v.String()).check(); err != nil {
+			w.fail(p, "%v", err)
+		}
+		return
+	case reflect.TypeOf(Scheduler("")):
+		if err := Scheduler(v.String()).check(); err != nil {
+			w.fail(p, "must be off, always or a cron expression: %v", err)
+		}
+		return
+	case reflect.TypeOf(OffOrCron("")):
+		if err := OffOrCron(v.String()).check(); err != nil {
+			w.fail(p, "%v", err)
+		}
+		return
+	case renovateConfigType, durationType:
+		if v.Type() == durationType {
+			w.checkRange(p, tag, float64(v.Int()), true)
+		}
+		return
+	}
+	switch v.Kind() {
+	case reflect.String:
+		w.checkString(p, tag, v.String())
+	case reflect.Int:
+		w.checkRange(p, tag, float64(v.Int()), false)
+	case reflect.Float64:
+		w.checkRange(p, tag, v.Float(), false)
+	case reflect.Slice:
+		for i := range v.Len() {
+			w.walkValue(v.Index(i), tag, fmt.Sprintf("%s[%d]", p, i))
+		}
+	case reflect.Map:
+		keys := v.MapKeys()
+		sortValues(keys)
+		for _, k := range keys {
+			w.walkValue(v.MapIndex(k), tag, joinPath(p, k.String()))
+		}
+	case reflect.Struct:
+		w.walkStruct(v, p)
+	}
+}
+
+func (w *tagWalker) checkString(p string, tag reflect.StructTag, s string) {
+	if enum := tag.Get("enum"); enum != "" {
+		values := strings.Split(enum, "|")
+		if !contains(values, s) {
+			w.fail(p, "must be one of %s, got %q", strings.Join(values, ", "), s)
+			return
+		}
+	}
+	if pat := tag.Get("pattern"); pat != "" {
+		if !compiled(pat).MatchString(s) {
+			w.fail(p, "%q does not match %s", s, pat)
+		}
+	}
+}
+
+func (w *tagWalker) checkRange(p string, tag reflect.StructTag, x float64, isDuration bool) {
+	parse := func(s string) float64 {
+		if isDuration {
+			d, err := time.ParseDuration(s)
+			if err != nil {
+				panic("config: bad duration tag " + s)
+			}
+			return float64(d)
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			panic("config: bad range tag " + s)
+		}
+		return f
+	}
+	if lo := tag.Get("min"); lo != "" && x < parse(lo) {
+		w.fail(p, "must be %s or more, got %s", lo, formatNumber(x, isDuration))
+	}
+	if hi := tag.Get("max"); hi != "" && x > parse(hi) {
+		w.fail(p, "must be %s or less, got %s", hi, formatNumber(x, isDuration))
+	}
+}
+
+func formatNumber(x float64, isDuration bool) string {
+	if isDuration {
+		return time.Duration(x).String()
+	}
+	return strconv.FormatFloat(x, 'f', -1, 64)
+}
+
+var (
+	patternMu    sync.Mutex
+	patternCache = map[string]*regexp.Regexp{}
+)
+
+func compiled(pat string) *regexp.Regexp {
+	patternMu.Lock()
+	defer patternMu.Unlock()
+	re, ok := patternCache[pat]
+	if !ok {
+		re = regexp.MustCompile(pat)
+		patternCache[pat] = re
+	}
+	return re
+}
+
+func contains[T comparable](list []T, v T) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func sortValues(keys []reflect.Value) {
+	sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
+}
+
+// applyDerived sets the defaults that depend on the role or on another key
+// (Spec 9.2) and the time zone.
+func (l *loader) applyDerived() {
+	c := l.cfg
+	if !c.IsSet("database.maxConnections") {
+		c.Database.MaxConnections = roleMaxConnections[l.opts.Role]
+	}
+	if !c.IsSet("platform.webUrl") {
+		if host, err := DeriveGitHost(string(c.Platform.Endpoint)); err == nil {
+			c.Platform.WebURL = URL("https://" + host + "/")
+		}
+	}
+	for i := range c.Pools {
+		p := &c.Pools[i]
+		base := fmt.Sprintf("pools[%d]", i)
+		if !c.IsSet(base + ".class") {
+			p.Class = c.Limits.DefaultClass
+		}
+		if !c.IsSet(base + ".maxConcurrentJobs") {
+			p.MaxConcurrentJobs = c.Limits.ClusterMaxJobs
+		}
+		if !c.IsSet(base + ".jobTimeoutMinutes") {
+			p.JobTimeoutMinutes = c.Limits.JobTimeoutMinutes
+		}
+	}
+	if !c.IsSet("ui.github.redirectUri") && c.UI.PublicURL != "" {
+		c.UI.GitHub.RedirectURI = URL(strings.TrimRight(string(c.UI.PublicURL), "/") + "/oauth/github/callback")
+	}
+	loc, err := time.LoadLocation(c.TimeZone)
+	if err != nil || c.TimeZone == "" || c.TimeZone == "Local" {
+		l.add("timeZone", "%q is not an IANA time zone name (Spec 4.4.4)", c.TimeZone)
+		loc = time.UTC
+	}
+	c.Location = loc
+}
+
+// validateKeys applies the rules of single keys and key groups of Spec 9.2
+// that the tags cannot express. The rules across keys of Spec 9.8 are the
+// CHK functions.
+func (l *loader) validateKeys() {
+	c := l.cfg
+	// server.leaderLease (Spec 9.2, ADR-005).
+	if ll := c.Server.LeaderLease; ll.RenewEvery*2 >= ll.TTL {
+		l.add("server.leaderLease.renewEvery", "must be less than half of server.leaderLease.ttl (%s), got %s", ll.TTL, ll.RenewEvery)
+	}
+	// database.maxConnections: 1 or more when set; else the role default.
+	if c.IsSet("database.maxConnections") && c.Database.MaxConnections < 1 {
+		l.add("database.maxConnections", "must be 1 or more, got %d", c.Database.MaxConnections)
+	}
+	// database.iamAuth is M7 only (EE-093).
+	if c.Database.IAMAuth {
+		l.add("database.iamAuth", "true stops the start before M7 (EE-093)")
+	}
+	// sync.autodiscoverFilter (Spec 4.3.1).
+	for i, p := range c.Sync.AutodiscoverFilter {
+		if err := checkFilterPattern(p); err != nil {
+			l.add(fmt.Sprintf("sync.autodiscoverFilter[%d]", i), "%v", err)
+		}
+	}
+	l.validateWebhook()
+	// Queues (Spec 9.2 queues, Spec 9.6).
+	seen := map[string]bool{}
+	for i, q := range c.Queues {
+		p := fmt.Sprintf("queues[%d].name", i)
+		if q.Name == QueueMain || q.Name == QueueAll || q.Name == QueueNull {
+			l.add(p, "%q is reserved; main always exists (Spec 9.2)", q.Name)
+		}
+		if seen[q.Name] {
+			l.add(p, "duplicate queue name %q", q.Name)
+		}
+		seen[q.Name] = true
+	}
+	// Repository rules (Spec 9.2, Spec 4.3.1).
+	for i, r := range c.RepositoryRules {
+		base := fmt.Sprintf("repositoryRules[%d]", i)
+		if len(r.Match) == 0 {
+			l.add(base+".match", "must have at least one entry")
+		}
+		for j, m := range r.Match {
+			if err := checkFilterPattern(m); err != nil {
+				l.add(fmt.Sprintf("%s.match[%d]", base, j), "%v", err)
+			} else if !isPatternEntry(m) && !isRepoName(m) {
+				l.add(fmt.Sprintf("%s.match[%d]", base, j), "%q must be <org>/<repo> or a pattern", m)
+			}
+		}
+	}
+	// Tenants (Spec 9.2).
+	for i, t := range c.Tenants {
+		if len(t.Orgs) == 0 {
+			l.add(fmt.Sprintf("tenants[%d].orgs", i), "must have at least one organization")
+		}
+		for j, o := range t.Orgs {
+			if !isOrgName(o) {
+				l.add(fmt.Sprintf("tenants[%d].orgs[%d]", i, j), "%q is not an organization name", o)
+			}
+		}
+	}
+	// Pools (Spec 9.2).
+	for i, p := range c.Pools {
+		if len(p.Queues) == 0 {
+			l.add(fmt.Sprintf("pools[%d].queues", i), "must have at least one queue")
+		}
+		if p.DryRun == "full" {
+			if _, ok := p.RenovateConfig["dryRun"]; ok {
+				l.add(fmt.Sprintf("pools[%d].renovateConfig.dryRun", i), "no renovateConfig layer can set dryRun; use pools[].dryRun")
+			}
+		}
+	}
+	// depot.http.hosts (Spec 6.6).
+	hostSeen := map[string]bool{}
+	for i, h := range c.Depot.HTTP.Hosts {
+		if hostSeen[h.Host] {
+			l.add(fmt.Sprintf("depot.http.hosts[%d].host", i), "duplicate host %q", h.Host)
+		}
+		hostSeen[h.Host] = true
+	}
+	l.validateClasses()
+	// api.keys (Spec 8.3).
+	if k := c.API.Keys; k.DefaultLifetime > k.MaxLifetime {
+		l.add("api.keys.defaultLifetime", "must not be more than api.keys.maxLifetime (%s)", k.MaxLifetime)
+	}
+	// ui.oidc.scopes must contain openid (Spec 9.2).
+	if !contains(c.UI.OIDC.Scopes, "openid") {
+		l.add("ui.oidc.scopes", "must contain openid")
+	}
+	// logStore (Spec 9.2, Spec 3.5).
+	if c.LogStore.Type == "s3" && c.LogStore.S3.URL == "" {
+		l.add("logStore.s3.url", "is required with logStore.type: s3")
+	}
+	// Warnings (Spec 9.8).
+	if gh := c.RateLimits.GitHub; gh.HoldEnabled && !gh.MonitoringEnabled {
+		l.warn("rateLimits.github.holdEnabled", "true with monitoringEnabled: false; the hold has no data")
+	}
+	declared := map[string]bool{}
+	for _, q := range c.Queues {
+		declared[q.Name] = true
+	}
+	for i, p := range c.Pools {
+		for j, q := range p.Queues {
+			if q != QueueMain && q != QueueAll && !declared[q] {
+				l.warn(fmt.Sprintf("pools[%d].queues[%d]", i, j), "queue %q is not main, all or a declared queue; the API can make it later", q)
+			}
+		}
+	}
+}
+
+func (l *loader) validateWebhook() {
+	w := l.cfg.Webhook
+	// Plumbline does not offer the literal none (Spec 9.1 port table).
+	for i, p := range w.BranchPrefixes {
+		if strings.EqualFold(p, "none") {
+			l.add(fmt.Sprintf("webhook.branchPrefixes[%d]", i), "the literal none is not offered; the prefixes extend renovate/ (Spec 4.5)")
+		}
+	}
+	// The pattern rules of the prototype (prototype:internal/config/
+	// config.go:L331-L339, Spec 4.5.3).
+	for i, p := range w.PushExtraPatterns {
+		k := fmt.Sprintf("webhook.pushExtraPatterns[%d]", i)
+		if strings.Contains(p, "**") {
+			l.add(k, "%q: ** is not supported; a pattern without / already matches at any depth", p)
+		} else if _, err := path.Match(p, "probe"); err != nil {
+			l.add(k, "%q is not a valid glob", p)
+		}
+	}
+	if w.SkipSignatureVerification && !l.cfg.Process.DevMode {
+		l.add("webhook.skipSignatureVerification", "true needs PLUMBLINE_DEV_MODE=true (EE-038)")
+	}
+}
+
+func (l *loader) validateClasses() {
+	for name, cl := range l.cfg.Limits.Classes {
+		base := "limits.classes." + name
+		if name != "s" && name != "m" && name != "l" {
+			l.add(base, "unknown size class; the classes are s, m and l (Spec 5.6)")
+			continue
+		}
+		for _, q := range []struct {
+			key string
+			v   Quantity
+		}{
+			{"cpuRequest", cl.CPURequest}, {"cpuLimit", cl.CPULimit}, {"memory", cl.Memory},
+			{"tmp", cl.Tmp}, {"containerbase", cl.Containerbase},
+			{"ephemeralRequest", cl.EphemeralRequest}, {"ephemeralLimit", cl.EphemeralLimit},
+		} {
+			if q.v == "" {
+				l.add(base+"."+q.key, "is required")
+			}
+		}
+		if cl.CPURequest.MilliValue() > cl.CPULimit.MilliValue() {
+			l.add(base+".cpuRequest", "must not be more than cpuLimit")
+		}
+		if cl.EphemeralRequest.Bytes() > cl.EphemeralLimit.Bytes() {
+			l.add(base+".ephemeralRequest", "must not be more than ephemeralLimit")
+		}
+		// The ephemeral limit is larger than the sum of the two sizeLimit
+		// values (Spec 5.6.1).
+		if cl.EphemeralLimit.Bytes() <= cl.Tmp.Bytes()+cl.Containerbase.Bytes() {
+			l.add(base+".ephemeralLimit", "must be larger than tmp + containerbase (Spec 5.6.1)")
+		}
+		if int64(cl.NodeMaxMemoryMiB)*1024*1024 >= cl.Memory.Bytes() {
+			l.add(base+".nodeMaxMemoryMiB", "must be less than memory (Spec 9.2)")
+		}
+	}
+	for _, name := range []string{"s", "m", "l"} {
+		if _, ok := l.cfg.Limits.Classes[name]; !ok {
+			l.add("limits.classes."+name, "is required")
+		}
+	}
+}
+
+var (
+	orgNameRe  = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$`)
+	repoNameRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+$`)
+)
+
+// Design choice: an organization name is a GitHub login form; a repository
+// name is <org>/<repo> with the GitHub character set.
+func isOrgName(s string) bool  { return orgNameRe.MatchString(s) }
+func isRepoName(s string) bool { return repoNameRe.MatchString(s) }
+
+// isPatternEntry reports a glob or a regular expression in the
+// autodiscoverFilter format (Spec 4.3.1).
+func isPatternEntry(s string) bool {
+	return strings.HasPrefix(s, "!") || strings.HasPrefix(s, "/") || strings.ContainsAny(s, "*?[]{}")
+}
+
+// checkFilterPattern checks one pattern of the autodiscoverFilter format:
+// a /RE2/ or /RE2/i value must compile (Spec 4.3.1). The glob matcher is the
+// task of the sync package.
+func checkFilterPattern(p string) error {
+	s := strings.TrimPrefix(p, "!")
+	if s == "" {
+		return fmt.Errorf("empty pattern")
+	}
+	if !strings.HasPrefix(s, "/") {
+		return nil
+	}
+	body := strings.TrimPrefix(s, "/")
+	switch {
+	case strings.HasSuffix(body, "/i"):
+		body = "(?i)" + strings.TrimSuffix(body, "/i")
+	case strings.HasSuffix(body, "/"):
+		body = strings.TrimSuffix(body, "/")
+	default:
+		return fmt.Errorf("%q: a regular expression must have the form /<regex>/ or /<regex>/i", p)
+	}
+	if _, err := regexp.Compile(body); err != nil {
+		return fmt.Errorf("%q is not a valid RE2 expression: %v", p, err)
+	}
+	return nil
+}

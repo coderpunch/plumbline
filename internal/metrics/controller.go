@@ -1,0 +1,190 @@
+package metrics
+
+import (
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/coderpunch/plumbline/internal/model"
+)
+
+// Controller holds the metrics of the plumbline-controller leader (Spec
+// 10.4.5). They are registered at the start of the role but exported only
+// while this replica holds the lease controller: a standby exports only the
+// metrics of all roles and plumbline_leader. TakeLease and LoseLease switch
+// the export.
+type Controller struct {
+	gate  *gate
+	reset []interface{ Reset() } // the gauges of the leader view, cleared at a lease loss
+
+	LeaderEpoch             *prometheus.GaugeVec // lease
+	LeaderChanges           *prometheus.CounterVec
+	SchedulerFires          *prometheus.CounterVec // scheduler, result
+	SchedulerNextFire       *prometheus.GaugeVec   // scheduler
+	AppSyncLastSuccess      prometheus.Gauge
+	AppSyncDuration         *prometheus.HistogramVec // mode
+	AppSyncUnassigned       prometheus.Gauge
+	JobWaitTime             prometheus.Summary
+	JobWaitSeconds          *prometheus.HistogramVec // pool, queue_type
+	Dispatch                *prometheus.CounterVec   // pool, result
+	DispatchHeld            *prometheus.GaugeVec     // gate
+	ConfigCheckState        *prometheus.GaugeVec     // pool, state; use SetConfigCheckState
+	JobCapacity             prometheus.Gauge
+	KataNodes               *prometheus.GaugeVec // state
+	JobsActive              *prometheus.GaugeVec // pool, state
+	JobsOldestActive        prometheus.Gauge
+	JobPodPending           *prometheus.HistogramVec // pool
+	JobStartup              *prometheus.HistogramVec // pool
+	JobInfo                 *prometheus.GaugeVec     // job_pod, job_id, class; delete the series when the job ends
+	Jobs                    *prometheus.CounterVec   // pool, reason, outcome
+	JobFlags                *prometheus.CounterVec   // flag
+	JobDuration             *prometheus.HistogramVec // pool, class, outcome
+	JobRetries              *prometheus.CounterVec   // pool, cause
+	RepoInfraFailureRepeats *prometheus.CounterVec   // pool
+	TokenOperations         *prometheus.CounterVec   // op, result
+	GitHubRateRemaining     *prometheus.GaugeVec     // org, resource
+	GitHubRateLimit         *prometheus.GaugeVec     // org, resource
+	GitHubRateReset         *prometheus.GaugeVec     // org, resource
+	RateHoldActive          *prometheus.GaugeVec     // org
+	GitHubContentCreations  *prometheus.GaugeVec     // org, window
+	HostRuleValue           *prometheus.GaugeVec     // host, option
+	KubeRequests            *prometheus.CounterVec   // verb, resource, code
+	LogCaptureBytes         prometheus.Counter
+	LogCaptureErrors        *prometheus.CounterVec // kind
+	DepotKVUp               prometheus.Gauge
+	DepotKVUsedMemory       prometheus.Gauge
+	DepotKVMaxMemory        prometheus.Gauge
+	DepotKVEvictedKeys      prometheus.Counter
+	DepotKVKeyspaceHits     prometheus.Counter
+	DepotKVKeyspaceMisses   prometheus.Counter
+	DepotKVRestarts         prometheus.Counter
+	DepotKVACLUsers         prometheus.Gauge
+	DepotKVACLOperations    *prometheus.CounterVec // op, result
+	RetentionDeleted        *prometheus.CounterVec // target
+	RetentionLastSuccess    *prometheus.GaugeVec   // task
+	EventsDropped           *prometheus.CounterVec // stream (always "typed" here), sink
+	DBTableBytes            *prometheus.GaugeVec   // table
+}
+
+// LeaderSets are the fixed label sets of the controller that the YAML file
+// or the code gives (Spec 10.4.1).
+type LeaderSets struct {
+	Pools            []string // the pool names of the YAML file
+	Schedulers       []string // the scheduler_state names: the global schedulers and the rule schedulers (Spec 3.2.8, Spec 4.4.7)
+	Sinks            []string // the configured event sinks
+	RetentionTargets []string // the targets of the cleanups (Spec 3.6)
+}
+
+// NewController registers the leader metrics of plumbline-controller on reg.
+// They stay hidden until TakeLease.
+func NewController(reg prometheus.Registerer) (*Controller, error) {
+	b := newBuilder(controllerDefs)
+	m := &Controller{
+		LeaderEpoch:             b.gaugeVec("plumbline_leader_epoch"),
+		LeaderChanges:           b.counterVec("plumbline_leader_changes_total"),
+		SchedulerFires:          b.counterVec("plumbline_scheduler_fires_total"),
+		SchedulerNextFire:       b.gaugeVec("plumbline_scheduler_next_fire_timestamp_seconds"),
+		AppSyncLastSuccess:      b.gauge("plumbline_app_sync_last_success_timestamp_seconds"),
+		AppSyncDuration:         b.histogramVec("plumbline_app_sync_duration_seconds"),
+		AppSyncUnassigned:       b.gauge("plumbline_appsync_unassigned_installations"),
+		JobWaitTime:             b.summary("plumbline_job_wait_time", jobWaitObjectives),
+		JobWaitSeconds:          b.histogramVec("plumbline_job_wait_seconds"),
+		Dispatch:                b.counterVec("plumbline_dispatch_total"),
+		DispatchHeld:            b.gaugeVec("plumbline_dispatch_held"),
+		ConfigCheckState:        b.gaugeVec("plumbline_config_check_state"),
+		JobCapacity:             b.gauge("plumbline_job_capacity"),
+		KataNodes:               b.gaugeVec("plumbline_kata_nodes"),
+		JobsActive:              b.gaugeVec("plumbline_jobs_active"),
+		JobsOldestActive:        b.gauge("plumbline_jobs_oldest_active_seconds"),
+		JobPodPending:           b.histogramVec("plumbline_job_pod_pending_seconds"),
+		JobStartup:              b.histogramVec("plumbline_job_startup_seconds"),
+		JobInfo:                 b.gaugeVec("plumbline_job_info"),
+		Jobs:                    b.counterVec("plumbline_jobs_total"),
+		JobFlags:                b.counterVec("plumbline_job_flags_total"),
+		JobDuration:             b.histogramVec("plumbline_job_duration_seconds"),
+		JobRetries:              b.counterVec("plumbline_job_retries_total"),
+		RepoInfraFailureRepeats: b.counterVec("plumbline_repo_infra_failure_repeats_total"),
+		TokenOperations:         b.counterVec("plumbline_token_operations_total"),
+		GitHubRateRemaining:     b.gaugeVec("plumbline_github_rate_remaining"),
+		GitHubRateLimit:         b.gaugeVec("plumbline_github_rate_limit"),
+		GitHubRateReset:         b.gaugeVec("plumbline_github_rate_reset_timestamp_seconds"),
+		RateHoldActive:          b.gaugeVec("plumbline_rate_hold_active"),
+		GitHubContentCreations:  b.gaugeVec("plumbline_github_content_creations"),
+		HostRuleValue:           b.gaugeVec("plumbline_host_rule_value"),
+		KubeRequests:            b.counterVec("plumbline_kube_requests_total"),
+		LogCaptureBytes:         b.counter("plumbline_log_capture_bytes_total"),
+		LogCaptureErrors:        b.counterVec("plumbline_log_capture_errors_total"),
+		DepotKVUp:               b.gauge("plumbline_depot_kv_up"),
+		DepotKVUsedMemory:       b.gauge("plumbline_depot_kv_used_memory_bytes"),
+		DepotKVMaxMemory:        b.gauge("plumbline_depot_kv_maxmemory_bytes"),
+		DepotKVEvictedKeys:      b.counter("plumbline_depot_kv_evicted_keys_total"),
+		DepotKVKeyspaceHits:     b.counter("plumbline_depot_kv_keyspace_hits_total"),
+		DepotKVKeyspaceMisses:   b.counter("plumbline_depot_kv_keyspace_misses_total"),
+		DepotKVRestarts:         b.counter("plumbline_depot_kv_restarts_total"),
+		DepotKVACLUsers:         b.gauge("plumbline_depot_kv_acl_users"),
+		DepotKVACLOperations:    b.counterVec("plumbline_depot_kv_acl_operations_total"),
+		RetentionDeleted:        b.counterVec("plumbline_retention_deleted_total"),
+		RetentionLastSuccess:    b.gaugeVec("plumbline_retention_last_success_timestamp_seconds"),
+		EventsDropped:           b.counterVec("plumbline_events_dropped_total"),
+		DBTableBytes:            b.gaugeVec("plumbline_db_table_bytes"),
+	}
+	b.checkAllUsed()
+	m.gate = &gate{cs: b.cs}
+	if err := reg.Register(m.gate); err != nil {
+		return nil, err
+	}
+	// Design choice: the gauge vectors that describe the view of the leader
+	// (active jobs, gates, rate snapshots, ...) are cleared at a lease loss,
+	// so a later take on the same replica does not export old values before
+	// its first update. The gauges without labels keep their last value.
+	m.reset = []interface{ Reset() }{
+		m.LeaderEpoch, m.SchedulerNextFire, m.DispatchHeld, m.ConfigCheckState, m.KataNodes,
+		m.JobsActive, m.JobInfo, m.GitHubRateRemaining, m.GitHubRateLimit, m.GitHubRateReset,
+		m.RateHoldActive, m.GitHubContentCreations, m.HostRuleValue, m.RetentionLastSuccess, m.DBTableBytes,
+	}
+	return m, nil
+}
+
+// TakeLease starts the export of the leader metrics after a take of the
+// lease controller with the given epoch. It counts the take, sets the epoch
+// and makes the series of each counter with a fixed label set with 0 (Spec
+// 10.4.1: "The controller makes its leader series at each lease take").
+// Existing series keep their values.
+func (m *Controller) TakeLease(epoch int64, sets LeaderSets) {
+	pools := sets.Pools
+	ZeroInit(m.LeaderChanges, []string{leaseController})
+	ZeroInit(m.SchedulerFires, sets.Schedulers, schedulerResults)
+	ZeroInit(m.Dispatch, pools, dispatchResults)
+	ZeroInit(m.Jobs, pools, strs(model.Reasons), strs(model.Outcomes))
+	ZeroInit(m.JobFlags, strs(model.Flags))
+	ZeroInit(m.JobRetries, pools, retryCauses)
+	ZeroInit(m.RepoInfraFailureRepeats, pools)
+	ZeroInit(m.TokenOperations, tokenOps, tokenResults)
+	ZeroInit(m.LogCaptureErrors, logCaptureKinds)
+	ZeroInit(m.DepotKVACLOperations, aclOps, aclResults)
+	ZeroInit(m.RetentionDeleted, sets.RetentionTargets)
+	ZeroInit(m.EventsDropped, []string{streamTyped}, sets.Sinks)
+	m.LeaderEpoch.WithLabelValues(leaseController).Set(float64(epoch))
+	m.gate.on.Store(true)
+	m.LeaderChanges.WithLabelValues(leaseController).Inc()
+}
+
+// LoseLease stops the export of the leader metrics after a step-down or a
+// lost renewal (Spec 3.4.2).
+func (m *Controller) LoseLease() {
+	m.gate.on.Store(false)
+	for _, r := range m.reset {
+		r.Reset()
+	}
+}
+
+// SetConfigCheckState sets the series of the pool to 1 for state and to 0 for
+// the other four states: one series for each pool and state, and the series
+// of the current state is 1 (Spec 10.4.5, Spec 5.16).
+func (m *Controller) SetConfigCheckState(pool, state string) {
+	for _, s := range configCheckStates {
+		v := 0.0
+		if s == state {
+			v = 1
+		}
+		m.ConfigCheckState.WithLabelValues(pool, s).Set(v)
+	}
+}

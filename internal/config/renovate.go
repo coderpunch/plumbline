@@ -1,0 +1,196 @@
+package config
+
+import (
+	"fmt"
+	"sort"
+)
+
+// RenovateConfig is the Spec 9.2 type `object`: Renovate configuration
+// data of one layer (Spec 9.5). The values are JSON-like: map[string]any,
+// []any, string, int64, float64, bool and nil.
+type RenovateConfig map[string]any
+
+// Layer names one Renovate configuration layer of the YAML file (Spec 9.5).
+type Layer string
+
+// The layers of the YAML file (Spec 9.5, "Layers", orders 2 to 5).
+const (
+	LayerPool      Layer = "pool"
+	LayerTenant    Layer = "tenant"
+	LayerRule      Layer = "rule"
+	LayerRemediate Layer = "remediate"
+)
+
+// StructureChecker is check 1 of Spec 9.5: it checks one layer against
+// renovate-global-schema.json of the CLI version of the release (ADR-018)
+// and returns one message for each problem. The loader calls it for each
+// layer; Options.RenovateSchema provides it.
+type StructureChecker func(layer Layer, path string, cfg RenovateConfig) []string
+
+// FixedKeys are the keys of config.json that the controller writes. No
+// layer can set them (Spec 5.4.1). toolSettings.nodeMaxMemory is the one
+// nested fixed key.
+var FixedKeys = []string{
+	"platform", "endpoint", "token", "username", "gitAuthor", "repositories",
+	"autodiscover", "forkProcessing", "checkedBranches", "baseDir", "cacheDir",
+	"binarySource", "internalHostAccess", "exitCodeForErrors", "reportType",
+	"reportPath", "repositoryCache", "repositoryCacheType", "redisPrefix",
+	"cachePrivatePackages", "cacheHardTtlMinutes", "prFooter", "dryRun",
+	"mergeConfidenceEndpoint",
+}
+
+// refusedEverywhere are the options that no layer may hold (Spec 9.5,
+// Spec 5.4.1). The credential options come only from the tenant files.
+var refusedEverywhere = map[string]string{
+	"redisUrl":             "it breaks the one-repository model or the trust split (Spec 5.4.1)",
+	"autodiscoverFilter":   "it breaks the one-repository model or the trust split (Spec 5.4.1)",
+	"containerbaseDir":     "it breaks the one-repository model or the trust split (Spec 5.4.1)",
+	"writeDiscoveredRepos": "it breaks the one-repository model or the trust split (Spec 5.4.1)",
+	"dockerSidecarImage":   "the VM has no Docker daemon (Spec 5.4.5)",
+	"secrets":              "use tenants[].renovateSecretsFile; the ConfigMap is not secret",
+	"privateKey":           "use tenants[].privateKeyFile; the ConfigMap is not secret",
+	"privateKeyOld":        "use the tenant files; the ConfigMap is not secret",
+	"npmToken":             "use the tenant files; the ConfigMap is not secret",
+	"npmrc":                "use tenants[].npmrcFile; the ConfigMap is not secret",
+}
+
+// ExecOptions are the options that let job code run: pool layer only
+// (Spec 9.5, Spec 5.4.5, ADR-016).
+var ExecOptions = []string{
+	"allowedCommands", "allowShellExecutorForPostUpgradeCommands", "allowScripts",
+	"allowPlugins", "allowedUnsafeExecutions", "exposeAllEnv", "allowedEnv",
+	"customEnvVariables", "detectHostRulesFromEnv", "allowCustomCrateGitRegistries",
+	"allowCustomJuliaRegistries",
+}
+
+// IsExecConfig reports an exec pool: allowedCommands or
+// allowedUnsafeExecutions not empty, or allowScripts or allowPlugins true
+// (Spec 9.5).
+func IsExecConfig(rc RenovateConfig) bool {
+	if l, ok := rc["allowedCommands"].([]any); ok && len(l) > 0 {
+		return true
+	}
+	if l, ok := rc["allowedUnsafeExecutions"].([]any); ok && len(l) > 0 {
+		return true
+	}
+	if b, ok := rc["allowScripts"].(bool); ok && b {
+		return true
+	}
+	if b, ok := rc["allowPlugins"].(bool); ok && b {
+		return true
+	}
+	return false
+}
+
+// IsExecPool reports whether the pool is an exec pool (Spec 9.5).
+func (p Pool) IsExecPool() bool { return IsExecConfig(p.RenovateConfig) }
+
+// CheckLayerPolicy is check 2 of Spec 9.5: the table "Options that a layer
+// must not hold". It returns one message for each refused option; path is
+// the key path of the layer.
+//
+// Design choice: the policy also applies to the keys of a `force` object,
+// because the CLI applies `force` over all other settings
+// (renovate/lib/config/options/index.ts:L671-L679).
+func CheckLayerPolicy(layer Layer, path string, rc RenovateConfig) []Problem {
+	var out []Problem
+	add := func(p, format string, args ...any) {
+		out = append(out, Problem{Path: p, Message: fmt.Sprintf(format, args...)})
+	}
+	check := func(base string, obj map[string]any) {
+		for _, k := range sortedKeys(obj) {
+			kp := joinPath(base, k)
+			switch {
+			case contains(FixedKeys, k):
+				add(kp, "%s is a fixed key of config.json; no layer can set it (Spec 5.4.1)", k)
+			case refusedEverywhere[k] != "":
+				add(kp, "%s is refused in every layer: %s", k, refusedEverywhere[k])
+			case contains(ExecOptions, k) && layer != LayerPool:
+				add(kp, "%s is an exec option; only the pool layer can hold it (Spec 9.5, ADR-016)", k)
+			case k == "toolSettings":
+				if ts, ok := obj[k].(map[string]any); ok {
+					if _, fixed := ts["nodeMaxMemory"]; fixed {
+						add(kp+".nodeMaxMemory", "toolSettings.nodeMaxMemory is a fixed key; the size class sets it (Spec 5.4.1)")
+					}
+				}
+			case k == "hostRules":
+				out = append(out, checkLayerHostRules(kp, obj[k])...)
+			}
+		}
+		if layer == LayerPool {
+			if _, ok := obj["allowShellExecutorForPostUpgradeCommands"]; ok {
+				if l, ok := obj["allowedCommands"].([]any); !ok || len(l) == 0 {
+					add(joinPath(base, "allowShellExecutorForPostUpgradeCommands"), "needs allowedCommands (Spec 5.4.5)")
+				}
+			}
+		}
+	}
+	check(path, rc)
+	if force, ok := rc["force"].(map[string]any); ok {
+		check(joinPath(path, "force"), force)
+	}
+	return out
+}
+
+// checkLayerHostRules: a host rule of a layer must not hold token, password
+// or username; credentials come from the files of Spec 9.3 (Spec 9.5).
+func checkLayerHostRules(path string, v any) []Problem {
+	list, ok := v.([]any)
+	if !ok {
+		return []Problem{{Path: path, Message: "must be a list of host rules"}}
+	}
+	var out []Problem
+	for i, item := range list {
+		ip := fmt.Sprintf("%s[%d]", path, i)
+		obj, ok := item.(map[string]any)
+		if !ok {
+			out = append(out, Problem{Path: ip, Message: "must be a host rule object"})
+			continue
+		}
+		for _, k := range []string{"token", "password", "username"} {
+			if _, has := obj[k]; has {
+				out = append(out, Problem{Path: ip + "." + k, Message: k + " is refused in a host rule of a layer; credentials come from the tenant files (Spec 9.5)"})
+			}
+		}
+	}
+	return out
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// renovateLayer is one layer of the file with its key path.
+type renovateLayer struct {
+	layer Layer
+	path  string
+	cfg   RenovateConfig
+}
+
+// renovateLayers lists each renovateConfig and each preset of the file
+// (CHK-09).
+func (c *Config) renovateLayers() []renovateLayer {
+	var out []renovateLayer
+	for i, p := range c.Pools {
+		out = append(out, renovateLayer{LayerPool, fmt.Sprintf("pools[%d].renovateConfig", i), p.RenovateConfig})
+	}
+	for i, t := range c.Tenants {
+		out = append(out, renovateLayer{LayerTenant, fmt.Sprintf("tenants[%d].renovateConfig", i), t.RenovateConfig})
+		if t.Remediate != nil {
+			out = append(out, renovateLayer{LayerRemediate, fmt.Sprintf("tenants[%d].remediate.preset", i), t.Remediate.Preset})
+		}
+	}
+	for i, r := range c.RepositoryRules {
+		out = append(out, renovateLayer{LayerRule, fmt.Sprintf("repositoryRules[%d].renovateConfig", i), r.RenovateConfig})
+	}
+	out = append(out, renovateLayer{LayerRemediate, "schedulers.remediate.preset", c.Schedulers.Remediate.Preset})
+	for _, org := range sortedKeys(c.Schedulers.Remediate.Orgs) {
+		out = append(out, renovateLayer{LayerRemediate, "schedulers.remediate.orgs." + org + ".preset", c.Schedulers.Remediate.Orgs[org].Preset})
+	}
+	return out
+}

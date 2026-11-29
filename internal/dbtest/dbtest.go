@@ -1,8 +1,15 @@
-// Package dbtest provides scratch PostgreSQL databases for integration
-// tests. Tests are skipped unless TEST_DATABASE_URL points at a reachable
-// server (any user able to CREATE DATABASE, e.g. a throwaway
-// `docker run postgres` container). Each call creates a uniquely named
-// database so test packages running in parallel cannot interfere.
+// Package dbtest provides scratch PostgreSQL databases for integration tests
+// (Spec 3.7.8, port of prototype:internal/dbtest/dbtest.go).
+//
+// All tests share one disposable PostgreSQL instance. Each call of New makes
+// a new database plumbline_test_<12 hex> in it, owned by plumbline_migrate,
+// and runs all migrations. The four Plumbline roles have their real names,
+// because migration 0001 names them in its grants; the helper creates them
+// one time for the instance if they do not exist.
+//
+// The instance URL comes from PLUMBLINE_TEST_DATABASE_URL (Spec 9.3). It must
+// name a superuser, or a role that can create roles and databases. Without
+// the variable, local runs skip the test and CI runs (CI set) fail.
 package dbtest
 
 import (
@@ -12,38 +19,93 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/coderpunch/plumbline/internal/store"
 )
 
-// New creates a scratch database and returns a connection string for it. The
-// database is dropped when the test finishes.
-func New(t *testing.T) string {
+// The four database roles of Spec 3.2.2.
+const (
+	RoleMigrate    = "plumbline_migrate"
+	RoleController = "plumbline_controller"
+	RoleAPI        = "plumbline_api"
+	RoleWebhook    = "plumbline_webhook"
+)
+
+// Roles lists the four roles in a fixed order.
+var Roles = []string{RoleMigrate, RoleController, RoleAPI, RoleWebhook}
+
+// rolePassword is the login password of the test roles. The instance is
+// disposable and serves only tests.
+const rolePassword = "plumbline-test"
+
+// rolesLockKey serializes the role creation of parallel test processes on one
+// instance (ASCII "plbroles").
+const rolesLockKey int64 = 0x706c62726f6c6573
+
+// BaseURL returns the URL of the test instance. It skips the test when no URL
+// is set, or fails it in CI (Spec 3.7.8, Spec 13.1).
+//
+// Design choice: TEST_DATABASE_URL, the prototype variable, is a fallback for
+// PLUMBLINE_TEST_DATABASE_URL, so existing development setups keep working.
+func BaseURL(t testing.TB) string {
 	t.Helper()
-	base := os.Getenv("TEST_DATABASE_URL")
+	base := os.Getenv("PLUMBLINE_TEST_DATABASE_URL")
 	if base == "" {
-		t.Skip("TEST_DATABASE_URL not set; skipping database integration test")
+		base = os.Getenv("TEST_DATABASE_URL")
 	}
+	if base == "" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("PLUMBLINE_TEST_DATABASE_URL is not set; database tests must run in CI")
+		}
+		t.Skip("PLUMBLINE_TEST_DATABASE_URL not set; skipping database integration test")
+	}
+	return base
+}
+
+// New creates a scratch database, runs all migrations as plumbline_migrate
+// and returns a superuser connection string for it. The database is dropped
+// when the test finishes.
+func New(t testing.TB) string {
+	t.Helper()
+	u := NewEmpty(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := store.Migrate(ctx, URLAs(t, u, RoleMigrate), "dbtest"); err != nil {
+		t.Fatalf("migrating scratch database: %v", err)
+	}
+	return u
+}
+
+// NewEmpty is New without the migrations: the database exists, is owned by
+// plumbline_migrate and has no schema plumbline. The migration tests use it.
+func NewEmpty(t testing.TB) string {
+	t.Helper()
+	base := BaseURL(t)
 
 	var suffix [6]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
 		t.Fatal(err)
 	}
-	name := "renovate_test_" + hex.EncodeToString(suffix[:])
+	name := "plumbline_test_" + hex.EncodeToString(suffix[:])
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	admin, err := pgx.Connect(ctx, base)
 	if err != nil {
-		t.Fatalf("connecting to TEST_DATABASE_URL: %v", err)
+		t.Fatalf("connecting to the test instance: %v", err)
 	}
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		_ = admin.Close(ctx)
+	defer func() { _ = admin.Close(context.Background()) }()
+	if err := ensureRoles(ctx, admin); err != nil {
+		t.Fatalf("creating the Plumbline roles: %v", err)
+	}
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name+" OWNER "+RoleMigrate); err != nil {
 		t.Fatalf("creating scratch database: %v", err)
 	}
-	_ = admin.Close(ctx)
 
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -53,24 +115,71 @@ func New(t *testing.T) string {
 			t.Logf("dropping scratch database %s: %v", name, err)
 			return
 		}
-		defer admin.Close(ctx)
+		defer func() { _ = admin.Close(ctx) }()
 		// FORCE kicks any connection a test forgot to close.
 		if _, err := admin.Exec(ctx, fmt.Sprintf("DROP DATABASE %s WITH (FORCE)", name)); err != nil {
 			t.Logf("dropping scratch database %s: %v", name, err)
 		}
 	})
 
-	u, err := url.Parse(base)
+	pu, err := url.Parse(base)
 	if err != nil {
-		t.Fatalf("TEST_DATABASE_URL is not a URL: %v", err)
+		t.Fatalf("the test database URL is not a URL: %v", err)
 	}
-	u.Path = "/" + name
+	pu.Path = "/" + name
+	return pu.String()
+}
+
+// ensureRoles creates the four login roles one time for the instance. A
+// transaction-scoped advisory lock serializes parallel test processes. Roles
+// that exist stay as they are.
+func ensureRoles(ctx context.Context, admin *pgx.Conn) error {
+	tx, err := admin.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, rolesLockKey); err != nil {
+		return err
+	}
+	for _, role := range Roles {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, role).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		// No role owns a table except plumbline_migrate, and no role has
+		// BYPASSRLS (Spec 11.4.1).
+		if _, err := tx.Exec(ctx, fmt.Sprintf(
+			`CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`,
+			pgx.Identifier{role}.Sanitize(), rolePassword)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// URLAs returns connString with the user and password of one of the four
+// roles.
+func URLAs(t testing.TB, connString, role string) string {
+	t.Helper()
+	if !slices.Contains(Roles, role) {
+		t.Fatalf("unknown Plumbline role %q", role)
+	}
+	u, err := url.Parse(connString)
+	if err != nil {
+		t.Fatalf("the test database URL is not a URL: %v", err)
+	}
+	u.User = url.UserPassword(role, rolePassword)
 	return u.String()
 }
 
-// Conn opens a direct connection for fixture manipulation (aging heartbeats,
-// inspecting rows); closed automatically.
-func Conn(t *testing.T, connString string) *pgx.Conn {
+// Conn opens a direct superuser connection for fixtures (inserting rows,
+// inspecting rows); closed automatically. A superuser bypasses row-level
+// security.
+func Conn(t testing.TB, connString string) *pgx.Conn {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -80,4 +189,12 @@ func Conn(t *testing.T, connString string) *pgx.Conn {
 	}
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 	return conn
+}
+
+// ConnAs opens a connection that logs in as one of the four roles, to test
+// the grants and the row-level security (Spec 3.7.8, ST-09); closed
+// automatically.
+func ConnAs(t testing.TB, connString, role string) *pgx.Conn {
+	t.Helper()
+	return Conn(t, URLAs(t, connString, role))
 }
