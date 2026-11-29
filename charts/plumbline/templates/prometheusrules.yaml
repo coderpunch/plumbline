@@ -1,0 +1,37 @@
+{{- /* Spec 10.4.8, Spec 10.5.2: the PrometheusRule plumbline with the groups
+plumbline.rules (the alerts of Spec 10.5), plumbline-depot (Spec 6.10) and
+plumbline-job-resources (Spec 10.4.9), and the PrometheusRule
+plumbline-ee-metric-names (ADR-011). The rule text is in files/rules/, a
+verbatim copy of the specification; charts/chart_test.go compares them. */ -}}
+{{- if .Values.prometheusRules.enabled }}
+{{- $ns := default .Release.Namespace .Values.prometheusRules.namespace }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: plumbline
+  namespace: {{ $ns }}
+  labels:
+    {{- include "plumbline.commonLabels" . | nindent 4 }}
+    {{- with .Values.prometheusRules.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    {{- .Files.Get "files/rules/plumbline.rules.yaml" | nindent 4 }}
+    {{- .Files.Get "files/rules/plumbline-depot.yaml" | nindent 4 }}
+    {{- .Files.Get "files/rules/plumbline-job-resources.yaml" | nindent 4 }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: plumbline-ee-metric-names
+  namespace: {{ $ns }}
+  labels:
+    {{- include "plumbline.commonLabels" . | nindent 4 }}
+    {{- with .Values.prometheusRules.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    {{- .Files.Get "files/rules/plumbline-ee-metric-names.yaml" | nindent 4 }}
+{{- end }}

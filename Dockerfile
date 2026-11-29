@@ -1,50 +1,71 @@
-# Renovate Orchestrator
+# syntax=docker/dockerfile:1
+# The server image ghcr.io/coderpunch/plumbline (Plumbline spec Section 10.9.1,
+# Section 2.8.4): one static binary for all roles. PLUMBLINE_ROLE selects
+# webhook, api, controller or depot-http. The image contains no Renovate; the
+# job image (images/job/) starts FROM the Renovate image instead (ADR-007).
 #
-# Stage 1 builds the Go orchestrator (single dependency: pgx, the PostgreSQL
-# driver behind optional job persistence — everything else is stdlib).
-# The runtime image is the official Renovate image (v43, "-full" flavor with
-# all package managers pre-installed so runs don't download tools at runtime);
-# the orchestrator adds GitHub App authentication, a webhook server, and Azure
-# Container Registry auth via AKS workload identity.
-#
-# Build:  docker build -t <registry>/renovate-orchestrator:<tag> .
+# Build:  docker build --build-arg VERSION=<version> --build-arg REVISION=<git sha> \
+#           -t ghcr.io/coderpunch/plumbline:<version> .
+#         (multi-platform: --platform linux/amd64,linux/arm64)
 # Test:   docker build --target test .
-ARG RENOVATE_VERSION=43-full
+#
+# Renovate updates the two digests through a normal pull request.
+ARG GO_IMAGE=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018
+# Design choice: distroless static nonroot (UID 65532) as the runtime base. It
+# has the public CA bundle that the roles need for api.github.com and no shell.
+ARG RUNTIME_IMAGE=gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
-FROM golang:1.26 AS build
+# --- build stage: the static binary (prototype:Dockerfile:L21) ---
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
 WORKDIR /src
-# Module downloads as their own layer: source edits don't re-download.
+# The toolchain of the image, never a download (Spec 11.10.2: exact tool versions).
+ENV GOTOOLCHAIN=local
+# Module downloads as their own layer: source edits do not download again.
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/renovate-orchestrator ./cmd/renovate-orchestrator
+ARG TARGETOS
+ARG TARGETARCH
+ARG VERSION=dev
+ARG REVISION=unknown
+# Design choice: main.version and main.revision feed plumbline_build_info
+# (Spec 10.4.2); -X sets them only if cmd/plumbline declares them.
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION} -X main.revision=${REVISION}" \
+    -o /out/plumbline ./cmd/plumbline
 
-# --- test stage: `docker build --target test .` ---
+# --- test stage: `docker build --target test .` (prototype:Dockerfile:L23-L25) ---
+# gofmt, go vet and go test -race. The tests read the specification, the Mend
+# files, the job wrapper and the charts, so the stage copies them too. The
+# database tests and the chart tests skip here (no database, no helm, no CI
+# variable); the CI workflow runs them.
 FROM build AS test
-RUN test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...
+COPY charts ./charts
+COPY docs ./docs
+COPY third_party ./third_party
+COPY images ./images
+RUN test -z "$(gofmt -l cmd internal charts)" \
+    && go vet ./... \
+    && CGO_ENABLED=1 go test -race ./...
 
-FROM renovate/renovate:${RENOVATE_VERSION} AS base
-
-LABEL org.opencontainers.image.title="renovate-orchestrator" \
-      org.opencontainers.image.description="Self-hosted Renovate with GitHub App auth (github.com/ghe.com), webhooks, and ACR workload-identity auth"
-
-# Copy from the *test* stage (which inherits /out from build) so the default
-# build cannot produce an image without gofmt/vet/tests having passed.
-COPY --from=test /out/renovate-orchestrator /usr/local/bin/renovate-orchestrator
-
-ENV PORT=8080
-EXPOSE 8080
-
-# The base image already runs as the non-root 'ubuntu' user (UID 12021, GID 0).
-USER 12021
-
-# Keep the upstream entrypoint: it sources the containerbase environment and
-# execs through dumb-init (proper PID-1 signal forwarding). Because the first
-# CMD element is an executable command, the wrapper runs it verbatim instead
-# of prepending "renovate".
-ENTRYPOINT ["/usr/local/sbin/renovate-entrypoint.sh"]
-CMD ["renovate-orchestrator", "serve"]
-
-# Default build target is the runtime image.
-FROM base AS final
+# --- runtime image ---
+FROM ${RUNTIME_IMAGE} AS final
+ARG VERSION=dev
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="plumbline" \
+      org.opencontainers.image.description="Plumbline, a self-hosted orchestrator for the Renovate CLI on Kubernetes" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.source="https://github.com/coderpunch/plumbline" \
+      org.opencontainers.image.licenses="MIT"
+# Copy from the test stage (which inherits /out from build), so the default
+# build cannot produce an image without gofmt, vet and the tests
+# (prototype:Dockerfile:L32-L34).
+COPY --from=test /out/plumbline /usr/local/bin/plumbline
+# Ports by role (Spec 10.9.1): 8080 HTTP, 8443 depot-http mirror or HTTPS,
+# 8444 job API, 8445 depot-http admin, 9090 metrics.
+EXPOSE 8080 8443 8444 8445 9090
+# A non-root numeric user (Spec 10.9.1); the chart sets the same UID.
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/plumbline"]

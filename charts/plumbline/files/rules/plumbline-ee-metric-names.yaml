@@ -1,0 +1,22 @@
+# Verbatim copy of the rule group of Spec 10.4.8. Do not edit: charts/chart_test.go
+# compares this group with the specification.
+- name: plumbline-ee-metric-names.rules
+  interval: 30s
+  rules:
+    # Two API replicas export the same gauge values: take the maximum.
+    - record: mend_renovate_queue_size
+      expr: max by (queue_type) (plumbline_queue_size)
+    - record: mend_renovate_queue_max_wait
+      expr: max by (queue_type) (plumbline_queue_max_wait)
+    - record: mend_renovate_worker_queue_size
+      expr: max by (queue, schedule, status) (plumbline_worker_queue_size)
+    - record: mend_renovate_worker_queue_max_wait
+      expr: max by (queue, schedule) (plumbline_worker_queue_max_wait)
+    # Only the leader observes the summary. After a leader change the
+    # new leader starts at zero; sums over the replicas stay correct.
+    - record: mend_renovate_job_wait_time
+      expr: max by (quantile) (plumbline_job_wait_time)
+    - record: mend_renovate_job_wait_time_sum
+      expr: sum(plumbline_job_wait_time_sum)
+    - record: mend_renovate_job_wait_time_count
+      expr: sum(plumbline_job_wait_time_count)

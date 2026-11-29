@@ -1,0 +1,146 @@
+{{- /* Spec 10.9.2 (EE-240), Spec 6.2, Spec 12.4.2, Spec 12.4.3: Deployment
+depot-kv (Valkey without persistence, 1 replica, ADR-009), its ConfigMap
+depot-kv (valkey.conf of Spec 6.2 without the user lines, plus aclfile) and
+its Service. The ACL lines are only in the Secret depotKv.aclSecret (key
+users.acl), because Valkey refuses users in the configuration file together
+with an aclfile. */ -}}
+{{- if .Values.depotKv.enabled }}
+{{- $comp := "depotKv" }}
+{{- $vals := .Values.depotKv }}
+{{- if not (regexMatch "^[^@]+@sha256:[0-9a-f]{64}$" (default "" $vals.image.tag)) }}
+{{- fail "depotKv.image.tag is required with depotKv.enabled and must be <tag>@sha256:<index digest> (Spec 10.9.4)" }}
+{{- end }}
+{{- if not $vals.aclSecret }}{{ fail "depotKv.aclSecret is required with depotKv.enabled (Spec 10.9.4)" }}{{ end }}
+{{- if not $vals.tlsSecret }}{{ fail "depotKv.tlsSecret is required with depotKv.enabled (Spec 10.9.4)" }}{{ end }}
+{{- $conf := printf `port 0
+tls-port 6379
+tls-cert-file /tls/tls.crt
+tls-key-file /tls/tls.key
+tls-ca-cert-file /tls/ca.crt
+tls-auth-clients no
+save ""
+maxmemory %s
+maxmemory-policy allkeys-lru
+aclfile /acl/users.acl` $vals.maxmemory }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: depot-kv
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ $comp) | nindent 4 }}
+data:
+  valkey.conf: |
+    {{- $conf | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: depot-kv
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ $comp) | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "plumbline.selectorLabels" (list $ $comp) | nindent 4 }}
+  ports:
+    - {name: valkey, port: 6379, targetPort: valkey, protocol: TCP}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: depot-kv
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ $comp) | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "plumbline.selectorLabels" (list $ $comp) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "plumbline.labels" (list $ $comp) | nindent 8 }}
+      annotations:
+        checksum/valkey-conf: {{ $conf | sha256sum }}
+        {{- with $vals.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- include "plumbline.podCommon" (list $ $comp) | nindent 6 }}
+      # depot-kv runs as the user valkey (UID 999) with a read-only root
+      # file system and no persistence (Spec 12.4.2).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: valkey
+          image: {{ $vals.image.repository }}:{{ $vals.image.tag }}
+          imagePullPolicy: IfNotPresent
+          {{- if $vals.restartOnCertificateChange }}
+          # Copy the certificate that Valkey loads, then start Valkey. The
+          # liveness check compares the copy with the mounted file, which the
+          # kubelet updates after a renewal (Spec 12.4.2).
+          command: [/bin/sh, -c, "cp /tls/tls.crt /run/depot-kv/tls.crt.loaded && exec valkey-server /etc/valkey/valkey.conf"]
+          {{- else }}
+          command: [valkey-server, /etc/valkey/valkey.conf]
+          {{- end }}
+          ports:
+            - {name: valkey, containerPort: 6379, protocol: TCP}
+          {{- if $vals.restartOnCertificateChange }}
+          livenessProbe:
+            exec:
+              command: [cmp, -s, /tls/tls.crt, /run/depot-kv/tls.crt.loaded]
+            periodSeconds: 60
+            timeoutSeconds: 2
+            failureThreshold: 3
+          {{- end }}
+          readinessProbe:
+            tcpSocket: {port: valkey}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          resources:
+            {{- toYaml $vals.resources | nindent 12 }}
+          {{- include "plumbline.containerSecurityContext" . | nindent 10 }}
+          volumeMounts:
+            - {name: conf, mountPath: /etc/valkey, readOnly: true}
+            - {name: acl, mountPath: /acl, readOnly: true}
+            - {name: tls, mountPath: /tls, readOnly: true}
+            - {name: run, mountPath: /run/depot-kv}
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: conf
+          configMap:
+            name: depot-kv
+            items:
+              - {key: valkey.conf, path: valkey.conf}
+        - name: acl
+          secret:
+            secretName: {{ $vals.aclSecret }}
+            defaultMode: 288
+            items:
+              - {key: users.acl, path: users.acl}
+        # No subPath: the kubelet updates the files of a Secret volume after
+        # a renewal (Spec 12.4.2).
+        - name: tls
+          secret:
+            secretName: {{ $vals.tlsSecret }}
+            defaultMode: 288
+        - name: run
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        # Design choice: an empty /data, the working directory of the image;
+        # Valkey writes nothing there with save "" and AOF off.
+        - name: data
+          emptyDir:
+            sizeLimit: 16Mi
+{{- end }}

@@ -1,0 +1,80 @@
+{{- /* Spec 5.8.3, Spec 11.4.2, Spec 12.2.3: the Role plumbline-controller in the
+job namespace, the ClusterRole plumbline-controller-nodes, their bindings to
+the ServiceAccount of plumbline-controller, and the ServiceAccount
+plumbline-job without a token and without a binding. The controller has no
+update of Pods, no pods/exec and no pods/ephemeralcontainers (ADR-013). */ -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: plumbline-controller
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "jobns.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, get, list, watch, delete]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create, get, list, watch, delete, patch]
+  - apiGroups: [""]
+    resources: [resourcequotas]           # gate quota (Section 4.9)
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: plumbline-controller
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "jobns.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: plumbline-controller
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.controller.serviceAccount.name }}
+    namespace: {{ .Values.controller.serviceAccount.namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: plumbline-controller-nodes
+  labels:
+    {{- include "jobns.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [namespaces]               # probe of the gate kube-api (Section 4.9)
+    resourceNames: [{{ .Values.namespace }}]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: plumbline-controller-nodes
+  labels:
+    {{- include "jobns.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: plumbline-controller-nodes
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.controller.serviceAccount.name }}
+    namespace: {{ .Values.controller.serviceAccount.namespace }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: plumbline-job
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "jobns.labels" . | nindent 4 }}
+automountServiceAccountToken: false

@@ -1,0 +1,24 @@
+{{- /* Spec 10.9.4, Spec 12.5.1: the HTTPRoute plumbline-webhook, POST /webhook
+only (EE-177). The HMAC check of the role is the control (EE-038). */ -}}
+{{- if .Values.webhookRoute.enabled }}
+{{- if not .Values.webhookRoute.parentRefs }}{{ fail "webhookRoute.parentRefs is required with webhookRoute.enabled (Spec 10.9.4)" }}{{ end }}
+{{- if not .Values.webhookRoute.hostnames }}{{ fail "webhookRoute.hostnames is required with webhookRoute.enabled (Spec 10.9.4)" }}{{ end }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "plumbline.fullname" (list $ "webhook") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ "webhook") | nindent 4 }}
+spec:
+  parentRefs:
+    {{- toYaml .Values.webhookRoute.parentRefs | nindent 4 }}
+  hostnames:
+    {{- toYaml .Values.webhookRoute.hostnames | nindent 4 }}
+  rules:
+    - matches:
+        - path: {type: Exact, value: /webhook}
+          method: POST
+      backendRefs:
+        - {name: {{ include "plumbline.fullname" (list $ "webhook") }}, port: 8080}
+{{- end }}

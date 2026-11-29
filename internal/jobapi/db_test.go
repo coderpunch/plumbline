@@ -1,0 +1,696 @@
+package jobapi
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/klauspost/compress/gzip"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+
+	"github.com/coderpunch/plumbline/internal/apierr"
+	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/dbtest"
+	"github.com/coderpunch/plumbline/internal/logstore"
+	"github.com/coderpunch/plumbline/internal/logstore/logstoretest"
+	"github.com/coderpunch/plumbline/internal/metrics"
+	"github.com/coderpunch/plumbline/internal/queue"
+)
+
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
+func (s *syncBuf) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+type tenv struct {
+	*logstoretest.Env
+	svc *Service
+	h   *Handler
+	m   *metrics.API
+	log *syncBuf
+}
+
+// newEnv runs the service as the role plumbline_api (Spec 3.2.12), so each
+// test also checks the grants of the role.
+func newEnv(t *testing.T, lim Limits) *tenv {
+	t.Helper()
+	env := logstoretest.New(t)
+	stores, err := logstore.NewStores(config.LogStore{}, env.API)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := metrics.NewAPI(prometheus.NewRegistry(), metrics.APISets{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := &syncBuf{}
+	log := slog.New(slog.NewTextHandler(buf, nil))
+	if lim.DiskFilters == nil {
+		lim.DiskFilters = []string{"/dev/**"}
+	}
+	svc, err := NewService(Options{Pool: env.API, Artifacts: logstore.NewArtifacts(stores, 30, log),
+		Tasks: queue.NewTasks(env.API, nil), Limits: lim, Metrics: m, Log: log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &tenv{Env: env, svc: svc, h: NewHandler(svc, "1.2.3", m, log), m: m, log: buf}
+}
+
+// value reads a counter (testutil needs a module that go.sum does not have).
+func value(c prometheus.Counter) float64 {
+	var m dto.Metric
+	if err := c.Write(&m); err != nil {
+		return -1
+	}
+	return m.GetCounter().GetValue()
+}
+
+func sha(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
+
+type req struct {
+	method, path, token string
+	body                []byte
+	hdr                 map[string]string
+}
+
+func (e *tenv) do(r req) *httptest.ResponseRecorder {
+	hr := httptest.NewRequest(r.method, "https://plumbline-api.plumbline.svc:8444"+r.path, bytes.NewReader(r.body))
+	if r.token != "" {
+		hr.Header.Set("Authorization", "Bearer "+r.token)
+	}
+	for k, v := range r.hdr {
+		if v == "" {
+			hr.Header.Del(k)
+		} else {
+			hr.Header.Set(k, v)
+		}
+	}
+	w := httptest.NewRecorder()
+	e.h.ServeHTTP(w, hr)
+	return w
+}
+
+// put sends an upload as the wrapper does: gzip, with the SHA-256 of the
+// decoded body (Spec 5.3.4). hdr overrides headers ("" removes one).
+func (e *tenv) put(path, token string, body []byte, hdr map[string]string) *httptest.ResponseRecorder {
+	h := map[string]string{"Content-Encoding": "gzip", HeaderContentSHA256: sha(body),
+		"Content-Type": "application/octet-stream"}
+	for k, v := range hdr {
+		h[k] = v
+	}
+	raw := body
+	if h["Content-Encoding"] == "gzip" {
+		raw = gz(body)
+	}
+	return e.do(req{method: http.MethodPut, path: path, token: token, body: raw, hdr: h})
+}
+
+func code(t *testing.T, w *httptest.ResponseRecorder) apierr.Code {
+	t.Helper()
+	if w.Body.Len() == 0 {
+		return ""
+	}
+	var body apierr.ErrorResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("body %q: %v", w.Body.String(), err)
+	}
+	if body.Reason == "" || body.URL == "" {
+		t.Errorf("ErrorResponse without reason or url: %s", w.Body.String())
+	}
+	if w.Code == http.StatusConflict && body.Reason != string(body.PlumblineCode) {
+		t.Errorf("409 reason %q, want the machine code (job API is strict, Spec 7.2)", body.Reason)
+	}
+	return body.PlumblineCode
+}
+
+func expect(t *testing.T, w *httptest.ResponseRecorder, status int, c apierr.Code) {
+	t.Helper()
+	if w.Code != status {
+		t.Fatalf("status %d, want %d; body %s", w.Code, status, w.Body.String())
+	}
+	if got := code(t, w); got != c {
+		t.Fatalf("plumblineCode %q, want %q", got, c)
+	}
+}
+
+var statsBody = []byte(`{"exitCode":0,"sigterm":false,"disks":[` +
+	`{"source":"/dev/vdb","target":"/tmp","sizeBytes":1000,"usedBytes":800,"usedPercent":80},` +
+	`{"source":"/dev/vdc","target":"/opt/containerbase","sizeBytes":1000,"usedBytes":100,"usedPercent":10}]}`)
+
+func cacheFile(repo string, rev int, payload string) []byte {
+	return fmt.Appendf(nil, `{"revision":%d,"repository":%q,"fingerprint":"fp","payload":%q,"hash":"h"}`, rev, repo, payload)
+}
+
+// TestAuthentication checks the credential of Spec 7.5 on each path: a
+// request without a valid job API token gets 401 without a body; an
+// expired or revoked token is not valid; another credential is not
+// accepted (Spec 8.4). The counters of Spec 10.4.4 count the checks.
+func TestAuthentication(t *testing.T) {
+	e := newEnv(t, Limits{})
+	job := e.ActiveJob(t, "coderpunch/auth")
+	expired, _ := e.AddToken(t, job, -time.Second)
+	revoked, revokedHash := e.AddToken(t, job, time.Hour)
+	e.Exec(t, `UPDATE plumbline.job_token SET revoked_at = now() WHERE token_hash = $1`, revokedHash[:])
+	unknown, _, _ := NewToken()
+
+	routes := []struct {
+		method, path string
+		body         []byte
+	}{
+		{http.MethodGet, PathRepoCache, nil},
+		{http.MethodPut, PathStats, statsBody},
+		{http.MethodPut, PathLog, []byte("{}\n")},
+		{http.MethodPut, PathReport, []byte(`{}`)},
+		{http.MethodPut, PathRepoCache, cacheFile("coderpunch/auth", 1, "p")},
+	}
+	bad := []struct{ name, header string }{
+		{"no header", ""},
+		{"basic", "Basic dXNlcjpwYXNz"},
+		{"bearer without token", "Bearer "},
+		{"not a token", "Bearer not-a-token"},
+		{"unknown token", "Bearer " + unknown},
+		{"expired", "Bearer " + expired},
+		{"revoked", "Bearer " + revoked},
+		{"server secret", "Bearer " + strings.Repeat("s", 64)},
+	}
+	for _, rt := range routes {
+		for _, b := range bad {
+			t.Run(rt.method+" "+rt.path+" "+b.name, func(t *testing.T) {
+				w := e.do(req{method: rt.method, path: rt.path, body: rt.body,
+					hdr: map[string]string{"Authorization": b.header, HeaderContentSHA256: sha(rt.body)}})
+				if w.Code != http.StatusUnauthorized || w.Body.Len() != 0 {
+					t.Fatalf("%d %q", w.Code, w.Body.String())
+				}
+				if w.Header().Get("Cache-Control") != "no-store" {
+					t.Error("Cache-Control")
+				}
+			})
+		}
+		t.Run(rt.method+" "+rt.path+" good token", func(t *testing.T) {
+			w := e.do(req{method: rt.method, path: rt.path, token: job.Token, body: rt.body,
+				hdr: map[string]string{HeaderContentSHA256: sha(rt.body)}})
+			if w.Code == http.StatusUnauthorized {
+				t.Fatalf("good token refused")
+			}
+		})
+	}
+	if got := value(e.m.AuthRequests.WithLabelValues("job-token", "denied")); got != 10 {
+		t.Errorf("denied %v, want 10 (expired and revoked on 5 routes)", got)
+	}
+	if got := value(e.m.AuthRequests.WithLabelValues("job-token", "ok")); got != 5 {
+		t.Errorf("ok %v", got)
+	}
+	if got := value(e.m.Ingest.WithLabelValues(KindStats, "unauthorized")); got != float64(len(bad)) {
+		t.Errorf("unauthorized stats %v", got)
+	}
+	if strings.Contains(e.log.String(), job.Token) || strings.Contains(e.log.String(), expired) {
+		t.Error("a token is in the log")
+	}
+}
+
+// TestTokenGraceAfterPodEnd checks Spec 7.5 "Cancel and the job API": after
+// the Pod end, expires_at is now plus limits.jobTokenGrace; until then the
+// wrapper can send stats, log and report; after it each call gets 401.
+func TestTokenGraceAfterPodEnd(t *testing.T) {
+	e := newEnv(t, Limits{})
+	job := e.ActiveJob(t, "coderpunch/grace")
+	// The "Pod ended" write of Spec 3.3.6 with a grace of 60 s.
+	e.Exec(t, `UPDATE plumbline.job SET state = 'finishing', finishing_at = now() WHERE id = $1`, job.ID)
+	e.Exec(t, `UPDATE plumbline.job_token SET expires_at = now() + make_interval(secs => 60) WHERE job_id = $1`, job.ID)
+	expect(t, e.put(PathStats, job.Token, []byte(`{"exitCode":143,"sigterm":true,"disks":[]}`), nil), 204, "")
+	expect(t, e.put(PathLog, job.Token, []byte("{\"msg\":\"partial\"}\n"), nil), 204, "")
+	expect(t, e.put(PathReport, job.Token, []byte(`{"repositories":{}}`), nil), 204, "")
+	// The grace ends.
+	e.Exec(t, `UPDATE plumbline.job_token SET expires_at = now() - interval '1 second' WHERE job_id = $1`, job.ID)
+	for _, p := range []string{PathStats, PathLog, PathReport, PathRepoCache} {
+		if w := e.put(p, job.Token, []byte(`{}`), nil); w.Code != 401 {
+			t.Errorf("%s after the grace: %d", p, w.Code)
+		}
+	}
+}
+
+// TestRoutes checks the paths and methods of Spec 7.5 and the headers of
+// Spec 7.2 on each response.
+func TestRoutes(t *testing.T) {
+	e := newEnv(t, Limits{})
+	job := e.ActiveJob(t, "coderpunch/routes")
+	w := e.do(req{method: http.MethodGet, path: "/job/v1/other", token: job.Token})
+	if w.Code != 404 {
+		t.Errorf("unknown path %d", w.Code)
+	}
+	for _, c := range []struct{ method, path, allow string }{
+		{http.MethodGet, PathStats, "PUT"}, {http.MethodPost, PathLog, "PUT"}, {http.MethodDelete, PathRepoCache, "GET, PUT"},
+	} {
+		w := e.do(req{method: c.method, path: c.path, token: job.Token})
+		if w.Code != 405 || w.Header().Get("Allow") != c.allow {
+			t.Errorf("%s %s: %d %q", c.method, c.path, w.Code, w.Header().Get("Allow"))
+		}
+	}
+	w = e.put(PathStats, job.Token, statsBody, nil)
+	h := w.Header()
+	if h.Get("Cache-Control") != "no-store" || h.Get(apierr.HeaderVersion) != "1.2.3" {
+		t.Errorf("headers %v", h)
+	}
+	if _, err := uuid.Parse(h.Get(apierr.HeaderRequestID)); err != nil {
+		t.Errorf("request ID %q", h.Get(apierr.HeaderRequestID))
+	}
+}
+
+// TestPutStats checks the stats upload of Spec 7.5 and the disk rule of
+// Spec 5.3.5: 204; job_result.disk_use and disk_used_bytes (the largest
+// usedBytes); the warning above the threshold; 400 for a body that is not a
+// JobStats object; 413 above 64 KiB; 415 for another Content-Encoding; and
+// the ingest task with dedup_key ingest:<job ID> and not_before now() + 5 s.
+func TestPutStats(t *testing.T) {
+	e := newEnv(t, Limits{DiskWarnThreshold: 70})
+	job := e.ActiveJob(t, "coderpunch/stats")
+
+	expect(t, e.put(PathStats, job.Token, statsBody, nil), 204, "")
+	var (
+		exit int
+		used int64
+		disk []byte
+	)
+	if err := e.Admin.QueryRow(context.Background(), `SELECT exit_code_reported, disk_used_bytes, disk_use
+  FROM plumbline.job_result WHERE job_id = $1 AND attempt = 1`, job.ID).Scan(&exit, &used, &disk); err != nil {
+		t.Fatal(err)
+	}
+	var disks []DiskUse
+	_ = json.Unmarshal(disk, &disks)
+	if exit != 0 || used != 800 || len(disks) != 2 || disks[0].Target != "/tmp" {
+		t.Errorf("row %d %d %s", exit, used, disk)
+	}
+	if got := value(e.m.JobDiskWarnings.WithLabelValues("m")); got != 1 {
+		t.Errorf("disk warnings %v", got)
+	}
+	if !strings.Contains(e.log.String(), "above the threshold") {
+		t.Error("no disk warning in the log")
+	}
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.task WHERE action = 'ingest' AND dedup_key = $1
+   AND executor = 'api' AND state = 'pending' AND not_before > now() + interval '3 seconds'
+   AND payload->>'jobId' = $2 AND repositories = ARRAY[$3]`, "ingest:"+job.ID.String(), job.ID.String(), job.FullName); n != 1 {
+		t.Errorf("ingest task %d", n)
+	}
+
+	// A second upload replaces the first; the pending task absorbs it. An exit
+	// code out of range is stored as NULL (Spec 7.6).
+	expect(t, e.put(PathStats, job.Token, []byte(`{"exitCode":300,"sigterm":false,"disks":[]}`), nil), 204, "")
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.job_result WHERE job_id = $1 AND exit_code_reported IS NULL
+   AND disk_used_bytes IS NULL`, job.ID); n != 1 {
+		t.Error("second stats upload")
+	}
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.task WHERE action = 'ingest'`); n != 1 {
+		t.Errorf("tasks %d", n)
+	}
+
+	cases := []struct {
+		name   string
+		body   []byte
+		hdr    map[string]string
+		status int
+		code   apierr.Code
+	}{
+		{"not json", []byte(`exit=0`), nil, 400, apierr.CodeInvalidBody},
+		{"unknown field", []byte(`{"exitCode":0,"x":1}`), nil, 400, apierr.CodeInvalidBody},
+		{"wrong type", []byte(`{"exitCode":"0"}`), nil, 400, apierr.CodeInvalidBody},
+		{"percent", []byte(`{"exitCode":0,"disks":[{"usedPercent":101}]}`), nil, 400, apierr.CodeInvalidBody},
+		{"too large", append([]byte(`{"exitCode":0,"disks":[`), bytes.Repeat([]byte(" "), StatsMaxBytes)...), nil, 413, apierr.CodeUploadTooLarge},
+		{"encoding", statsBody, map[string]string{"Content-Encoding": "br"}, 415, apierr.CodeUnsupportedEncoding},
+		{"identity", statsBody, map[string]string{"Content-Encoding": "identity"}, 204, ""},
+		{"no encoding", statsBody, map[string]string{"Content-Encoding": ""}, 204, ""},
+		{"hash mismatch is a warning", statsBody, map[string]string{HeaderContentSHA256: sha([]byte("x"))}, 204, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			expect(t, e.put(PathStats, job.Token, c.body, c.hdr), c.status, c.code)
+		})
+	}
+	if got := value(e.m.Ingest.WithLabelValues(KindStats, "invalid")); got != 5 {
+		t.Errorf("invalid %v", got)
+	}
+	if got := value(e.m.Ingest.WithLabelValues(KindStats, "too-large")); got != 1 {
+		t.Errorf("too-large %v", got)
+	}
+}
+
+// TestPutLog checks the debug log upload of Spec 7.5: 204 and the log
+// store write of Spec 3.5.4; Plumbline-Truncated is recorded; a body above
+// the limit is not refused but cut; a hash mismatch is stored with the
+// SHA-256 of the store and a warning; 415 for another encoding.
+func TestPutLog(t *testing.T) {
+	e := newEnv(t, Limits{LogMaxBytes: 1000})
+	job := e.ActiveJob(t, "coderpunch/log")
+	ctx := context.Background()
+	body := []byte(strings.Repeat(`{"level":20,"msg":"x"}`+"\n", 10))
+
+	expect(t, e.put(PathLog, job.Token, body, nil), 204, "")
+	check := func(want []byte, truncated bool) {
+		t.Helper()
+		var (
+			sum []byte
+			tr  bool
+		)
+		if err := e.Admin.QueryRow(ctx, `SELECT a.sha256, a.truncated FROM plumbline.job_artifact a
+  JOIN plumbline.job_result r USING (job_id, attempt)
+ WHERE a.job_id = $1 AND a.kind = 'debug-log' AND a.state = 'stored' AND r.debug_log_present`, job.ID).Scan(&sum, &tr); err != nil {
+			t.Fatal(err)
+		}
+		if hex.EncodeToString(sum) != sha(want) || tr != truncated {
+			t.Errorf("sha %x truncated %v", sum, tr)
+		}
+		stores, _ := logstore.NewStores(config.LogStore{}, e.API)
+		rc, err := logstore.NewReader(e.API, stores, 30).OpenArtifact(ctx, job.ID, 1, logstore.KindDebugLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		if !bytes.Equal(got, want) {
+			t.Errorf("stored %q", got)
+		}
+	}
+	check(body, false)
+
+	expect(t, e.put(PathLog, job.Token, body, map[string]string{HeaderTruncated: "true"}), 204, "")
+	check(body, true)
+
+	big := bytes.Repeat([]byte("y"), 1500)
+	expect(t, e.put(PathLog, job.Token, big, nil), 204, "")
+	check(big[:1000], true)
+
+	other := []byte("{\"msg\":\"z\"}\n")
+	expect(t, e.put(PathLog, job.Token, other, map[string]string{HeaderContentSHA256: sha([]byte("other"))}), 204, "")
+	check(other, false)
+	if !strings.Contains(e.log.String(), "does not match the body") {
+		t.Error("no hash warning")
+	}
+	expect(t, e.put(PathLog, job.Token, other, map[string]string{"Content-Encoding": "compress"}), 415, apierr.CodeUnsupportedEncoding)
+	if got := value(e.m.Ingest.WithLabelValues(KindLog, "stored")); got != 4 {
+		t.Errorf("stored %v", got)
+	}
+	if got := value(e.m.IngestBytes.WithLabelValues(KindLog)); got != float64(2*len(body)+1000+len(other)) {
+		t.Errorf("bytes %v", got)
+	}
+}
+
+// TestPutReport checks the report upload of Spec 7.5: 204 and an artifact
+// of the postgres store; 400 for a body that is not JSON; 413 above the
+// limit; 415 for another encoding.
+func TestPutReport(t *testing.T) {
+	e := newEnv(t, Limits{ReportMaxBytes: 100})
+	job := e.ActiveJob(t, "coderpunch/report")
+	good := []byte(`{"repositories":{"coderpunch/report":{"status":"activated"}}}`)
+	expect(t, e.put(PathReport, job.Token, good, nil), 204, "")
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.job_artifact WHERE job_id = $1 AND kind = 'report'
+   AND store = 'postgres' AND state = 'stored'`, job.ID); n != 1 {
+		t.Error("report artifact")
+	}
+	expect(t, e.put(PathReport, job.Token, []byte(`{"repositories":`), nil), 400, apierr.CodeInvalidBody)
+	expect(t, e.put(PathReport, job.Token, []byte(`{"x":"`+strings.Repeat("a", 100)+`"}`), nil), 413, apierr.CodeUploadTooLarge)
+	expect(t, e.put(PathReport, job.Token, good, map[string]string{"Content-Encoding": "deflate"}), 415, apierr.CodeUnsupportedEncoding)
+	expect(t, e.put(PathReport, job.Token, good, map[string]string{"Content-Encoding": "gzip", HeaderContentSHA256: ""}), 204, "")
+}
+
+// TestRepoCacheChecks checks the six checks of the repository cache upload
+// of Spec 7.5 in their order, and that a refused upload never replaces the
+// stored copy (Spec 3.8.4 data-safety rule 1).
+func TestRepoCacheChecks(t *testing.T) {
+	e := newEnv(t, Limits{CacheMaxBytes: 200})
+	ctx := context.Background()
+	good := cacheFile("coderpunch/cache", 13, "payload-1")
+
+	type step struct {
+		name   string
+		setup  func(job logstoretest.Job)
+		body   []byte
+		hdr    map[string]string
+		status int
+		code   apierr.Code
+	}
+	steps := []step{
+		{name: "1 newer attempt", setup: func(j logstoretest.Job) {
+			e.Exec(t, `INSERT INTO plumbline.job_attempt (job_id, attempt, repo_id, claimed_at, claimed_epoch, pool, queue_name, log_key)
+VALUES ($1, 2, $2, now(), 1, 'default', 'main', $3)`, j.ID, j.RepoID, j.LogKey)
+		}, body: good, hdr: map[string]string{"Content-Encoding": "br"}, status: 409, code: apierr.CodeAttemptNotActive},
+		{name: "1 back to pending", setup: func(j logstoretest.Job) {
+			e.Exec(t, `UPDATE plumbline.job SET state = 'pending', claimed_at = NULL, claimed_epoch = NULL, pool = NULL,
+       queue_at_dequeue = NULL WHERE id = $1`, j.ID)
+		}, body: good, status: 409, code: apierr.CodeAttemptNotActive},
+		{name: "2 cancelled", setup: func(j logstoretest.Job) {
+			e.Exec(t, `INSERT INTO plumbline.job_cancel (job_id, requested_by) VALUES ($1, 'tester')`, j.ID)
+		}, body: good, hdr: map[string]string{"Content-Encoding": "br", HeaderContentSHA256: ""}, status: 409, code: apierr.CodeJobCancelled},
+		{name: "3 in progress", setup: func(j logstoretest.Job) {
+			conn := dbtest.ConnAs(t, e.URL, dbtest.RoleAPI)
+			key := lockKey(KindRepoCache, JobIdentity{JobID: j.ID.String(), Attempt: 1})
+			if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, key); err != nil {
+				t.Fatal(err)
+			}
+		}, body: good, hdr: map[string]string{"Content-Encoding": "br"}, status: 409, code: apierr.CodeUploadInProgress},
+		{name: "4 encoding", body: good, hdr: map[string]string{"Content-Encoding": "br", HeaderContentSHA256: ""},
+			status: 415, code: apierr.CodeUnsupportedEncoding},
+		{name: "4 size before the hash", body: cacheFile("coderpunch/cache", 1, strings.Repeat("p", 200)),
+			hdr: map[string]string{HeaderContentSHA256: ""}, status: 413, code: apierr.CodeUploadTooLarge},
+		{name: "5 hash absent", body: good, hdr: map[string]string{HeaderContentSHA256: ""}, status: 422, code: apierr.CodeContentSHA256Mismatch},
+		{name: "5 hash other", body: good, hdr: map[string]string{HeaderContentSHA256: sha([]byte("x"))}, status: 422, code: apierr.CodeContentSHA256Mismatch},
+		{name: "5 hash before the format", body: []byte("not json"), hdr: map[string]string{HeaderContentSHA256: sha([]byte("x"))},
+			status: 422, code: apierr.CodeContentSHA256Mismatch},
+		{name: "6 empty", body: []byte{}, status: 400, code: apierr.CodeInvalidBody},
+		{name: "6 not json", body: []byte("not json"), status: 400, code: apierr.CodeInvalidBody},
+		{name: "6 other repository", body: cacheFile("coderpunch/other", 1, "p"), status: 400, code: apierr.CodeInvalidBody},
+		{name: "6 empty payload", body: cacheFile("coderpunch/cache", 1, ""), status: 400, code: apierr.CodeInvalidBody},
+		{name: "identity ok", body: good, hdr: map[string]string{"Content-Encoding": "identity"}, status: 204},
+	}
+	for i, s := range steps {
+		t.Run(s.name, func(t *testing.T) {
+			job := e.ActiveJob(t, fmt.Sprintf("coderpunch/cache%d", i))
+			body := bytes.ReplaceAll(s.body, []byte("coderpunch/cache\""), fmt.Appendf(nil, "coderpunch/cache%d\"", i))
+			hdr := map[string]string{HeaderContentSHA256: sha(body)}
+			for k, v := range s.hdr {
+				hdr[k] = v
+			}
+			// A stored copy that a refused upload must keep.
+			e.Exec(t, `INSERT INTO plumbline.repo_cache (repo_id, generation, data, raw_size_bytes, size_bytes, sha256, job_id)
+VALUES ($1, 1, '\x01', 1, 1, $2, $3)`, job.RepoID, bytes.Repeat([]byte{7}, 32), uuid.New())
+			if s.setup != nil {
+				s.setup(job)
+			}
+			expect(t, e.put(PathRepoCache, job.Token, body, hdr), s.status, s.code)
+			want := int64(1)
+			if s.status == 204 {
+				want = 2
+			}
+			if n := e.Int(t, `SELECT count(*) FROM plumbline.repo_cache WHERE repo_id = $1`, job.RepoID); n != want {
+				t.Errorf("generations %d, want %d", n, want)
+			}
+			stored := e.Int(t, `SELECT count(*) FROM plumbline.job_result WHERE job_id = $1 AND repo_cache_stored`, job.ID)
+			if (stored == 1) != (s.status == 204) {
+				t.Errorf("repo_cache_stored %d", stored)
+			}
+		})
+	}
+	for _, c := range []struct {
+		result string
+		want   float64
+	}{{"conflict", 4}, {"invalid", 8}, {"too-large", 1}, {"stored", 1}} {
+		if got := value(e.m.Ingest.WithLabelValues(KindRepoCache, c.result)); got != c.want {
+			t.Errorf("%s %v, want %v", c.result, got, c.want)
+		}
+	}
+}
+
+// TestRepoCacheRoundTrip checks PUT and GET /job/v1/repo-cache (Spec 7.5,
+// Spec 6.2): 404 without a cache; the stored file comes back without change,
+// with gzip if the request allows it; two generations are kept; an upload
+// equal to the newest generation keeps the stored copies (kept-old).
+func TestRepoCacheRoundTrip(t *testing.T) {
+	e := newEnv(t, Limits{})
+	job := e.ActiveJob(t, "coderpunch/roundtrip")
+	get := func(acceptGzip bool) *httptest.ResponseRecorder {
+		h := map[string]string{"Accept-Encoding": "identity"}
+		if acceptGzip {
+			h["Accept-Encoding"] = "gzip"
+		}
+		return e.do(req{method: http.MethodGet, path: PathRepoCache, token: job.Token, hdr: h})
+	}
+	expect(t, get(true), 404, apierr.CodeRepoCacheNotFound)
+
+	files := [][]byte{
+		cacheFile(job.FullName, 13, strings.Repeat("a", 5000)),
+		cacheFile(job.FullName, 13, strings.Repeat("b", 5000)),
+		cacheFile(job.FullName, 13, strings.Repeat("c", 5000)),
+	}
+	for i, f := range files {
+		expect(t, e.put(PathRepoCache, job.Token, f, nil), 204, "")
+		w := get(i%2 == 0)
+		if w.Code != 200 {
+			t.Fatalf("get %d", w.Code)
+		}
+		got := w.Body.Bytes()
+		if i%2 == 0 {
+			if w.Header().Get("Content-Encoding") != "gzip" {
+				t.Fatal("no gzip")
+			}
+			r, err := gzip.NewReader(bytes.NewReader(got))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _ = io.ReadAll(r)
+		} else if w.Header().Get("Content-Encoding") != "" {
+			t.Error("gzip without Accept-Encoding")
+		}
+		if !bytes.Equal(got, f) {
+			t.Fatalf("round trip %d: %d bytes", i, len(got))
+		}
+	}
+	gens := e.Int(t, `SELECT count(*) FROM plumbline.repo_cache WHERE repo_id = $1 AND generation IN (2, 3)
+   AND job_id = $2 AND raw_size_bytes = $3 AND size_bytes < raw_size_bytes`, job.RepoID, job.ID, len(files[2]))
+	if all := e.Int(t, `SELECT count(*) FROM plumbline.repo_cache WHERE repo_id = $1`, job.RepoID); gens != 2 || all != 2 {
+		t.Errorf("generations %d of %d", gens, all)
+	}
+	expect(t, e.put(PathRepoCache, job.Token, files[2], nil), 204, "")
+	if n := e.Int(t, `SELECT max(generation) FROM plumbline.repo_cache WHERE repo_id = $1`, job.RepoID); n != 3 {
+		t.Errorf("an equal upload made generation %d", n)
+	}
+	if got := value(e.m.Ingest.WithLabelValues(KindRepoCache, "kept-old")); got != 1 {
+		t.Errorf("kept-old %v", got)
+	}
+	if hit, miss := value(e.m.RepoCacheRequests.WithLabelValues("hit")),
+		value(e.m.RepoCacheRequests.WithLabelValues("miss")); hit != 3 || miss != 1 {
+		t.Errorf("hit %v miss %v", hit, miss)
+	}
+	// A damaged stored copy is never served (internal error, no body text).
+	e.Exec(t, `UPDATE plumbline.repo_cache SET sha256 = $2 WHERE repo_id = $1`, job.RepoID, bytes.Repeat([]byte{1}, 32))
+	w := get(false)
+	expect(t, w, 500, apierr.CodeInternal)
+	if strings.Contains(w.Body.String(), "SHA") {
+		t.Error("internal text in the response")
+	}
+}
+
+// TestCancelDuringUpload checks Spec 7.5 "Cancel and the job API": a cancel
+// that commits while the body of a repository cache upload is read refuses
+// the upload with 409 job-cancelled; the stored copy stays.
+func TestCancelDuringUpload(t *testing.T) {
+	e := newEnv(t, Limits{})
+	job := e.ActiveJob(t, "coderpunch/cancelrace")
+	body := cacheFile(job.FullName, 1, "p")
+	pr, pw := io.Pipe()
+	done := make(chan *httptest.ResponseRecorder)
+	go func() {
+		hr := httptest.NewRequest(http.MethodPut, PathRepoCache, pr)
+		hr.Header.Set("Authorization", "Bearer "+job.Token)
+		hr.Header.Set(HeaderContentSHA256, sha(body))
+		w := httptest.NewRecorder()
+		e.h.ServeHTTP(w, hr)
+		done <- w
+	}()
+	// The pipe write returns when the handler reads the body: the upload passed
+	// checks 1 to 3. Now the cancel commits.
+	_, _ = pw.Write(body[:5])
+	e.Exec(t, `INSERT INTO plumbline.job_cancel (job_id, requested_by) VALUES ($1, 'tester')`, job.ID)
+	_, _ = pw.Write(body[5:])
+	_ = pw.Close()
+	expect(t, <-done, 409, apierr.CodeJobCancelled)
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.repo_cache WHERE repo_id = $1`, job.RepoID); n != 0 {
+		t.Error("a cancelled upload stored a cache")
+	}
+}
+
+// TestUploadReadDeadline checks the read deadline of the upload routes
+// (Spec 7.1): the PUT handler moves the read deadline of the connection
+// past the ReadTimeout of the server, and a body that takes longer than the
+// handler's deadline fails.
+func TestUploadReadDeadline(t *testing.T) {
+	e := newEnv(t, Limits{})
+	job := e.ActiveJob(t, "coderpunch/deadline")
+	send := func(deadline, pause time.Duration) (int, error) {
+		h := *e.h
+		h.readDeadline = deadline
+		srv := httptest.NewUnstartedServer(&h)
+		srv.Config.ReadTimeout = 300 * time.Millisecond // stands for the 60 s of the role
+		srv.Start()
+		defer srv.Close()
+		body := []byte(`{"exitCode":0,"sigterm":false,"disks":[]}`)
+		pr, pw := io.Pipe()
+		go func() {
+			_, _ = pw.Write(body[:10])
+			time.Sleep(pause)
+			_, _ = pw.Write(body[10:])
+			_ = pw.Close()
+		}()
+		r, _ := http.NewRequest(http.MethodPut, srv.URL+PathStats, pr)
+		r.Header.Set("Authorization", "Bearer "+job.Token)
+		r.Header.Set(HeaderContentSHA256, sha(body))
+		resp, err := srv.Client().Do(r)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode, nil
+	}
+	// A pause longer than ReadTimeout succeeds: the handler deadline applies.
+	if status, err := send(5*time.Second, 800*time.Millisecond); err != nil || status != 204 {
+		t.Errorf("slow upload within the handler deadline: %d %v", status, err)
+	}
+	// A pause longer than the handler deadline fails.
+	if status, err := send(300*time.Millisecond, 1200*time.Millisecond); err == nil && status == 204 {
+		t.Errorf("upload past the read deadline succeeded")
+	}
+}
+
+// TestServerLimits checks the server values of the role plumbline-api
+// (Spec 7.1 "HTTP server limits").
+func TestServerLimits(t *testing.T) {
+	s := NewServer(":8444", http.NotFoundHandler())
+	if s.ReadHeaderTimeout != 10*time.Second || s.ReadTimeout != 60*time.Second || s.WriteTimeout != 0 ||
+		s.IdleTimeout != 90*time.Second || UploadReadDeadline != 300*time.Second || ResponseWriteDeadline != 30*time.Second {
+		t.Errorf("%+v", s)
+	}
+}
+
+// TestAPIRoleGrants checks that the service runs as plumbline_api and that
+// the controller role cannot read the uploaded caches and logs (Spec
+// 3.2.12, ADR-013).
+func TestAPIRoleGrants(t *testing.T) {
+	e := newEnv(t, Limits{})
+	ctx := context.Background()
+	var user string
+	if err := e.API.QueryRow(ctx, `SELECT current_user`).Scan(&user); err != nil || user != dbtest.RoleAPI {
+		t.Fatalf("pool user %q %v", user, err)
+	}
+	ctrl := dbtest.ConnAs(t, e.URL, dbtest.RoleController)
+	for _, q := range []string{
+		`SELECT data FROM plumbline.repo_cache`,
+		`SELECT data FROM plumbline.job_artifact_part`,
+		`SELECT artifact_errors FROM plumbline.job_result`,
+	} {
+		rows, err := ctrl.Query(ctx, q)
+		if err == nil {
+			err = func() error { defer rows.Close(); rows.Next(); return rows.Err() }()
+		}
+		if err == nil || !strings.Contains(err.Error(), "permission denied") {
+			t.Errorf("controller: %s: %v", q, err)
+		}
+	}
+	api := dbtest.ConnAs(t, e.URL, dbtest.RoleAPI)
+	if _, err := api.Exec(ctx, `UPDATE plumbline.job_token SET revoked_at = now()`); err == nil ||
+		!strings.Contains(err.Error(), "permission denied") {
+		t.Errorf("api updates job_token: %v", err)
+	}
+}

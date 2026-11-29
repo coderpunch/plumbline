@@ -52,6 +52,9 @@ type Installation struct {
 	Ref                 InstallationRef
 	RepositorySelection string     // "all" or "selected" (EE-020)
 	SuspendedAt         *time.Time // GitHub only; nil if not suspended
+	// AccountID is the platform ID of the account (GitHub account.id): the
+	// key org.platform_key (Spec 3.2.4). 0 if the platform gave none.
+	AccountID int64
 }
 
 type Repository struct {

@@ -1,0 +1,64 @@
+# Values of the chart plumbline-job-namespace (Spec 10.9.6). values.schema.json
+# has the same keys, types and defaults with additionalProperties: false.
+
+# The job namespace (ADR-019). The chart does not make the namespace.
+namespace: plumbline-jobs
+
+controller:
+  serviceAccount:
+    # Subject of the RoleBinding and the ClusterRoleBinding.
+    name: plumbline-controller
+    namespace: plumbline-system
+
+# Namespace of plumbline-api, depot-kv and depot-http, for the egress rules of
+# the job Pods.
+apiNamespace: plumbline
+
+# RuntimeClass that the admission policy requires.
+runtimeClassName: kata-ci
+
+# Names of the pools with imageVariant: full, for the second image pattern of
+# the policy (Spec 5.8).
+fullImagePools: []
+
+# hard values of the ResourceQuota plumbline-jobs: 6 jobs of class m with the
+# Kata overhead (Spec 5.12.3, Spec 12.6.3).
+quota:
+  pods: "8"
+  requests.cpu: "6"
+  limits.cpu: "15"
+  requests.memory: 28416Mi
+  limits.memory: 28416Mi
+  requests.ephemeral-storage: 12Gi
+  limits.ephemeral-storage: 72Gi
+
+priorityClass:
+  # Value of the PriorityClass plumbline-job (initial; below
+  # h3xinfra-app-background, 10000).
+  value: 1000
+
+# Ranges that the profile public443 leaves out (Spec 5.7). Layer 35 sets it
+# from the list of layer 34.
+publicEgressExceptCidrs:
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+  - 100.64.0.0/10
+  - 169.254.0.0/16
+  - 127.0.0.0/8
+  - fc00::/7
+  - fe80::/10
+  - "::1/128"
+
+# The site public IPv4 address (Spec 5.7). With a value, the chart adds
+# <value>/32 to the ranges that public443 leaves out.
+sitePublicIPv4: ""
+# The site IPv6 prefix (Spec 5.7). With a value, the chart adds it to the
+# ranges that public443 leaves out.
+siteIPv6Prefix: ""
+
+networkProfiles:
+  allowlist:
+    # true renders the policy of the profile allowlist. The profile waits for
+    # test T6 (Spec 5.7).
+    enabled: false

@@ -1,0 +1,5 @@
+# The chart defaults with only the two required values (Spec 10.9.4): the
+# image tag with its digest and the CA ConfigMap.
+image:
+  tag: 0.1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+caConfigMap: plumbline-ca

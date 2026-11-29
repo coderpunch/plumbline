@@ -1,0 +1,53 @@
+{{- /* Spec 10.1.4 (EE-089): the Services of the Plumbline roles. Each role
+has the port metrics (9090) for the ServiceMonitor (Spec 10.4.1). The
+depot Services are in depot-http.yaml and depot-kv.yaml. */ -}}
+{{- if .Values.webhook.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "plumbline.fullname" (list $ "webhook") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ "webhook") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "plumbline.selectorLabels" (list $ "webhook") | nindent 4 }}
+  ports:
+    - {name: http, port: 8080, targetPort: http, protocol: TCP}
+    - {name: metrics, port: 9090, targetPort: metrics, protocol: TCP}
+{{- end }}
+{{- if .Values.api.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "plumbline.fullname" (list $ "api") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ "api") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "plumbline.selectorLabels" (list $ "api") | nindent 4 }}
+  ports:
+    - {name: http, port: 8080, targetPort: http, protocol: TCP}
+    - {name: job-api, port: 8444, targetPort: job-api, protocol: TCP}
+    - {name: metrics, port: 9090, targetPort: metrics, protocol: TCP}
+{{- end }}
+{{- if .Values.controller.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "plumbline.fullname" (list $ "controller") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ "controller") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "plumbline.selectorLabels" (list $ "controller") | nindent 4 }}
+  ports:
+    - {name: metrics, port: 9090, targetPort: metrics, protocol: TCP}
+{{- end }}

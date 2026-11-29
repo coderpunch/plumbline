@@ -1,0 +1,3078 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "properties": {
+    "api": {
+      "additionalProperties": false,
+      "properties": {
+        "affinity": {
+          "default": {},
+          "description": "Affinity of the Pods; the chart adds the block of preferNonKataNodes",
+          "type": "object"
+        },
+        "caConfigMap": {
+          "default": "",
+          "description": "ConfigMap with ca.crt for this component; empty: caConfigMap",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "More variables of Spec 9.3; no secret value",
+          "propertyNames": {
+            "pattern": "^[A-Z_][A-Z0-9_]*$"
+          },
+          "type": "object"
+        },
+        "extraSecretMounts": {
+          "default": [],
+          "description": "Entries {secret, mountPath} for files that the secretMounts table does not name",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "mountPath": {
+                "pattern": "^/",
+                "type": "string"
+              },
+              "secret": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "secret",
+              "mountPath"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "nodeSelector": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Node selector of the Pods",
+          "type": "object"
+        },
+        "podAnnotations": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "More Pod annotations",
+          "type": "object"
+        },
+        "priorityClassName": {
+          "default": "",
+          "description": "PriorityClass of the Pods; empty: priorityClassName",
+          "type": "string"
+        },
+        "replicas": {
+          "default": 2,
+          "description": "Replicas of the Deployment or the StatefulSet",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "resources": {
+          "additionalProperties": false,
+          "default": {
+            "limits": {
+              "cpu": "1",
+              "ephemeral-storage": "512Mi",
+              "memory": "1Gi"
+            },
+            "requests": {
+              "cpu": "100m",
+              "ephemeral-storage": "64Mi",
+              "memory": "256Mi"
+            }
+          },
+          "description": "Kubernetes resources of the container (initial values of Spec 12.2 and 12.4)",
+          "properties": {
+            "limits": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                    "type": "string"
+                  },
+                  {
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "requests": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                    "type": "string"
+                  },
+                  {
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "secretMounts": {
+          "additionalProperties": false,
+          "default": {
+            "apiSecrets": "",
+            "depotHttpAdmin": "",
+            "eventsHttp": "",
+            "githubOauth": "",
+            "jobApiTls": "",
+            "oidcClientSecret": "",
+            "pgpass": "",
+            "s3": ""
+          },
+          "properties": {
+            "apiSecrets": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            },
+            "depotHttpAdmin": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            },
+            "eventsHttp": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            },
+            "githubOauth": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            },
+            "jobApiTls": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            },
+            "oidcClientSecret": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            },
+            "pgpass": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            },
+            "s3": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "caConfigMap": {
+      "default": "",
+      "description": "ConfigMap with the key ca.crt, the internal CA",
+      "type": "string"
+    },
+    "config": {
+      "additionalProperties": false,
+      "default": {},
+      "description": "The YAML file of Spec 9.2 (generated from internal/config by charts/schema_test.go)",
+      "properties": {
+        "api": {
+          "additionalProperties": false,
+          "properties": {
+            "betaPackagesEnabled": {
+              "type": "boolean"
+            },
+            "compatMode": {
+              "enum": [
+                "strict",
+                "ee"
+              ],
+              "type": "string"
+            },
+            "enableExtension": {
+              "type": "boolean"
+            },
+            "enableJobs": {
+              "type": "boolean"
+            },
+            "enablePrometheusMetrics": {
+              "type": "boolean"
+            },
+            "enableReporting": {
+              "type": "boolean"
+            },
+            "enableSystem": {
+              "type": "boolean"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "graphql": {
+              "additionalProperties": false,
+              "properties": {
+                "maxCost": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxDepth": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "keys": {
+              "additionalProperties": false,
+              "properties": {
+                "defaultLifetime": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                },
+                "maxLifetime": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "serverSecretFile": {
+              "pattern": "^(/.*)?$",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "assignments": {
+          "additionalProperties": false,
+          "properties": {
+            "orgs": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "repos": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "bitbucket": {
+          "additionalProperties": false,
+          "properties": {
+            "patFile": {
+              "pattern": "^(/.*)?$",
+              "type": "string"
+            },
+            "user": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "checksum": {
+          "default": "",
+          "description": "Chart key: SHA-256 of the configuration file for checksum/config; required with existingConfigMap (Spec 10.9.4).",
+          "pattern": "^([0-9a-f]{64})?$",
+          "type": "string"
+        },
+        "database": {
+          "additionalProperties": false,
+          "properties": {
+            "iamAuth": {
+              "type": "boolean"
+            },
+            "maxConnections": {
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "depot": {
+          "additionalProperties": false,
+          "properties": {
+            "http": {
+              "additionalProperties": false,
+              "properties": {
+                "adminPort": {
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "adminTokenFile": {
+                  "pattern": "^(/.*)?$",
+                  "type": "string"
+                },
+                "adminUrl": {
+                  "pattern": "^(https?://.+)?$",
+                  "type": "string"
+                },
+                "cacheDir": {
+                  "pattern": "^(/.*)?$",
+                  "type": "string"
+                },
+                "cacheMaxBytes": {
+                  "anyOf": [
+                    {
+                      "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                      "type": "string"
+                    },
+                    {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  ]
+                },
+                "defaultBudget": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "concurrency": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "requestsPerSecond": {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  },
+                  "type": "object"
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "forwardProxy": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                },
+                "hosts": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "budget": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "concurrency": {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "requestsPerSecond": {
+                            "minimum": 0,
+                            "type": "number"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "host": {
+                        "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$",
+                        "type": "string"
+                      },
+                      "otherPaths": {
+                        "enum": [
+                          "pass",
+                          "refuse"
+                        ],
+                        "type": "string"
+                      },
+                      "redirectTargets": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "replace": {
+                        "type": "boolean"
+                      },
+                      "rules": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "class": {
+                              "enum": [
+                                "immutable",
+                                "index",
+                                "osv",
+                                "pass",
+                                "metadata"
+                              ],
+                              "type": "string"
+                            },
+                            "path": {
+                              "pattern": "^/",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "path",
+                            "class"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "host"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "maxObjectBytes": {
+                  "anyOf": [
+                    {
+                      "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                      "type": "string"
+                    },
+                    {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  ]
+                },
+                "maxQueueWait": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                },
+                "mirrorPort": {
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "redirectMaxHops": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "replicaService": {
+                  "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+                  "type": "string"
+                },
+                "replicas": {
+                  "maximum": 9,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "tlsCertFile": {
+                  "pattern": "^(/.*)?$",
+                  "type": "string"
+                },
+                "tlsKeyFile": {
+                  "pattern": "^(/.*)?$",
+                  "type": "string"
+                },
+                "upstreamConnectTimeout": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                },
+                "upstreamHeaderTimeout": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                },
+                "upstreamIdleTimeout": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                },
+                "url": {
+                  "pattern": "^(https?://.+)?$",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "kv": {
+              "additionalProperties": false,
+              "properties": {
+                "address": {
+                  "type": "string"
+                },
+                "adminPasswordFile": {
+                  "pattern": "^(/.*)?$",
+                  "type": "string"
+                },
+                "adminUser": {
+                  "type": "string"
+                },
+                "coldStart": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "maxWait": {
+                      "anyOf": [
+                        {
+                          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                          "type": "string"
+                        },
+                        {
+                          "const": 0
+                        }
+                      ]
+                    }
+                  },
+                  "type": "object"
+                },
+                "downTenantCapFactor": {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "infoInterval": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                },
+                "jobCommands": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "mergeConfidence": {
+              "additionalProperties": false,
+              "properties": {
+                "budget": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "concurrency": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "requestsPerSecond": {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  },
+                  "type": "object"
+                },
+                "datasources": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "keyFile": {
+                  "pattern": "^(/.*)?$",
+                  "type": "string"
+                },
+                "maxQueueWait": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                },
+                "placeholderToken": {
+                  "type": "string"
+                },
+                "responseCacheTTL": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                },
+                "upstream": {
+                  "pattern": "^(https?://.+)?$",
+                  "type": "string"
+                },
+                "upstreamTimeout": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "state": {
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "maxBytes": {
+                  "anyOf": [
+                    {
+                      "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                      "type": "string"
+                    },
+                    {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  ]
+                },
+                "restoreTimeout": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                },
+                "uploadAttempts": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "events": {
+          "additionalProperties": false,
+          "properties": {
+            "http": {
+              "additionalProperties": false,
+              "properties": {
+                "batchMaxEvents": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "hmacSecretFile": {
+                  "pattern": "^(/.*)?$",
+                  "type": "string"
+                },
+                "timeout": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                },
+                "url": {
+                  "pattern": "^(https?://.+)?$",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "kafka": {
+              "additionalProperties": false,
+              "properties": {
+                "partitionKeyCandidates": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "producerGlobalConfig": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "topic": {
+                  "pattern": "^[a-zA-Z0-9._-]{1,249}$",
+                  "type": "string"
+                },
+                "topicConfig": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                }
+              },
+              "type": "object"
+            },
+            "rawStream": {
+              "type": "boolean"
+            },
+            "sinks": {
+              "items": {
+                "enum": [
+                  "log",
+                  "http",
+                  "kafka"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "typed": {
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "existingConfigMap": {
+          "default": "",
+          "description": "Chart key: a ConfigMap with the key config.yaml. With a value, the chart renders no ConfigMap (Spec 10.9.4).",
+          "type": "string"
+        },
+        "github": {
+          "additionalProperties": false,
+          "properties": {
+            "appId": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "appKeyFile": {
+              "pattern": "^(/.*)?$",
+              "type": "string"
+            },
+            "botUserId": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "githubComTokenFile": {
+              "pattern": "^(/.*)?$",
+              "type": "string"
+            },
+            "rebasePaginationLinks": {
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "gitlab": {
+          "additionalProperties": false,
+          "properties": {
+            "patFile": {
+              "pattern": "^(/.*)?$",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "limits": {
+          "additionalProperties": false,
+          "properties": {
+            "classes": {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "containerbase": {
+                    "anyOf": [
+                      {
+                        "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                        "type": "string"
+                      },
+                      {
+                        "minimum": 0,
+                        "type": "number"
+                      }
+                    ]
+                  },
+                  "cpuLimit": {
+                    "anyOf": [
+                      {
+                        "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                        "type": "string"
+                      },
+                      {
+                        "minimum": 0,
+                        "type": "number"
+                      }
+                    ]
+                  },
+                  "cpuRequest": {
+                    "anyOf": [
+                      {
+                        "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                        "type": "string"
+                      },
+                      {
+                        "minimum": 0,
+                        "type": "number"
+                      }
+                    ]
+                  },
+                  "ephemeralLimit": {
+                    "anyOf": [
+                      {
+                        "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                        "type": "string"
+                      },
+                      {
+                        "minimum": 0,
+                        "type": "number"
+                      }
+                    ]
+                  },
+                  "ephemeralRequest": {
+                    "anyOf": [
+                      {
+                        "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                        "type": "string"
+                      },
+                      {
+                        "minimum": 0,
+                        "type": "number"
+                      }
+                    ]
+                  },
+                  "memory": {
+                    "anyOf": [
+                      {
+                        "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                        "type": "string"
+                      },
+                      {
+                        "minimum": 0,
+                        "type": "number"
+                      }
+                    ]
+                  },
+                  "nodeMaxMemoryMiB": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "tmp": {
+                    "anyOf": [
+                      {
+                        "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                        "type": "string"
+                      },
+                      {
+                        "minimum": 0,
+                        "type": "number"
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "type": "object"
+            },
+            "clusterMaxJobs": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "defaultClass": {
+              "enum": [
+                "s",
+                "m",
+                "l"
+              ],
+              "type": "string"
+            },
+            "diskUsage": {
+              "additionalProperties": false,
+              "properties": {
+                "filter": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "warnThresholdPercent": {
+                  "maximum": 100,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "ingestTimeout": {
+              "anyOf": [
+                {
+                  "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                  "type": "string"
+                },
+                {
+                  "const": 0
+                }
+              ]
+            },
+            "jobPriorities": {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            "jobTerminationGrace": {
+              "anyOf": [
+                {
+                  "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                  "type": "string"
+                },
+                {
+                  "const": 0
+                }
+              ]
+            },
+            "jobTimeoutMinutes": {
+              "type": "integer"
+            },
+            "jobTokenGrace": {
+              "anyOf": [
+                {
+                  "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                  "type": "string"
+                },
+                {
+                  "const": 0
+                }
+              ]
+            },
+            "maxPending": {
+              "anyOf": [
+                {
+                  "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                  "type": "string"
+                },
+                {
+                  "const": 0
+                }
+              ]
+            },
+            "perNodeMaxJobs": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "tenantStartsPerMinute": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "uploads": {
+              "additionalProperties": false,
+              "properties": {
+                "logMaxBytes": {
+                  "anyOf": [
+                    {
+                      "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                      "type": "string"
+                    },
+                    {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  ]
+                },
+                "reportMaxBytes": {
+                  "anyOf": [
+                    {
+                      "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                      "type": "string"
+                    },
+                    {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "logStore": {
+          "additionalProperties": false,
+          "properties": {
+            "filesystem": {
+              "additionalProperties": false,
+              "properties": {
+                "dir": {
+                  "pattern": "^(/.*)?$",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "s3": {
+              "additionalProperties": false,
+              "properties": {
+                "accessKeyIdFile": {
+                  "pattern": "^(/.*)?$",
+                  "type": "string"
+                },
+                "endpoint": {
+                  "pattern": "^(https?://.+)?$",
+                  "type": "string"
+                },
+                "forcePathStyle": {
+                  "type": "boolean"
+                },
+                "region": {
+                  "type": "string"
+                },
+                "secretAccessKeyFile": {
+                  "pattern": "^(/.*)?$",
+                  "type": "string"
+                },
+                "url": {
+                  "pattern": "^$|^s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9](/.*)?$",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "sharedVolume": {
+              "type": "boolean"
+            },
+            "type": {
+              "enum": [
+                "postgres",
+                "s3",
+                "filesystem"
+              ],
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "platform": {
+          "additionalProperties": false,
+          "properties": {
+            "endpoint": {
+              "pattern": "^(https?://.+)?$",
+              "type": "string"
+            },
+            "jobCredential": {
+              "enum": [
+                "project-token",
+                "bot-token"
+              ],
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "github",
+                "gitlab",
+                "bitbucket-server"
+              ],
+              "type": "string"
+            },
+            "webUrl": {
+              "pattern": "^(https?://.+)?$",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "pools": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "enum": [
+                  "s",
+                  "m",
+                  "l"
+                ],
+                "type": "string"
+              },
+              "depot": {
+                "additionalProperties": false,
+                "properties": {
+                  "http": {
+                    "type": "boolean"
+                  },
+                  "kv": {
+                    "enum": [
+                      "rw",
+                      "ro",
+                      "off"
+                    ],
+                    "type": "string"
+                  },
+                  "mergeConfidence": {
+                    "type": "boolean"
+                  },
+                  "state": {
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              },
+              "dryRun": {
+                "enum": [
+                  "",
+                  "full"
+                ],
+                "type": "string"
+              },
+              "egress": {
+                "enum": [
+                  "public443",
+                  "allowlist"
+                ],
+                "type": "string"
+              },
+              "env": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "image": {
+                "type": "string"
+              },
+              "imageVariant": {
+                "enum": [
+                  "slim",
+                  "full"
+                ],
+                "type": "string"
+              },
+              "jobTimeoutMinutes": {
+                "type": "integer"
+              },
+              "maxConcurrentJobs": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "name": {
+                "pattern": "^[a-z0-9-]{1,32}$",
+                "type": "string"
+              },
+              "outboundProxy": {
+                "additionalProperties": false,
+                "properties": {
+                  "httpProxy": {
+                    "type": "string"
+                  },
+                  "httpsProxy": {
+                    "type": "string"
+                  },
+                  "noProxy": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "packageIndex": {
+                "type": "boolean"
+              },
+              "queues": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "renovateConfig": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "name",
+              "image"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "queues": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "locked": {
+                "type": "boolean"
+              },
+              "name": {
+                "pattern": "^[a-z0-9_-]{1,64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "rateLimits": {
+          "additionalProperties": false,
+          "properties": {
+            "github": {
+              "additionalProperties": false,
+              "properties": {
+                "contentCreation": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "perHour": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "perMinute": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "slowDownAt": {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  },
+                  "type": "object"
+                },
+                "holdEnabled": {
+                  "type": "boolean"
+                },
+                "lowPercent": {
+                  "maximum": 100,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "measurePerJob": {
+                  "type": "boolean"
+                },
+                "monitoringEnabled": {
+                  "type": "boolean"
+                },
+                "secondaryHold": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                },
+                "staleAfter": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "hostBudgets": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "budget": {
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "matchHost": {
+                    "type": "string"
+                  },
+                  "option": {
+                    "enum": [
+                      "concurrentRequestLimit",
+                      "maxRequestsPerSecond"
+                    ],
+                    "type": "string"
+                  },
+                  "scope": {
+                    "enum": [
+                      "installation",
+                      "egress"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "matchHost",
+                  "option",
+                  "budget",
+                  "scope"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "rbac": {
+          "additionalProperties": false,
+          "properties": {
+            "bypassUsers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "cacheMaxEntries": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "cacheTtl": {
+              "additionalProperties": false,
+              "properties": {
+                "rbac": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                },
+                "rbacIdentity": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "githubTriageScope": {
+              "enum": [
+                "repo:read",
+                "repo:write"
+              ],
+              "type": "string"
+            },
+            "oidcGroups": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "systemAllowedUsers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "repositoryRules": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "enum": [
+                  "",
+                  "s",
+                  "m",
+                  "l"
+                ],
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "hostRulesFiles": {
+                "items": {
+                  "pattern": "^(/.*)?$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "jobTimeoutMinutes": {
+                "type": "integer"
+              },
+              "match": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "pattern": "^$|^[a-z][a-z-]{0,30}$",
+                "type": "string"
+              },
+              "precedence": {
+                "type": "integer"
+              },
+              "priorityOffset": {
+                "maximum": 50,
+                "minimum": -50,
+                "type": "integer"
+              },
+              "renovateConfig": {
+                "type": "object"
+              },
+              "schedule": {
+                "additionalProperties": false,
+                "properties": {
+                  "all": {
+                    "type": "string"
+                  },
+                  "capped": {
+                    "type": "string"
+                  },
+                  "cold": {
+                    "type": "string"
+                  },
+                  "hot": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "trust": {
+                "enum": [
+                  "",
+                  "untrusted"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "match"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "retention": {
+          "additionalProperties": false,
+          "properties": {
+            "auditDays": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "eventOutboxDays": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "historyCleanupCron": {
+              "type": "string"
+            },
+            "historyDays": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "jobLogDays": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "liveLogChunkDays": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "logCleanupCron": {
+              "type": "string"
+            },
+            "removedRepoCacheDays": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "webhookInboxDays": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "schedulers": {
+          "additionalProperties": false,
+          "properties": {
+            "all": {
+              "type": "string"
+            },
+            "alwaysMinInterval": {
+              "anyOf": [
+                {
+                  "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                  "type": "string"
+                },
+                {
+                  "const": 0
+                }
+              ]
+            },
+            "capped": {
+              "type": "string"
+            },
+            "cold": {
+              "type": "string"
+            },
+            "hot": {
+              "type": "string"
+            },
+            "libyearsRepair": {
+              "type": "string"
+            },
+            "remediate": {
+              "additionalProperties": false,
+              "properties": {
+                "cron": {
+                  "type": "string"
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "minSeverity": {
+                  "enum": [
+                    "LOW",
+                    "MODERATE",
+                    "HIGH",
+                    "CRITICAL"
+                  ],
+                  "type": "string"
+                },
+                "orgs": {
+                  "additionalProperties": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "minSeverity": {
+                        "enum": [
+                          "",
+                          "LOW",
+                          "MODERATE",
+                          "HIGH",
+                          "CRITICAL"
+                        ],
+                        "type": "string"
+                      },
+                      "preset": {
+                        "type": "object"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "type": "object"
+                },
+                "preset": {
+                  "type": "object"
+                },
+                "spread": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "spread": {
+              "anyOf": [
+                {
+                  "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                  "type": "string"
+                },
+                {
+                  "const": 0
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "schemaVersion": {
+          "type": "integer"
+        },
+        "server": {
+          "additionalProperties": false,
+          "properties": {
+            "clientHttpsConfigFile": {
+              "pattern": "^(/.*)?$",
+              "type": "string"
+            },
+            "httpDisabled": {
+              "type": "boolean"
+            },
+            "httpPort": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "httpsConfigFile": {
+              "pattern": "^(/.*)?$",
+              "type": "string"
+            },
+            "httpsPort": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "internalCaFile": {
+              "pattern": "^(/.*)?$",
+              "type": "string"
+            },
+            "jobApiCertFile": {
+              "pattern": "^(/.*)?$",
+              "type": "string"
+            },
+            "jobApiKeyFile": {
+              "pattern": "^(/.*)?$",
+              "type": "string"
+            },
+            "jobApiPort": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "jobApiUrl": {
+              "pattern": "^(https?://.+)?$",
+              "type": "string"
+            },
+            "leaderLease": {
+              "additionalProperties": false,
+              "properties": {
+                "renewEvery": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                },
+                "ttl": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "metricsPort": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "requestLogger": {
+              "type": "boolean"
+            },
+            "shutdownGrace": {
+              "anyOf": [
+                {
+                  "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                  "type": "string"
+                },
+                {
+                  "const": 0
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "sync": {
+          "additionalProperties": false,
+          "properties": {
+            "autodiscoverFilter": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "batchSize": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "cron": {
+              "type": "string"
+            },
+            "enqueueOnStartup": {
+              "enum": [
+                "enabled",
+                "discovered",
+                "disabled"
+              ],
+              "type": "string"
+            },
+            "forkProcessing": {
+              "enum": [
+                "",
+                "enabled",
+                "disabled",
+                "managed"
+              ],
+              "type": "string"
+            },
+            "mode": {
+              "enum": [
+                "bulk",
+                "batch"
+              ],
+              "type": "string"
+            },
+            "onStartup": {
+              "type": "boolean"
+            },
+            "redeliverFailed": {
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "tenants": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "hostRulesFile": {
+                "pattern": "^(/.*)?$",
+                "type": "string"
+              },
+              "id": {
+                "pattern": "^[a-z][a-z0-9-]{0,31}$",
+                "type": "string"
+              },
+              "jobEnvFile": {
+                "pattern": "^(/.*)?$",
+                "type": "string"
+              },
+              "maxConcurrentJobs": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "mergeConfidence": {
+                "type": "boolean"
+              },
+              "npmrcFile": {
+                "pattern": "^(/.*)?$",
+                "type": "string"
+              },
+              "orgs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "presetRepositories": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "privateKeyFile": {
+                "pattern": "^(/.*)?$",
+                "type": "string"
+              },
+              "remediate": {
+                "additionalProperties": false,
+                "properties": {
+                  "cron": {
+                    "type": "string"
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "minSeverity": {
+                    "enum": [
+                      "",
+                      "LOW",
+                      "MODERATE",
+                      "HIGH",
+                      "CRITICAL"
+                    ],
+                    "type": "string"
+                  },
+                  "preset": {
+                    "type": "object"
+                  },
+                  "spread": {
+                    "anyOf": [
+                      {
+                        "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                        "type": "string"
+                      },
+                      {
+                        "const": 0
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "renovateConfig": {
+                "type": "object"
+              },
+              "renovateSecretsFile": {
+                "pattern": "^(/.*)?$",
+                "type": "string"
+              },
+              "trustTier": {
+                "enum": [
+                  "trusted",
+                  "untrusted"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "orgs"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "timeZone": {
+          "type": "string"
+        },
+        "ui": {
+          "additionalProperties": false,
+          "properties": {
+            "cliDocsUrlTemplate": {
+              "type": "string"
+            },
+            "csp": {
+              "additionalProperties": false,
+              "properties": {
+                "connectSrc": {
+                  "type": "string"
+                },
+                "formAction": {
+                  "type": "string"
+                },
+                "imgSrc": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "enableAlternativeAvatars": {
+              "type": "boolean"
+            },
+            "enableRunJob": {
+              "type": "boolean"
+            },
+            "encryptionKeyFile": {
+              "pattern": "^(/.*)?$",
+              "type": "string"
+            },
+            "gateway": {
+              "additionalProperties": false,
+              "properties": {
+                "audience": {
+                  "type": "string"
+                },
+                "clockSkew": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                      "type": "string"
+                    },
+                    {
+                      "const": 0
+                    }
+                  ]
+                },
+                "groupsClaim": {
+                  "type": "string"
+                },
+                "idTokenHeader": {
+                  "pattern": "^[A-Za-z0-9-]+$",
+                  "type": "string"
+                },
+                "issuerUrl": {
+                  "pattern": "^(https?://.+)?$",
+                  "type": "string"
+                },
+                "signOutPath": {
+                  "type": "string"
+                },
+                "signingAlgorithms": {
+                  "items": {
+                    "enum": [
+                      "RS256",
+                      "RS384",
+                      "RS512",
+                      "PS256",
+                      "PS384",
+                      "PS512",
+                      "ES256",
+                      "ES384",
+                      "ES512",
+                      "EdDSA"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "github": {
+              "additionalProperties": false,
+              "properties": {
+                "clientId": {
+                  "type": "string"
+                },
+                "clientSecretFile": {
+                  "pattern": "^(/.*)?$",
+                  "type": "string"
+                },
+                "redirectUri": {
+                  "pattern": "^(https?://.+)?$",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "oidc": {
+              "additionalProperties": false,
+              "properties": {
+                "clientId": {
+                  "type": "string"
+                },
+                "clientSecretFile": {
+                  "pattern": "^(/.*)?$",
+                  "type": "string"
+                },
+                "groupsClaim": {
+                  "type": "string"
+                },
+                "issuerUrl": {
+                  "pattern": "^(https?://.+)?$",
+                  "type": "string"
+                },
+                "scopes": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "pageSize": {
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "publicUrl": {
+              "pattern": "^(https?://.+)?$",
+              "type": "string"
+            },
+            "sessionAge": {
+              "anyOf": [
+                {
+                  "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                  "type": "string"
+                },
+                {
+                  "const": 0
+                }
+              ]
+            },
+            "sessionKeyFile": {
+              "pattern": "^(/.*)?$",
+              "type": "string"
+            },
+            "signInModes": {
+              "items": {
+                "enum": [
+                  "oidc",
+                  "github",
+                  "gateway"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "webhook": {
+          "additionalProperties": false,
+          "properties": {
+            "adminTokenFile": {
+              "pattern": "^(/.*)?$",
+              "type": "string"
+            },
+            "baseBranches": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "branchPrefixes": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "checkTrigger": {
+              "enum": [
+                "renovate-branches",
+                "off"
+              ],
+              "type": "string"
+            },
+            "debounce": {
+              "anyOf": [
+                {
+                  "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                  "type": "string"
+                },
+                {
+                  "const": 0
+                }
+              ]
+            },
+            "disabledReposHandling": {
+              "enum": [
+                "minimal",
+                "full"
+              ],
+              "type": "string"
+            },
+            "pushExtraPatterns": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "pushTrigger": {
+              "enum": [
+                "config",
+                "package-files",
+                "any"
+              ],
+              "type": "string"
+            },
+            "secretFile": {
+              "pattern": "^(/.*)?$",
+              "type": "string"
+            },
+            "skipSignatureVerification": {
+              "type": "boolean"
+            },
+            "url": {
+              "pattern": "^(https?://.+)?$",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "controller": {
+      "additionalProperties": false,
+      "properties": {
+        "affinity": {
+          "default": {},
+          "description": "Affinity of the Pods; the chart adds the block of preferNonKataNodes",
+          "type": "object"
+        },
+        "caConfigMap": {
+          "default": "",
+          "description": "ConfigMap with ca.crt for this component; empty: caConfigMap",
+          "type": "string"
+        },
+        "dispatchEnabled": {
+          "default": true,
+          "description": "PLUMBLINE_DISPATCH_ENABLED (Spec 9.3, Spec 10.8.2)",
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "More variables of Spec 9.3; no secret value",
+          "propertyNames": {
+            "pattern": "^[A-Z_][A-Z0-9_]*$"
+          },
+          "type": "object"
+        },
+        "extraSecretMounts": {
+          "default": [],
+          "description": "Entries {secret, mountPath} for files that the secretMounts table does not name",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "mountPath": {
+                "pattern": "^/",
+                "type": "string"
+              },
+              "secret": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "secret",
+              "mountPath"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "nodeSelector": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Node selector of the Pods",
+          "type": "object"
+        },
+        "podAnnotations": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "More Pod annotations",
+          "type": "object"
+        },
+        "priorityClassName": {
+          "default": "",
+          "description": "PriorityClass of the Pods; empty: priorityClassName",
+          "type": "string"
+        },
+        "replicas": {
+          "default": 2,
+          "description": "Replicas of the Deployment or the StatefulSet",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "resources": {
+          "additionalProperties": false,
+          "default": {
+            "limits": {
+              "cpu": "1",
+              "ephemeral-storage": "256Mi",
+              "memory": "512Mi"
+            },
+            "requests": {
+              "cpu": "100m",
+              "ephemeral-storage": "64Mi",
+              "memory": "256Mi"
+            }
+          },
+          "description": "Kubernetes resources of the container (initial values of Spec 12.2 and 12.4)",
+          "properties": {
+            "limits": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                    "type": "string"
+                  },
+                  {
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "requests": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                    "type": "string"
+                  },
+                  {
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "secretMounts": {
+          "additionalProperties": false,
+          "default": {
+            "depotKvAdmin": "",
+            "githubAppKey": "",
+            "pgpass": "",
+            "tenants": {}
+          },
+          "properties": {
+            "depotKvAdmin": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            },
+            "githubAppKey": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            },
+            "pgpass": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            },
+            "tenants": {
+              "additionalProperties": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "default": {},
+              "description": "<tenant id>: Secret with the tenant files, mounted at /etc/plumbline/secrets/tenants/<tenant id>/",
+              "propertyNames": {
+                "pattern": "^[a-z][a-z0-9-]{0,31}$"
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "strategy": {
+          "additionalProperties": false,
+          "default": {},
+          "description": "The Deployment strategy of the controller; {}: the Kubernetes default rolling update (Spec 10.7.1, ADR-027)",
+          "properties": {
+            "rollingUpdate": {
+              "additionalProperties": false,
+              "properties": {
+                "maxSurge": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "pattern": "^[0-9]+%?$",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "maxUnavailable": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "pattern": "^[0-9]+%?$",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "type": {
+              "enum": [
+                "RollingUpdate",
+                "Recreate"
+              ],
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "depotHttp": {
+      "additionalProperties": false,
+      "properties": {
+        "affinity": {
+          "default": {},
+          "description": "Affinity of the Pods; the chart adds the block of preferNonKataNodes",
+          "type": "object"
+        },
+        "caConfigMap": {
+          "default": "",
+          "description": "ConfigMap with ca.crt for this component; empty: caConfigMap",
+          "type": "string"
+        },
+        "egressHosts": {
+          "default": [],
+          "description": "Host names of the egress rule of the depot-http network policy",
+          "items": {
+            "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "More variables of Spec 9.3; no secret value",
+          "propertyNames": {
+            "pattern": "^[A-Z_][A-Z0-9_]*$"
+          },
+          "type": "object"
+        },
+        "extraSecretMounts": {
+          "default": [],
+          "description": "Entries {secret, mountPath} for files that the secretMounts table does not name",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "mountPath": {
+                "pattern": "^/",
+                "type": "string"
+              },
+              "secret": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "secret",
+              "mountPath"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "nodeSelector": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Node selector of the Pods",
+          "type": "object"
+        },
+        "podAnnotations": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "More Pod annotations",
+          "type": "object"
+        },
+        "priorityClassName": {
+          "default": "",
+          "description": "PriorityClass of the Pods; empty: priorityClassName",
+          "type": "string"
+        },
+        "replicas": {
+          "default": 2,
+          "description": "Replicas of the Deployment or the StatefulSet",
+          "maximum": 9,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "resources": {
+          "additionalProperties": false,
+          "default": {
+            "limits": {
+              "cpu": "1",
+              "ephemeral-storage": "256Mi",
+              "memory": "512Mi"
+            },
+            "requests": {
+              "cpu": "100m",
+              "ephemeral-storage": "64Mi",
+              "memory": "128Mi"
+            }
+          },
+          "description": "Kubernetes resources of the container (initial values of Spec 12.2 and 12.4)",
+          "properties": {
+            "limits": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                    "type": "string"
+                  },
+                  {
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "requests": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                    "type": "string"
+                  },
+                  {
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "secretMounts": {
+          "additionalProperties": false,
+          "default": {
+            "adminToken": "",
+            "mergeConfidenceKey": "",
+            "tls": ""
+          },
+          "properties": {
+            "adminToken": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            },
+            "mergeConfidenceKey": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            },
+            "tls": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "storage": {
+          "additionalProperties": false,
+          "default": {
+            "size": "20Gi",
+            "storageClass": ""
+          },
+          "properties": {
+            "size": {
+              "anyOf": [
+                {
+                  "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                  "type": "string"
+                },
+                {
+                  "minimum": 0,
+                  "type": "number"
+                }
+              ],
+              "default": "20Gi",
+              "description": "Size of the cache volume; larger than depot.http.cacheMaxBytes"
+            },
+            "storageClass": {
+              "default": "",
+              "description": "Storage class of the cache volume; empty: the default class",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "depotKv": {
+      "additionalProperties": false,
+      "properties": {
+        "aclSecret": {
+          "default": "",
+          "description": "Required with depotKv.enabled: the Secret with the ACL file users.acl",
+          "type": "string"
+        },
+        "affinity": {
+          "default": {},
+          "description": "Affinity of the Pods; the chart adds the block of preferNonKataNodes",
+          "type": "object"
+        },
+        "caConfigMap": {
+          "default": "",
+          "description": "ConfigMap with ca.crt for this component; empty: caConfigMap",
+          "type": "string"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "image": {
+          "additionalProperties": false,
+          "default": {
+            "repository": "docker.io/valkey/valkey",
+            "tag": ""
+          },
+          "properties": {
+            "repository": {
+              "default": "docker.io/valkey/valkey",
+              "minLength": 1,
+              "type": "string"
+            },
+            "tag": {
+              "default": "",
+              "description": "Required with depotKv.enabled: <tag>@sha256:<index digest>",
+              "pattern": "^([^@]+@sha256:[0-9a-f]{64})?$",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "maxmemory": {
+          "default": "1gb",
+          "description": "Valkey maxmemory (Spec 6.2), initial",
+          "pattern": "^[0-9]+([kKmMgG][bB]?|[bB])?$",
+          "type": "string"
+        },
+        "nodeSelector": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Node selector of the Pods",
+          "type": "object"
+        },
+        "podAnnotations": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "More Pod annotations",
+          "type": "object"
+        },
+        "priorityClassName": {
+          "default": "",
+          "description": "PriorityClass of the Pods; empty: priorityClassName",
+          "type": "string"
+        },
+        "resources": {
+          "additionalProperties": false,
+          "default": {
+            "limits": {
+              "cpu": "1",
+              "memory": "1536Mi"
+            },
+            "requests": {
+              "cpu": "100m",
+              "memory": "1280Mi"
+            }
+          },
+          "description": "Kubernetes resources of the container (initial values of Spec 12.2 and 12.4)",
+          "properties": {
+            "limits": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                    "type": "string"
+                  },
+                  {
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "requests": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                    "type": "string"
+                  },
+                  {
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "restartOnCertificateChange": {
+          "default": true,
+          "type": "boolean"
+        },
+        "tlsSecret": {
+          "default": "",
+          "description": "Required with depotKv.enabled: the Secret with tls.crt and tls.key of depot-kv",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "fullnameOverride": {
+      "default": "",
+      "description": "Name prefix of the Plumbline roles; empty: the release name",
+      "pattern": "^([a-z0-9]([-a-z0-9]{0,38}[a-z0-9])?)?$",
+      "type": "string"
+    },
+    "global": {
+      "description": "Values that Helm passes from a parent chart (the umbrella chart of Spec 12.4.1)",
+      "type": "object"
+    },
+    "grafanaDashboard": {
+      "additionalProperties": false,
+      "default": {
+        "enabled": false,
+        "folder": "Plumbline",
+        "namespace": ""
+      },
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "folder": {
+          "default": "Plumbline",
+          "type": "string"
+        },
+        "namespace": {
+          "default": "",
+          "description": "Empty: the release namespace",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "image": {
+      "additionalProperties": false,
+      "default": {
+        "repository": "ghcr.io/coderpunch/plumbline",
+        "tag": ""
+      },
+      "properties": {
+        "repository": {
+          "default": "ghcr.io/coderpunch/plumbline",
+          "minLength": 1,
+          "type": "string"
+        },
+        "tag": {
+          "default": "",
+          "description": "Required: <version>@sha256:<index digest> (Spec 10.9.1)",
+          "pattern": "^[^@]+@sha256:[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "networkPolicies": {
+      "additionalProperties": false,
+      "default": {
+        "enabled": true
+      },
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "podDisruptionBudget": {
+      "additionalProperties": false,
+      "default": {
+        "enabled": false
+      },
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "postgres": {
+      "additionalProperties": false,
+      "default": {
+        "database": "plumbline",
+        "host": "plumbline-pg-rw.plumbline-system.svc",
+        "port": 5432,
+        "sslMode": "verify-full"
+      },
+      "properties": {
+        "database": {
+          "default": "plumbline",
+          "minLength": 1,
+          "type": "string"
+        },
+        "host": {
+          "default": "plumbline-pg-rw.plumbline-system.svc",
+          "minLength": 1,
+          "type": "string"
+        },
+        "port": {
+          "default": 5432,
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "sslMode": {
+          "default": "verify-full",
+          "enum": [
+            "verify-full",
+            "verify-ca"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "preferNonKataNodes": {
+      "default": false,
+      "type": "boolean"
+    },
+    "priorityClassName": {
+      "default": "",
+      "description": "PriorityClass of each component that sets no own value",
+      "type": "string"
+    },
+    "prometheusRules": {
+      "additionalProperties": false,
+      "default": {
+        "enabled": false,
+        "labels": {},
+        "namespace": ""
+      },
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "More labels of the two objects",
+          "type": "object"
+        },
+        "namespace": {
+          "default": "",
+          "description": "Empty: the release namespace",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "releaseName": {
+      "default": "",
+      "description": "Value of app.kubernetes.io/instance; empty: the release name",
+      "type": "string"
+    },
+    "serviceMonitors": {
+      "additionalProperties": false,
+      "default": {
+        "enabled": false,
+        "namespaces": []
+      },
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "namespaces": {
+          "default": [],
+          "description": "Empty: the release namespace",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "webhook": {
+      "additionalProperties": false,
+      "properties": {
+        "affinity": {
+          "default": {},
+          "description": "Affinity of the Pods; the chart adds the block of preferNonKataNodes",
+          "type": "object"
+        },
+        "caConfigMap": {
+          "default": "",
+          "description": "ConfigMap with ca.crt for this component; empty: caConfigMap",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "More variables of Spec 9.3; no secret value",
+          "propertyNames": {
+            "pattern": "^[A-Z_][A-Z0-9_]*$"
+          },
+          "type": "object"
+        },
+        "extraSecretMounts": {
+          "default": [],
+          "description": "Entries {secret, mountPath} for files that the secretMounts table does not name",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "mountPath": {
+                "pattern": "^/",
+                "type": "string"
+              },
+              "secret": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "secret",
+              "mountPath"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "nodeSelector": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Node selector of the Pods",
+          "type": "object"
+        },
+        "podAnnotations": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "More Pod annotations",
+          "type": "object"
+        },
+        "priorityClassName": {
+          "default": "",
+          "description": "PriorityClass of the Pods; empty: priorityClassName",
+          "type": "string"
+        },
+        "replicas": {
+          "default": 2,
+          "description": "Replicas of the Deployment or the StatefulSet",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "resources": {
+          "additionalProperties": false,
+          "default": {
+            "limits": {
+              "cpu": "500m",
+              "ephemeral-storage": "64Mi",
+              "memory": "256Mi"
+            },
+            "requests": {
+              "cpu": "50m",
+              "ephemeral-storage": "16Mi",
+              "memory": "64Mi"
+            }
+          },
+          "description": "Kubernetes resources of the container (initial values of Spec 12.2 and 12.4)",
+          "properties": {
+            "limits": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                    "type": "string"
+                  },
+                  {
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "requests": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
+                    "type": "string"
+                  },
+                  {
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "secretMounts": {
+          "additionalProperties": false,
+          "default": {
+            "pgpass": "",
+            "webhookSecret": ""
+          },
+          "properties": {
+            "pgpass": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            },
+            "webhookSecret": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "webhookRoute": {
+      "additionalProperties": false,
+      "default": {
+        "enabled": false,
+        "hostnames": [],
+        "parentRefs": []
+      },
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "hostnames": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "parentRefs": {
+          "default": [],
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "required": [
+    "image"
+  ],
+  "title": "Values of the chart plumbline (Plumbline spec Section 10.9.4)",
+  "type": "object"
+}

@@ -1,0 +1,862 @@
+{
+  "title": "Plumbline",
+  "uid": "plumbline",
+  "description": "Plumbline control plane, dispatch, jobs, intake, GitHub budget, depot and events (Plumbline spec Section 10.9.5).",
+  "tags": [
+    "plumbline"
+  ],
+  "editable": false,
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "1m",
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "timezone": "utc",
+  "templating": {
+    "list": [
+      {
+        "name": "pool",
+        "label": "Pool",
+        "type": "query",
+        "query": {
+          "query": "label_values(plumbline_dispatch_total, pool)",
+          "refId": "pool"
+        },
+        "definition": "label_values(plumbline_dispatch_total, pool)",
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "refresh": 2,
+        "sort": 1
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Control plane",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Leader and lease changes",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (lease) (plumbline_leader)",
+          "legendFormat": "leader {{lease}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (lease) (increase(plumbline_leader_changes_total[1h]))",
+          "legendFormat": "lease takes {{lease}} (1h)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "table",
+      "title": "Versions and configuration hash of each role",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (role, version, revision, go_version) (plumbline_build_info)",
+          "legendFormat": "{{role}} {{version}}",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "refId": "B",
+          "expr": "max by (role, config_sha256) (plumbline_config_info)",
+          "legendFormat": "{{role}} {{config_sha256}}",
+          "format": "table",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "HTTP requests and 5xx answers by role",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (role) (rate(plumbline_http_requests_total[5m]))",
+          "legendFormat": "{{role}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (role) (rate(plumbline_http_requests_total{code=~\"5..\"}[5m]))",
+          "legendFormat": "{{role}} 5xx"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.95, sum by (le, role) (rate(plumbline_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{role}} p95 seconds"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "row",
+      "title": "Queue",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 17
+      },
+      "panels": []
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Queue size and oldest wait by queue type",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 18
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (queue_type) (plumbline_queue_size)",
+          "legendFormat": "size {{queue_type}}"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (queue_type) (plumbline_queue_max_wait)",
+          "legendFormat": "oldest wait {{queue_type}} (s)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Worker queues and their pools",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 18
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (queue, status) (plumbline_worker_queue_size)",
+          "legendFormat": "{{queue}} {{status}}"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (queue) (plumbline_worker_queue_pools)",
+          "legendFormat": "pools of {{queue}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 8,
+      "type": "row",
+      "title": "Dispatch",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 26
+      },
+      "panels": []
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Active jobs against the capacity",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 27
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pool, state) (plumbline_jobs_active{pool=~\"$pool\"})",
+          "legendFormat": "{{pool}} {{state}}"
+        },
+        {
+          "refId": "B",
+          "expr": "max(plumbline_job_capacity)",
+          "legendFormat": "capacity"
+        },
+        {
+          "refId": "C",
+          "expr": "max by (state) (plumbline_kata_nodes)",
+          "legendFormat": "Kata nodes {{state}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Gates that hold, and the configuration check of each pool",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 27
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (gate) (plumbline_dispatch_held) == 1",
+          "legendFormat": "held {{gate}}"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (pool, state) (plumbline_config_check_state{pool=~\"$pool\"}) == 1",
+          "legendFormat": "check {{pool}} {{state}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Dispatch steps by result",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 35
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pool, result) (increase(plumbline_dispatch_total{pool=~\"$pool\"}[1h]))",
+          "legendFormat": "{{pool}} {{result}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 12,
+      "type": "row",
+      "title": "Jobs",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 43
+      },
+      "panels": []
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Finished jobs by outcome, and outcome flags",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 44
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pool, outcome) (increase(plumbline_jobs_total{pool=~\"$pool\"}[1h]))",
+          "legendFormat": "{{pool}} {{outcome}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (flag) (increase(plumbline_job_flags_total[1h]))",
+          "legendFormat": "flag {{flag}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Job time and start time (p50, p95)",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 44
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.5, sum by (le, pool) (rate(plumbline_job_duration_seconds_bucket{pool=~\"$pool\"}[6h])))",
+          "legendFormat": "job p50 {{pool}}"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le, pool) (rate(plumbline_job_duration_seconds_bucket{pool=~\"$pool\"}[6h])))",
+          "legendFormat": "job p95 {{pool}}"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.5, sum by (le, pool) (rate(plumbline_job_startup_seconds_bucket{pool=~\"$pool\"}[6h])))",
+          "legendFormat": "start p50 {{pool}}"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.95, sum by (le, pool) (rate(plumbline_job_startup_seconds_bucket{pool=~\"$pool\"}[6h])))",
+          "legendFormat": "start p95 {{pool}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "CPU and memory of the jobs",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 52
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (class) (plumbline:job_cpu_usage_cores:rate5m)",
+          "legendFormat": "CPU cores {{class}}"
+        },
+        {
+          "refId": "B",
+          "expr": "plumbline:job_memory_working_set_bytes:max_by_class",
+          "legendFormat": "largest memory {{class}} (bytes)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Work disk by class",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 52
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, class) (rate(plumbline_job_peak_disk_bytes_bucket[1d])))",
+          "legendFormat": "p95 {{class}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 17,
+      "type": "row",
+      "title": "Intake",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 60
+      },
+      "panels": []
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Webhook deliveries by result, and the inbox age",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 61
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (event, result) (rate(plumbline_webhook_deliveries_total[5m]))",
+          "legendFormat": "{{event}} {{result}}"
+        },
+        {
+          "refId": "B",
+          "expr": "max(plumbline_webhook_inbox_oldest_seconds)",
+          "legendFormat": "oldest inbox row (s)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "Scheduler fires and App Sync",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 61
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (scheduler, result) (increase(plumbline_scheduler_fires_total[1h]))",
+          "legendFormat": "{{scheduler}} {{result}}"
+        },
+        {
+          "refId": "B",
+          "expr": "time() - max(plumbline_app_sync_last_success_timestamp_seconds)",
+          "legendFormat": "seconds since App Sync"
+        },
+        {
+          "refId": "C",
+          "expr": "max(plumbline_appsync_unassigned_installations)",
+          "legendFormat": "unassigned installations"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "type": "row",
+      "title": "GitHub",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 69
+      },
+      "panels": []
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Budget of each organization, and holds",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 70
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (org, resource) (plumbline_github_rate_remaining)",
+          "legendFormat": "remaining {{org}} {{resource}}"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (org, resource) (plumbline_github_rate_limit)",
+          "legendFormat": "limit {{org}} {{resource}}"
+        },
+        {
+          "refId": "C",
+          "expr": "max by (org) (plumbline_rate_hold_active)",
+          "legendFormat": "hold {{org}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 22,
+      "type": "row",
+      "title": "Depot",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 78
+      },
+      "panels": []
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "Hit ratio of depot-http by host, and the cache size",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 79
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "plumbline:depot_http_hit_ratio:rate1h",
+          "legendFormat": "hit ratio {{host}}"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (pod) (plumbline_depot_http_cache_bytes)",
+          "legendFormat": "cache bytes {{pod}}"
+        },
+        {
+          "refId": "C",
+          "expr": "max(plumbline_depot_http_cache_limit_bytes)",
+          "legendFormat": "cache limit bytes"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Hit ratio and memory of depot-kv",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 79
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "plumbline:depot_kv_hit_ratio:rate1h",
+          "legendFormat": "hit ratio"
+        },
+        {
+          "refId": "B",
+          "expr": "max(plumbline_depot_kv_used_memory_bytes)",
+          "legendFormat": "used memory bytes"
+        },
+        {
+          "refId": "C",
+          "expr": "max(rate(plumbline_depot_kv_evicted_keys_total[1h]))",
+          "legendFormat": "evictions per second"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 25,
+      "type": "row",
+      "title": "Events and database",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 87
+      },
+      "panels": []
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "Event backlog, lost events and table sizes",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 88
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (stream, sink) (plumbline_events_backlog)",
+          "legendFormat": "backlog {{stream}} {{sink}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (stream, sink) (increase(plumbline_events_dropped_total[1h]))",
+          "legendFormat": "lost {{stream}} {{sink}} (1h)"
+        },
+        {
+          "refId": "C",
+          "expr": "max by (table) (plumbline_db_table_bytes)",
+          "legendFormat": "table {{table}} (bytes)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    }
+  ]
+}

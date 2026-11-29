@@ -1,0 +1,3 @@
+#!/bin/bash
+# /usr/local/sbin/renovate-config-validator of the stub job image (stub.js).
+exec /usr/local/renovate/node /usr/local/sbin/plumbline-stub.js validate

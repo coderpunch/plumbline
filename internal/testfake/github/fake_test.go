@@ -1,0 +1,130 @@
+package github
+
+import (
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+// jwtFor signs a JWT with key, in the form of the prototype client.
+func jwtFor(t *testing.T, key *rsa.PrivateKey, iss string, iat, exp time.Time) string {
+	t.Helper()
+	c := testClientJWT{key: key}
+	return c.sign(t, fmt.Sprintf(`{"iat":%d,"exp":%d,"iss":%q}`, iat.Unix(), exp.Unix(), iss))
+}
+
+func do(t *testing.T, s *Server, method, path, token, body string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, s.Endpoint()+strings.TrimPrefix(path, "/"), strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := s.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+// TestFakeAppJWT: the fake accepts only an App JWT of its key and App ID
+// with a life of at most 10 minutes (prototype:internal/app/e2e_test.go:L59-L71).
+func TestFakeAppJWT(t *testing.T) {
+	s := New(t, Config{Installations: []Installation{{ID: 101, Account: "acme"}}})
+	other, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	cases := []struct {
+		name  string
+		token string
+		want  int
+	}{
+		{"valid", jwtFor(t, s.Key, "12345", now.Add(-time.Minute), now.Add(9*time.Minute)), 200},
+		{"other key", jwtFor(t, other, "12345", now.Add(-time.Minute), now.Add(9*time.Minute)), 401},
+		{"other app", jwtFor(t, s.Key, "1", now.Add(-time.Minute), now.Add(9*time.Minute)), 401},
+		{"too long", jwtFor(t, s.Key, "12345", now.Add(-time.Minute), now.Add(11*time.Minute)), 401},
+		{"expired", jwtFor(t, s.Key, "12345", now.Add(-20*time.Minute), now.Add(-11*time.Minute)), 401},
+		{"none", "", 401},
+	}
+	for _, c := range cases {
+		if got := do(t, s, "GET", "/app", c.token, "").StatusCode; got != c.want {
+			t.Errorf("%s: status %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+// TestFakeTokens: the mint body check, the installation token calls and
+// DELETE /installation/token (Spec 2.8.3 "internal/app", Spec 5.5.2, 5.5.3).
+func TestFakeTokens(t *testing.T) {
+	s := New(t, Config{Installations: []Installation{{ID: 101, Account: "acme", Repos: []Repo{{ID: 1, FullName: "acme/app"}, {ID: 2, FullName: "acme/lib"}}}}})
+	app := jwtFor(t, s.Key, "12345", time.Now().Add(-time.Minute), time.Now().Add(9*time.Minute))
+	if got := do(t, s, "POST", "/app/installations/101/access_tokens", app, `{"repositories":["app"],"extra":1}`).StatusCode; got != 422 {
+		t.Errorf("unknown field: %d", got)
+	}
+	if got := do(t, s, "POST", "/app/installations/101/access_tokens", app, `{"repositories":["nope"],"permissions":{"contents":"read"}}`).StatusCode; got != 422 {
+		t.Errorf("unknown repository: %d", got)
+	}
+	if got := do(t, s, "POST", "/app/installations/101/access_tokens", app, `{"permissions":{"contents":"admin"}}`).StatusCode; got != 422 {
+		t.Errorf("bad permission value: %d", got)
+	}
+	resp := do(t, s, "POST", "/app/installations/101/access_tokens", app, `{"repositories":["app"],"permissions":{"contents":"read"}}`)
+	var mr MintResponse
+	if resp.StatusCode != 201 || json.NewDecoder(resp.Body).Decode(&mr) != nil {
+		t.Fatalf("mint: %d", resp.StatusCode)
+	}
+	if mr.RepositorySelection != "selected" || len(mr.Repositories) != 1 || mr.Repositories[0].FullName != "acme/app" || mr.Permissions["contents"] != "read" {
+		t.Errorf("mint answer %+v", mr)
+	}
+	if m := s.Mints(); len(m) != 1 || m[0].Repositories[0] != "app" || m[0].Token != mr.Token {
+		t.Errorf("mints %+v", m)
+	}
+	resp = do(t, s, "GET", "/installation/repositories?per_page=100", mr.Token, "")
+	var list struct {
+		TotalCount   int        `json:"total_count"`
+		Repositories []RepoJSON `json:"repositories"`
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&list) != nil || list.TotalCount != 1 {
+		t.Errorf("repositories of a one-repository token: %d %+v", resp.StatusCode, list)
+	}
+	if got := do(t, s, "GET", "/rate_limit", mr.Token, "").StatusCode; got != 200 {
+		t.Errorf("rate limit: %d", got)
+	}
+	if got := do(t, s, "GET", "/rate_limit", app, "").StatusCode; got != 401 {
+		t.Errorf("rate limit with the App JWT: %d", got)
+	}
+	if got := do(t, s, "GET", "/users/"+s.BotLogin(), app, "").StatusCode; got != 401 {
+		t.Errorf("the bot lookup needs an installation token: %d", got)
+	}
+	if got := do(t, s, "DELETE", "/installation/token", mr.Token, "").StatusCode; got != 204 {
+		t.Errorf("revoke: %d", got)
+	}
+	if got := do(t, s, "DELETE", "/installation/token", mr.Token, "").StatusCode; got != 401 {
+		t.Errorf("second revoke: %d", got)
+	}
+	if s.TokenValid(mr.Token) || len(s.Revoked()) != 1 {
+		t.Error("revoked token still valid")
+	}
+}
+
+// TestSign: the X-Hub-Signature-256 helper of Spec 13.1.3.
+func TestSign(t *testing.T) {
+	// RFC 4231-style fixed vector: HMAC-SHA256("key", "The quick brown fox jumps over the lazy dog").
+	got := Sign([]byte("key"), []byte("The quick brown fox jumps over the lazy dog"))
+	if got != "sha256=f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8" {
+		t.Errorf("Sign = %s", got)
+	}
+	req := SignedWebhook(t, "http://example.invalid/webhook", []byte("key"), "push", "d-1", []byte("{}"))
+	if req.Header.Get("X-GitHub-Event") != "push" || req.Header.Get("X-GitHub-Delivery") != "d-1" || req.Header.Get("X-Hub-Signature-256") != Sign([]byte("key"), []byte("{}")) {
+		t.Errorf("headers %v", req.Header)
+	}
+}

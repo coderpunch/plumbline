@@ -1,0 +1,26 @@
+{{- /* Spec 10.4.1, Spec 12.7.1: one ServiceMonitor plumbline for each Service
+with a port metrics. The selector is app.kubernetes.io/part-of: plumbline,
+so one release can cover the roles of other releases. No jobLabel: the
+Prometheus Operator sets job to the Service name, and PlumblineDepotHttpDown
+reads up{job="depot-http"} (Spec 10.5.2). */ -}}
+{{- if .Values.serviceMonitors.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: plumbline
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.commonLabels" . | nindent 4 }}
+spec:
+  namespaceSelector:
+    matchNames:
+      {{- toYaml (.Values.serviceMonitors.namespaces | default (list .Release.Namespace)) | nindent 6 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/part-of: plumbline
+  endpoints:
+    - port: metrics
+      path: /metrics
+      scheme: http
+      interval: 30s
+{{- end }}

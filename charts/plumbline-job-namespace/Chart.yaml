@@ -1,0 +1,14 @@
+# Spec 10.9.6 (ADR-027): the chart plumbline-job-namespace with the objects of
+# the job namespace. Its version equals the Plumbline version. OCI address:
+# oci://ghcr.io/coderpunch/charts/plumbline-job-namespace. It does not make
+# the namespace.
+apiVersion: v2
+name: plumbline-job-namespace
+description: Objects of the Plumbline job namespace (admission policy, quota, PriorityClass, RBAC, network policies)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/coderpunch/plumbline
+sources:
+  - https://github.com/coderpunch/plumbline
+kubeVersion: ">=1.30.0-0"

@@ -1,0 +1,49 @@
+{{- /* Spec 10.9.2 (EE-240): Deployment plumbline-webhook. Ports 8080
+(/webhook) and 9090 (metrics) (Spec 10.1.4). The probes use port 8080,
+where the network policy allows the host (Spec 12.4.5, Spec 7.10). */ -}}
+{{- if .Values.webhook.enabled }}
+{{- $comp := "webhook" }}
+{{- $vals := .Values.webhook }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "plumbline.fullname" (list $ $comp) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ $comp) | nindent 4 }}
+spec:
+  replicas: {{ $vals.replicas }}
+  selector:
+    matchLabels:
+      {{- include "plumbline.selectorLabels" (list $ $comp) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "plumbline.labels" (list $ $comp) | nindent 8 }}
+      annotations:
+        {{- include "plumbline.podAnnotations" (list $ $comp) | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- include "plumbline.podCommon" (list $ $comp) | nindent 6 }}
+      {{- include "plumbline.spread" (list $ $comp) | nindent 6 }}
+      {{- include "plumbline.podSecurityContext" . | nindent 6 }}
+      containers:
+        - name: webhook
+          image: {{ include "plumbline.image" . }}
+          imagePullPolicy: IfNotPresent
+          env:
+            {{- include "plumbline.env" (list $ $comp "plumbline_webhook") | nindent 12 }}
+          ports:
+            - {name: http, containerPort: 8080, protocol: TCP}
+            - {name: metrics, containerPort: 9090, protocol: TCP}
+          {{- include "plumbline.probes" "http" | nindent 10 }}
+          resources:
+            {{- toYaml $vals.resources | nindent 12 }}
+          {{- include "plumbline.containerSecurityContext" . | nindent 10 }}
+          volumeMounts:
+            {{- include "plumbline.commonMounts" . | nindent 12 }}
+            {{- with (include "plumbline.secretMounts" (list $ $comp) | trim) }}{{ . | nindent 12 }}{{ end }}
+      volumes:
+        {{- include "plumbline.commonVolumes" (list $ $comp) | nindent 8 }}
+        {{- with (include "plumbline.secretVolumes" (list $ $comp) | trim) }}{{ . | nindent 8 }}{{ end }}
+{{- end }}

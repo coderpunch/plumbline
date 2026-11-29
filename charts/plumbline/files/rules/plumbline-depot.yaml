@@ -1,0 +1,19 @@
+# Verbatim copy of the rule group of Spec 6.10. Do not edit: charts/chart_test.go
+# compares this group with the specification.
+- name: plumbline-depot
+  rules:
+    - record: plumbline:depot_http_hit_ratio:rate1h
+      expr: |
+        sum by (host) (rate(plumbline_depot_http_requests_total{result=~"hit|revalidated|coalesced|negative|stale"}[1h]))
+        /
+        sum by (host) (rate(plumbline_depot_http_requests_total{result!~"bypass|refused"}[1h]))
+    - record: plumbline:depot_kv_hit_ratio:rate1h
+      expr: |
+        rate(plumbline_depot_kv_keyspace_hits_total[1h])
+        /
+        (rate(plumbline_depot_kv_keyspace_hits_total[1h]) + rate(plumbline_depot_kv_keyspace_misses_total[1h]))
+    - record: plumbline:job_datasource_cache_hit_ratio:rate1h
+      expr: |
+        sum by (registry_host) (rate(plumbline_job_datasource_cache_total{action="hit"}[1h]))
+        /
+        sum by (registry_host) (rate(plumbline_job_datasource_cache_total{action=~"hit|miss"}[1h]))

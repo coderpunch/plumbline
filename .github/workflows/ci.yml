@@ -1,0 +1,232 @@
+# CI of coderpunch/plumbline (Plumbline spec Section 12.8.4, Section 11.10,
+# Section 13.1). Each action is pinned by its commit SHA; the comment names
+# the version tag. Build tools have exact versions (Section 11.10.2).
+#
+# The job ci-ok at the end is the one status check that the rulesets of
+# Section 12.8 require.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GO_VERSION: "1.26.11"
+  GOTOOLCHAIN: local
+  # helm v4.2.0 and the SHA-256 of its linux-amd64 archive (get.helm.sh).
+  HELM_VERSION: v4.2.0
+  HELM_SHA256: 97dbeb971be4ac4b27e3839976d9564c0fb35c6f3b1da89dd1e292d236af4096
+  # A digest-pinned test tag for the renders; the value is not pulled.
+  TEST_IMAGE_TAG: 0.1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+jobs:
+  go:
+    name: gofmt, go vet, go test -race
+    # The ARC Kata runners of the runner group h3xinfra (Section 12.8.4), or a
+    # GitHub-hosted runner when the repository variable is not set.
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # The database tests fail without the URL in CI (Section 3.7, Section 13.1).
+      PLUMBLINE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Install helm (the chart tests of charts/ need it)
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/helm"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/helm.tgz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $dir/helm.tgz" | sha256sum -c -
+          tar -xzf "$dir/helm.tgz" -C "$dir" linux-amd64/helm
+          echo "$dir/linux-amd64" >> "$GITHUB_PATH"
+      - name: gofmt
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt -l lists files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go vet
+        run: go vet ./...
+      - name: go test -race
+        run: go test -race -count=1 ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+
+  spec:
+    name: specification checks
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: tools/spec_check.py
+        run: python3 tools/spec_check.py
+
+  charts:
+    name: helm lint and helm template
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install helm
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/helm"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/helm.tgz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $dir/helm.tgz" | sha256sum -c -
+          tar -xzf "$dir/helm.tgz" -C "$dir" linux-amd64/helm
+          echo "$dir/linux-amd64" >> "$GITHUB_PATH"
+      # The chart plumbline has two required values (Section 10.9.4): the
+      # defaults render with only those (ci/minimal-values.yaml). The files of
+      # ci/ also hold the values of Section 12.2.8 and Section 12.4.2.
+      - name: helm lint and helm template, chart plumbline
+        run: |
+          set -euo pipefail
+          for values in charts/plumbline/ci/*.yaml; do
+            echo "::group::plumbline with $values"
+            helm lint --strict charts/plumbline -f "$values"
+            helm template plumbline charts/plumbline -f "$values" --namespace plumbline > /dev/null
+            echo "::endgroup::"
+          done
+      - name: The chart plumbline refuses a render without the required values
+        run: |
+          set -euo pipefail
+          if helm template plumbline charts/plumbline > /dev/null 2>&1; then
+            echo "the render without image.tag and caConfigMap passed (Section 10.9.4)"
+            exit 1
+          fi
+          helm template plumbline charts/plumbline \
+            --set image.tag="$TEST_IMAGE_TAG" --set caConfigMap=plumbline-ca > /dev/null
+      - name: helm lint and helm template, chart plumbline-job-namespace
+        run: |
+          set -euo pipefail
+          helm lint --strict charts/plumbline-job-namespace
+          helm template plumbline-job-namespace charts/plumbline-job-namespace > /dev/null
+          for values in charts/plumbline-job-namespace/ci/*.yaml; do
+            echo "::group::plumbline-job-namespace with $values"
+            helm lint --strict charts/plumbline-job-namespace -f "$values"
+            helm template plumbline-job-namespace charts/plumbline-job-namespace -f "$values" > /dev/null
+            echo "::endgroup::"
+          done
+      - name: helm package
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/charts"
+          helm package charts/plumbline -d "$RUNNER_TEMP/charts"
+          helm package charts/plumbline-job-namespace -d "$RUNNER_TEMP/charts"
+
+  images:
+    name: docker build
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The default target copies the binary from the test stage, so this
+      # build also runs gofmt, go vet and go test -race (Section 2.8.4).
+      - name: Server image
+        run: |
+          docker build \
+            --build-arg VERSION="0.0.0-ci" \
+            --build-arg REVISION="${GITHUB_SHA}" \
+            -t plumbline:ci .
+      # The job images; their build context is images/ (images/job/Dockerfile).
+      - name: Job image
+        run: |
+          if [ -d images/job ]; then
+            docker build --build-arg PLUMBLINE_RELEASE="0.0.0-ci" \
+              -f images/job/Dockerfile -t plumbline-job:ci images
+          else
+            echo "images/job does not exist; skipped"
+          fi
+      - name: Stub job image
+        run: |
+          if [ -d images/job-stub ]; then
+            docker build -f images/job-stub/Dockerfile -t plumbline-job-stub:ci images
+          else
+            echo "images/job-stub does not exist; skipped"
+          fi
+
+  licenses:
+    name: Go module licenses
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      # THIRD_PARTY_NOTICES.md: the license texts of the modules in go.mod come
+      # from a tool in CI (Section 2.8.6).
+      - name: go-licenses report and save
+        run: |
+          set -euo pipefail
+          go run github.com/google/go-licenses/v2@v2.0.1 report ./cmd/... ./internal/... | tee "$RUNNER_TEMP/licenses.csv"
+          go run github.com/google/go-licenses/v2@v2.0.1 save ./cmd/... ./internal/... \
+            --save_path "$RUNNER_TEMP/third_party_licenses" \
+            --ignore github.com/coderpunch/plumbline
+          cp "$RUNNER_TEMP/licenses.csv" "$RUNNER_TEMP/third_party_licenses/"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: third-party-licenses
+          path: ${{ runner.temp }}/third_party_licenses
+          if-no-files-found: error
+
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [go, spec, charts, images, licenses]
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: All jobs passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for r in $RESULTS; do
+            if [ "$r" != "success" ]; then
+              echo "a job ended with $r"
+              exit 1
+            fi
+          done

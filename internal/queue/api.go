@@ -333,3 +333,33 @@ type Tasks interface {
 	// Design choice: Spec 3.3.12 has no fence on Tasks.
 	Fenced(f Fence) Tasks
 }
+
+// JobResultRow holds the scalar columns of one job_result row that the
+// finalize step reads (Spec 3.3.7, Spec 5.9.1): the columns that
+// plumbline_controller may select (Spec 3.2.12). plumbline-api writes the
+// row; its values are untrusted and scoped to one repository.
+//
+// Design choice: Spec 3.3.12 has no read of job_result; ResultReader is the
+// seam for it. A NULL column gives nil.
+type JobResultRow struct {
+	JobID            uuid.UUID
+	Attempt          int
+	RepoID           int64
+	ExitCodeReported *int
+	CLIStatus        string // "" for NULL
+	CLIResult        string // "" for NULL
+	DurationMS       *int64
+	ReportPresent    bool
+	DebugLogPresent  bool
+	RepoCacheStored  bool
+	DiskUsedBytes    *int64 // $11 of the finalize (Spec 3.3.7)
+	ContentCreated   *int
+	ReceivedAt       time.Time
+}
+
+// ResultReader reads job_result for the controller. [controller]
+type ResultReader interface {
+	// JobResult returns the row of one attempt, or nil if the ingest has not
+	// written it (yet).
+	JobResult(ctx context.Context, id uuid.UUID, attempt int) (*JobResultRow, error)
+}

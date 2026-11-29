@@ -1,0 +1,282 @@
+package tasks
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+
+	"github.com/coderpunch/plumbline/internal/leader"
+	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/queue"
+)
+
+// fakeTasks is an in-memory queue.Tasks for the runner tests.
+type fakeTasks struct {
+	mu        sync.Mutex
+	pending   []*queue.Task
+	completed map[string]string // id -> result
+	failed    map[string]int    // id -> Fail calls
+	renewOK   bool
+	renews    int
+	fenceErr  error
+	fenced    *queue.Fence
+}
+
+func newFake(ts ...*queue.Task) *fakeTasks {
+	return &fakeTasks{pending: ts, completed: map[string]string{}, failed: map[string]int{}, renewOK: true}
+}
+
+func (f *fakeTasks) Add(context.Context, pgx.Tx, queue.NewTask) (string, bool, error) {
+	return "", false, errors.New("not used")
+}
+
+func (f *fakeTasks) Claim(_ context.Context, executor, holder string, _ time.Duration) (*queue.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fenceErr != nil {
+		return nil, f.fenceErr
+	}
+	for i, t := range f.pending {
+		if string(t.Executor) == executor {
+			f.pending = append(f.pending[:i], f.pending[i+1:]...)
+			t.Attempts++
+			t.ClaimedBy = holder
+			return t, nil
+		}
+	}
+	return nil, nil
+}
+
+func (f *fakeTasks) Renew(context.Context, string, string, time.Duration) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.renews++
+	return f.renewOK, f.fenceErr
+}
+
+func (f *fakeTasks) Fail(_ context.Context, id, _, _ string, maxAttempts int) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failed[id]++
+	if f.failed[id] >= maxAttempts {
+		f.completed[id] = string(model.TaskFailed)
+		return true, nil
+	}
+	return false, nil
+}
+
+func (f *fakeTasks) Complete(_ context.Context, id, _, result, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.completed[id] = result
+	return nil
+}
+
+func (f *fakeTasks) Fenced(fe queue.Fence) queue.Tasks {
+	f.fenced = &fe
+	return f
+}
+
+func task(id string, a model.TaskAction) *queue.Task {
+	return &queue.Task{ID: id, Action: a, Executor: a.Executor(), Type: model.TaskInternal, Payload: json.RawMessage(`{}`)}
+}
+
+func newRunner(t *testing.T, ex model.TaskExecutor, results *prometheus.CounterVec) *Runner {
+	t.Helper()
+	r, err := New(Config{Executor: ex, Holder: "pod/0123456789abcdef", RenewEvery: 5 * time.Millisecond,
+		Poll: 5 * time.Millisecond, Results: results})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func resultsVec() *prometheus.CounterVec {
+	return prometheus.NewCounterVec(prometheus.CounterOpts{Name: "plumbline_tasks_total"}, []string{"type", "result"})
+}
+
+// TestRunnerCompleteAndFail: Spec 4.10.3: success moves the task to
+// task_history with success; a failure below the maximum retries; the last
+// failure completes it with failed; a permanent error fails at once.
+func TestRunnerCompleteAndFail(t *testing.T) {
+	ctx := context.Background()
+	results := resultsVec()
+	r := newRunner(t, model.ExecutorAPI, results)
+	calls := 0
+	if err := r.Register(model.TaskPurge, HandlerFunc(func(context.Context, Run) error { calls++; return nil })); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("boom")
+	if err := r.Register(model.TaskLogExpire, HandlerFunc(func(context.Context, Run) error { return boom })); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Register(model.TaskSessionExpire, HandlerFunc(func(context.Context, Run) error { return Permanent(boom) })); err != nil {
+		t.Fatal(err)
+	}
+	q := newFake(task("ok", model.TaskPurge), task("bad", model.TaskLogExpire), task("perm", model.TaskSessionExpire))
+	for range 3 {
+		if ran, err := r.RunOnce(ctx, q, nil); !ran || err != nil {
+			t.Fatalf("RunOnce = %v, %v", ran, err)
+		}
+	}
+	if q.completed["ok"] != "success" || calls != 1 {
+		t.Errorf("success: %v, %d calls", q.completed, calls)
+	}
+	if q.failed["bad"] != 1 || q.completed["bad"] != "" {
+		t.Errorf("first failure must retry: %v %v", q.failed, q.completed)
+	}
+	if q.completed["perm"] != "failed" || q.failed["perm"] != 0 {
+		t.Errorf("permanent: %v %v", q.failed, q.completed)
+	}
+	// Two more attempts of "bad": the third is final (queue.TaskMaxAttempts).
+	for range 2 {
+		q.pending = append(q.pending, task("bad", model.TaskLogExpire))
+		if _, err := r.RunOnce(ctx, q, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if q.completed["bad"] != "failed" || q.failed["bad"] != queue.TaskMaxAttempts {
+		t.Errorf("final failure: %v %v", q.failed, q.completed)
+	}
+	if ran, err := r.RunOnce(ctx, q, nil); ran || err != nil {
+		t.Errorf("empty queue: %v, %v", ran, err)
+	}
+	// Spec 10.4.4: success, failed and retried.
+	for _, c := range []struct {
+		result string
+		want   float64
+	}{{"success", 1}, {"failed", 2}, {"retried", 2}} {
+		if got := counter(t, results, "internal", c.result); got != c.want {
+			t.Errorf("tasks_total{result=%s} = %v, want %v", c.result, got, c.want)
+		}
+	}
+}
+
+// TestRunnerNoHandler: a task of an action without a handler fails and
+// retries (it is not lost).
+func TestRunnerNoHandler(t *testing.T) {
+	r := newRunner(t, model.ExecutorAPI, nil)
+	q := newFake(task("x", model.TaskIngest))
+	if _, err := r.RunOnce(context.Background(), q, nil); err != nil {
+		t.Fatal(err)
+	}
+	if q.failed["x"] != 1 {
+		t.Errorf("no handler: %v", q.failed)
+	}
+}
+
+// TestRunnerLeaseLost: Spec 3.3.10: a renew without a row means that
+// another worker took the task; the handler context ends and the runner
+// writes no result.
+func TestRunnerLeaseLost(t *testing.T) {
+	r := newRunner(t, model.ExecutorAPI, nil)
+	if err := r.Register(model.TaskPurge, HandlerFunc(func(ctx context.Context, _ Run) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})); err != nil {
+		t.Fatal(err)
+	}
+	q := newFake(task("t", model.TaskPurge))
+	q.renewOK = false
+	if _, err := r.RunOnce(context.Background(), q, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(q.completed) != 0 || len(q.failed) != 0 || q.renews == 0 {
+		t.Errorf("lost lease wrote a result: %v %v renews=%d", q.completed, q.failed, q.renews)
+	}
+}
+
+// TestRunnerFenced: Spec 4.10.3: controller tasks run behind the fence of
+// the term; the handler gets the fence; a failed fence stops the runner
+// with leader.ErrNotLeader and writes no result.
+func TestRunnerFenced(t *testing.T) {
+	r := newRunner(t, model.ExecutorController, nil)
+	fence := queue.Fence{Lease: leader.LeaseController, Holder: "pod/0123456789abcdef", Epoch: 7}
+	var got *queue.Fence
+	if err := r.Register(model.TaskAppSync, HandlerFunc(func(_ context.Context, run Run) error {
+		got = run.Fence
+		return nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Register(model.TaskRetention, HandlerFunc(func(context.Context, Run) error {
+		return leader.ErrNotLeader
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Register(model.TaskPurge, HandlerFunc(func(context.Context, Run) error { return nil })); err == nil {
+		t.Error("an api action must not register on the controller runner")
+	}
+	q := newFake(task("sync", model.TaskAppSync), task("ret", model.TaskRetention))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := r.RunFenced(ctx, q, fence)
+	if !errors.Is(err, leader.ErrNotLeader) {
+		t.Fatalf("RunFenced = %v, want ErrNotLeader", err)
+	}
+	if q.fenced == nil || *q.fenced != fence || got == nil || *got != fence {
+		t.Errorf("fence not passed: %+v %+v", q.fenced, got)
+	}
+	if q.completed["sync"] != "success" || q.completed["ret"] != "" || q.failed["ret"] != 0 {
+		t.Errorf("results: %v %v", q.completed, q.failed)
+	}
+	// A claim behind a failed fence also stops the runner.
+	q2 := newFake()
+	q2.fenceErr = leader.ErrNotLeader
+	if err := r.RunFenced(ctx, q2, fence); !errors.Is(err, leader.ErrNotLeader) {
+		t.Errorf("fence failure at the claim: %v", err)
+	}
+}
+
+// TestRunnerMissing: the M1 task types of each executor (Spec 13.4.3).
+func TestRunnerMissing(t *testing.T) {
+	c := newRunner(t, model.ExecutorController, nil)
+	if got := c.Missing(); len(got) != 3 {
+		t.Errorf("controller M1 actions without handler: %v", got)
+	}
+	a := newRunner(t, model.ExecutorAPI, nil)
+	_ = a.Register(model.TaskPurge, PurgeHandler{})
+	if got := a.Missing(); len(got) != 3 {
+		t.Errorf("api M1 actions without handler: %v", got)
+	}
+}
+
+// TestRunnerWake: a wake-up (I-06) makes an idle worker claim at once.
+func TestRunnerWake(t *testing.T) {
+	r, err := New(Config{Executor: model.ExecutorAPI, Holder: "pod/0123456789abcdef", Poll: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	_ = r.Register(model.TaskPurge, HandlerFunc(func(context.Context, Run) error { close(done); return nil }))
+	q := newFake()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = r.Run(ctx, q) }()
+	time.Sleep(20 * time.Millisecond)
+	q.mu.Lock()
+	q.pending = append(q.pending, task("w", model.TaskPurge))
+	q.mu.Unlock()
+	r.Wake()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wake-up did not run the task")
+	}
+}
+
+func counter(t *testing.T, v *prometheus.CounterVec, labels ...string) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := v.WithLabelValues(labels...).Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetCounter().GetValue()
+}

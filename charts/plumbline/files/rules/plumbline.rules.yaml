@@ -1,0 +1,199 @@
+# Verbatim copy of the rule group of Spec 10.5.2. Do not edit: charts/chart_test.go
+# compares this group with the specification.
+- name: plumbline.rules
+  rules:
+    - alert: PlumblineNoLeader
+      expr: |
+        (max(plumbline_leader{lease="controller"}) < 1)
+        or absent(plumbline_leader{lease="controller"})
+      for: 2m
+      labels: {severity: critical}
+      annotations:
+        summary: No Plumbline controller holds the lease
+        description: 'No job starts and no schedule fires. Job VMs continue. Runbook: Plumbline specification Section 10.10.1.'
+    - alert: PlumblineDispatchHeld
+      expr: |
+        max by (gate) (plumbline_dispatch_held{gate!~"cluster-cap|pool-cap|tenant-cap|start-rate"}) == 1
+      for: 30m
+      labels: {severity: warning}
+      annotations:
+        summary: Plumbline dispatch is held by the gate {{ $labels.gate }}
+        description: 'No new job starts while this gate holds. Runbook: Section 10.10.2.'
+    - alert: PlumblineQueueMaxWaitHigh
+      expr: max by (queue_type) (plumbline_queue_max_wait) > 7200
+      for: 15m
+      labels: {severity: warning}
+      annotations:
+        summary: Plumbline jobs of {{ $labels.queue_type }} wait more than 2 hours
+        description: 'Runbook: Section 10.10.2.'
+    - alert: PlumblineQueueWithoutPool
+      expr: |
+        (max by (queue) (plumbline_worker_queue_size{status="pending"}) > 0)
+        and on (queue) (max by (queue) (plumbline_worker_queue_pools) == 0)
+      for: 15m
+      labels: {severity: warning}
+      annotations:
+        summary: Plumbline worker queue {{ $labels.queue }} has jobs and no pool
+        description: 'No pool lists this queue, so its jobs never start. Runbook: Section 10.10.2.'
+    - alert: PlumblineConfigCheckFailed
+      expr: max by (pool, state) (plumbline_config_check_state{state=~"failed|error"}) == 1
+      for: 10m
+      labels: {severity: warning}
+      annotations:
+        summary: The configuration check of pool {{ $labels.pool }} has the state {{ $labels.state }}
+        description: 'The pool starts no job until its check passes. Runbook: Section 10.10.2.'
+    - alert: PlumblineNoValidWebhook
+      expr: time() - max(plumbline_webhook_last_valid_timestamp_seconds) > 86400
+      for: 15m
+      labels: {severity: warning}
+      annotations:
+        summary: Plumbline got no valid webhook delivery for 24 hours
+        description: 'Runbook: Section 10.10.3.'
+    - alert: PlumblineWebhookInboxBacklog
+      expr: max(plumbline_webhook_inbox_oldest_seconds) > 300
+      for: 10m
+      labels: {severity: warning}
+      annotations:
+        summary: Plumbline webhook deliveries wait in the inbox
+        description: 'The API task workers do not map the inbox rows. Runbook: Section 10.10.3.'
+    - alert: PlumblineSchedulerLate
+      expr: time() - max by (scheduler) (plumbline_scheduler_next_fire_timestamp_seconds) > 600
+      for: 5m
+      labels: {severity: warning}
+      annotations:
+        summary: Plumbline cron {{ $labels.scheduler }} is late
+        description: 'Runbook: Section 10.10.4.'
+    - alert: PlumblineAppSyncStale
+      expr: time() - max(plumbline_app_sync_last_success_timestamp_seconds) > 32400
+      for: 10m
+      labels: {severity: warning}
+      annotations:
+        summary: Plumbline App Sync did not finish without errors for 9 hours
+        description: 'Runbook: Section 10.10.4.'
+    - alert: PlumblineJobInfraFailuresRepeated
+      expr: sum by (pool) (increase(plumbline_repo_infra_failure_repeats_total[1h])) > 0
+      labels: {severity: warning}
+      annotations:
+        summary: A repository of pool {{ $labels.pool }} failed twice in a row for infrastructure reasons
+        description: 'The controller log names the repository. Runbook: Section 10.10.5.'
+    - alert: PlumblineJobPodCreateDenied
+      expr: sum by (pool) (increase(plumbline_dispatch_total{result="create-failed"}[15m])) > 0
+      labels: {severity: warning}
+      annotations:
+        summary: The cluster refused a job Pod of pool {{ $labels.pool }}
+        description: 'An admission policy denied the Pod, or the object is not valid. Runbook: Section 10.10.5.'
+    - alert: PlumblineJobStuck
+      expr: max(plumbline_jobs_oldest_active_seconds) > 3900
+      for: 5m
+      labels: {severity: warning}
+      annotations:
+        summary: A Plumbline job is older than its deadline
+        description: 'Runbook: Section 10.10.5.'
+    - alert: PlumblineJobFailureRatioHigh
+      expr: |
+        (sum by (pool) (increase(plumbline_jobs_total{outcome!~"success|cancelled|purged"}[6h]))
+          / sum by (pool) (increase(plumbline_jobs_total[6h])) > 0.5)
+        and (sum by (pool) (increase(plumbline_jobs_total[6h])) >= 4)
+      labels: {severity: warning}
+      annotations:
+        summary: More than half of the jobs of pool {{ $labels.pool }} failed in 6 hours
+        description: 'Runbook: Section 10.10.6.'
+    - alert: PlumblineTokenRevokeFailed
+      expr: sum(increase(plumbline_token_operations_total{op="revoke", result="error"}[15m])) > 0
+      labels: {severity: warning}
+      annotations:
+        summary: Plumbline could not revoke a job token
+        description: 'The token stays valid until it expires (at most 1 hour). Runbook: Section 10.10.7.'
+    - alert: PlumblineRateHoldLong
+      expr: max by (org) (plumbline_rate_hold_active) == 1
+      for: 1h
+      labels: {severity: warning}
+      annotations:
+        summary: Plumbline holds the jobs of {{ $labels.org }} for the GitHub budget
+        description: 'Runbook: Section 10.10.8.'
+    - alert: PlumblineDepotHttpDown
+      expr: |
+        (count(up{namespace="plumbline", job="depot-http"} == 1) < 1)
+        or absent(up{namespace="plumbline", job="depot-http"} == 1)
+      for: 5m
+      labels: {severity: critical}
+      annotations:
+        summary: No depot-http replica is up
+        description: 'Dispatch stops (fail closed). Runbook: Section 10.10.9.'
+    - alert: PlumblineDepotUpstreamErrors
+      expr: |
+        (sum by (host) (rate(plumbline_depot_http_requests_total{result="error"}[15m]))
+          / sum by (host) (rate(plumbline_depot_http_requests_total{result!~"bypass|refused"}[15m])) > 0.1)
+        and (sum by (host) (increase(plumbline_depot_http_requests_total[15m])) >= 20)
+      for: 15m
+      labels: {severity: warning}
+      annotations:
+        summary: depot-http gets errors from {{ $labels.host }}
+        description: 'Tool installs or OSV downloads from this host can fail. Runbook: Section 10.10.9.'
+    - alert: PlumblineDepotKvDown
+      expr: max(plumbline_depot_kv_up) < 1
+      for: 5m
+      labels: {severity: warning}
+      annotations:
+        summary: Plumbline cannot reach depot-kv
+        description: 'Jobs run without the shared package cache (fail open). Runbook: Section 10.10.10.'
+    - alert: PlumblineDepotKvEvictions
+      expr: max(rate(plumbline_depot_kv_evicted_keys_total[1h])) > 0
+      for: 1h
+      labels: {severity: warning}
+      annotations:
+        summary: depot-kv deletes keys to free memory
+        description: 'The L1 hit ratio goes down. Runbook: Section 10.10.10.'
+    - alert: PlumblineEventsBacklog
+      expr: max by (sink) (plumbline_events_oldest_undelivered_seconds) > 3600
+      for: 15m
+      labels: {severity: warning}
+      annotations:
+        summary: Plumbline events for sink {{ $labels.sink }} wait more than 1 hour
+        description: 'Runbook: Section 10.10.11.'
+    - alert: PlumblineEventsDropped
+      expr: sum by (stream, sink) (increase(plumbline_events_dropped_total[1h])) > 0
+      labels: {severity: warning}
+      annotations:
+        summary: Plumbline deleted {{ $labels.stream }} events for sink {{ $labels.sink }} without delivery
+        description: 'The events were older than 7 days. Runbook: Section 10.10.11.'
+    - alert: PlumblineConfigMismatch
+      expr: count(count by (config_sha256) (plumbline_config_info)) > 1
+      for: 1h
+      labels: {severity: warning}
+      annotations:
+        summary: Plumbline roles run with different configuration files
+        description: 'Finish the update order of Section 10.7.1. Runbook: Section 10.10.17.'
+    - alert: PlumblineTlsCertificateExpiring
+      expr: |
+        min by (role, endpoint) (plumbline_tls_certificate_expiry_timestamp_seconds) - time() < 14 * 86400
+      for: 1h
+      labels: {severity: warning}
+      annotations:
+        summary: The TLS certificate of {{ $labels.endpoint }} expires in less than 14 days
+        description: 'Runbook: Section 10.10.12.'
+    - alert: PlumblineMergeConfidenceErrors
+      # First-event form: the label code is an open set.
+      expr: |
+        sum(
+          (plumbline_mc_proxy_requests_total{code=~"403|5.."}
+            unless plumbline_mc_proxy_requests_total{code=~"403|5.."} offset 15m)
+          or
+          increase(plumbline_mc_proxy_requests_total{code=~"403|5.."}[15m])
+        ) > 0
+      labels: {severity: warning}
+      annotations:
+        summary: The Mend Merge Confidence API returned errors
+        description: 'The CLI aborts each run that gets such an answer. Runbook: Section 10.10.13.'
+    - alert: PlumblineJobApiAuthFailures
+      expr: sum(increase(plumbline_auth_requests_total{scheme="job-token", result!="ok"}[15m])) > 10
+      labels: {severity: warning}
+      annotations:
+        summary: The Plumbline job API refused many job tokens
+        description: 'Code in a job VM can probe the job API. Runbook: Section 10.10.14.'
+    - alert: PlumblineSuspectPush
+      expr: sum(increase(plumbline_suspect_push_total[1h])) > 0
+      labels: {severity: critical}
+      annotations:
+        summary: The Plumbline bot pushed to a default branch without a merged pull request
+        description: 'A job token can be in wrong hands, or a branch automerge ran. The alert covers the direct push path. The ruleset of Section 11.5 closes the pull request path. Runbook: Section 10.10.18.'
