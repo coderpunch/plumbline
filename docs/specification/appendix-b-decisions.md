@@ -229,7 +229,7 @@ Sources: r3 §4, §5.1 to §5.5, §5.10, §6; P1 §4.6; P2 §5.1 to §5.3; P3 §
 - **Context.** The default (slim) Renovate image is approximately 6.7 times smaller than the full image (r3 §4.3). The depot uses TLS with an internal CA. Containerbase wants the CA in the image store, not a mount over `/etc/ssl/certs` (r2 §8.8). The owner already builds and attests `ghcr.io/coderpunch/h3xinfra-runner` (ctx). The prototype puts the server and the CLI in one image on `renovate/renovate:43-full` (prototype:Dockerfile:L12, L27).
 - **Decision.**
   - The job image is `ghcr.io/coderpunch/plumbline-job:<renovate-version>`, `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>` (slim, `binarySource=install`). It adds these items:
-    - The internal CA with `update-ca-certificates` at build time. The CA issuer is the new cert-manager CA issuer of layer `35-plumbline` (Q14 default).
+    - No CA of a deployment. ADR-027 changed this item on 2026-11-29: the internal CA comes to each job at run time. The CA issuer is the new cert-manager CA issuer of layer `35-plumbline` (Q14 default).
     - The wrapper `/usr/local/bin/plumbline-job`.
     - `ENV RENOVATE_X_EXEC_GPID_HANDLE=true` (EE-072, `renovate/lib/util/exec/common.ts:L263`) and `NODE_EXTRA_CA_CERTS`.
     - OCI labels for the Renovate version and the Plumbline release.
@@ -468,7 +468,7 @@ Sources: P2 §1.1, §4.7, Appendix B; P1 §3.2, §3.3, §9.4; r1 EE-228, EE-236,
   - The port contains the GHE.com and GHES token mint code of the prototype. The acceptance tests for GHE.com and GHES are in M7 (OD-2).
   - Platforms beyond EE (Gitea, Forgejo, Bitbucket Cloud) are out of scope.
 - **Alternatives.** All EE platforms in the first release: this delays the cut-over of the 8 GitHub.com repositories. (Inference.)
-- **Consequences.** On GitLab and Bitbucket Data Center, the EE credential is a long-lived bot token. This token then enters each VM. M7 must check short-lived, project-scoped tokens on those platforms before its release. (Inference; open technical item.)
+- **Consequences.** On GitLab and Bitbucket Data Center, the EE credential is a long-lived bot token. ADR-032 makes a short-lived token for one project the default on those platforms. The bot token enters a VM only with the explicit setting `bot-token`. M7 tests both.
 
 Sources: OD-2; r1 EE-001 to EE-010, §6 Q3; P1 §12; P2 §12; P3 §2.3; prototype:internal/config/config.go:L152-L172; prototype:internal/ghapp/ghapp.go:L1-L4.
 

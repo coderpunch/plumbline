@@ -67,7 +67,7 @@ The stub job image has the tag `0.0.0` and the labels of the pinned CLI version.
 | Signed webhook helper | prototype:internal/app/e2e_test.go:L271-L286 | UT-05, IT-07, ST-01, ST-02 |
 | Scratch databases, package `internal/dbtest` | prototype:internal/dbtest/dbtest.go:L1-L83, with the changes of Section 3.7 | All `pg` tests |
 | Stub job image | design.md Part D.0 (M0); P1 §8.3: it sleeps, writes a fake report and exits with a chosen code. With `PLUMBLINE_MODE=validate`, it writes a chosen termination message and exits with a chosen code ([Section 5.16](05-execution.md)). | KT-01, KT-02, KT-07, MT-07 |
-| Stub job API | New (ADR-031). An HTTPS test server in `plumbline-spike`. It accepts `PUT /job/v1/log` and records the time and the size of each upload. M0 has no `plumbline-api` and no issuer of the internal CA. Thus, the stub has a self-signed test certificate. The test Pod gets this certificate as a file, and the test sets the CA file of the upload to it. One NetworkPolicy of `plumbline-spike` lets the test Pods reach the stub Pod and the test Valkey by Pod label ([Section 12.6.5](12-h3xinfra-deployment.md)). | T3 |
+| Stub job API | New (ADR-031). An HTTPS test server in `plumbline-spike`. It accepts `PUT /job/v1/log` and records the time and the size of each upload. M0 has no `plumbline-api` and no issuer of the internal CA. Thus, the stub has a self-signed test certificate. The Secret of the test Pod holds this certificate as the key `ca.crt`. Thus, the wrapper trusts it as it trusts the internal CA in a job (Section 11.8). One NetworkPolicy of `plumbline-spike` lets the test Pods reach the stub Pod and the test Valkey by Pod label ([Section 12.6.5](12-h3xinfra-deployment.md)). | T3 |
 | Fake CLI | The stub image with the real wrapper | KT-03, KT-04, ST-16 |
 | Fake GitLab and Bitbucket Data Center servers | New | CT-01, IT-26 |
 | Test OIDC provider | New. It signs ID tokens with a test key and serves its JWKS. | IT-23, ST-05 |
@@ -502,7 +502,7 @@ Other sections name a rule and say that "Section 13 gives the test". This table 
 | Permission lookup with a user token | [Section 8.4](08-auth-rbac-ui.md) | SP-21 | FR-AUTH-007 |
 | Lease renewal time under load (RISK-24) | [Section 3.4](03-data-model.md) | MT-07 | NFR-SCALE-001 |
 
-Sources: r3 §7; P3 §10.6; ADR-009, ADR-025, ADR-026, ADR-027, ADR-031, ADR-032, ADR-033, ADR-034; OD-2; Section 3.3.14, Section 4.1.7, Section 4.2, Section 4.2.9, Section 4.5.10, Section 5.1; Section 5.3, Section 5.5, Section 5.16, Section 8.6, Section 10.9, Section 11.7, Section 11.10; design.md Part D.0, Part F; renovate/lib/config/validation-helpers/utils.ts:L36-L58; renovate/lib/util/http/rate-limits.ts:L98-L105; prototype:internal/config/config_test.go:L109-L116, L182-L183; https://docs.k3s.io/upgrades/killall (accessed 2026-11-28); Section 3.2.12, Section 3.3, Section 3.4, Section 3.7, Section 3.8.3, Section 4.1.3, Section 4.4, Section 4.5, Section 4.11, Section 5.15, Section 6.6, Section 6.7, Section 6.10, Section 6.12, Section 7.5, Section 7.6, Section 7.9, Section 7.11, Section 8.4, Section 8.5, Section 8.7, Section 9.8, Section 10.1, Section 10.5, Section 11.14, Section 12.
+Sources: r3 §7; P3 §10.6; ADR-009, ADR-025, ADR-026, ADR-027, ADR-031, ADR-032, ADR-033, ADR-034; OD-2; Section 3.3.14, Section 4.1.7, Section 4.2, Section 4.2.9, Section 4.5.10, Section 5.1, Section 11.8, Section 12.8; Section 5.3, Section 5.5, Section 5.16, Section 8.6, Section 10.9, Section 11.7, Section 11.10; design.md Part D.0, Part F; renovate/lib/config/validation-helpers/utils.ts:L36-L58; renovate/lib/util/http/rate-limits.ts:L98-L105; prototype:internal/config/config_test.go:L109-L116, L182-L183; https://docs.k3s.io/upgrades/killall (accessed 2026-11-28); Section 3.2.12, Section 3.3, Section 3.4, Section 3.7, Section 3.8.3, Section 4.1.3, Section 4.4, Section 4.5, Section 4.11, Section 5.15, Section 6.6, Section 6.7, Section 6.10, Section 6.12, Section 7.5, Section 7.6, Section 7.9, Section 7.11, Section 8.4, Section 8.5, Section 8.7, Section 9.8, Section 10.1, Section 10.5, Section 11.14, Section 12.
 
 ## 13.3 Acceptance criteria
 
@@ -1345,7 +1345,7 @@ The cut-over is complete at the exit of M2 when these conditions are true:
 
 A rollback keeps the data of Plumbline. The owner analyzes the job logs, the reports and the history before the next try.
 
-Sources: ADR-008, ADR-022; Renovate spec Section 10.4 (R1, R3, R7); P1 §10.6; P2 §10.6; Section 6.10, Section 10.5, Section 11.3.3, Section 12.8, Section 12.9.
+Sources: ADR-008, ADR-022, ADR-034; Renovate spec Section 10.4 (R1, R3, R7); P1 §10.6; P2 §10.6; Section 6.10, Section 10.5, Section 11.3.3, Section 12.8, Section 12.9.
 
 ## 13.6 Risk register
 
