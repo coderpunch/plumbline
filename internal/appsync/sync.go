@@ -42,10 +42,11 @@ type Options struct {
 	// turns the redelivery step off.
 	Redeliverer github.Redeliverer
 	Fencer      leader.Fencer
-	Queue       queue.Queue
-	Tasks       queue.Tasks
-	Metrics     *metrics.Controller // optional
-	Log         *slog.Logger
+	// Queue must also implement queue.OrgPurger (*queue.PG does).
+	Queue   queue.Queue
+	Tasks   queue.Tasks
+	Metrics *metrics.Controller // optional
+	Log     *slog.Logger
 	// Now and Jitter are the clock and the random start spread; tests set
 	// them. Jitter returns a uniform random duration in [0, max].
 	Now    func() time.Time
@@ -55,6 +56,7 @@ type Options struct {
 // Syncer runs App Sync for GitHub (Spec 4.2.2).
 type Syncer struct {
 	o        Options
+	purger   queue.OrgPurger
 	filter   *rules.Filter
 	resolver *rules.Resolver
 }
@@ -64,6 +66,10 @@ type Syncer struct {
 func New(o Options) (*Syncer, error) {
 	if o.Config == nil || o.Discoverer == nil || o.Fencer == nil || o.Queue == nil || o.Tasks == nil {
 		return nil, errors.New("appsync: Config, Discoverer, Fencer, Queue and Tasks are required")
+	}
+	purger, ok := o.Queue.(queue.OrgPurger)
+	if !ok {
+		return nil, errors.New("appsync: the Queue does not implement queue.OrgPurger")
 	}
 	if t := o.Config.Platform.Type; t != "" && t != string(platform.KindGitHub) {
 		return nil, fmt.Errorf("appsync: platform %q (Spec 4.2.9): %w", t, platform.ErrNotAvailable)
@@ -85,7 +91,7 @@ func New(o Options) (*Syncer, error) {
 	if o.Jitter == nil {
 		o.Jitter = scheduler.Jitter
 	}
-	return &Syncer{o: o, filter: f, resolver: r}, nil
+	return &Syncer{o: o, purger: purger, filter: f, resolver: r}, nil
 }
 
 // Request is the scope and the trigger of one App Sync.
@@ -442,12 +448,14 @@ func (r *syncRun) removeOrg(o *orgRow) error {
 	return r.systemCancel(queue.SystemCancelOrg, o.id, model.CancelRequestRemoved)
 }
 
+// purge runs queue.PurgeOrg in the fenced transaction tx of the
+// organization change (Spec 4.3.1, Spec 4.3.4, Spec 4.3.5).
 func (r *syncRun) purge(tx pgx.Tx, orgID int64) error {
-	ct, err := tx.Exec(r.ctx, purgeOrgSQL, model.SystemAppSync, orgID)
+	n, err := r.s.purger.PurgeOrg(r.ctx, r.f, tx, orgID, model.SystemAppSync)
 	if err != nil {
 		return err
 	}
-	r.res.Purged += int(ct.RowsAffected())
+	r.res.Purged += n
 	return nil
 }
 

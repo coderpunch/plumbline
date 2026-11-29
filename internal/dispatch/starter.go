@@ -15,7 +15,8 @@ const (
 	StartOK            StartResult = iota // the job is starting
 	StartReleasedQuota                    // released for the quota (gate quota closes)
 	StartReleasedAPI                      // released, the API server did not answer (counts for the gate kube-api)
-	StartFailed                           // the job ended (for example an admission denial); no gate effect
+	StartFailed                           // the create was refused (an admission denial or an object that is not valid); the job ended; no gate effect
+	StartEnded                            // the job ended before a create (a mint failure, a cancel); no gate effect, no dispatch count
 )
 
 // Starter runs the steps of Spec 5.1.5 after the claim: mint, job token,
@@ -37,20 +38,26 @@ func (r StartResult) String() string {
 		return "released-api"
 	case StartFailed:
 		return "failed"
+	case StartEnded:
+		return "ended"
 	}
 	return "unknown"
 }
 
 // dispatchResult is the result label of plumbline_dispatch_total for r
-// (Spec 10.4.5): pod-created, released or create-failed.
-func (r StartResult) dispatchResult() string {
+// (Spec 10.4.5): pod-created, released or create-failed. StartEnded has no
+// label: Spec 10.4.5 counts create-failed only for "an admission denial or
+// an object that is not valid", the cause of PlumblineJobPodCreateDenied.
+func (r StartResult) dispatchResult() (string, bool) {
 	switch r {
 	case StartOK:
-		return resultPodCreated
+		return resultPodCreated, true
 	case StartReleasedQuota, StartReleasedAPI:
-		return resultReleased
+		return resultReleased, true
+	case StartEnded:
+		return "", false
 	}
-	return resultCreateFailed
+	return resultCreateFailed, true
 }
 
 // Values of the label result of plumbline_dispatch_total (Spec 10.4.5).

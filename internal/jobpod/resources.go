@@ -43,21 +43,18 @@ func graceSeconds(grace time.Duration) (int64, error) {
 }
 
 // Upper bounds of the admission policy (Spec 5.8.1): class l for a job Pod,
-// class s for a check Pod.
-type sizeCaps struct {
-	cpu, memory, ephemeral, tmp, containerbase string
-}
-
+// class s for a check Pod. The configuration load refuses a class above
+// them too (config.JobClassCap, config.CheckClassCap).
 var (
-	jobCaps   = sizeCaps{cpu: "2", memory: "8Gi", ephemeral: "24Gi", tmp: "18Gi", containerbase: "4Gi"}
-	checkCaps = sizeCaps{cpu: "1", memory: "3Gi", ephemeral: "8Gi", tmp: "18Gi", containerbase: "4Gi"}
+	jobCaps   = config.JobClassCap
+	checkCaps = config.CheckClassCap
 )
 
 // Init container prepare (Spec 5.6.1): requests 100m, the class memory and
 // 64Mi; limits 1 CPU, the class memory and 64Mi.
 var (
 	prepareCPURequest = resource.MustParse("100m")
-	prepareCPULimit   = resource.MustParse("1")
+	prepareCPULimit   = resource.MustParse(string(config.PrepareCPULimit))
 	prepareEphemeral  = resource.MustParse("64Mi")
 )
 
@@ -72,7 +69,7 @@ type classResources struct {
 // class above the caps of the admission policy, so that a configuration
 // error does not reach the API server as an admission denial (an
 // infra-failure with an alert, Spec 5.1.5).
-func resourcesOf(sc config.SizeClass, caps sizeCaps) (classResources, error) {
+func resourcesOf(sc config.SizeClass, caps config.ClassCap) (classResources, error) {
 	var out classResources
 	q := map[string]*resource.Quantity{}
 	for _, f := range []struct {
@@ -90,12 +87,13 @@ func resourcesOf(sc config.SizeClass, caps sizeCaps) (classResources, error) {
 		q[f.key] = &v
 	}
 	for _, c := range []struct {
-		key, max string
+		key string
+		max config.Quantity
 	}{
-		{"cpuLimit", caps.cpu}, {"memory", caps.memory}, {"ephemeralLimit", caps.ephemeral},
-		{"tmp", caps.tmp}, {"containerbase", caps.containerbase},
+		{"cpuLimit", caps.CPULimit}, {"memory", caps.Memory}, {"ephemeralLimit", caps.EphemeralLimit},
+		{"tmp", caps.Tmp}, {"containerbase", caps.Containerbase},
 	} {
-		if q[c.key].Cmp(resource.MustParse(c.max)) > 0 {
+		if q[c.key].Cmp(resource.MustParse(string(c.max))) > 0 {
 			return out, fmt.Errorf("jobpod: size class %s %s is above the admission cap %s (Spec 5.8.1)", c.key, q[c.key], c.max)
 		}
 	}

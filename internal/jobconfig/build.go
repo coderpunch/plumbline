@@ -613,19 +613,19 @@ func (b *Builder) envFile(j Job, p *config.Pool, depot config.PoolDepot, cred Cr
 	}
 	// Variable lines: the pool, the tenant file, the platform adapter.
 	for _, k := range sortedNames(p.Env) {
-		if err := checkVariableName("pools["+p.Name+"].env", k); err != nil {
+		if err := checkVariableName("pools["+p.Name+"].env", k, true); err != nil {
 			return nil, err
 		}
 		e.add(k, p.Env[k])
 	}
 	for _, l := range cred.JobEnv {
-		if err := checkVariableName("tenants["+j.Tenant+"].jobEnvFile", l.Name); err != nil {
+		if err := checkVariableName("tenants["+j.Tenant+"].jobEnvFile", l.Name, false); err != nil {
 			return nil, err
 		}
 		e.add(l.Name, l.Value.Value())
 	}
 	for _, k := range sortedNames(j.Platform.Env) {
-		if err := checkVariableName("platform adapter", k); err != nil {
+		if err := checkVariableName("platform adapter", k, false); err != nil {
 			return nil, err
 		}
 		e.add(k, j.Platform.Env[k])

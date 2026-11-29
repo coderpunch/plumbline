@@ -204,13 +204,16 @@ func (in *mapInput) sync(rule string) []platform.Action {
 	return []platform.Action{{Kind: platform.ActionSync, RepoID: in.repoID(), Installation: in.e.InstallationID, Rule: rule}}
 }
 
-// isBot matches an actor with the bot: by the numeric user ID first, then
-// by the login without regard to case (Spec 4.5.3 term Bot;
-// prototype:internal/hook/hook.go:L226-L240). An unknown bot ID (0) never
-// matches an actor without an ID.
+// isBot matches an actor with the bot (Spec 4.5.3 term Bot;
+// prototype:internal/hook/hook.go:L226-L240): with a known bot user ID the
+// ID alone decides; without one, the login decides without regard to case.
+// An unknown bot ID (0) never matches an actor without an ID.
+//
+// Design choice: an actor without an ID (0) in an event with a known bot
+// ID falls back to the login, since there is no ID to compare.
 func (in *mapInput) isBot(a platform.Actor) bool {
-	if in.bot.UserID != 0 && a.ID == in.bot.UserID {
-		return true
+	if in.bot.UserID != 0 && a.ID != 0 {
+		return a.ID == in.bot.UserID
 	}
 	return in.bot.Login != "" && a.Login != "" && strings.EqualFold(a.Login, in.bot.Login)
 }

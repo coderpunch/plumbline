@@ -2,30 +2,20 @@ package jobconfig
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
+
+	"github.com/coderpunch/plumbline/internal/config"
 )
 
 // ExportPattern is the I-01 allowlist of the names that the wrapper exports
-// (Spec 5.3.3). It equals EXPORT_RE of the wrapper script
-// images/job/plumbline-job.sh; a test compares the two.
-const ExportPattern = `^(LOG_LEVEL|LOG_FORMAT|LOG_FILE|LOG_FILE_LEVEL|LOG_CONTEXT|RENOVATE_CONFIG_FILE|RENOVATE_REDIS_URL|RENOVATE_X_[A-Z0-9_]+|URL_REPLACE_[0-9]+_(FROM|TO)|OSV_OFFLINE_[A-Z0-9_]+|NODE_OPTIONS|RENOVATE_NODE_OPTIONS|RENOVATE_NODE_ARGS|PIP_INDEX_URL|HTTP_PROXY|HTTPS_PROXY|NO_PROXY)$`
+// (Spec 5.3.3): config.WrapperExportPattern, which equals EXPORT_RE of the
+// wrapper script images/job/plumbline-job.sh; a test compares the two.
+const ExportPattern = config.WrapperExportPattern
 
 // SettingPattern is the list of the PLUMBLINE_* names that the wrapper keeps
-// as its own settings (Spec 5.2.5, Spec 5.3.4). It equals SETTING_RE of the
-// wrapper script; a test compares the two.
-const SettingPattern = `^PLUMBLINE_(JOB_ID|REPO_CACHE_FILE|REPORT_FILE|LOG_MAX_BYTES|REPORT_MAX_BYTES|CACHE_MAX_BYTES|DISK_WARN_THRESHOLD|DISK_FILTERS)$`
-
-var (
-	exportRe  = regexp.MustCompile(ExportPattern)
-	settingRe = regexp.MustCompile(SettingPattern)
-	// variableRe are the names that a pool, a tenant file or the platform
-	// adapter can add (Spec 9.2 pools[].env and tenants[].jobEnvFile,
-	// EE-070, ADR-033). The other allowlisted names are lines of the
-	// controller (Spec 5.2.4, Spec 6.8). The configuration load refuses the
-	// RENOVATE_X_* names that the CLI converts to options (Spec 9.2).
-	variableRe = regexp.MustCompile(`^(RENOVATE_X_[A-Z0-9_]+|NODE_OPTIONS|RENOVATE_NODE_OPTIONS|RENOVATE_NODE_ARGS|PIP_INDEX_URL)$`)
-)
+// as its own settings (Spec 5.2.5, Spec 5.3.4): config.WrapperSettingPattern,
+// which equals SETTING_RE of the wrapper script; a test compares the two.
+const SettingPattern = config.WrapperSettingPattern
 
 // envLine is one KEY=VALUE line of the env key of the job Secret.
 type envLine struct {
@@ -49,7 +39,7 @@ func (e *envFile) bytes() ([]byte, error) {
 	seen := map[string]int{}
 	var out []envLine
 	for _, l := range e.lines {
-		if !exportRe.MatchString(l.name) && !settingRe.MatchString(l.name) {
+		if !config.IsWrapperEnvName(l.name) {
 			return nil, fmt.Errorf("env name %s is not on the I-01 allowlist (Spec 5.3.3)", l.name)
 		}
 		if strings.ContainsAny(l.value, "\r\n") {
@@ -72,11 +62,16 @@ func (e *envFile) bytes() ([]byte, error) {
 }
 
 // checkVariableName checks a name of pools[].env, tenants[].jobEnvFile or
-// the platform adapter: such a source must not set a line of the controller
-// (Spec 5.2.4, Spec 9.2).
-func checkVariableName(source, name string) error {
-	if !variableRe.MatchString(name) {
-		return fmt.Errorf("%s: env name %s is not allowed (Spec 9.2)", source, name)
+// the platform adapter with the allowlist of the configuration load
+// (config.CheckJobEnvName, Spec 9.2): such a source must not set a line of
+// the controller (Spec 5.2.4). pool is true for pools[].env.
+//
+// Design choice: the names of the platform adapter (for example
+// RENOVATE_X_REBASE_PAGINATION_LINKS, EE-006) get the rule of
+// tenants[].jobEnvFile.
+func checkVariableName(source, name string, pool bool) error {
+	if err := config.CheckJobEnvName(name, pool); err != nil {
+		return fmt.Errorf("%s: env name %s is not allowed: %w", source, name, err)
 	}
 	return nil
 }

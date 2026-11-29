@@ -384,10 +384,64 @@ func (l *loader) validateClasses() {
 		if int64(cl.NodeMaxMemoryMiB)*1024*1024 >= cl.Memory.Bytes() {
 			l.add(base+".nodeMaxMemoryMiB", "must be less than memory (Spec 9.2)")
 		}
+		l.capClass(base, cl, JobClassCap, "the admission cap of a job Pod, class l of Spec 5.6.1")
+		if name == "s" {
+			// Spec 5.16: the configuration check Pod gets class s.
+			l.capClass(base, cl, CheckClassCap, "the admission cap of a configuration check Pod (Spec 5.8.1)")
+		}
+		// The admission policy requires the init CPU limit (1, Spec 5.6.1)
+		// at or below the CPU limit of the main container (Spec 5.8.1).
+		if cl.CPULimit != "" && cl.CPULimit.MilliValue() < PrepareCPULimit.MilliValue() {
+			l.add(base+".cpuLimit", "must be %s or more: the CPU limit of the init container prepare (Spec 5.6.1, Spec 5.8.1)", PrepareCPULimit)
+		}
 	}
 	for _, name := range []string{"s", "m", "l"} {
 		if _, ok := l.cfg.Limits.Classes[name]; !ok {
 			l.add("limits.classes."+name, "is required")
+		}
+	}
+}
+
+// ClassCap holds the upper bounds of the admission policy for the values of
+// a size class (Spec 5.8.1). The policy is Terraform code, so the bounds
+// are fixed; a larger class needs a change of the policy (Spec 5.6.1,
+// Spec 9.2).
+type ClassCap struct {
+	CPULimit, Memory, EphemeralLimit, Tmp, Containerbase Quantity
+}
+
+// The caps of Spec 5.8.1, and the fixed CPU limit of the init container
+// prepare (Spec 5.6.1). Package jobpod builds the Pods with the same values.
+var (
+	// JobClassCap: "nothing above class l" for each container, and the
+	// sizeLimit caps of the volumes tmp and containerbase.
+	JobClassCap = ClassCap{CPULimit: "2", Memory: "8Gi", EphemeralLimit: "24Gi", Tmp: "18Gi", Containerbase: "4Gi"}
+	// CheckClassCap: "the limits of class s at most" for a configuration
+	// check Pod; the volume caps are those of every Pod.
+	CheckClassCap = ClassCap{CPULimit: "1", Memory: "3Gi", EphemeralLimit: "8Gi", Tmp: "18Gi", Containerbase: "4Gi"}
+
+	PrepareCPULimit Quantity = "1"
+)
+
+// capClass refuses each value of the class above the cap (Spec 9.2: "The
+// admission policy caps each Pod at the l values"). The load thus stops a
+// class that every Pod create would fail with an admission denial.
+func (l *loader) capClass(base string, cl SizeClass, c ClassCap, what string) {
+	for _, q := range []struct {
+		key      string
+		v, limit Quantity
+		cpu      bool
+	}{
+		{"cpuLimit", cl.CPULimit, c.CPULimit, true}, {"memory", cl.Memory, c.Memory, false},
+		{"ephemeralLimit", cl.EphemeralLimit, c.EphemeralLimit, false},
+		{"tmp", cl.Tmp, c.Tmp, false}, {"containerbase", cl.Containerbase, c.Containerbase, false},
+	} {
+		over := q.v.Bytes() > q.limit.Bytes()
+		if q.cpu {
+			over = q.v.MilliValue() > q.limit.MilliValue()
+		}
+		if over {
+			l.add(base+"."+q.key, "%s is above %s %s", q.v, what, q.limit)
 		}
 	}
 }

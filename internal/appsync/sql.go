@@ -107,25 +107,6 @@ RETURNING id, full_name`
    AND ($1::bigint IS NULL OR r.org_id = $1)
  ORDER BY r.id`
 
-	// purgeOrgSQL moves the pending entries of the removed, disabled or
-	// suspended repositories of one organization into job_history with
-	// outcome purged (Spec 4.3.1, Spec 4.3.4, Spec 4.3.5). It is the purge
-	// statement of Spec 3.3.9 for one organization, with removed_at of the
-	// organization.
-	purgeOrgSQL = `WITH p AS (
-    DELETE FROM plumbline.job j
-     USING plumbline.repo r, plumbline.org o
-     WHERE j.repo_id = r.id AND r.org_id = o.id AND j.state = 'pending' AND o.id = $2
-       AND (r.state = 'removed' OR NOT r.enabled OR NOT o.enabled OR o.suspended OR o.removed_at IS NOT NULL)
-    RETURNING j.*
-)
-INSERT INTO plumbline.job_history
-       (id, repo_id, reason, priority, added_at, completed_at, attempts, checked_branches,
-        requested_by, trigger_ref, outcome, termination, error_name)
-SELECT id, repo_id, reason, priority, added_at, now(), attempts, checked_branches,
-       $1::text, trigger_ref, 'purged', 'purged', 'purged'
-  FROM p`
-
 	// botSQL: Spec 4.1.2 step 3: App Sync writes the bot identity after it
 	// finds the first installation, if the start check could not.
 	botNeededSQL = `SELECT bot_user_id IS NULL FROM plumbline.platform WHERE id = 1`

@@ -45,6 +45,25 @@ INSERT INTO plumbline.job_history
 SELECT id, repo_id, reason, priority, added_at, now(), attempts, checked_branches,
        $1::text, trigger_ref, 'purged', 'purged', 'purged'
   FROM p`
+
+	// purgeOrgSQL is the purge of Spec 3.3.9 for one organization ($2),
+	// with removed_at of the organization: App Sync moves the pending
+	// entries of the removed, disabled or suspended repositories of one
+	// organization into job_history with outcome purged (Spec 4.3.1,
+	// Spec 4.3.4, Spec 4.3.5).
+	purgeOrgSQL = `WITH p AS (
+    DELETE FROM plumbline.job j
+     USING plumbline.repo r, plumbline.org o
+     WHERE j.repo_id = r.id AND r.org_id = o.id AND j.state = 'pending' AND o.id = $2
+       AND (r.state = 'removed' OR NOT r.enabled OR NOT o.enabled OR o.suspended OR o.removed_at IS NOT NULL)
+    RETURNING j.*
+)
+INSERT INTO plumbline.job_history
+       (id, repo_id, reason, priority, added_at, completed_at, attempts, checked_branches,
+        requested_by, trigger_ref, outcome, termination, error_name)
+SELECT id, repo_id, reason, priority, added_at, now(), attempts, checked_branches,
+       $1::text, trigger_ref, 'purged', 'purged', 'purged'
+  FROM p`
 )
 
 // CancelPending implements Queue (Spec 3.3.9): it moves a pending job into
@@ -118,6 +137,49 @@ func (q *PG) PurgePending(ctx context.Context, actor string) (int, error) {
 		n = ct.RowsAffected()
 		return err
 	})
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
+
+// OrgPurger is the purge of one organization (Spec 4.3.1, Spec 4.3.4,
+// Spec 4.3.5). *PG implements it.
+//
+// Design choice: not in the Go block of Spec 3.3.12, and a separate
+// interface so that the implementations of Queue stay as they are.
+type OrgPurger interface {
+	PurgeOrg(ctx context.Context, f Fence, tx pgx.Tx, orgID int64, actor string) (int, error)
+}
+
+var _ OrgPurger = (*PG)(nil)
+
+// PurgeOrg moves the pending rows of the removed, disabled or suspended
+// repositories of one organization, or of all its repositories if the
+// organization is removed, disabled or suspended, into history with outcome
+// purged. It never changes an active row and returns the number of rows
+// moved. [controller]
+//
+// With tx nil it runs in its own fenced transaction. A caller that passes
+// tx runs it in that transaction, which must be a fenced transaction of
+// the same fence (as with the tx of Enqueue); App Sync passes the
+// transaction of its organization change.
+func (q *PG) PurgeOrg(ctx context.Context, f Fence, tx pgx.Tx, orgID int64, actor string) (int, error) {
+	if actor == "" || orgID <= 0 {
+		return 0, fmt.Errorf("%w: purge of organization %d with actor %q", ErrInvalid, orgID, actor)
+	}
+	var n int64
+	run := func(tx pgx.Tx) error {
+		ct, err := tx.Exec(ctx, purgeOrgSQL, actor, orgID)
+		n = ct.RowsAffected()
+		return err
+	}
+	var err error
+	if tx == nil {
+		err = q.fenced(ctx, WriteTimeout, f, run)
+	} else {
+		err = run(tx)
+	}
 	if err != nil {
 		return 0, err
 	}

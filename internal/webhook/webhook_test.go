@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,7 +22,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/dbtest"
 	"github.com/coderpunch/plumbline/internal/metrics"
-	"github.com/coderpunch/plumbline/internal/platform/github"
+	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/store"
 )
 
@@ -31,6 +32,34 @@ func sign(body []byte) string {
 	mac := hmac.New(sha256.New, testSecret)
 	mac.Write(body)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// The test headers. The package uses only the platform contract; the
+// GitHub verifier has its own tests in internal/platform/github.
+const (
+	headerSignature = "X-Test-Signature"
+	headerEvent     = "X-Test-Event"
+	headerDelivery  = "X-Test-Delivery"
+)
+
+// testVerifier is a WebhookVerifier and DeliveryPeeker over the test
+// headers: the HMAC-SHA256 of the body with testSecret, then the headers. It
+// returns the platform errors, as each adapter wraps them (Spec 4.5.1).
+type testVerifier struct{}
+
+func (testVerifier) Peek(h http.Header) platform.Delivery {
+	return platform.Delivery{ID: h.Get(headerDelivery), Event: h.Get(headerEvent)}
+}
+
+func (v testVerifier) Verify(h http.Header, body []byte) (platform.Delivery, error) {
+	if !hmac.Equal([]byte(h.Get(headerSignature)), []byte(sign(body))) {
+		return platform.Delivery{}, fmt.Errorf("test: %w", platform.ErrBadSignature)
+	}
+	d := v.Peek(h)
+	if d.ID == "" || d.Event == "" {
+		return platform.Delivery{}, fmt.Errorf("test: %w", platform.ErrMissingHeader)
+	}
+	return d, nil
 }
 
 type env struct {
@@ -50,10 +79,7 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v, err := github.NewVerifier(testSecret)
-	if err != nil {
-		t.Fatal(err)
-	}
+	v := testVerifier{}
 	h, err := New(Options{Verifier: v, DB: pool, Platform: "github", Deliveries: m.Deliveries})
 	if err != nil {
 		t.Fatal(err)
@@ -83,16 +109,16 @@ func (e *env) post(t *testing.T, d delivery) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewReader(d.body))
 	if d.id != "" {
-		req.Header.Set(github.HeaderDelivery, d.id)
+		req.Header.Set(headerDelivery, d.id)
 	}
 	if d.event != "" {
-		req.Header.Set(github.HeaderEvent, d.event)
+		req.Header.Set(headerEvent, d.event)
 	}
 	switch {
 	case d.signature != "":
-		req.Header.Set(github.HeaderSignature, d.signature)
+		req.Header.Set(headerSignature, d.signature)
 	case !d.noSignature:
-		req.Header.Set(github.HeaderSignature, sign(d.body))
+		req.Header.Set(headerSignature, sign(d.body))
 	}
 	rec := httptest.NewRecorder()
 	e.handler.ServeHTTP(rec, req)
@@ -293,7 +319,7 @@ func (r errRow) Scan(...any) error { return r.err }
 // TestIntakeInsertFails: a failed insert gets 503 without the database
 // error text (Spec 4.5.1 step 6, Spec 2.8.3).
 func TestIntakeInsertFails(t *testing.T) {
-	v, _ := github.NewVerifier(testSecret)
+	v := testVerifier{}
 	m, _ := metrics.NewWebhook(prometheus.NewRegistry(), []string{"github"}, MetricEvents)
 	secretText := "password authentication failed for user plumbline_webhook at db.internal"
 	h, err := New(Options{Verifier: v, DB: fakeDB{errors.New(secretText)}, Platform: "github", Deliveries: m.Deliveries})
@@ -362,7 +388,7 @@ func TestHealth(t *testing.T) {
 // TestMuxRoutes: port 8080 serves POST /webhook only for this path; the
 // metrics listener serves /livez and /readyz without /health (Spec 7.1).
 func TestMuxRoutes(t *testing.T) {
-	v, _ := github.NewVerifier(testSecret)
+	v := testVerifier{}
 	h, _ := New(Options{Verifier: v, DB: fakeDB{errors.New("down")}, Platform: "github"})
 	mux := Mux(h, NewHealth(fakeDB{errors.New("down")}, 1, nil))
 	rec := httptest.NewRecorder()
@@ -409,4 +435,45 @@ func counterValue(t *testing.T, c prometheus.Counter) float64 {
 		t.Fatal(err)
 	}
 	return m.GetCounter().GetValue()
+}
+
+// errVerifier returns err from Verify and has no Peek.
+type errVerifier struct{ err error }
+
+func (v errVerifier) Verify(http.Header, []byte) (platform.Delivery, error) {
+	return platform.Delivery{}, v.err
+}
+
+// TestIntakeVerifierErrors: the intake maps only the platform errors
+// (Spec 4.5.1 steps 2 and 3): a wrapped platform.ErrMissingHeader gets 400,
+// platform.ErrBadSignature and every other error get 401 (fail closed). A
+// verifier without DeliveryPeeker gives the event label other.
+func TestIntakeVerifierErrors(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantResult string
+	}{
+		{"missing header", fmt.Errorf("x: %w", platform.ErrMissingHeader), 400, ResultBadRequest},
+		{"bad signature", fmt.Errorf("x: %w", platform.ErrBadSignature), 401, ResultBadSignature},
+		{"other error", errors.New("x: broken"), 401, ResultBadSignature},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m, _ := metrics.NewWebhook(prometheus.NewRegistry(), []string{"github"}, MetricEvents)
+			h, err := New(Options{Verifier: errVerifier{c.err}, DB: fakeDB{errors.New("down")}, Platform: "github", Deliveries: m.Deliveries})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := &env{handler: Mux(h, nil)}
+			rec := e.post(t, delivery{id: "x", event: "push", body: []byte(`{}`)})
+			if rec.Code != c.wantStatus {
+				t.Fatalf("status %d, want %d", rec.Code, c.wantStatus)
+			}
+			if got := counterValue(t, m.Deliveries.WithLabelValues("github", EventOther, c.wantResult)); got != 1 {
+				t.Errorf("deliveries{other,%s} = %v, want 1", c.wantResult, got)
+			}
+		})
+	}
 }

@@ -1,146 +1,231 @@
-// renovate-orchestrator: self-hosted Renovate with GitHub App auth
-// (github.com / ghe.com), webhook-triggered and scheduled runs, and Azure
-// Container Registry auth via AKS workload identity.
+// Command plumbline is the one binary of the Plumbline control plane
+// (Spec 2.2, Spec 10.9.1). PLUMBLINE_ROLE selects the role: webhook, api or
+// controller (depot-http is milestone M2). The commands:
 //
-// The binary runs in serve mode only: a webhook server with an optional
-// internal full-sweep scheduler (SCHEDULE_EVERY_MINUTES) and POST
-// /trigger/full and /trigger/repo/{owner}/{repo} endpoints for one-off runs.
+//	plumbline                           run the role of PLUMBLINE_ROLE
+//	plumbline config check --file PATH  check a configuration file without its secret files (Spec 9.8)
+//	plumbline migrate                   run the migration step by hand (Spec 3.7.2)
+//	plumbline version                   print the version
+//
+// Exit codes: 0 after a clean stop (SIGTERM or SIGINT), 1 when the start or
+// the role fails (the configuration report of Spec 9.8 included), 2 for a
+// wrong command line.
 package main
 
 import (
 	"context"
-	"errors"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
-	"net"
-	"net/http"
+	"io"
 	"os"
 	"os/signal"
-	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
-	"github.com/coderpunch/plumbline/internal/app"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/coderpunch/plumbline/internal/config"
-	"github.com/coderpunch/plumbline/internal/httpserver"
+	"github.com/coderpunch/plumbline/internal/roles"
+	"github.com/coderpunch/plumbline/internal/roles/rolebase"
+	"github.com/coderpunch/plumbline/internal/store"
 )
 
-const usage = `Usage: renovate-orchestrator [serve]
+// version and revision are set by the build: -X main.version=<version>
+// -X main.revision=<git sha> (Dockerfile, Spec 10.4.2 plumbline_build_info).
+var version, revision string
 
-Starts the webhook server. Scheduled full sweeps run in-process when
-SCHEDULE_EVERY_MINUTES > 0; one-off runs can be triggered with
-POST /trigger/full or POST /trigger/repo/{owner}/{repo} (require TRIGGER_TOKEN).
+// Exit codes of the process.
+const (
+	exitOK    = 0
+	exitFail  = 1
+	exitUsage = 2
+)
+
+const usage = `Usage:
+  plumbline                            run the role of PLUMBLINE_ROLE (webhook, api, controller)
+  plumbline config check --file PATH   check a configuration file without its secret files
+  plumbline migrate                    run the database migrations as the current PGUSER
+  plumbline version                    print the version
 `
 
-func main() {
-	command := "serve"
-	if len(os.Args) > 1 {
-		command = os.Args[1]
-	}
+// startRetry is how long a role retries its first database connection
+// (Spec 3.1.1: 45 s). The tests shorten it.
+var startRetry = store.DefaultStartRetry
 
-	switch command {
-	case "-h", "--help", "help":
-		fmt.Print(usage)
-	case "serve":
-		cfg, err := config.Load(os.Getenv)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		a := app.New(cfg, app.Options{})
-		if err := a.Init(); err != nil {
-			a.Log.Error("initialization failed", "error", err.Error())
-			os.Exit(1)
-		}
-		code := serve(a)
-		a.Close()
-		os.Exit(code)
-	default:
-		fmt.Fprintf(os.Stderr, "Unknown command: %s\n\n%s", command, usage)
-		os.Exit(2)
-	}
+func main() {
+	os.Exit(run(context.Background(), os.Args[1:], processEnv(), os.Stdout, os.Stderr))
 }
 
-func serve(a *app.App) int {
-	log := a.Log
-	// The webhook body is read before HMAC verification, so bound the whole
-	// request read: without ReadTimeout a slow-body client could pin
-	// goroutines/FDs indefinitely. GitHub itself abandons deliveries after 10s,
-	// so 60s is generous.
-	srv := &http.Server{
-		Handler:           httpserver.Handler(a),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       60 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       90 * time.Second,
+// env is the environment of the process: the lookup and the names.
+type env struct {
+	getenv  func(string) string
+	environ []string
+}
+
+func processEnv() env { return env{getenv: os.Getenv, environ: os.Environ()} }
+
+func buildVersion() string {
+	if version == "" {
+		return "dev"
 	}
-	ln, err := net.Listen("tcp", ":"+strconv.Itoa(a.Cfg.Port))
+	return version
+}
+
+func buildRevision() string {
+	if revision == "" {
+		return "unknown"
+	}
+	return revision
+}
+
+// run is main without the process exit, for the tests.
+func run(ctx context.Context, args []string, e env, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		return serve(ctx, e, stdout, stderr)
+	}
+	switch args[0] {
+	case "serve":
+		if len(args) != 1 {
+			break
+		}
+		return serve(ctx, e, stdout, stderr)
+	case "config":
+		if len(args) == 4 && args[1] == "check" && args[2] == "--file" {
+			return configCheck(args[3], stdout, stderr)
+		}
+	case "migrate":
+		if len(args) == 1 {
+			return migrateCmd(ctx, e, stdout, stderr)
+		}
+	case "version":
+		if len(args) == 1 {
+			_, _ = fmt.Fprintf(stdout, "plumbline %s (%s)\n", buildVersion(), buildRevision())
+			return exitOK
+		}
+	case "-h", "--help", "help":
+		_, _ = fmt.Fprint(stdout, usage)
+		return exitOK
+	}
+	_, _ = fmt.Fprintf(stderr, "unknown command %q\n\n%s", strings.Join(args, " "), usage)
+	return exitUsage
+}
+
+// configCheck is `plumbline config check --file <path>`: all checks without
+// the secret files and without the environment (Spec 9.8).
+func configCheck(path string, stdout, stderr io.Writer) int {
+	problems := config.CheckFile(path)
+	for _, p := range config.Warnings(problems) {
+		_, _ = fmt.Fprintln(stdout, p.String())
+	}
+	if err := config.Err(problems); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return exitFail
+	}
+	_, _ = fmt.Fprintf(stdout, "%s: ok\n", path)
+	return exitOK
+}
+
+// migrateCmd is `plumbline migrate`: the steps of Spec 3.7.2 on the PG*
+// variables. The operator sets PGUSER=plumbline_migrate.
+func migrateCmd(ctx context.Context, e env, stdout, stderr io.Writer) int {
+	if e.getenv("PGPASSWORD") != "" {
+		_, _ = fmt.Fprintln(stderr, "PGPASSWORD holds a secret and stops the start; use PGPASSFILE (Spec 9.3)")
+		return exitFail
+	}
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	res, err := store.Migrate(ctx, appName(e, "plumbline-migrate"), buildVersion())
 	if err != nil {
-		log.Error("listen failed", "error", err.Error())
-		return 1
+		_, _ = fmt.Fprintln(stderr, "migrate:", err)
+		return exitFail
 	}
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- srv.Serve(ln) }()
-	log.Info("webhook server listening", "port", a.Cfg.Port)
+	_, _ = fmt.Fprintf(stdout, "migrations applied: %v; schema version %d\n", res.Applied, res.State.Version)
+	return exitOK
+}
 
-	var ticker *time.Ticker
-	tickerDone := make(chan struct{})
-	if a.Cfg.ScheduleEvery > 0 {
-		ticker = time.NewTicker(a.Cfg.ScheduleEvery)
-		go func() {
-			for {
-				select {
-				case <-ticker.C:
-					if _, err := a.EnqueueFullSweep("internal-schedule"); err != nil {
-						log.Error("scheduled sweep enqueue failed", "error", err.Error())
-					}
-				case <-tickerDone:
-					return
-				}
-			}
-		}()
-		log.Info("internal scheduler enabled", "every", a.Cfg.ScheduleEvery)
+// appName returns the connection settings that add application_name, unless
+// PGAPPNAME sets it (Spec 3.1.1: PGAPPNAME plumbline-<role>). The other
+// settings come from the PG* variables.
+func appName(e env, name string, extra ...string) string {
+	parts := append([]string(nil), extra...)
+	if e.getenv("PGAPPNAME") == "" {
+		parts = append(parts, "application_name="+name)
 	}
+	return strings.Join(parts, " ")
+}
 
-	if a.Cfg.RunFullOnStartup {
-		if _, err := a.EnqueueFullSweep("startup"); err != nil {
-			log.Error("startup sweep enqueue failed", "error", err.Error())
-		}
+// serve runs the role of PLUMBLINE_ROLE until SIGTERM or SIGINT.
+func serve(ctx context.Context, e env, stdout, stderr io.Writer) int {
+	role, err := config.ParseRole(e.getenv(config.EnvRole))
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return exitFail
+	}
+	if role == config.RoleDepotHTTP {
+		_, _ = fmt.Fprintln(stderr, roles.ErrDepotHTTPNotAvailable)
+		return exitFail
 	}
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
-	select {
-	case s := <-sig:
-		// Graceful shutdown: stop accepting work and let running renovate jobs
-		// finish within ShutdownGrace; after that, SIGTERM them and exit.
-		// (Kubernetes terminationGracePeriodSeconds should exceed the grace value.)
-		log.Info("shutting down, waiting for running jobs", "signal", s.String(), "grace", a.Cfg.ShutdownGrace)
-		if ticker != nil {
-			ticker.Stop()
-			close(tickerDone)
+	// The start checks of Spec 9.8: all problems in one report.
+	path := config.ConfigPath(e.getenv)
+	cfg, problems := config.LoadWith(path, config.Options{Role: role, Getenv: e.getenv, Environ: e.environ})
+	if err := config.Err(problems); err != nil {
+		for _, p := range config.Warnings(problems) {
+			_, _ = fmt.Fprintln(stderr, p.String())
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-		a.Stop()
-
-		select {
-		case <-a.Queue.OnIdle():
-			return 0
-		case <-time.After(a.Cfg.ShutdownGrace):
-			log.Warn("shutdown grace elapsed, terminating running renovate processes")
-			a.Shutdown()
-			select {
-			case <-a.Queue.OnIdle():
-			case <-time.After(10 * time.Second):
-			}
-			return 1
-		}
-	case err := <-serveErr:
-		if !errors.Is(err, http.ErrServerClosed) {
-			log.Error("server failed", "error", err.Error())
-			return 1
-		}
-		return 0
+		_, _ = fmt.Fprintln(stderr, err)
+		return exitFail
 	}
+
+	// The component log (Spec 10.6): JSON lines on stdout; the values of the
+	// secret files of the role never reach it (rule 5).
+	out := rolebase.NewRedactWriter(stdout, rolebase.SecretValues(cfg.Secrets)...)
+	replica, _ := os.Hostname()
+	log := rolebase.NewLogger(out, rolebase.LogOptions{
+		Role: role, Version: buildVersion(), Replica: replica,
+		Level: cfg.Process.LogLevel, Format: cfg.Process.LogFormat,
+	})
+	for _, p := range config.Warnings(problems) {
+		log.Warn("configuration warning", "problem", p.String())
+	}
+	sum, err := fileSHA256(path)
+	if err != nil {
+		log.Error("reading the configuration file for its checksum failed", "error", err.Error())
+		return exitFail
+	}
+
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	name := "plumbline-" + string(role)
+	d := roles.Deps{
+		Config: cfg, Log: log, Version: buildVersion(), Revision: buildRevision(),
+		ConfigSHA256: sum, Replica: replica,
+		OpenPool: func(ctx context.Context) (*pgxpool.Pool, error) {
+			return store.Open(ctx, store.Options{
+				ConnString: appName(e, name), MaxConns: int32(cfg.Database.MaxConnections),
+				IAMAuth: cfg.Database.IAMAuth, StartRetry: startRetry, Log: log,
+			})
+		},
+		MigrateConnString: appName(e, name, "user=plumbline_migrate"),
+	}
+	start := time.Now()
+	if err := roles.Run(ctx, role, d); err != nil {
+		log.Error("the role stopped with an error", "error", err.Error())
+		return exitFail
+	}
+	log.Info("stopped", "uptime_s", int(time.Since(start).Seconds()))
+	return exitOK
+}
+
+// fileSHA256 is the SHA-256 of the configuration file (Spec 10.4.2
+// plumbline_config_info, Spec 10.6 rule 4).
+func fileSHA256(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:]), nil
 }

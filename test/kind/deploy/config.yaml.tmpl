@@ -1,0 +1,133 @@
+# The Plumbline configuration file (Spec 9.2) of the kind tests. setup.sh
+# replaces @JOB_IMAGE@ with the stub job image and its digest and writes the
+# result into the Helm values `config` of both releases.
+#
+# Each repository of the fake installation (deploy/fake-github.json) has one
+# behavior of the stub CLI (images/job-stub/stub.js, key plumblineStub) set by
+# a repository rule. kind_test.go names the same repositories.
+schemaVersion: 1
+platform:
+  type: github
+  endpoint: https://fake-github.kt-infra.svc/
+github:
+  appId: 12345
+sync:
+  # Only the start-up App Sync of the lease take; no periodic sync.
+  cron: "0 0 1 1 *"
+  # The tests enqueue each job themselves (KT-07 restarts the controllers).
+  enqueueOnStartup: disabled
+schedulers:
+  hot: "off"
+  cold: "off"
+  capped: "off"
+  all: "off"
+tenants:
+  - id: kt
+    orgs: [kt]
+    maxConcurrentJobs: 4
+    # KT-04 and KT-03: the value of this file is a secret that the
+    # controller redacts in stdout and the wrapper in the debug log.
+    renovateSecretsFile: /etc/plumbline/secrets/tenants/kt/renovate-secrets.json
+queues:
+  - {name: kt-bad, description: "Pool with a failing configuration check (KT-01)"}
+  - {name: kt-err, description: "Pool whose configuration check ends with an error (KT-01)"}
+assignments:
+  repos:
+    kt/check-failed: kt-bad
+    kt/check-error: kt-err
+pools:
+  - name: default
+    queues: [main]
+    class: s
+    image: @JOB_IMAGE@
+    maxConcurrentJobs: 4
+    jobTimeoutMinutes: 5
+    # depot-state on: the wrapper restores and uploads the repository cache
+    # (KT-03). depot-kv and depot-http are M2 (Spec 13.4.3).
+    depot: {kv: "off", http: false, state: true, mergeConfidence: false}
+    egress: public443
+    env:
+      # KT-03: the wrapper gives this value to the CLI as NODE_OPTIONS.
+      RENOVATE_NODE_OPTIONS: "--max-old-space-size=320"
+  - name: badcheck
+    queues: [kt-bad]
+    class: s
+    image: @JOB_IMAGE@
+    maxConcurrentJobs: 1
+    depot: {kv: "off", http: false, state: false, mergeConfidence: false}
+    egress: public443
+    renovateConfig:
+      plumblineStub: {validateExitCode: 1, validateMessage: "kt: the configuration is not valid"}
+  - name: errcheck
+    queues: [kt-err]
+    class: s
+    image: @JOB_IMAGE@
+    maxConcurrentJobs: 1
+    depot: {kv: "off", http: false, state: false, mergeConfidence: false}
+    egress: public443
+    renovateConfig:
+      plumblineStub: {validateExitCode: 2, validateMessage: "kt: the validator crashed"}
+repositoryRules:
+  # Section 5.9.3: one repository for each exit code and log line.
+  - {match: [kt/exit-0-noline], renovateConfig: {plumblineStub: {finished: false}}}
+  - {match: [kt/exit-0-onboarding], renovateConfig: {plumblineStub: {status: onboarding}}}
+  - {match: [kt/exit-1], renovateConfig: {plumblineStub: {exitCode: 1}}}
+  - {match: [kt/exit-1-noline], renovateConfig: {plumblineStub: {exitCode: 1, finished: false}}}
+  - {match: [kt/exit-2], renovateConfig: {plumblineStub: {exitCode: 2, finished: false}}}
+  - {match: [kt/exit-3-oom], renovateConfig: {plumblineStub: {exitCode: 3, result: out-of-memory}}}
+  - {match: [kt/exit-3-disk], renovateConfig: {plumblineStub: {exitCode: 3, result: disk-space}}}
+  - {match: [kt/exit-4], renovateConfig: {plumblineStub: {exitCode: 4, result: platform-error}}}
+  - {match: [kt/exit-5], renovateConfig: {plumblineStub: {exitCode: 5, result: config-error}}}
+  - {match: [kt/exit-6], renovateConfig: {plumblineStub: {exitCode: 6, result: temporary-error}}}
+  - {match: [kt/exit-7], renovateConfig: {plumblineStub: {exitCode: 7, result: unknown-error}}}
+  - {match: [kt/exit-8], renovateConfig: {plumblineStub: {exitCode: 8, finished: false}}}
+  - {match: [kt/exit-9], renovateConfig: {plumblineStub: {exitCode: 9}}}
+  - {match: [kt/exit-80], renovateConfig: {plumblineStub: {exitCode: 80, finished: false}}}
+  - {match: [kt/exit-137], renovateConfig: {plumblineStub: {exitCode: 137, finished: false}}}
+  - {match: [kt/exit-143], renovateConfig: {plumblineStub: {exitCode: 143, finished: false}}}
+  - name: timeout
+    match: [kt/timeout]
+    jobTimeoutMinutes: 1
+    renovateConfig: {plumblineStub: {sleepSeconds: 200}}
+  # Cancel, SIGTERM and the controller failover: long sleeps.
+  - {match: ["kt/sleep-*"], renovateConfig: {plumblineStub: {sleepSeconds: 150}}}
+  - {match: [kt/cancel], renovateConfig: {plumblineStub: {sleepSeconds: 240}}}
+  # KT-04: a stdout line with the tenant secret, and a late line.
+  - match: [kt/live]
+    renovateConfig:
+      plumblineStub:
+        sleepSeconds: 8
+        logLines:
+          - {level: 30, msg: "kt-live secret kt-tenant-secret-0f3a9c1e77 in stdout"}
+  # KT-03: repository cache rules.
+  - {match: [kt/cache-write], renovateConfig: {plumblineStub: {writeRepoCache: true}}}
+  - {match: [kt/cache-fail], renovateConfig: {plumblineStub: {writeRepoCache: true, exitCode: 2, finished: false}}}
+limits:
+  clusterMaxJobs: 4
+  perNodeMaxJobs: 4
+  tenantStartsPerMinute: 60
+  defaultClass: s
+  maxPending: 120s
+  ingestTimeout: 30s
+  jobTerminationGrace: 30s
+  diskUsage:
+    # KT-03: a threshold of 1 percent and a filter that matches every
+    # source, so the wrapper warns for each work disk.
+    warnThresholdPercent: 1
+    filter: ["^.*"]
+  # Small classes for a kind node. The admission policy allows any value
+  # at or below class l (Spec 5.8.1).
+  classes:
+    s: {cpuRequest: 100m, cpuLimit: "1", memory: 768Mi, tmp: 1Gi, containerbase: 1Gi, ephemeralRequest: 256Mi, ephemeralLimit: 3Gi, nodeMaxMemoryMiB: 384}
+    m: {cpuRequest: 100m, cpuLimit: "1", memory: 768Mi, tmp: 1Gi, containerbase: 1Gi, ephemeralRequest: 256Mi, ephemeralLimit: 3Gi, nodeMaxMemoryMiB: 384}
+    l: {cpuRequest: 100m, cpuLimit: "1", memory: 768Mi, tmp: 1Gi, containerbase: 1Gi, ephemeralRequest: 256Mi, ephemeralLimit: 3Gi, nodeMaxMemoryMiB: 384}
+depot:
+  kv: {enabled: false}
+  http: {enabled: false}
+api:
+  enabled: true
+  enableSystem: true
+  enableJobs: true
+  enableExtension: true
+logStore:
+  type: postgres

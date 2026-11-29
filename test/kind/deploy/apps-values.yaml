@@ -1,0 +1,21 @@
+# Release plumbline in plumbline: the api role (the shape of
+# charts/plumbline/ci/h3xinfra-apps-values.yaml without the webhook role,
+# which the kind tests do not use). setup.sh adds image.tag and `config`.
+fullnameOverride: plumbline
+caConfigMap: plumbline-ca
+networkPolicies:
+  enabled: false
+controller: {enabled: false}
+webhook: {enabled: false}
+api:
+  enabled: true
+  replicas: 1
+  resources:
+    requests: {cpu: 50m, memory: 128Mi, ephemeral-storage: 64Mi}
+    limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 256Mi}
+  secretMounts:
+    pgpass: plumbline-pgpass-api
+    apiSecrets: plumbline-api-secrets
+    jobApiTls: plumbline-job-api-tls
+depotKv: {enabled: false}
+depotHttp: {enabled: false}

@@ -5,8 +5,11 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -126,5 +129,74 @@ func TestSign(t *testing.T) {
 	req := SignedWebhook(t, "http://example.invalid/webhook", []byte("key"), "push", "d-1", []byte("{}"))
 	if req.Header.Get("X-GitHub-Event") != "push" || req.Header.Get("X-GitHub-Delivery") != "d-1" || req.Header.Get("X-Hub-Signature-256") != Sign([]byte("key"), []byte("{}")) {
 		t.Errorf("headers %v", req.Header)
+	}
+}
+
+// TestFakeMintBodyChecks: the mint refuses what GitHub refuses (Spec 5.5.2):
+// an unknown permission key, workflows other than write, and a repository
+// name with the owner part.
+func TestFakeMintBodyChecks(t *testing.T) {
+	s := New(t, Config{Installations: []Installation{{ID: 101, Account: "acme", Repos: []Repo{{ID: 1, FullName: "acme/app"}}}}})
+	now := time.Now()
+	jwt := jwtFor(t, s.Key, "12345", now.Add(-time.Minute), now.Add(9*time.Minute))
+	cases := []struct {
+		name, body string
+		want       int
+	}{
+		{"good", `{"repositories":["app"],"permissions":{"contents":"write","workflows":"write","metadata":"read"}}`, 201},
+		{"unknown key", `{"repositories":["app"],"permissions":{"contentz":"write"}}`, 422},
+		{"workflows read", `{"repositories":["app"],"permissions":{"workflows":"read"}}`, 422},
+		{"owner in the name", `{"repositories":["acme/app"],"permissions":{"contents":"write"}}`, 422},
+		{"unknown field", `{"repositories":["app"],"repository_ids":[1]}`, 422},
+	}
+	for _, c := range cases {
+		if got := do(t, s, "POST", "/app/installations/101/access_tokens", jwt, c.body).StatusCode; got != c.want {
+			t.Errorf("%s: %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+// TestFakeSendAndRedeliver: Send records the result of each delivery to
+// the hook target; a redelivery sends the same GUID and body again and adds
+// a delivery with redelivery true (Spec 4.2.6).
+func TestFakeSendAndRedeliver(t *testing.T) {
+	s := New(t, Config{})
+	var mu sync.Mutex
+	var got []string
+	fail := true
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, r.Header.Get("X-GitHub-Delivery")+" "+string(b)+" "+r.Header.Get("X-Hub-Signature-256"))
+		if fail {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(hook.Close)
+	s.SetHookTarget(hook.URL, []byte("secret"))
+	d := s.Send("ping", "g-1", []byte(`{"zen":"z"}`), false)
+	if d.Status == "OK" || d.StatusCode != http.StatusBadGateway || d.Redelivery {
+		t.Errorf("failed delivery %+v", d)
+	}
+	mu.Lock()
+	fail = false
+	mu.Unlock()
+	now := time.Now()
+	jwt := jwtFor(t, s.Key, "12345", now.Add(-time.Minute), now.Add(9*time.Minute))
+	if c := do(t, s, "POST", fmt.Sprintf("/app/hook/deliveries/%d/attempts", d.ID), jwt, "").StatusCode; c != http.StatusAccepted {
+		t.Fatalf("redeliver: %d", c)
+	}
+	all := s.Deliveries()
+	if len(all) != 2 || all[1].GUID != "g-1" || !all[1].Redelivery || all[1].Status != "OK" {
+		t.Errorf("deliveries %+v", all)
+	}
+	sig := Sign([]byte("secret"), []byte(`{"zen":"z"}`))
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 || got[0] != got[1] || !strings.HasSuffix(got[1], sig) {
+		t.Errorf("hook requests %q", got)
 	}
 }

@@ -1,0 +1,11 @@
+// Package e2e holds the in-process end-to-end tests of the M1 run path
+// (Spec 13.2, Spec 13.4.3). The tests run the three roles of the one binary
+// (internal/roles) against a scratch PostgreSQL database, the fake GitHub
+// API of internal/testfake/github and the client-go fake clientset. A small
+// kubelet simulator in the tests moves the job Pods through their phases,
+// serves the container log, and plays the job API calls of the wrapper of
+// Spec 5.3 over TLS with the job API token of the job Secret.
+//
+// The package has no code outside its tests. The tests skip without
+// TEST_DATABASE_URL (internal/dbtest).
+package e2e

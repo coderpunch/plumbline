@@ -96,6 +96,12 @@ type Claimed struct {
 	CheckedBranches []string
 	Queue           string
 	LogKey          string
+	// AddedAt is job.added_at, the time of the enqueue, and ClaimedAt is
+	// job.claimed_at, both from the database clock. ClaimedAt - AddedAt is
+	// the job wait time of plumbline_job_wait_time and
+	// plumbline_job_wait_seconds (Spec 10.4.5, EE-205).
+	AddedAt   time.Time
+	ClaimedAt time.Time
 }
 
 // Counts holds the active jobs (state <> 'pending') from the count query of

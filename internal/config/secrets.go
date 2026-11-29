@@ -320,7 +320,7 @@ func parseJobEnv(s string) ([]EnvLine, []string) {
 			errs = append(errs, fmt.Sprintf("line %d: must have the form NAME=VALUE", n))
 			continue
 		}
-		if err := checkJobEnvName(name, false); err != nil {
+		if err := CheckJobEnvName(name, false); err != nil {
 			errs = append(errs, fmt.Sprintf("line %d: %v", n, err))
 			continue
 		}
@@ -350,9 +350,12 @@ var refusedRenovateXNames = []string{
 	"RENOVATE_X_REPO_CACHE_FORCE_LOCAL",
 }
 
-// checkJobEnvName applies the name allowlist of Spec 9.2. pool is true for
-// pools[].env, which also allows the Node.js names (I-01, EE-070, ADR-033).
-func checkJobEnvName(name string, pool bool) error {
+// CheckJobEnvName applies the name allowlist of Spec 9.2 to a variable line
+// of the job: pool is true for pools[].env, which also allows the Node.js
+// names (I-01, EE-070, ADR-033); false is the rule of
+// tenants[].jobEnvFile. The load and the job configuration builder both
+// use it.
+func CheckJobEnvName(name string, pool bool) error {
 	if contains(refusedRenovateXNames, name) {
 		return fmt.Errorf("the name %s is refused (Spec 9.2)", name)
 	}

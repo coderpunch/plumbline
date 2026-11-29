@@ -1,0 +1,114 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+)
+
+// Group runs the listeners of one role and stops them in the stop order of
+// Shutdown.
+type Group struct {
+	log    *slog.Logger
+	probes []*Probes
+
+	mu        sync.Mutex
+	listeners []*listener
+	errc      chan error
+}
+
+type listener struct {
+	name string
+	srv  *http.Server
+	addr net.Addr
+}
+
+// NewGroup returns an empty group. log may be nil.
+func NewGroup(log *slog.Logger) *Group {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	return &Group{log: log, errc: make(chan error, 8)}
+}
+
+// WithProbes adds probes whose readiness Shutdown turns off first.
+func (g *Group) WithProbes(p *Probes) { g.probes = append(g.probes, p) }
+
+// Listen binds srv.Addr at once, so that a port in use stops the start, and
+// serves in its own goroutine. A server with TLSConfig serves TLS: the
+// TLSConfig gives the certificate (GetCertificate or GetConfigForClient). It
+// returns the bound address.
+func (g *Group) Listen(name string, srv *http.Server) (net.Addr, error) {
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return nil, fmt.Errorf("listener %s on %s: %w", name, srv.Addr, err)
+	}
+	l := &listener{name: name, srv: srv, addr: ln.Addr()}
+	g.mu.Lock()
+	g.listeners = append(g.listeners, l)
+	g.mu.Unlock()
+	withTLS := srv.TLSConfig != nil
+	go func() {
+		var err error
+		if withTLS {
+			err = srv.ServeTLS(ln, "", "")
+		} else {
+			err = srv.Serve(ln)
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			select {
+			case g.errc <- fmt.Errorf("listener %s: %w", name, err):
+			default:
+			}
+		}
+	}()
+	g.log.Info("listening", "listener", name, "address", l.addr.String(), "tls", withTLS)
+	return l.addr, nil
+}
+
+// Err returns the errors of listeners that stopped serving by themselves.
+func (g *Group) Err() <-chan error { return g.errc }
+
+// Shutdown is the stop order of a role after SIGTERM (Spec 9.2
+// server.shutdownGrace, Spec 10.1.4):
+//
+//  1. readiness off: /readyz and /health answer 503 "not ready", so the
+//     Service takes the Pod out;
+//  2. drain: each listener stops accepting and waits for its open requests,
+//     for at most grace (server.shutdownGrace, initial 20 s);
+//  3. close: a listener whose requests did not end within grace is closed.
+//
+// Job Pods do not depend on it (U-15). It returns the error of a listener
+// that had to be closed.
+func (g *Group) Shutdown(grace time.Duration) error {
+	for _, p := range g.probes {
+		p.SetStopping()
+	}
+	g.mu.Lock()
+	ls := append([]*listener(nil), g.listeners...)
+	g.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+	for _, l := range ls {
+		wg.Go(func() {
+			if err := l.srv.Shutdown(ctx); err != nil {
+				_ = l.srv.Close()
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("listener %s: open requests after the shutdown grace: %w", l.name, err))
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}

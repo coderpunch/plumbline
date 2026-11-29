@@ -1,0 +1,24 @@
+# kind cluster of the kind tests (Spec 13.2: KT-01, KT-03, KT-04, KT-07, ST-07).
+# One node: it runs the Plumbline roles and the job Pods. setup.sh labels it
+# h3xinfra.io/kata-ci=true, the label of a Kata node (Spec 5.12.1).
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: plumbline-kt
+nodes:
+  - role: control-plane
+    # NodePorts of test/kind/deploy/infra.yaml, on the loopback address of the
+    # host only: PostgreSQL, the API port 8080 and the fake GitHub records.
+    extraPortMappings:
+      - {containerPort: 30432, hostPort: 35432, listenAddress: 127.0.0.1, protocol: TCP}
+      - {containerPort: 30080, hostPort: 38080, listenAddress: 127.0.0.1, protocol: TCP}
+      - {containerPort: 30443, hostPort: 38443, listenAddress: 127.0.0.1, protocol: TCP}
+containerdConfigPatches:
+  # containerd sets oom_score_adj of a sandbox to the value that the kubelet
+  # asks (-998 for the pause container). A host without CAP_SYS_RESOURCE
+  # (nested containers, some CI sandboxes) refuses a negative value, and every
+  # sandbox fails with "can't get final child's PID from pipe: EOF". With
+  # restrict_oom_score_adj containerd keeps the value at or above its own.
+  # Harmless on a normal host.
+  - |-
+    [plugins."io.containerd.grpc.v1.cri"]
+      restrict_oom_score_adj = true

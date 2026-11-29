@@ -241,13 +241,17 @@ func TestErrorClasses(t *testing.T) {
 }
 
 // TestStartResultLabels: the result label of plumbline_dispatch_total for
-// each start result (Spec 10.4.5).
+// each start result (Spec 10.4.5). A job that ended before a create
+// (StartEnded) is not create-failed, so it fires no
+// PlumblineJobPodCreateDenied (Spec 10.5).
 func TestStartResultLabels(t *testing.T) {
 	for r, want := range map[StartResult]string{
 		StartOK: "pod-created", StartReleasedQuota: "released", StartReleasedAPI: "released", StartFailed: "create-failed",
+		StartEnded: "",
 	} {
-		if got := r.dispatchResult(); got != want {
-			t.Errorf("%s: %s, want %s", r, got, want)
+		got, ok := r.dispatchResult()
+		if got != want || ok != (want != "") {
+			t.Errorf("%s: %q %v, want %q", r, got, ok, want)
 		}
 	}
 	if StartResult(9).String() != "unknown" {

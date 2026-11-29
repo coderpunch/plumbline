@@ -67,6 +67,10 @@ const (
 VALUES ($1, $2, $3, now(), $4, $5, $6, $7)`
 	claimTenantSQL = `UPDATE plumbline.tenant SET last_dispatch_at = now() WHERE id = $1`
 	claimOrgSQL    = `UPDATE plumbline.org    SET last_dispatch_at = now() WHERE id = $1`
+	// Design choice: the claim statement of Spec 3.3.5 stays verbatim; the
+	// times of the wait-time metrics (Spec 10.4.5) come from this read of
+	// the claimed row in the same transaction.
+	claimTimesSQL = `SELECT added_at, claimed_at FROM plumbline.job WHERE id = $1`
 )
 
 // Claim implements Queue (Spec 3.3.5): one fenced transaction. It returns nil
@@ -99,6 +103,9 @@ func (q *PG) Claim(ctx context.Context, f Fence, c ClaimFilter) (*Claimed, error
 			return err
 		}
 		if _, err := tx.Exec(ctx, claimOrgSQL, cl.OrgID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, claimTimesSQL, cl.JobID).Scan(&cl.AddedAt, &cl.ClaimedAt); err != nil {
 			return err
 		}
 		out = &cl

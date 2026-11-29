@@ -149,6 +149,19 @@ type Server struct {
 	// MintHook can change a mint answer before the fake sends it, for the
 	// checks of Spec 5.5.2. It runs under the lock of the fake.
 	MintHook func(*MintResponse)
+
+	// The hook target of Send and of a redelivery (SetHookTarget).
+	hookURL    string
+	hookSecret []byte
+	hookClient *http.Client
+	payloads   map[int64]payload // by delivery ID
+	nextID     int64
+}
+
+// payload is the event and the body of one delivery, for its redelivery.
+type payload struct {
+	event string
+	body  []byte
 }
 
 type issued struct {
@@ -194,6 +207,11 @@ func New(t testing.TB, cfg Config) *Server {
 		cfg:      cfg,
 		tokens:   map[string]*issued{},
 		failures: map[string][]int{},
+		payloads: map[int64]payload{},
+		nextID:   1_000_000,
+	}
+	for _, d := range cfg.Deliveries {
+		s.nextID = max(s.nextID, d.ID+1)
 	}
 	s.Server = httptest.NewServer(s.routes())
 	t.Cleanup(s.Close)
@@ -501,6 +519,17 @@ func repoName(full string) string {
 	return name
 }
 
+// knownPermissions are the permission keys of an installation token that
+// the fake accepts: the keys of the GitHub App permission list that the
+// mint of Spec 5.5.2 and the preset token of Spec 5.5.8 can name.
+var knownPermissions = map[string]bool{
+	"actions": true, "administration": true, "checks": true, "contents": true, "deployments": true,
+	"environments": true, "issues": true, "members": true, "merge_queues": true, "metadata": true,
+	"packages": true, "pages": true, "pull_requests": true, "repository_projects": true, "secrets": true,
+	"security_events": true, "statuses": true, "vulnerability_alerts": true, "workflows": true,
+	"organization_administration": true, "organization_projects": true,
+}
+
 // mintToken checks the body as GitHub does: strict JSON, each repository in
 // the installation, and the values "read" or "write" (Spec 5.5.2).
 func (s *Server) mintToken(w http.ResponseWriter, r *http.Request, _ authResult) {
@@ -537,9 +566,25 @@ func (s *Server) mintToken(w http.ResponseWriter, r *http.Request, _ authResult)
 		message(w, http.StatusForbidden, "This installation has been suspended")
 		return
 	}
-	for _, v := range body.Permissions {
+	for k, v := range body.Permissions {
 		if v != "read" && v != "write" {
 			message(w, http.StatusUnprocessableEntity, "Invalid permission value")
+			return
+		}
+		if !knownPermissions[k] {
+			message(w, http.StatusUnprocessableEntity, "Invalid permission: "+k)
+			return
+		}
+		// GitHub: "workflows" accepts only write (Spec 5.5.2).
+		if k == "workflows" && v != "write" {
+			message(w, http.StatusUnprocessableEntity, "workflows accepts only write")
+			return
+		}
+	}
+	for _, name := range body.Repositories {
+		// GitHub: a list of repository names without the owner (Spec 5.5.2).
+		if name == "" || strings.Contains(name, "/") {
+			message(w, http.StatusUnprocessableEntity, "Invalid repository name: "+name)
 			return
 		}
 	}
@@ -675,15 +720,103 @@ func (s *Server) redeliver(w http.ResponseWriter, r *http.Request, _ authResult)
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, d := range s.cfg.Deliveries {
-		if d.ID == id {
+	var found *Delivery
+	for i := range s.cfg.Deliveries {
+		if s.cfg.Deliveries[i].ID == id {
+			d := s.cfg.Deliveries[i]
+			found = &d
 			s.redelivered = append(s.redelivered, id)
-			respond(w, http.StatusAccepted, map[string]any{})
-			return
 		}
 	}
-	message(w, http.StatusNotFound, "Not Found")
+	p, hasPayload := s.payloads[id]
+	target := s.hookURL
+	s.mu.Unlock()
+	if found == nil {
+		message(w, http.StatusNotFound, "Not Found")
+		return
+	}
+	// GitHub sends the delivery again with the same GUID (Spec 4.2.6); the
+	// fake sends it before the answer, so a test sees the result at once.
+	if target != "" && hasPayload {
+		s.Send(p.event, found.GUID, p.body, true)
+	}
+	respond(w, http.StatusAccepted, map[string]any{})
+}
+
+// SetHookTarget sets the webhook URL of the App and its secret: Send and
+// each redelivery POST the signed delivery there, as GitHub does.
+func (s *Server) SetHookTarget(url string, secret []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hookURL, s.hookSecret = url, append([]byte(nil), secret...)
+	if s.hookClient == nil {
+		s.hookClient = &http.Client{Timeout: 10 * time.Second}
+	}
+}
+
+// AddDelivery adds a delivery to the list of GET /app/hook/deliveries. The
+// event and body are what a redelivery sends again. A zero ID gets the next
+// free ID.
+func (s *Server) AddDelivery(d Delivery, event string, body []byte) Delivery {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addDeliveryLocked(d, event, body)
+}
+
+func (s *Server) addDeliveryLocked(d Delivery, event string, body []byte) Delivery {
+	if d.ID == 0 {
+		d.ID = s.nextID
+	}
+	s.nextID = max(s.nextID, d.ID+1)
+	if d.Event == "" {
+		d.Event = event
+	}
+	s.cfg.Deliveries = append(s.cfg.Deliveries, d)
+	s.payloads[d.ID] = payload{event: event, body: append([]byte(nil), body...)}
+	return d
+}
+
+// Deliveries returns the deliveries of the hook in the order they were added.
+func (s *Server) Deliveries() []Delivery {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.cfg.Deliveries)
+}
+
+// Send delivers one event to the hook target as GitHub does: a signed POST
+// with the GUID in X-GitHub-Delivery. It records the delivery with its
+// result: status "OK" for a 2xx answer, else a failed status with the code
+// (0 for a connection error). redelivery marks a redelivery. It returns
+// the delivery.
+func (s *Server) Send(event, guid string, body []byte, redelivery bool) Delivery {
+	s.mu.Lock()
+	url, secret, client := s.hookURL, s.hookSecret, s.hookClient
+	s.mu.Unlock()
+	d := Delivery{GUID: guid, Event: event, Redelivery: redelivery, Status: "Invalid HTTP Response: 0"}
+	if url != "" {
+		req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(string(body)))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("User-Agent", "GitHub-Hookshot/fake")
+			req.Header.Set("X-GitHub-Event", event)
+			req.Header.Set("X-GitHub-Delivery", guid)
+			req.Header.Set("X-Hub-Signature-256", Sign(secret, body))
+			if resp, err := client.Do(req); err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				d.StatusCode = resp.StatusCode
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					d.Status = "OK"
+				} else {
+					d.Status = fmt.Sprintf("Invalid HTTP Response: %d", resp.StatusCode)
+				}
+			}
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d.DeliveredAt = time.Now().UTC()
+	return s.addDeliveryLocked(d, event, body)
 }
 
 // Transport returns a round tripper that sends each request to the fake,

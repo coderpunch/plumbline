@@ -1,0 +1,429 @@
+package lifecycle
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/coderpunch/plumbline/internal/jobpod"
+	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/queue"
+)
+
+// ending is the input of the end of one attempt.
+type ending struct {
+	pod     jobpod.PodFacts
+	ctrl    jobpod.ControllerFacts
+	reason  string // the Kubernetes reason: job.pod_reason and job_history.k8s_reason
+	message string // trusted Kubernetes text for JobSummary.err.message (Spec 5.9.5)
+	// waitIngest: the container ended, so the controller waits for the
+	// ingest (Spec 5.1.5 step 13).
+	waitIngest bool
+	// noWait: the Pod counts as gone without a wait (a Pod on a lost node
+	// after the force delete, Spec 5.10.2).
+	noWait bool
+}
+
+// cancelFacts are the controller facts of a cancel: rule 1 for a request of
+// a user, rule 2 for a system stop (Spec 5.9.3).
+func cancelFacts(req model.CancelRequestReason, why CancelReason) jobpod.ControllerFacts {
+	return jobpod.ControllerFacts{
+		CancelledByUser:   req == model.CancelRequestUser || (req == "" && why == CancelByUser),
+		CancelledBySystem: req.System() || (req == "" && why == CancelSystem),
+	}
+}
+
+func intPtr(v *int32) *int {
+	if v == nil {
+		return nil
+	}
+	i := int(*v)
+	return &i
+}
+
+// markFinishing writes "Pod ended" for a starting or running row
+// (Spec 3.3.6). The job API token then lives limits.jobTokenGrace more.
+func (c *Controller) markFinishing(ctx context.Context, f queue.Fence, js *jobState, exit *int, reason string) error {
+	js.mu.Lock()
+	st := js.state
+	js.mu.Unlock()
+	if st != model.JobStarting && st != model.JobRunning {
+		return nil
+	}
+	err := c.o.Queue.MarkFinishing(ctx, f, js.id, exit, reason, c.o.Config.Limits.JobTokenGrace)
+	if err != nil && !errors.Is(err, queue.ErrStateChanged) {
+		return err
+	}
+	js.mu.Lock()
+	js.state = model.JobFinishing
+	js.mu.Unlock()
+	return nil
+}
+
+// conclude ends one attempt: the finishing write, the revoke, the ingest
+// wait, the status map, the delete of the Pod and the Secret, and the
+// history row or the retry (Spec 5.1.5 steps 11 to 14, Spec 5.10.2). It
+// returns queue.ErrNotLeader if the fence failed.
+func (c *Controller) conclude(ctx context.Context, f queue.Fence, js *jobState, e ending) (Classification, error) {
+	defer c.untrack(js)
+	log := c.o.Log.With("job", js.job.ID, "repository", js.job.Repository, "attempt", js.job.Attempt)
+	if err := c.markFinishing(ctx, f, js, intPtr(e.pod.ExitCode), e.reason); err != nil {
+		return Classification{}, err
+	}
+	// Step 12: revoke before the delete of the Pod and the Secret.
+	c.revokeTokens(ctx, js)
+	c.drainCapture(js, !e.noWait)
+
+	// Step 13: the ingest wait, then the status map.
+	forClassify, row := c.waitResult(ctx, js, e.waitIngest)
+	a, err := c.o.Queue.GetActive(ctx, js.id)
+	if err != nil {
+		return Classification{}, err
+	}
+	if a == nil {
+		log.Warn("lifecycle: the job is no longer active; another step ended it")
+		return Classification{}, queue.ErrStateChanged
+	}
+	cf := cancelFacts(a.Cancel, "")
+	e.ctrl.CancelledByUser = e.ctrl.CancelledByUser || cf.CancelledByUser
+	e.ctrl.CancelledBySystem = e.ctrl.CancelledBySystem || cf.CancelledBySystem
+	infra, err := c.o.Facts.InfraInARow(ctx, js.job.RepoID)
+	if err != nil {
+		log.Warn("lifecycle: read of the infra-failures in a row failed", "error", err.Error())
+	}
+	e.ctrl.InfraInARow = infra
+	var res *jobpod.JobResult
+	if forClassify != nil {
+		res = &jobpod.JobResult{
+			FinishedLine: forClassify.CLIResult != "", CLIStatus: forClassify.CLIStatus,
+			CLIResult: forClassify.CLIResult, ReportPresent: forClassify.ReportPresent,
+		}
+	}
+	rule, cl := jobpod.ClassifyRule(e.pod, res, e.ctrl)
+	retry := cl.Retry && js.job.Attempt <= cl.Outcome.Retries()
+	log.Info("lifecycle: attempt ended", "rule", rule, "outcome", string(cl.Outcome), "retry", retry)
+	if rule == jobpod.RuleWrapperInputRefused {
+		log.Error("lifecycle: the wrapper refused the job input (exit code 80); this is a Plumbline bug")
+	}
+
+	// Step 14: delete the Pod and the Secret. A retry waits until both are
+	// gone, because the next attempt uses the same names (ADR-026).
+	if err := c.deleteObjects(ctx, js, nil); err != nil {
+		log.Warn("lifecycle: delete of the job objects failed", "error", err.Error())
+	}
+	if retry && !e.noWait && c.podMayExist(js) {
+		if !c.holdUntilGone(ctx, js, log) {
+			return cl, ctx.Err()
+		}
+	}
+
+	fin := queue.Final{
+		JobID: js.id, Outcome: cl.Outcome, Termination: model.Termination(cl.EESummary), ErrName: cl.ErrName,
+		RepoStatus: model.RepoStatus(cl.RepoStatus), ExitCode: intPtr(e.pod.ExitCode), K8sReason: e.reason,
+		Flags: cl.Flags,
+	}
+	if cl.Outcome != model.OutcomeSuccess {
+		fin.ErrMessage = trustedMessage(e.message)
+	}
+	if row != nil {
+		fin.DurationMS, fin.PeakDisk = row.DurationMS, row.DiskUsedBytes
+	}
+	finalized := true
+	if retry {
+		delay := time.Duration(0)
+		if cl.Outcome == model.OutcomeAccessTokenError {
+			delay = c.t.AccessTokenRetry
+		}
+		follow, err := c.o.Queue.Retry(ctx, f, queue.RetryRequest{
+			Final: fin, RepoID: js.job.RepoID, Attempt: js.job.Attempt, Delay: delay,
+			Priority: js.job.Priority, Reason: js.job.Reason, CheckedBranches: js.job.CheckedBranches,
+		})
+		if err != nil {
+			return cl, c.writeFailed(log, "retry", err)
+		}
+		finalized = follow != nil
+		if !finalized {
+			c.o.Metrics.JobRetries.WithLabelValues(js.job.Pool, string(cl.Outcome)).Inc()
+		}
+	} else if err := c.o.Queue.Finalize(ctx, f, fin); err != nil {
+		return cl, c.writeFailed(log, "finalize", err)
+	}
+	c.count(js, cl, infra, finalized)
+	if finalized && c.o.Scheduler != nil {
+		js.mu.Lock()
+		started := js.startedAt
+		js.mu.Unlock()
+		if _, err := c.o.Scheduler.AfterJobEnd(ctx, f, js.job.RepoID, started); err != nil {
+			log.Warn("lifecycle: the rule always after the job end failed", "error", err.Error())
+			if errors.Is(err, queue.ErrNotLeader) {
+				return cl, err
+			}
+		}
+	}
+	c.wakeDispatcher()
+	return cl, nil
+}
+
+func (c *Controller) writeFailed(log logger, what string, err error) error {
+	if !errors.Is(err, queue.ErrNotLeader) {
+		// Spec 3.3.7: adoption repairs a row whose finalize failed.
+		log.Error("lifecycle: the "+what+" write failed; adoption repairs the row", "error", err.Error())
+	}
+	return err
+}
+
+// count updates the job metrics of Spec 10.4.5.
+func (c *Controller) count(js *jobState, cl Classification, infra int, finalized bool) {
+	m := c.o.Metrics
+	pool := js.job.Pool
+	if cl.Outcome == model.OutcomeInfraFailure && infra+1 >= 2 {
+		// Design choice: each infra-failure from the second in a row on
+		// counts, so a repository that keeps failing keeps the alert.
+		m.RepoInfraFailureRepeats.WithLabelValues(pool).Inc()
+		c.o.Log.Warn("lifecycle: the repository failed for infrastructure reasons twice in a row",
+			"repository", js.job.Repository, "pool", pool)
+	}
+	if !finalized {
+		return
+	}
+	m.Jobs.WithLabelValues(pool, js.job.Reason, string(cl.Outcome)).Inc()
+	for _, fl := range cl.Flags {
+		m.JobFlags.WithLabelValues(fl).Inc()
+	}
+	js.mu.Lock()
+	started := js.startedAt
+	js.mu.Unlock()
+	if !started.IsZero() {
+		m.JobDuration.WithLabelValues(pool, js.job.SizeClass, string(cl.Outcome)).Observe(time.Since(started).Seconds())
+	}
+}
+
+// podMayExist: the attempt has or had a Pod. A claimed row normally has
+// none; then the delete of the Secret is complete when the call returns
+// (Spec 5.10.2).
+func (c *Controller) podMayExist(js *jobState) bool {
+	js.mu.Lock()
+	defer js.mu.Unlock()
+	return js.state != model.JobClaimed || js.pod != nil || !js.createdAt.IsZero()
+}
+
+// deleteObjects deletes the Pod (grace nil: the grace of the Pod spec) and
+// the Secret. The ownerReference is the backstop (Spec 5.1.5 step 14).
+func (c *Controller) deleteObjects(ctx context.Context, js *jobState, grace *int64) error {
+	js.mu.Lock()
+	js.ourDelete = true
+	js.mu.Unlock()
+	perr := c.deletePod(ctx, js.podName, grace)
+	serr := c.deleteSecret(ctx, js.podName)
+	return errors.Join(perr, serr)
+}
+
+// waitGone polls until the Pod (if pod) and the Secret (if secret) are
+// gone from the API, at most limit.
+func (c *Controller) waitGone(ctx context.Context, js *jobState, pod, secret bool, limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	for {
+		gone := true
+		if pod {
+			p, err := c.getPod(ctx, js.podName)
+			gone = err == nil && p == nil
+		}
+		if gone && secret {
+			ok, err := c.secretGone(ctx, js.podName)
+			gone = err == nil && ok
+		}
+		if gone {
+			return true
+		}
+		if time.Now().After(deadline) || !sleep(ctx, c.t.GonePoll) {
+			return false
+		}
+	}
+}
+
+// holdUntilGone waits for the delete before a retry: at most DeleteWait,
+// then the hold cleanup repeats the deletes each HoldRepeat with a warning,
+// without a time limit (Spec 5.10.2). It reports false if ctx ended.
+func (c *Controller) holdUntilGone(ctx context.Context, js *jobState, log logger) bool {
+	if c.waitGone(ctx, js, true, true, c.t.DeleteWait) {
+		return true
+	}
+	for ctx.Err() == nil {
+		log.Warn("lifecycle: hold cleanup: the old Pod or Secret is still there; delete again")
+		if err := c.deleteObjects(ctx, js, nil); err != nil {
+			log.Warn("lifecycle: delete in the hold cleanup failed", "error", err.Error())
+		}
+		if c.waitGone(ctx, js, true, true, c.t.HoldRepeat) {
+			return true
+		}
+	}
+	return false
+}
+
+// waitResult reads job_result (Spec 5.1.5 step 13). With wait, it polls
+// until the row exists and no ingest task of the job waits or runs, at most
+// limits.ingestTimeout. forClassify is nil after a timeout: the classifier
+// then sees "no line" and "no result" (Spec 5.9.3). row is the newest row
+// read, for the scalar columns of the history row.
+//
+// Design choice: a row without a finished ingest at the timeout counts as
+// absent for the status map, so an ingest outage gives the flag
+// ingest-timeout and does not change the repository status (Spec 5.9.3).
+func (c *Controller) waitResult(ctx context.Context, js *jobState, wait bool) (forClassify, row *queue.JobResultRow) {
+	deadline := time.Now().Add(c.o.Config.Limits.IngestTimeout)
+	for {
+		r, err := c.o.Queue.JobResult(ctx, js.id, js.job.Attempt)
+		if err == nil && r != nil {
+			row = r
+			pending, perr := c.o.Facts.IngestPending(ctx, js.id)
+			if perr == nil && !pending {
+				return r, r
+			}
+		}
+		if !wait {
+			return row, row
+		}
+		if time.Now().After(deadline) || !sleep(ctx, c.t.IngestPoll) {
+			return nil, row
+		}
+	}
+}
+
+// stopJob stops an active job from outside: a cancel (Spec 5.10.1),
+// maxPending (Spec 5.1.6), a node loss (Spec 5.10.4) or the deadline
+// backstop. It revokes first, then deletes the Pod.
+func (c *Controller) stopJob(ctx context.Context, f queue.Fence, js *jobState, why CancelReason) (Classification, error) {
+	js.mu.Lock()
+	pod, running, req := js.pod, js.running, js.cancelReq
+	js.mu.Unlock()
+	var v podView
+	if pod != nil {
+		v = viewOf(pod)
+	}
+	// Step 1 of Spec 5.10.1 and Spec 5.10.4: from now on, the job cannot
+	// write to GitHub.
+	c.revokeTokens(ctx, js)
+	e := ending{reason: v.k8sReason(), message: v.message}
+	var grace *int64
+	switch why {
+	case CancelNodeLost:
+		zero := int64(0)
+		grace = &zero // the kubelet of a lost node cannot confirm a normal delete
+		e.pod = jobpod.PodFacts{ReachedRunning: running || v.started, NodeLost: true}
+		e.reason, e.noWait = "NodeLost", true
+	case CancelMaxPending:
+		e.pod = jobpod.PodFacts{NeverStarted: v.never}
+		if e.pod.NeverStarted == "" {
+			e.pod.NeverStarted = jobpod.NeverStartedMaxPending
+		}
+		if e.reason == "" {
+			e.reason = "MaxPending"
+		}
+	case deadlineBackstop:
+		// Design choice: the controller's own clock saw the deadline pass
+		// without an end of the Pod; it maps rule 6 as Kubernetes would.
+		e.pod = jobpod.PodFacts{ReachedRunning: true, Reason: jobpod.ReasonDeadlineExceeded}
+		e.reason = jobpod.ReasonDeadlineExceeded
+	default:
+		e.ctrl = cancelFacts(req, why)
+	}
+	if err := c.markFinishing(ctx, f, js, nil, e.reason); err != nil {
+		return Classification{}, err
+	}
+	js.mu.Lock()
+	js.ourDelete = true
+	js.mu.Unlock()
+	if err := c.deletePod(ctx, js.podName, grace); err != nil {
+		c.o.Log.Warn("lifecycle: delete of the job Pod failed", "job", js.job.ID, "error", err.Error())
+	}
+	if !e.noWait && c.podMayExist(js) {
+		// The grace after the delete: the wrapper uploads the partial log
+		// and exits with 143 (Spec 5.10.1). A Pod that is still there after
+		// the grace and a margin is deleted with gracePeriodSeconds 0.
+		limit := c.o.Config.Limits.JobTerminationGrace + graceMargin
+		if !c.waitGone(ctx, js, true, false, limit) && ctx.Err() == nil {
+			zero := int64(0)
+			_ = c.deletePod(ctx, js.podName, &zero)
+		}
+	}
+	js.mu.Lock()
+	if js.pod != nil {
+		last := viewOf(js.pod)
+		if e.pod.ExitCode == nil && why != CancelNodeLost && why != CancelMaxPending {
+			e.pod.ExitCode, e.pod.TermReason = last.exit, last.term
+			e.pod.ReachedRunning = e.pod.ReachedRunning || last.started || js.running
+		}
+	}
+	js.mu.Unlock()
+	if err := c.deleteSecret(ctx, js.podName); err != nil {
+		c.o.Log.Warn("lifecycle: delete of the job Secret failed", "job", js.job.ID, "error", err.Error())
+	}
+	return c.conclude(ctx, f, js, e)
+}
+
+// deadlineBackstop is the internal stop reason of the deadline backstop.
+const deadlineBackstop CancelReason = "deadline"
+
+// graceMargin is the time after the termination grace before the force
+// delete. Design choice: Spec 5.1.6 gives no value.
+const graceMargin = 15 * time.Second
+
+// Cancel implements Launcher: it asks the supervisor of the job to stop it
+// and waits for the end.
+func (c *Controller) Cancel(ctx context.Context, jobID string, why CancelReason) error {
+	if !why.Valid() {
+		return fmt.Errorf("lifecycle: cancel reason %q is not valid", why)
+	}
+	id, err := model.ParseJobID(jobID)
+	if err != nil {
+		return err
+	}
+	js := c.tracked(id.UUID())
+	if js == nil {
+		return ErrUnknownJob
+	}
+	js.mu.Lock()
+	if js.stop == "" {
+		js.stop = why
+	}
+	js.mu.Unlock()
+	js.poke()
+	select {
+	case <-js.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Finalize implements Launcher for a job whose container ended: it runs
+// steps 12 to 14 of Spec 5.1.5 now.
+func (c *Controller) Finalize(ctx context.Context, jobID string) (Classification, error) {
+	t := c.currentTerm()
+	if t == nil {
+		return Classification{}, queue.ErrNotLeader
+	}
+	id, err := model.ParseJobID(jobID)
+	if err != nil {
+		return Classification{}, err
+	}
+	js := c.tracked(id.UUID())
+	if js == nil {
+		return Classification{}, ErrUnknownJob
+	}
+	pod, err := c.getPod(ctx, js.podName)
+	if err != nil {
+		return Classification{}, err
+	}
+	if pod == nil || !viewOf(pod).ended {
+		return Classification{}, ErrNotEnded
+	}
+	if !js.claimEnd() {
+		return Classification{}, ErrEnding
+	}
+	js.mu.Lock()
+	js.pod = pod
+	js.mu.Unlock()
+	return c.concludeEnded(ctx, t.f, js, pod)
+}

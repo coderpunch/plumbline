@@ -1,0 +1,437 @@
+package lifecycle
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/informers"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
+
+	"github.com/coderpunch/plumbline/internal/dispatch"
+	"github.com/coderpunch/plumbline/internal/jobpod"
+	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/queue"
+)
+
+// jobSelector selects the job Pods (Spec 5.2.1, Spec 5.10.6): job adoption
+// uses only the objects with the label plumbline.h3x.cat/kind=job.
+var jobSelector = labels.SelectorFromSet(labels.Set{jobpod.LabelName: jobpod.NameValue, jobpod.LabelKind: jobpod.KindJob})
+
+// Run is the lifecycle work of one leader term: the watch of the job Pods,
+// the timers of Spec 5.1.6, the cancel loop and the node watch. It adopts
+// the jobs of an old leader after the watch has synced (Spec 5.10.6) and
+// again at each resync. The controller calls it from leader.Handler.Lead
+// with the fence of the term, before the dispatcher runs. It returns nil
+// when ctx ends, and queue.ErrNotLeader when a fenced write failed; each
+// job then stays for the adoption of the next leader.
+func (c *Controller) Run(ctx context.Context, f queue.Fence) error {
+	tctx, cancel := context.WithCancelCause(ctx)
+	t := &term{ctx: tctx, cancel: cancel, f: f}
+	c.mu.Lock()
+	c.term = t
+	c.bot = nil // read the bot again in each term
+	c.mu.Unlock()
+	defer func() {
+		cancel(nil)
+		t.wg.Wait()
+		c.markAdopted(f.Epoch)
+		c.mu.Lock()
+		delete(c.adopted, f.Epoch)
+		c.term = nil
+		for id, js := range c.jobs {
+			delete(c.jobs, id)
+			c.o.Metrics.JobInfo.DeleteLabelValues(js.podName, js.job.ID, js.job.SizeClass)
+		}
+		c.mu.Unlock()
+	}()
+
+	podFactory := informers.NewSharedInformerFactoryWithOptions(c.o.Kube, 0, informers.WithNamespace(c.o.Namespace),
+		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = jobSelector.String() }))
+	nodeFactory := informers.NewSharedInformerFactoryWithOptions(c.o.Kube, 0,
+		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = dispatch.KataLabel + "=true" }))
+	podInf := podFactory.Core().V1().Pods()
+	nodeInf := nodeFactory.Core().V1().Nodes()
+	if _, err := podInf.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { c.onPod(obj, false) },
+		UpdateFunc: func(_, obj any) { c.onPod(obj, false) },
+		DeleteFunc: func(obj any) { c.onPod(obj, true) },
+	}); err != nil {
+		return err
+	}
+	nodes := nodeInf.Lister()
+	podFactory.Start(tctx.Done())
+	nodeFactory.Start(tctx.Done())
+	defer podFactory.Shutdown()
+	defer nodeFactory.Shutdown()
+	if !cache.WaitForCacheSync(tctx.Done(), podInf.Informer().HasSynced, nodeInf.Informer().HasSynced) {
+		return c.termErr(t)
+	}
+	if err := c.adopt(tctx, f); err != nil {
+		t.fail(err)
+		if errors.Is(err, queue.ErrNotLeader) {
+			return c.termErr(t)
+		}
+		c.o.Log.Warn("lifecycle: adoption failed; the resync tries again", "error", err.Error())
+	}
+	c.markAdopted(f.Epoch)
+	// The jobs that Start added before the term began get their supervisor now.
+	c.mu.Lock()
+	for _, js := range c.jobs {
+		if !js.supervisedIn(t) {
+			c.superviseLocked(t, js)
+		}
+	}
+	c.mu.Unlock()
+
+	cancels := make(chan struct{}, 1)
+	if c.o.Listen != nil {
+		t.wg.Go(func() { c.listenLoop(tctx, cancels) })
+	}
+	poll := time.NewTicker(c.t.CancelPoll)
+	defer poll.Stop()
+	resync := time.NewTicker(c.t.Resync)
+	defer resync.Stop()
+	tick := time.NewTicker(c.t.Tick)
+	defer tick.Stop()
+	for {
+		select {
+		case <-tctx.Done():
+			return c.termErr(t)
+		case <-cancels:
+			c.cancelScan(tctx, t)
+		case <-poll.C:
+			c.cancelScan(tctx, t)
+		case <-resync.C:
+			if err := c.adopt(tctx, f); err != nil {
+				t.fail(err)
+				if !errors.Is(err, queue.ErrNotLeader) {
+					c.o.Log.Warn("lifecycle: resync failed", "error", err.Error())
+				}
+			}
+		case <-tick.C:
+			c.checkNodes(nodes)
+		}
+	}
+}
+
+func (c *Controller) termErr(t *term) error {
+	if errors.Is(context.Cause(t.ctx), queue.ErrNotLeader) {
+		return queue.ErrNotLeader
+	}
+	return nil
+}
+
+// listenLoop keeps LISTEN plumbline_jobs and signals a cancel scan at each
+// payload 'cancel' (Spec 3.3.9). The poll covers a lost connection.
+func (c *Controller) listenLoop(ctx context.Context, cancels chan<- struct{}) {
+	for ctx.Err() == nil {
+		err := c.o.Listen(ctx, func(_, payload string) {
+			if payload == "cancel" {
+				select {
+				case cancels <- struct{}{}:
+				default:
+				}
+			}
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			c.o.Log.Warn("lifecycle: LISTEN plumbline_jobs failed; the poll goes on", "error", err.Error())
+		}
+		if !sleep(ctx, c.t.CancelPoll) {
+			return
+		}
+	}
+}
+
+// onPod is the event handler of the Pod watch: it stores the newest Pod in
+// the state of its job and wakes the supervisor. A Pod of no tracked job is
+// left to the resync (Spec 5.10.6).
+func (c *Controller) onPod(obj any, deleted bool) {
+	if tomb, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tomb.Obj
+	}
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		return
+	}
+	id, err := model.ParseJobID(pod.Labels[jobpod.LabelJob])
+	if err != nil {
+		return
+	}
+	js := c.tracked(id.UUID())
+	if js == nil || pod.Name != js.podName {
+		return
+	}
+	js.mu.Lock()
+	if deleted {
+		js.gone = true
+	} else {
+		js.pod = pod.DeepCopy()
+		js.gone = false
+	}
+	js.mu.Unlock()
+	js.poke()
+}
+
+// cancelScan reads the cancel requests (Spec 5.10.1) and hands each one of
+// a tracked job to its supervisor.
+func (c *Controller) cancelScan(ctx context.Context, t *term) {
+	rows, err := c.o.Queue.ListActive(ctx)
+	if err != nil {
+		c.o.Log.Warn("lifecycle: read of the cancel requests failed", "error", err.Error())
+		return
+	}
+	for _, a := range rows {
+		if a.Cancel == "" {
+			continue
+		}
+		js := c.tracked(a.JobID)
+		if js == nil {
+			continue // a claimed row inside Start, or the resync maps it
+		}
+		why := CancelByUser
+		if a.Cancel.System() {
+			why = CancelSystem
+		}
+		js.mu.Lock()
+		js.cancelReq = a.Cancel
+		if js.stop == "" {
+			js.stop = why
+		}
+		js.mu.Unlock()
+		js.poke()
+	}
+}
+
+// checkNodes finds the job Pods on a lost node: a Kata node whose Ready
+// condition is not True for nodeLostAfter (Spec 5.10.4).
+func (c *Controller) checkNodes(nodes corelisters.NodeLister) {
+	c.mu.Lock()
+	jobs := make([]*jobState, 0, len(c.jobs))
+	for _, js := range c.jobs {
+		jobs = append(jobs, js)
+	}
+	c.mu.Unlock()
+	now := time.Now()
+	for _, js := range jobs {
+		js.mu.Lock()
+		node := ""
+		if js.pod != nil {
+			node = js.pod.Spec.NodeName
+		}
+		stopped := js.stop != ""
+		js.mu.Unlock()
+		if node == "" || stopped {
+			continue
+		}
+		n, err := nodes.Get(node)
+		if err != nil || !nodeLost(n, now, c.t.NodeLostAfter) {
+			continue
+		}
+		c.o.Log.Warn("lifecycle: the node of the job is lost", "job", js.job.ID, "node", node)
+		js.mu.Lock()
+		if js.stop == "" {
+			js.stop = CancelNodeLost
+		}
+		js.mu.Unlock()
+		js.poke()
+	}
+}
+
+func nodeLost(n *corev1.Node, now time.Time, after time.Duration) bool {
+	for _, cond := range n.Status.Conditions {
+		if cond.Type == corev1.NodeReady {
+			return cond.Status != corev1.ConditionTrue && now.Sub(cond.LastTransitionTime.Time) >= after
+		}
+	}
+	return false
+}
+
+// supervise drives one job until its end: running, the log capture, the
+// timers and the end (Spec 5.1.5 steps 8 to 14). It runs in the term; when
+// the term ends, it stops and leaves the job to the next leader.
+func (c *Controller) supervise(t *term, js *jobState) {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-t.ctx.Done():
+			c.stopCapture(js)
+			return
+		case <-js.kick:
+		case <-timer.C:
+		}
+		done, err := c.step(t, js)
+		if err != nil {
+			t.fail(err)
+			if errors.Is(err, queue.ErrNotLeader) {
+				c.stopCapture(js)
+				return
+			}
+		}
+		if done {
+			return
+		}
+		timer.Reset(c.t.Tick)
+	}
+}
+
+// step looks at the newest state of the job once. done is true at the end.
+func (c *Controller) step(t *term, js *jobState) (done bool, err error) {
+	ctx, f := t.ctx, t.f
+	js.mu.Lock()
+	pod, gone, ours, stop, running, isEnding := js.pod, js.gone, js.ourDelete, js.stop, js.running, js.ending
+	created := js.createdAt
+	js.mu.Unlock()
+	if isEnding {
+		return true, nil
+	}
+	var v podView
+	if pod != nil {
+		v = viewOf(pod)
+	}
+	switch {
+	case stop != "":
+		if !js.claimEnd() {
+			return true, nil
+		}
+		_, err := c.stopJob(ctx, f, js, stop)
+		return true, ignoreStateChanged(err)
+	case pod != nil && v.ended:
+		if !js.claimEnd() {
+			return true, nil
+		}
+		// Spec 3.3.6 "Container started": a short job can end before the
+		// watch saw it run; the end status still names the start time.
+		if v.started && !running {
+			if err := c.markRunning(ctx, f, js, pod); err != nil {
+				c.o.Log.Warn("lifecycle: mark running of an ended job", "job", js.job.ID, "err", err)
+			}
+		}
+		c.startCapture(t, js) // a short job can end before the watch saw it run
+		_, err := c.concludeEnded(ctx, f, js, pod)
+		return true, ignoreStateChanged(err)
+	case gone && !ours:
+		// Rule 5: another client deleted the Pod before the container ended.
+		if !js.claimEnd() {
+			return true, nil
+		}
+		c.o.Log.Warn("lifecycle: another client deleted the job Pod", "job", js.job.ID)
+		e := ending{pod: v.facts(running), reason: v.k8sReason(), message: v.message}
+		e.pod.DeletedByOther = true
+		_, err := c.conclude(ctx, f, js, e)
+		return true, ignoreStateChanged(err)
+	case pod != nil && v.started && !running:
+		if err := c.markRunning(ctx, f, js, pod); err != nil {
+			return false, err
+		}
+		c.startCapture(t, js)
+	case !running && !created.IsZero() && time.Since(created) > c.o.Config.Limits.MaxPending:
+		// Spec 5.1.5 step 8: not Running within maxPending.
+		js.mu.Lock()
+		js.stop = CancelMaxPending
+		js.mu.Unlock()
+		js.poke()
+	case running && c.pastDeadline(js):
+		js.mu.Lock()
+		js.stop = deadlineBackstop
+		js.mu.Unlock()
+		js.poke()
+	case running && pod != nil:
+		// An adopted job that runs: follow the log again from the last
+		// stored line (Spec 5.10.6, Spec 5.11.1).
+		c.startCapture(t, js)
+	}
+	return false, nil
+}
+
+func ignoreStateChanged(err error) error {
+	if errors.Is(err, queue.ErrStateChanged) || errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+// pastDeadline is the backstop of activeDeadlineSeconds: Kubernetes stops
+// the Pod at the deadline (rule 6). If the Pod is still there after the
+// deadline, the grace and DeadlineSlack, the controller stops it itself.
+func (c *Controller) pastDeadline(js *jobState) bool {
+	js.mu.Lock()
+	started := js.startedAt
+	js.mu.Unlock()
+	if started.IsZero() || js.job.TimeoutMinutes <= 0 {
+		return false
+	}
+	limit := time.Duration(js.job.TimeoutMinutes)*time.Minute + c.o.Config.Limits.JobTerminationGrace + c.t.DeadlineSlack
+	return time.Since(started) > limit
+}
+
+// markRunning writes "Container started" with the node (Spec 3.3.6) and
+// observes plumbline_job_pod_pending_seconds.
+func (c *Controller) markRunning(ctx context.Context, f queue.Fence, js *jobState, pod *corev1.Pod) error {
+	at := time.Now()
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name != jobpod.ContainerName {
+			continue
+		}
+		switch {
+		case cs.State.Running != nil && !cs.State.Running.StartedAt.IsZero():
+			at = cs.State.Running.StartedAt.Time
+		case cs.State.Terminated != nil && !cs.State.Terminated.StartedAt.IsZero():
+			at = cs.State.Terminated.StartedAt.Time
+		}
+	}
+	js.mu.Lock()
+	state := js.state
+	js.mu.Unlock()
+	if state == model.JobClaimed {
+		return nil // Start has not written starting yet; the next tick tries again
+	}
+	if state == model.JobStarting {
+		err := c.o.Queue.MarkRunning(ctx, f, js.id, js.job.Attempt, at, pod.Spec.NodeName)
+		if err != nil && !errors.Is(err, queue.ErrStateChanged) {
+			return err
+		}
+	}
+	js.mu.Lock()
+	js.running = true
+	if js.startedAt.IsZero() {
+		js.startedAt = at
+	}
+	if js.state == model.JobStarting {
+		js.state = model.JobRunning
+	}
+	created := js.createdAt
+	js.mu.Unlock()
+	if !created.IsZero() && state == model.JobStarting {
+		c.o.Metrics.JobPodPending.WithLabelValues(js.job.Pool).Observe(at.Sub(created).Seconds())
+	}
+	return nil
+}
+
+// concludeEnded is the end of an attempt whose container ended (Spec 5.9.3):
+// the second read after Error with 137, then the status map.
+func (c *Controller) concludeEnded(ctx context.Context, f queue.Fence, js *jobState, pod *corev1.Pod) (Classification, error) {
+	v := viewOf(pod)
+	if v.needsSecondRead() && sleep(ctx, c.t.SecondRead) {
+		if p, err := c.getPod(ctx, js.podName); err == nil && p != nil {
+			v = viewOf(p)
+			js.mu.Lock()
+			js.pod = p
+			js.mu.Unlock()
+		}
+	}
+	js.mu.Lock()
+	running := js.running
+	js.mu.Unlock()
+	return c.conclude(ctx, f, js, ending{
+		pod: v.facts(running), reason: v.k8sReason(), message: v.message, waitIngest: v.exit != nil,
+	})
+}

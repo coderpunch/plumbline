@@ -1,0 +1,293 @@
+// Package apirole runs the role plumbline-api (Spec 2.2.3): the EE REST API,
+// the extension API and the probes on port 8080 (Spec 7.1 to 7.4, Spec 7.10),
+// the job API on port 8444 with the internal CA (Spec 7.5), the metrics on
+// port 9090, the inbox-map workers (Spec 4.5) and the api task runner (Spec
+// 4.10).
+package apirole
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/inbox"
+	"github.com/coderpunch/plumbline/internal/ingest"
+	"github.com/coderpunch/plumbline/internal/jobapi"
+	"github.com/coderpunch/plumbline/internal/leader"
+	"github.com/coderpunch/plumbline/internal/logstore"
+	"github.com/coderpunch/plumbline/internal/metrics"
+	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/queue"
+	"github.com/coderpunch/plumbline/internal/restapi"
+	"github.com/coderpunch/plumbline/internal/retention"
+	"github.com/coderpunch/plumbline/internal/roles/rolebase"
+	"github.com/coderpunch/plumbline/internal/server"
+	"github.com/coderpunch/plumbline/internal/store"
+	"github.com/coderpunch/plumbline/internal/tasks"
+)
+
+// GaugeEvery is the refresh of the gauges that plumbline-api computes from
+// the database (Spec 10.4.4: "at each scrape, with a 15 s cache").
+//
+// Design choice: a refresh each 15 s in the background gives the same
+// values without a database read in the scrape.
+const GaugeEvery = 15 * time.Second
+
+// Run runs plumbline-api until ctx ends, then runs the stop order. The role
+// never migrates (Spec 3.7.2).
+func Run(ctx context.Context, d rolebase.Deps) error {
+	p, err := rolebase.Start(&d, config.RoleAPI, store.RequiredSchemaAPI)
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+	defer p.Shutdown()
+	cfg := d.Config
+	boot := d.Now()
+
+	am, err := metrics.NewAPI(d.Registry, metrics.APISets{Sinks: cfg.Events.Sinks})
+	if err != nil {
+		return err
+	}
+
+	// Port 8080 starts before the database with the probes only; the API
+	// handler replaces the placeholder when the pool is open (Spec 10.1.4).
+	public := &swap{}
+	public.set(placeholder(p))
+	if err := p.ListenPublic(public, publicRoute); err != nil {
+		return err
+	}
+	if err := p.ListenMetrics(false); err != nil {
+		return err
+	}
+
+	// Port 8444: the certificate of the internal CA (Q14). The role is not
+	// ready while it did not load (Spec 7.10); the source loads it again when
+	// cert-manager renews it (Spec 11.8.5).
+	cert := server.NewCertFiles(string(cfg.Server.JobAPICertFile), string(cfg.Server.JobAPIKeyFile))
+	if err := cert.Err(); err != nil {
+		d.Log.Error("the job API certificate did not load; the role is not ready", "error", err.Error())
+	}
+	p.Probes.AddGate(cert.Err)
+	p.WatchCert(server.ListenerJobAPI, cert)
+
+	pool, err := p.OpenPool(ctx)
+	if err != nil {
+		return rolebase.StartErr(ctx, err)
+	}
+	if err := p.WaitSchema(ctx, pool, store.RequiredSchemaAPI); err != nil {
+		return nil // ctx ended before the schema was ready
+	}
+
+	stores, err := logstore.NewStores(cfg.LogStore, pool)
+	if err != nil {
+		return err
+	}
+	artifacts := logstore.NewArtifacts(stores, cfg.Retention.JobLogDays, d.Log.With("component", "logstore"))
+	reader := logstore.NewReader(pool, stores, cfg.Retention.JobLogDays)
+	jobs := queue.New(pool, nil)
+	taskQueue := queue.NewTasks(pool, nil)
+
+	// Port 8080: the REST API of Spec 7.3 and 7.4 beside the probes.
+	rest := restapi.New(restapi.Options{
+		Pool: pool, Queue: jobs, Tasks: taskQueue, Logs: reader, Config: cfg,
+		Metrics: &restapi.Metrics{Common: p.Common, API: am, Gatherer: d.Registry},
+		Log:     d.Log.With("component", "restapi"), Version: d.Version, Revision: d.Revision, BootTime: boot,
+	})
+	mux := http.NewServeMux()
+	p.Probes.Register(mux, true)
+	mux.Handle("/", rest)
+	public.set(mux)
+
+	// Port 8444: the job API (Spec 7.5).
+	svc, err := jobapi.NewService(jobapi.Options{
+		Pool: pool, Artifacts: artifacts, Tasks: taskQueue, Limits: jobapi.LimitsFrom(cfg),
+		Metrics: am, Log: d.Log.With("component", "jobapi"),
+	})
+	if err != nil {
+		return err
+	}
+	if err := p.Listen(server.ListenerJobAPI, cfg.Server.JobAPIPort,
+		jobapi.NewHandler(svc, d.Version, am, d.Log.With("component", "jobapi")), jobAPIRoute, server.JobAPITLS(cert)); err != nil {
+		return err
+	}
+
+	// The inbox-map workers (Spec 4.5.2).
+	priority, err := inbox.PriorityFrom(cfg)
+	if err != nil {
+		return err
+	}
+	worker, err := inbox.New(inbox.Options{
+		Pool: pool, Mapper: d.Platform.NewEventMapper(), Jobs: jobs, Tasks: taskQueue,
+		Settings: inbox.SettingsFrom(cfg), Priority: priority,
+		SuspectPush: am.SuspectPush, JobsEnqueued: p.Common.JobsEnqueued, Log: d.Log.With("component", "inbox"),
+	})
+	if err != nil {
+		return err
+	}
+
+	// The api task runner (Spec 4.10.2, I-07).
+	runner, err := newTaskRunner(&d, pool, stores, reader, jobs, am)
+	if err != nil {
+		return err
+	}
+
+	// The stop order of the role: readiness off first, then the workers
+	// stop, then the listeners drain (the deferred p.Shutdown) and the pool
+	// closes (p.Close).
+	work, stopWork := context.WithCancel(ctx)
+	errc := make(chan error, 3)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer stopWork()
+	defer p.Probes.SetStopping()
+	wg.Go(func() { errc <- named("inbox", worker.Run(work)) })
+	wg.Go(func() { errc <- named("tasks", runner.Run(work, taskQueue)) })
+	wg.Go(func() { rolebase.ListenTasks(work, pool, model.ExecutorAPI, runner.Wake, d.Log) })
+	wg.Go(func() { inboxGauges(work, pool, am, cfg.Platform.Type, &d) })
+
+	p.Health.SetStarted()
+	d.Log.Info("plumbline-api started")
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-p.Group.Err():
+		return err
+	case err := <-errc:
+		if err == nil || ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+}
+
+func named(what string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", what, err)
+}
+
+// newTaskRunner registers the handlers of the api actions of M1 (Spec 4.10.2):
+// ingest, purge, log-expire and session-expire. A missing handler stops the
+// start.
+func newTaskRunner(d *rolebase.Deps, pool *pgxpool.Pool, stores *logstore.Stores, reader *logstore.Reader,
+	jobs queue.Queue, am *metrics.API) (*tasks.Runner, error) {
+	holder, err := leader.NewHolder(d.Replica)
+	if err != nil {
+		return nil, err
+	}
+	r, err := tasks.New(tasks.Config{
+		Executor: model.ExecutorAPI, Holder: holder, Results: am.Tasks, Duration: am.TaskDuration,
+		Log: d.Log.With("component", "tasks"),
+	})
+	if err != nil {
+		return nil, err
+	}
+	ing := ingest.New(ingest.Options{
+		DB: pool, Logs: reader, ReportMaxBytes: d.Config.Limits.Uploads.ReportMaxBytes.Bytes(),
+		Metrics: am, Log: d.Log.With("component", "ingest"),
+	})
+	handlers := map[model.TaskAction]tasks.Handler{
+		model.TaskIngest: ing,
+		model.TaskPurge:  tasks.PurgeHandler{Queue: jobs},
+		model.TaskLogExpire: tasks.HandlerFunc(func(ctx context.Context, _ tasks.Run) error {
+			_, err := retention.LogExpire(ctx, pool, stores.Delete)
+			return err
+		}),
+		model.TaskSessionExpire: tasks.HandlerFunc(func(ctx context.Context, _ tasks.Run) error {
+			_, err := retention.SessionExpire(ctx, pool)
+			return err
+		}),
+	}
+	for a, h := range handlers {
+		if err := r.Register(a, h); err != nil {
+			return nil, err
+		}
+	}
+	if m := r.Missing(); len(m) > 0 {
+		return nil, fmt.Errorf("the api task runner has no handler for %v", m)
+	}
+	return r, nil
+}
+
+// inboxGauges keeps the inbox gauges of Spec 10.4.4 up to date:
+// plumbline_webhook_inbox_backlog, plumbline_webhook_inbox_oldest_seconds and
+// plumbline_webhook_last_valid_timestamp_seconds (no series while the column
+// is NULL).
+func inboxGauges(ctx context.Context, pool *pgxpool.Pool, am *metrics.API, platform string, d *rolebase.Deps) {
+	t := time.NewTicker(GaugeEvery)
+	defer t.Stop()
+	for {
+		qctx, cancel := context.WithTimeout(ctx, GaugeEvery)
+		s, err := inbox.ReadStats(qctx, pool)
+		cancel()
+		switch {
+		case err != nil && ctx.Err() == nil:
+			d.Log.Warn("reading the inbox gauges failed", "error", err.Error())
+		case err == nil:
+			am.WebhookInboxBacklog.Set(float64(s.Backlog))
+			am.WebhookInboxOldest.Set(s.Oldest)
+			if s.LastValid != nil {
+				am.WebhookLastValid.WithLabelValues(platform).Set(float64(s.LastValid.Unix()))
+			} else {
+				am.WebhookLastValid.DeleteLabelValues(platform)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// jobAPIRoute gives the route label of port 8444: the four paths of Spec 7.5.
+func jobAPIRoute(r *http.Request) string {
+	switch r.URL.Path {
+	case jobapi.PathRepoCache, jobapi.PathStats, jobapi.PathLog, jobapi.PathReport:
+		return r.URL.Path
+	}
+	return server.RouteOther
+}
+
+// swap is an http.Handler that a later step replaces.
+type swap struct{ h atomic.Pointer[http.Handler] }
+
+func (s *swap) set(h http.Handler) { s.h.Store(&h) }
+
+func (s *swap) ServeHTTP(w http.ResponseWriter, r *http.Request) { (*s.h.Load()).ServeHTTP(w, r) }
+
+// errStarting is the answer of port 8080 before the API is ready.
+var errStarting = errors.New("starting")
+
+// placeholder serves the probes before the database is open, and 503 for all
+// other paths. /readyz then answers "not ready".
+func placeholder(p *rolebase.Process) http.Handler {
+	mux := http.NewServeMux()
+	p.Probes.Register(mux, true)
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, errStarting.Error(), http.StatusServiceUnavailable)
+	})
+	return mux
+}
+
+// publicRoute is the route label of port 8080: the probe patterns. restapi
+// counts its own requests (listener api, Spec 10.4.2), so the listener
+// leaves them out and no request counts twice.
+func publicRoute(r *http.Request) string {
+	switch r.Pattern {
+	case "GET /livez", "GET /readyz", "GET /health":
+		return r.Pattern
+	case "":
+		return server.RouteOther
+	}
+	return server.RouteSkip
+}

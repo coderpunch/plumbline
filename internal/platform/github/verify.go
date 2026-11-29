@@ -11,12 +11,24 @@ import (
 	"github.com/coderpunch/plumbline/internal/platform"
 )
 
-// Errors of the webhook intake (Spec 4.5.1 steps 2 and 3). The webhook
-// handler answers 401 for ErrBadSignature and 400 for ErrMissingHeader.
+// Errors of the webhook intake (Spec 4.5.1 steps 2 and 3). They wrap the
+// platform-neutral errors: errors.Is(ErrBadSignature,
+// platform.ErrBadSignature) and errors.Is(ErrMissingHeader,
+// platform.ErrMissingHeader) are true. The webhook handler answers 401 for
+// the first and 400 for the second.
 var (
-	ErrBadSignature  = errors.New("github: bad or absent X-Hub-Signature-256")
-	ErrMissingHeader = errors.New("github: X-GitHub-Event or X-GitHub-Delivery is absent or empty")
+	ErrBadSignature  error = &verifyError{"github: bad or absent X-Hub-Signature-256", platform.ErrBadSignature}
+	ErrMissingHeader error = &verifyError{"github: X-GitHub-Event or X-GitHub-Delivery is absent or empty", platform.ErrMissingHeader}
 )
+
+// verifyError is a GitHub error text over a platform error.
+type verifyError struct {
+	msg  string
+	base error
+}
+
+func (e *verifyError) Error() string { return e.msg }
+func (e *verifyError) Unwrap() error { return e.base }
 
 // Headers of a GitHub delivery (Spec 4.5.1).
 const (
@@ -66,13 +78,21 @@ func NewVerifier(secret []byte) (*Verifier, error) {
 // configuration load enforces that rule.
 func NewUnsignedVerifier() *Verifier { return &Verifier{skip: true} }
 
+var _ platform.DeliveryPeeker = (*Verifier)(nil)
+
+// Peek reads X-GitHub-Event and X-GitHub-Delivery without a check, for the
+// metric label and the log of a refused delivery (platform.DeliveryPeeker).
+func (v *Verifier) Peek(h http.Header) platform.Delivery {
+	return platform.Delivery{ID: h.Get(HeaderDelivery), Event: h.Get(HeaderEvent)}
+}
+
 // Verify does steps 2 and 3 of Spec 4.5.1: the signature first, then the
 // headers X-GitHub-Event and X-GitHub-Delivery.
 func (v *Verifier) Verify(h http.Header, body []byte) (platform.Delivery, error) {
 	if !v.skip && !VerifySignature(v.secret, body, h.Get(HeaderSignature)) {
 		return platform.Delivery{}, ErrBadSignature
 	}
-	d := platform.Delivery{ID: h.Get(HeaderDelivery), Event: h.Get(HeaderEvent)}
+	d := v.Peek(h)
 	if d.ID == "" || d.Event == "" {
 		return platform.Delivery{}, ErrMissingHeader
 	}

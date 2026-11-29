@@ -21,6 +21,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -85,6 +86,27 @@ type Delivery struct {
 // WebhookVerifier runs in plumbline-webhook.
 type WebhookVerifier interface {
 	Verify(h http.Header, body []byte) (Delivery, error)
+}
+
+// Design choice: the platform-neutral errors of WebhookVerifier.Verify
+// (Spec 4.5.1 steps 2 and 3). Each adapter wraps them, so the intake tests
+// them with errors.Is: ErrBadSignature gets 401 and ErrMissingHeader gets
+// 400 (Spec 4.5.1, Spec 4.5.10 "A header is absent"). The intake treats
+// every other Verify error as a bad signature (fail closed).
+var (
+	ErrBadSignature  = errors.New("platform: bad or absent webhook signature")
+	ErrMissingHeader = errors.New("platform: webhook event or delivery header is absent or empty")
+)
+
+// DeliveryPeeker is an optional part of a WebhookVerifier. Peek reads the
+// event and the delivery ID from the headers without any check. The intake
+// uses the values only for the metric label and the log of a delivery that
+// it refuses before or at the check (Spec 10.4.3); they are not trusted.
+//
+// Design choice: the header names are platform data (Spec 4.5.10), so the
+// intake gets them from the adapter.
+type DeliveryPeeker interface {
+	Peek(h http.Header) Delivery
 }
 
 // EventMapper runs in plumbline-api. Parse decodes only the fields that Map

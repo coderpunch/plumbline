@@ -52,6 +52,9 @@ type fakeJob struct {
 	org    int64
 	queue  string // effective queue
 	pool   string // set at the claim
+	reason string
+	added  time.Time     // AddedAt of the claim; zero gives no times
+	wait   time.Duration // ClaimedAt - AddedAt
 }
 
 // fakeQueue is a Claimer in memory. Claim applies the filter as the claim
@@ -106,7 +109,11 @@ func (q *fakeQueue) Claim(_ context.Context, f queue.Fence, c queue.ClaimFilter)
 		q.pending = slices.Delete(q.pending, i, i+1)
 		j.pool = c.Pool
 		q.active = append(q.active, j)
-		return &queue.Claimed{JobID: j.id, OrgID: j.org, TenantID: j.tenant, Queue: j.queue, Attempt: 1}, nil
+		c := &queue.Claimed{JobID: j.id, OrgID: j.org, TenantID: j.tenant, Queue: j.queue, Attempt: 1, Reason: j.reason}
+		if !j.added.IsZero() {
+			c.AddedAt, c.ClaimedAt = j.added, j.added.Add(j.wait)
+		}
+		return c, nil
 	}
 	return nil, nil
 }

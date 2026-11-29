@@ -24,7 +24,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/coderpunch/plumbline/internal/platform"
-	"github.com/coderpunch/plumbline/internal/platform/github"
 	"github.com/coderpunch/plumbline/internal/queue"
 )
 
@@ -71,12 +70,15 @@ const EventOther = "other"
 //
 // Design choice: the header comes from the internet, before and after the
 // signature check, so a value outside this set gets EventOther. Thus the
-// label has a fixed set of values (Spec 10.4.1).
+// label has a fixed set of values (Spec 10.4.1). The names are the event
+// values of the GitHub map; the package does not import the GitHub adapter
+// (only the platform contract), and a test of internal/platform/github
+// checks that the list holds each event of its map.
 var MetricEvents = []string{
-	github.EventPing, github.EventInstallation, github.EventInstallationRepositories,
-	github.EventRepository, github.EventPush, github.EventPullRequest, github.EventIssues,
-	"issue_comment", github.EventCheckSuite, github.EventCheckRun, github.EventStatus,
-	github.EventSecurityAdvisory, EventOther,
+	"ping", "installation", "installation_repositories",
+	"repository", "push", "pull_request", "issues",
+	"issue_comment", "check_suite", "check_run", "status",
+	"security_advisory", EventOther,
 }
 
 // DB is the part of a pgx pool that the webhook role uses: the inbox insert
@@ -109,6 +111,7 @@ type Options struct {
 // Handler is the intake handler of plumbline-webhook on port 8080.
 type Handler struct {
 	verifier   platform.WebhookVerifier
+	peeker     platform.DeliveryPeeker // nil if the verifier has no Peek
 	db         DB
 	platform   string
 	deliveries *prometheus.CounterVec
@@ -124,7 +127,8 @@ func New(o Options) (*Handler, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Handler{verifier: o.Verifier, db: o.DB, platform: o.Platform, deliveries: o.Deliveries, log: log}, nil
+	peeker, _ := o.Verifier.(platform.DeliveryPeeker)
+	return &Handler{verifier: o.Verifier, peeker: peeker, db: o.DB, platform: o.Platform, deliveries: o.Deliveries, log: log}, nil
 }
 
 // Mux returns the routes of port 8080 of plumbline-webhook (Spec 7.1):
@@ -140,7 +144,8 @@ func Mux(wh *Handler, h *Health) *http.ServeMux {
 
 // ServeHTTP runs the steps of Spec 4.5.1 for one request.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	event := eventLabel(r.Header.Get(github.HeaderEvent))
+	peek := h.peek(r.Header)
+	event := eventLabel(peek.Event)
 
 	// Step 1: the body up to 25 MiB; a larger body gets 413.
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
@@ -160,20 +165,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// not parsed (ADR-029).
 	d, err := h.verifier.Verify(r.Header, body)
 	if err != nil {
-		if errors.Is(err, github.ErrMissingHeader) {
-			h.answer(w, http.StatusBadRequest, event, ResultBadRequest, "missing X-GitHub-Event or X-GitHub-Delivery header")
+		if errors.Is(err, platform.ErrMissingHeader) {
+			h.answer(w, http.StatusBadRequest, event, ResultBadRequest, "missing event or delivery header")
 			return
 		}
-		// Each other verify error is a bad or absent signature (fail closed).
+		// platform.ErrBadSignature and each other verify error are a bad or
+		// absent signature (fail closed).
 		h.log.Warn("webhook rejected: invalid signature",
-			"delivery", truncate(r.Header.Get(github.HeaderDelivery), maxDeliveryID), "event", event)
+			"delivery", truncate(peek.ID, maxDeliveryID), "event", event)
 		h.answer(w, http.StatusUnauthorized, event, ResultBadSignature, "invalid signature")
 		return
 	}
 	// Design choice: a delivery ID above the CHECK of webhook_inbox (128
 	// characters, Spec 3.2.8) is a bad header (400), not a failed insert (503).
 	if len(d.ID) > maxDeliveryID {
-		h.answer(w, http.StatusBadRequest, event, ResultBadRequest, "X-GitHub-Delivery header too long")
+		h.answer(w, http.StatusBadRequest, event, ResultBadRequest, "delivery header too long")
 		return
 	}
 
@@ -226,6 +232,15 @@ func (h *Handler) count(event, result string) {
 	if h.deliveries != nil {
 		h.deliveries.WithLabelValues(h.platform, event, result).Inc()
 	}
+}
+
+// peek reads the unchecked event and delivery ID of a request for the
+// metric label and the log; without a DeliveryPeeker both are empty.
+func (h *Handler) peek(hd http.Header) platform.Delivery {
+	if h.peeker == nil {
+		return platform.Delivery{}
+	}
+	return h.peeker.Peek(hd)
 }
 
 func eventLabel(header string) string {

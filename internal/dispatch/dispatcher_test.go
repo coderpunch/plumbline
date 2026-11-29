@@ -7,6 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/queue"
@@ -573,5 +577,38 @@ func TestNew(t *testing.T) {
 		Checksums: h.sums, Cluster: h.cluster})
 	if err != nil || d.pools[0].Class != "m" {
 		t.Errorf("default class: %v, %v", err, d)
+	}
+}
+
+// TestJobWaitMetrics: each claim observes the seconds from the enqueue to
+// the claim in plumbline_job_wait_time and plumbline_job_wait_seconds{pool,
+// queue_type} (Spec 10.4.5, EE-205).
+func TestJobWaitMetrics(t *testing.T) {
+	h := newHarness(t, nil)
+	added := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	h.q.mu.Lock()
+	h.q.pending = append(h.q.pending,
+		&fakeJob{id: uuid.New(), tenant: "t1", org: 1, queue: "main", reason: string(model.ReasonScheduleHot), added: added, wait: 90 * time.Second},
+		&fakeJob{id: uuid.New(), tenant: "t1", org: 2, queue: "main", reason: string(model.ReasonMainCommit), added: added, wait: 10 * time.Second})
+	h.q.mu.Unlock()
+	h.pass()
+	if h.q.activeCount() != 2 {
+		t.Fatalf("active = %d, want 2", h.q.activeCount())
+	}
+	var pb dto.Metric
+	if err := h.m.JobWaitTime.Write(&pb); err != nil {
+		t.Fatal(err)
+	}
+	if pb.Summary.GetSampleCount() != 2 || pb.Summary.GetSampleSum() != 100 {
+		t.Errorf("summary count %d sum %v, want 2 and 100", pb.Summary.GetSampleCount(), pb.Summary.GetSampleSum())
+	}
+	for qt, want := range map[string]float64{"schedule-hot": 90, "requested": 10} {
+		var hb dto.Metric
+		if err := h.m.JobWaitSeconds.WithLabelValues("default", qt).(prometheus.Metric).Write(&hb); err != nil {
+			t.Fatal(err)
+		}
+		if hb.Histogram.GetSampleCount() != 1 || hb.Histogram.GetSampleSum() != want {
+			t.Errorf("histogram %s: count %d sum %v, want 1 and %v", qt, hb.Histogram.GetSampleCount(), hb.Histogram.GetSampleSum(), want)
+		}
 	}
 }

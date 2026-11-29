@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -138,7 +139,7 @@ func TestGoldenJobPod(t *testing.T) {
 	assertSameJSON(t, "job Pod", mustJobPod(t, testJobPod()), specPod(t))
 }
 
-// TestGoldenJobSecret compares the built Secret, with the ownerReference of
+// TestGoldenJobSecret compares the Secret of BuildJobSecretData, with the ownerReference of
 // step 7, with the YAML of Spec 5.2.4.
 func TestGoldenJobSecret(t *testing.T) {
 	const (
@@ -167,34 +168,39 @@ func TestGoldenJobSecret(t *testing.T) {
 	}
 	toData(&want)
 
+	// The keys as the job configuration builder makes them (I-01); the env
+	// lines are the example lines of Spec 5.2.4 with the default caps.
 	d := config.Defaults()
-	env := JobEnv{
-		JobID:      testJobID,
-		Repository: "coderpunch/h3xinfra-apps",
-		RedisURL:   "rediss://plb-job-" + testJobID + ":" + valkey + "@depot-kv.plumbline.svc:6379",
-		Depot: []EnvVar{
-			{"URL_REPLACE_0_FROM", "https://github.com/"},
-			{"URL_REPLACE_0_TO", "https://depot-http.plumbline.svc:8443/m/github.com/"},
-			{"OSV_OFFLINE_DATABASE_URL", "https://depot-http.plumbline.svc:8443/m/github.com/renovatebot/osv-offline/releases/latest/download/osv-offline.zip"},
-		},
-		RepoCache:         true,
-		LogMaxBytes:       d.Limits.Uploads.LogMaxBytes.Bytes(),
-		ReportMaxBytes:    d.Limits.Uploads.ReportMaxBytes.Bytes(),
-		CacheMaxBytes:     d.Depot.State.MaxBytes.Bytes(),
-		DiskWarnThreshold: d.Limits.DiskUsage.WarnThresholdPercent,
-		DiskFilters:       d.Limits.DiskUsage.Filter,
-	}
-	got, err := BuildJobSecret(JobSecret{
-		JobID: testJobID, Tenant: "coderpunch", Pool: "default",
-		Config: []byte(`{"platform": "github", "...": "Section 5.4"}`),
-		Env:    env.Lines(),
-		Credentials: Credentials{JobToken: ghToken, PresetToken: preset, ValkeyPassword: valkey,
-			JobAPIToken: apiToken, TenantSecrets: []string{tenantSV}},
-		JobAPIURL: string(d.Server.JobAPIURL),
-		CA:        []byte("-----BEGIN CERTIFICATE-----\n" + caBody + "\n-----END CERTIFICATE-----\n"),
+	env := strings.Join([]string{
+		"LOG_LEVEL=info",
+		"LOG_FORMAT=json",
+		"LOG_FILE=/tmp/plumbline/log.ndjson",
+		"LOG_FILE_LEVEL=debug",
+		"LOG_CONTEXT=" + testJobID,
+		"RENOVATE_CONFIG_FILE=" + JobDir + "/" + KeyConfig,
+		"RENOVATE_REDIS_URL=rediss://plb-job-" + testJobID + ":" + valkey + "@depot-kv.plumbline.svc:6379",
+		"URL_REPLACE_0_FROM=https://github.com/",
+		"URL_REPLACE_0_TO=https://depot-http.plumbline.svc:8443/m/github.com/",
+		"OSV_OFFLINE_DATABASE_URL=https://depot-http.plumbline.svc:8443/m/github.com/renovatebot/osv-offline/releases/latest/download/osv-offline.zip",
+		"PLUMBLINE_JOB_ID=" + testJobID,
+		"PLUMBLINE_REPO_CACHE_FILE=/tmp/renovate/cache/renovate/repository/github/coderpunch/h3xinfra-apps.json",
+		"PLUMBLINE_REPORT_FILE=/tmp/plumbline/report.json",
+		"PLUMBLINE_LOG_MAX_BYTES=" + strconv.FormatInt(d.Limits.Uploads.LogMaxBytes.Bytes(), 10),
+		"PLUMBLINE_REPORT_MAX_BYTES=" + strconv.FormatInt(d.Limits.Uploads.ReportMaxBytes.Bytes(), 10),
+		"PLUMBLINE_CACHE_MAX_BYTES=" + strconv.FormatInt(d.Depot.State.MaxBytes.Bytes(), 10),
+		"PLUMBLINE_DISK_WARN_THRESHOLD=" + strconv.Itoa(d.Limits.DiskUsage.WarnThresholdPercent),
+		"PLUMBLINE_DISK_FILTERS=" + strings.Join(d.Limits.DiskUsage.Filter, " "),
+	}, "\n") + "\n"
+	got, err := BuildJobSecretData(testJobID, "coderpunch", "default", map[string][]byte{
+		KeyConfig:   []byte(`{"platform": "github", "...": "Section 5.4"}` + "\n"),
+		KeyEnv:      []byte(env),
+		KeyJobToken: []byte(apiToken),
+		KeyJobAPI:   []byte(d.Server.JobAPIURL),
+		KeyCA:       []byte("-----BEGIN CERTIFICATE-----\n" + caBody + "\n-----END CERTIFICATE-----\n"),
+		KeyRedact:   []byte(strings.Join([]string{ghToken, preset, valkey, apiToken, tenantSV}, "\n") + "\n"),
 	})
 	if err != nil {
-		t.Fatalf("BuildJobSecret: %v", err)
+		t.Fatalf("BuildJobSecretData: %v", err)
 	}
 	if len(got.OwnerReferences) != 0 {
 		t.Fatalf("the built Secret has an ownerReference before the Pod create (Spec 5.2.6)")

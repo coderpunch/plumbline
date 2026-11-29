@@ -527,3 +527,21 @@ func TestNotGitHub(t *testing.T) {
 		t.Errorf("New with gitlab: %v", err)
 	}
 }
+
+// queueOnly hides PurgeOrg of *queue.PG.
+type queueOnly struct{ queue.Queue }
+
+// TestNewNeedsOrgPurger: App Sync runs its purge through queue.PurgeOrg
+// (Spec 4.3.1, Spec 4.3.4, Spec 4.3.5), so New refuses a Queue without it.
+func TestNewNeedsOrgPurger(t *testing.T) {
+	base := Options{Config: baseConfig(), Discoverer: newDiscoverer(), Fencer: leader.PoolFencer{}, Tasks: &queue.PGTasks{}}
+	o := base
+	o.Queue = queueOnly{&queue.PG{}}
+	if _, err := New(o); err == nil {
+		t.Error("New with a Queue without PurgeOrg: no error")
+	}
+	o.Queue = &queue.PG{}
+	if _, err := New(o); err != nil {
+		t.Errorf("New with *queue.PG: %v", err)
+	}
+}

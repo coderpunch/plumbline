@@ -1,0 +1,181 @@
+# Test infrastructure of the kind tests (test/kind/README.md). Test only:
+# - the RuntimeClass kata-ci with the handler runc, a substitute for Kata;
+# - a plain PostgreSQL 18 with TLS in place of the CNPG cluster plumbline-pg;
+# - the fake GitHub API and the read-only fake registry ghcr.io (test/kind/fakes);
+# - NodePorts that the Go tests use from the host (see cluster.yaml).
+# setup.sh creates the Secrets and ConfigMaps that these objects mount.
+apiVersion: v1
+kind: Namespace
+metadata: {name: kt-infra}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: plumbline-system}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: plumbline}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: plumbline-jobs}
+---
+# TEST-ONLY SUBSTITUTE: Kata is not available in kind. The job Pods keep
+# runtimeClassName kata-ci (Spec 5.8.1 requires it); this RuntimeClass runs
+# them with runc. The node selector and the memory overhead are those of the
+# Kata RuntimeClass (Spec 5.6.2). Design choice: the CPU overhead is 100m, not
+# 500m, so four test jobs fit on a 4-CPU CI runner.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata: {name: kata-ci}
+handler: runc
+overhead:
+  podFixed: {cpu: 100m, memory: 640Mi}
+scheduling:
+  nodeSelector: {h3xinfra.io/kata-ci: "true"}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: plumbline-pg, namespace: plumbline-system}
+spec:
+  serviceName: plumbline-pg-rw
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: kt-postgres}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: kt-postgres}
+    spec:
+      securityContext: {runAsUser: 999, runAsGroup: 999, fsGroup: 999}
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:18
+          imagePullPolicy: IfNotPresent
+          args:
+            - -c
+            - ssl=on
+            - -c
+            - ssl_cert_file=/etc/kt/tls/tls.crt
+            - -c
+            - ssl_key_file=/etc/kt/tls/tls.key
+          env:
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: kt-pg-init, key: superuser-password}}
+          ports:
+            - {name: pg, containerPort: 5432}
+          readinessProbe:
+            exec: {command: [pg_isready, -U, postgres, -h, 127.0.0.1]}
+            periodSeconds: 2
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: tls, mountPath: /etc/kt/tls, readOnly: true}
+            - {name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
+      volumes:
+        - name: tls
+          secret: {secretName: kt-pg-tls, defaultMode: 416}
+        - name: init
+          secret: {secretName: kt-pg-init, items: [{key: init.sql, path: init.sql}]}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 1Gi}}
+---
+# The host name of the chart default postgres.host (Spec 10.9.4).
+apiVersion: v1
+kind: Service
+metadata: {name: plumbline-pg-rw, namespace: plumbline-system}
+spec:
+  selector: {app.kubernetes.io/name: kt-postgres}
+  ports:
+    - {name: pg, port: 5432, targetPort: pg}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: kt-pg-nodeport, namespace: plumbline-system}
+spec:
+  type: NodePort
+  selector: {app.kubernetes.io/name: kt-postgres}
+  ports:
+    - {name: pg, port: 5432, targetPort: pg, nodePort: 30432}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: fakes, namespace: kt-infra}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: kt-fakes}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: kt-fakes}
+      annotations:
+        # setup.sh sets it to the hash of the fake inputs, so a new set of
+        # inputs restarts the Pod.
+        kt/inputs: "@FAKES_INPUTS@"
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532}
+      containers:
+        - name: fakes
+          image: kt.local/plumbline-fakes:dev
+          imagePullPolicy: Never
+          ports:
+            - {name: github, containerPort: 8443}
+            - {name: registry, containerPort: 9443}
+          readinessProbe:
+            tcpSocket: {port: github}
+            periodSeconds: 2
+          volumeMounts:
+            - {name: github, mountPath: /etc/fakes/github, readOnly: true}
+            - {name: app, mountPath: /etc/fakes/app, readOnly: true}
+            - {name: tls, mountPath: /etc/fakes/tls, readOnly: true}
+            - {name: registry, mountPath: /etc/fakes/registry, readOnly: true}
+      volumes:
+        - {name: github, configMap: {name: kt-fake-github}}
+        - {name: app, secret: {secretName: kt-fake-app}}
+        - {name: tls, secret: {secretName: kt-fakes-tls}}
+        - {name: registry, configMap: {name: kt-fake-registry}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: fake-github, namespace: kt-infra}
+spec:
+  selector: {app.kubernetes.io/name: kt-fakes}
+  ports:
+    - {name: https, port: 443, targetPort: github}
+---
+# The cluster DNS sends ghcr.io here (setup.sh: CoreDNS rewrite).
+apiVersion: v1
+kind: Service
+metadata: {name: ghcr, namespace: kt-infra}
+spec:
+  selector: {app.kubernetes.io/name: kt-fakes}
+  ports:
+    - {name: https, port: 443, targetPort: registry}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: kt-fakes-nodeport, namespace: kt-infra}
+spec:
+  type: NodePort
+  selector: {app.kubernetes.io/name: kt-fakes}
+  ports:
+    - {name: https, port: 8443, targetPort: github, nodePort: 30443}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: kt-api-nodeport, namespace: plumbline}
+spec:
+  type: NodePort
+  selector: {app.kubernetes.io/name: plumbline-api}
+  ports:
+    - {name: http, port: 8080, targetPort: 8080, nodePort: 30080}
+---
+# ST-07: a PriorityClass that exists but is not plumbline-job, so the policy,
+# not the priority admission plugin, refuses the Pod that names it.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: {name: kt-other}
+value: 100
+globalDefault: false

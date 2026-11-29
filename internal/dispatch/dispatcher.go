@@ -406,6 +406,7 @@ func (d *Dispatcher) pass(ctx context.Context, f queue.Fence) error {
 			}
 			claimed = true
 			d.m.Dispatch.WithLabelValues(p.Name, resultClaimed).Inc()
+			d.observeWait(p.Name, job)
 			c.add(p.Name, job.TenantID, 1)
 			d.rate.take(job.TenantID)
 			if stop, err := d.start(ctx, f, job, p, &c, &usable[i]); stop {
@@ -427,6 +428,21 @@ func (d *Dispatcher) pass(ctx context.Context, f queue.Fence) error {
 	}
 }
 
+// observeWait exports the job wait time, the seconds from the enqueue to
+// the claim: plumbline_job_wait_time and plumbline_job_wait_seconds{pool,
+// queue_type} (Spec 10.4.5, EE-205). Both times come from the database
+// clock. A claim without the times (zero values) is not observed.
+func (d *Dispatcher) observeWait(pool string, job *queue.Claimed) {
+	if job.AddedAt.IsZero() || job.ClaimedAt.IsZero() {
+		return
+	}
+	// Design choice: a negative difference (a manual edit of added_at)
+	// counts as 0 s.
+	w := max(job.ClaimedAt.Sub(job.AddedAt).Seconds(), 0)
+	d.m.JobWaitTime.Observe(w)
+	d.m.JobWaitSeconds.WithLabelValues(pool, model.Reason(job.Reason).MetricQueueType()).Observe(w)
+}
+
 // start hands one claimed entry to the Starter and applies the result to the
 // gates and the counts. stop is true if the pass must end; err is
 // queue.ErrNotLeader if the fence failed.
@@ -443,7 +459,9 @@ func (d *Dispatcher) start(ctx context.Context, f queue.Fence, job *queue.Claime
 		d.log.Warn("dispatch: start failed", "job", job.JobID.String(), "pool", p.Name, "error", err.Error())
 		return true, nil
 	}
-	d.m.Dispatch.WithLabelValues(p.Name, res.dispatchResult()).Inc()
+	if label, ok := res.dispatchResult(); ok {
+		d.m.Dispatch.WithLabelValues(p.Name, label).Inc()
+	}
 	switch res {
 	case StartOK:
 		d.kube.Observe(nil)
@@ -465,7 +483,7 @@ func (d *Dispatcher) start(ctx context.Context, f queue.Fence, job *queue.Claime
 			d.log.Warn("dispatch: 3 failed calls to the API server in a row; the gate kube-api closes")
 			return true, nil
 		}
-	case StartFailed:
+	case StartFailed, StartEnded:
 		c.add(p.Name, job.TenantID, -1)
 	}
 	return false, nil

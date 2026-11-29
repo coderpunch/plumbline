@@ -1,0 +1,242 @@
+package lifecycle
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"regexp"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/coderpunch/plumbline/internal/jobconfig"
+	"github.com/coderpunch/plumbline/internal/jobpod"
+	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/platform"
+	"github.com/coderpunch/plumbline/internal/queue"
+)
+
+// Adopt implements Launcher: the adoption of Spec 5.10.6 for the term of
+// epoch. Run calls it itself after the watch has synced and at each resync;
+// a second call is safe, because it leaves each tracked job alone.
+func (c *Controller) Adopt(ctx context.Context, epoch int64) error {
+	t := c.currentTerm()
+	if t == nil || t.f.Epoch != epoch {
+		return queue.ErrNotLeader
+	}
+	return c.adopt(ctx, t.f)
+}
+
+// adopt compares the job Pods and Secrets with the active rows (U-14). The
+// first row of the table of Spec 5.10.6 that matches decides.
+func (c *Controller) adopt(ctx context.Context, f queue.Fence) error {
+	t := c.currentTerm()
+	if t == nil {
+		return queue.ErrNotLeader
+	}
+	rows, err := c.o.Queue.ListActive(ctx)
+	if err != nil {
+		return err
+	}
+	opts := metav1.ListOptions{LabelSelector: jobSelector.String()}
+	podList, err := c.o.Kube.CoreV1().Pods(c.o.Namespace).List(ctx, opts)
+	c.observe(verbList, resPods, err, true)
+	if err != nil {
+		return err
+	}
+	secList, err := c.o.Kube.CoreV1().Secrets(c.o.Namespace).List(ctx, opts)
+	c.observe(verbList, resSecrets, err, true)
+	if err != nil {
+		return err
+	}
+	pods := map[string]*corev1.Pod{}
+	for i := range podList.Items {
+		p := &podList.Items[i]
+		if id := p.Labels[jobpod.LabelJob]; p.Name == jobpod.JobName(id) {
+			pods[id] = p
+		}
+	}
+	secrets := map[string]*corev1.Secret{}
+	for i := range secList.Items {
+		s := &secList.Items[i]
+		if id := s.Labels[jobpod.LabelJob]; s.Name == jobpod.JobName(id) {
+			secrets[id] = s
+		}
+	}
+	for _, a := range rows {
+		key := a.JobID.String()
+		pod, sec := pods[key], secrets[key]
+		delete(pods, key)
+		delete(secrets, key)
+		if c.busy(a.JobID) {
+			continue
+		}
+		if err := c.adoptRow(ctx, t, a, pod, sec); err != nil {
+			if errors.Is(err, queue.ErrNotLeader) {
+				return err
+			}
+			c.o.Log.Warn("lifecycle: adoption of a job failed", "job", key, "error", err.Error())
+		}
+	}
+	for key, pod := range pods {
+		id, err := model.ParseJobID(key)
+		if err != nil || c.busy(id.UUID()) {
+			continue
+		}
+		// Pod without an active row: revoke the tokens from the Secret and
+		// delete the Pod and the Secret.
+		c.o.Log.Warn("lifecycle: Pod without an active job row", "event", "orphan-pod", "job", key, "pod", pod.Name)
+		js := newJobState(ClaimedJob{ID: key, Repository: pod.Annotations[jobpod.AnnotRepo]}, id.UUID())
+		if sec := secrets[key]; sec != nil {
+			js.tokens, _ = secretTokens(sec, nil)
+		}
+		delete(secrets, key)
+		c.revokeTokens(ctx, js)
+		if err := c.deleteObjects(ctx, js, nil); err != nil {
+			c.o.Log.Warn("lifecycle: delete of an orphan Pod failed", "job", key, "error", err.Error())
+		}
+	}
+	for key, sec := range secrets {
+		id, err := model.ParseJobID(key)
+		if err != nil || c.busy(id.UUID()) || len(sec.OwnerReferences) > 0 {
+			continue // a Secret with an owner goes with its Pod (garbage collector)
+		}
+		// Secret without an owner and without a Pod: revoke, then delete.
+		js := newJobState(ClaimedJob{ID: key}, id.UUID())
+		js.tokens, _ = secretTokens(sec, nil)
+		c.revokeTokens(ctx, js)
+		if err := c.deleteSecret(ctx, sec.Name); err != nil {
+			c.o.Log.Warn("lifecycle: delete of an orphan Secret failed", "job", key, "error", err.Error())
+		}
+	}
+	return nil
+}
+
+// adoptRow handles one active row with its Pod and Secret (each may be nil).
+func (c *Controller) adoptRow(ctx context.Context, t *term, a queue.ActiveJob, pod *corev1.Pod, sec *corev1.Secret) error {
+	f := t.f
+	job := c.rowJob(a, pod, f.Epoch)
+	js := newJobState(job, a.JobID)
+	js.state, js.cancelReq = a.State, a.Cancel
+	if sec != nil {
+		js.tokens, js.secrets = secretTokens(sec, a.TokenExpiresAt)
+	}
+	if a.StartedAt != nil {
+		js.startedAt = *a.StartedAt
+	}
+	js.running = a.State == model.JobRunning || (a.State == model.JobFinishing && a.StartedAt != nil)
+	if a.Cancel != "" {
+		js.stop = CancelByUser
+		if a.Cancel.System() {
+			js.stop = CancelSystem
+		}
+	}
+	log := c.o.Log.With("job", job.ID, "repository", job.Repository, "state", string(a.State))
+
+	if pod == nil {
+		// Row without a Pod: revoke the tokens if the Secret exists, delete
+		// the Secret, map infra-failure (rule 5; rule 4 for a claimed row)
+		// and run the retry of Spec 5.10.2.
+		log.Warn("lifecycle: adoption found an active row without a Pod")
+		js.ending = true // before track: the supervisor stays out
+		c.track(js)
+		t.wg.Go(func() {
+			_, err := c.conclude(t.ctx, f, js, ending{
+				pod: jobpod.PodFacts{ReachedRunning: a.State != model.JobClaimed, DeletedByOther: true},
+			})
+			t.fail(err)
+		})
+		return nil
+	}
+	js.pod = pod.DeepCopy()
+	js.createdAt = pod.CreationTimestamp.Time
+	if sec != nil && !hasOwner(sec, pod) {
+		if err := c.patchOwner(ctx, pod); err != nil {
+			log.Warn("lifecycle: owner patch at adoption failed", "error", err.Error())
+		}
+	}
+	if a.State == model.JobClaimed {
+		// The old leader stopped after the Pod create and before the write
+		// starting (ADR-026). The values come from the objects.
+		digest, version := imageParts(containerImage(pod))
+		err := c.o.Queue.MarkStarting(ctx, f, queue.Starting{
+			JobID: a.JobID, Attempt: a.Attempt, PodName: pod.Name, ImageDigest: digest, RenovateVersion: version,
+			// A token lives 3600 s from its mint, and the mint was before now.
+			TokenExpiresAt: time.Now().Add(time.Hour), SizeClass: model.SizeClass(job.SizeClass),
+		})
+		if err != nil && !errors.Is(err, queue.ErrStateChanged) {
+			return err
+		}
+		js.state = model.JobStarting
+	}
+	log.Info("lifecycle: adopted a job Pod")
+	c.track(js)
+	return nil
+}
+
+// rowJob builds the ClaimedJob of an active row. The size class is the
+// row's, else the Pod label, else the rules (a claimed row has none yet).
+func (c *Controller) rowJob(a queue.ActiveJob, pod *corev1.Pod, epoch int64) ClaimedJob {
+	job := ClaimedJob{
+		ID: a.JobID.String(), Epoch: epoch, Tenant: a.TenantID, Pool: a.Pool, SizeClass: string(a.SizeClass),
+		Repository: a.RepoFullName, InstallationID: a.InstallationID, Reason: a.Reason, Attempt: a.Attempt,
+		CheckedBranches: a.CheckedBranches, RepoID: a.RepoID, OrgID: a.OrgID, Priority: a.Priority,
+		Queue: a.Queue, LogKey: a.LogKey,
+	}
+	if p := c.poolOf(a.Pool); p != nil {
+		class, timeout := c.rules.runValues(*p, c.o.Config.Limits.DefaultClass, a.RepoFullName)
+		job.TimeoutMinutes = timeout
+		if job.SizeClass == "" {
+			job.SizeClass = class
+		}
+	}
+	if pod != nil && pod.Labels[jobpod.LabelClass] != "" && a.SizeClass == "" {
+		job.SizeClass = pod.Labels[jobpod.LabelClass]
+	}
+	return job
+}
+
+func containerImage(pod *corev1.Pod) string {
+	for _, ct := range pod.Spec.Containers {
+		if ct.Name == jobpod.ContainerName {
+			return ct.Image
+		}
+	}
+	return ""
+}
+
+// presetHost is the matchHost form of a preset host rule (Spec 5.5.8):
+// the endpoint, then repos/<owner>/<repo>/.
+var presetHost = regexp.MustCompile(`^https?://.+/repos/[^/]+/[^/]+/$`)
+
+// secretTokens reads the job token and the preset token from the key
+// config.json of a job Secret (Spec 5.10.6: the key token and each host rule
+// whose matchHost has the preset form), and the redact lines.
+func secretTokens(s *corev1.Secret, expires *time.Time) ([]platform.JobToken, [][]byte) {
+	var cfg struct {
+		Token     string `json:"token"`
+		HostRules []struct {
+			HostType  string `json:"hostType"`
+			MatchHost string `json:"matchHost"`
+			Token     string `json:"token"`
+		} `json:"hostRules"`
+	}
+	var exp time.Time
+	if expires != nil {
+		exp = *expires
+	}
+	var out []platform.JobToken
+	if err := json.Unmarshal(s.Data[jobconfig.KeyConfig], &cfg); err == nil {
+		if cfg.Token != "" {
+			out = append(out, platform.JobToken{Value: cfg.Token, ExpiresAt: exp})
+		}
+		for _, r := range cfg.HostRules {
+			if r.HostType == "github" && r.Token != "" && presetHost.MatchString(r.MatchHost) {
+				out = append(out, platform.JobToken{Value: r.Token, ExpiresAt: exp})
+				break // one preset token covers all preset rules
+			}
+		}
+	}
+	return out, redactLines(s.Data[jobconfig.KeyRedact])
+}

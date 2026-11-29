@@ -1,0 +1,392 @@
+package roles_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/dbtest"
+	"github.com/coderpunch/plumbline/internal/roles"
+	"github.com/coderpunch/plumbline/internal/store"
+	ghfake "github.com/coderpunch/plumbline/internal/testfake/github"
+)
+
+const testImage = "ghcr.io/coderpunch/plumbline-job:45.3.2@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+var webhookSecret = strings.Repeat("w", 40)
+
+// fixture holds the files and the environment of one test fleet: the
+// configuration file, the secret files of each role and the job API
+// certificate.
+type fixture struct {
+	dir  string
+	gh   *ghfake.Server
+	env  map[string]string
+	yaml string
+}
+
+func newFixture(t *testing.T, extraYAML string) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	gh := ghfake.New(t, ghfake.Config{})
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	certFile, keyFile, caPEM := selfSigned(t, dir)
+	f := &fixture{dir: dir, gh: gh, env: map[string]string{
+		"PLUMBLINE_DEV_MODE":                    "true",
+		"PGSSLMODE":                             "disable",
+		"PLUMBLINE_GITHUB_APP_KEY_FILE":         gh.WriteKeyFile(t, dir),
+		"PLUMBLINE_WEBHOOK_SECRET_FILE":         write("webhook-secret", webhookSecret+"\n"),
+		"PLUMBLINE_API_SERVER_SECRET_FILE":      write("server-secret", strings.Repeat("a", 40)+"\n"),
+		"PLUMBLINE_VALKEY_ADMIN_PASSWORD_FILE":  write("valkey", strings.Repeat("v", 40)+"\n"),
+		"PLUMBLINE_DEPOT_HTTP_ADMIN_TOKEN_FILE": write("depot-token", strings.Repeat("d", 40)+"\n"),
+		"PLUMBLINE_SERVER_JOB_API_CERT_FILE":    certFile,
+		"PLUMBLINE_SERVER_JOB_API_KEY_FILE":     keyFile,
+		"PLUMBLINE_SERVER_INTERNAL_CA_FILE":     write("ca.crt", string(caPEM)),
+	}}
+	f.yaml = fmt.Sprintf(`schemaVersion: 1
+platform:
+  type: github
+  endpoint: %s
+github:
+  appId: %d
+tenants:
+  - id: coderpunch
+    orgs: [coderpunch]
+pools:
+  - name: default
+    image: %s
+%s`, gh.Endpoint(), gh.AppID(), testImage, extraYAML)
+	f.env["PLUMBLINE_CONFIG_FILE"] = write("config.yaml", f.yaml)
+	return f
+}
+
+// load runs the configuration load of the role with the fixture environment
+// (Spec 9.8).
+func (f *fixture) load(t *testing.T, role config.Role) *config.Config {
+	t.Helper()
+	environ := make([]string, 0, len(f.env))
+	for k, v := range f.env {
+		environ = append(environ, k+"="+v)
+	}
+	cfg, problems := config.LoadWith(f.env["PLUMBLINE_CONFIG_FILE"], config.Options{
+		Role: role, Getenv: func(k string) string { return f.env[k] }, Environ: environ,
+	})
+	if cfg == nil {
+		t.Fatalf("config load of %s: %v", role, problems)
+	}
+	return cfg
+}
+
+// running is one role started by start.
+type running struct {
+	addrs map[string]string
+	done  chan error
+	stop  context.CancelFunc
+	log   *bytes.Buffer
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.Buffer.Write(p)
+}
+
+// start runs role on the scratch database u with the listeners on
+// 127.0.0.1 and waits until each listener of want is bound.
+func start(t *testing.T, role config.Role, d roles.Deps, want ...string) *running {
+	t.Helper()
+	r := &running{addrs: map[string]string{}, done: make(chan error, 1), log: &bytes.Buffer{}}
+	var mu sync.Mutex
+	bound := make(chan struct{}, 8)
+	d.Addr = func(string, int) string { return "127.0.0.1:0" }
+	d.OnListen = func(name string, a net.Addr) {
+		mu.Lock()
+		r.addrs[name] = a.String()
+		mu.Unlock()
+		bound <- struct{}{}
+	}
+	sb := &syncBuffer{}
+	if d.Log == nil {
+		d.Log = slog.New(slog.NewJSONHandler(sb, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	if d.Version == "" {
+		d.Version = "1.0.0-test"
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.stop = cancel
+	go func() { r.done <- roles.Run(ctx, role, d) }()
+	deadline := time.After(20 * time.Second)
+	for {
+		mu.Lock()
+		all := true
+		for _, w := range want {
+			if _, ok := r.addrs[w]; !ok {
+				all = false
+			}
+		}
+		mu.Unlock()
+		if all {
+			break
+		}
+		select {
+		case <-bound:
+		case err := <-r.done:
+			t.Fatalf("%s stopped at the start: %v\n%s", role, err, sb.String())
+		case <-deadline:
+			t.Fatalf("%s: the listeners %v did not start", role, want)
+		}
+	}
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-r.done:
+			if err != nil {
+				t.Errorf("%s stopped with an error: %v\n%s", role, err, sb.String())
+			}
+		case <-time.After(30 * time.Second):
+			t.Errorf("%s did not stop", role)
+		}
+	})
+	return r
+}
+
+func (r *running) url(listener, path string) string {
+	scheme := "http"
+	if listener == "job-api" || listener == "https" {
+		scheme = "https"
+	}
+	return scheme + "://" + r.addrs[listener] + path
+}
+
+var insecure = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
+	TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // the test certificate is self-signed
+}}
+
+func get(t *testing.T, url string) (int, string, string) {
+	t.Helper()
+	resp, err := insecure.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b), resp.Header.Get("Content-Type")
+}
+
+// waitBody polls url until it answers code with a body that contains want.
+func waitBody(t *testing.T, url string, code int, want string) string {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		c, body, _ := get(t, url)
+		if c == code && strings.Contains(body, want) {
+			return body
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("GET %s: %d %q, want %d with %q", url, c, truncate(body), code, want)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func truncate(s string) string {
+	if len(s) > 400 {
+		return s[:400] + "..."
+	}
+	return s
+}
+
+func openAs(u, role string, t *testing.T) func(context.Context) (*pgxpool.Pool, error) {
+	conn := dbtest.URLAs(t, u, role)
+	return func(ctx context.Context) (*pgxpool.Pool, error) {
+		return store.Open(ctx, store.Options{ConnString: conn, MaxConns: 4, StartRetry: time.Second})
+	}
+}
+
+// alwaysRefused is an image check that refuses each pool: no job and no
+// check Pod starts in the test.
+type alwaysRefused struct{}
+
+func (alwaysRefused) Supported(string) bool { return false }
+
+// TestRoleMetricsAndProbes is IT-15 (Spec 10.4.1, Spec 7.10, Spec 7.3.7):
+// port 9090 of each role serves its metrics; the probes answer on the paths
+// of Spec 7.1; the EE path GET /metrics on port 8080 of plumbline-api
+// follows its switch (404 text/html when off); each role stops cleanly.
+func TestRoleMetricsAndProbes(t *testing.T) {
+	u := dbtest.New(t)
+
+	t.Run("webhook", func(t *testing.T) {
+		f := newFixture(t, "")
+		r := start(t, config.RoleWebhook, roles.Deps{Config: f.load(t, config.RoleWebhook), OpenPool: openAs(u, dbtest.RoleWebhook, t),
+			ConfigSHA256: "abc"}, "api", "metrics")
+		waitBody(t, r.url("metrics", "/readyz"), 200, "ready")
+		waitBody(t, r.url("api", "/health"), 200, "ready")
+		if c, b, _ := get(t, r.url("api", "/livez")); c != 200 || b != "ok" {
+			t.Errorf("/livez on 8080: %d %q", c, b)
+		}
+		body := []byte(`{"zen":"ok","hook_id":1}`)
+		req := ghfake.SignedWebhook(t, r.url("api", "/webhook"), []byte(webhookSecret), "ping", "d-1", body)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
+			t.Errorf("POST /webhook: %d", resp.StatusCode)
+		}
+		m := waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_webhook_deliveries_total{event="ping",platform="github",result="accepted"} 1`)
+		for _, want := range []string{
+			`plumbline_build_info{go_version=`, `role="webhook",version="1.0.0-test"`,
+			`plumbline_config_info{config_sha256="abc",role="webhook"} 1`,
+			`plumbline_http_requests_total{code="202",listener="api",method="POST",role="webhook",route="POST /webhook"} 1`,
+			`plumbline_schema_version{role="webhook"} 1`, "go_goroutines", "process_cpu_seconds_total",
+		} {
+			if !strings.Contains(m, want) {
+				t.Errorf("metrics of plumbline-webhook have no %s", want)
+			}
+		}
+		if c, _, _ := get(t, r.url("metrics", "/health")); c != 404 {
+			t.Errorf("/health on 9090: %d, want 404 (Spec 7.1)", c)
+		}
+	})
+
+	for _, on := range []bool{false, true} {
+		t.Run(fmt.Sprintf("api metrics switch %v", on), func(t *testing.T) {
+			f := newFixture(t, fmt.Sprintf("api:\n  enablePrometheusMetrics: %v\n", on))
+			r := start(t, config.RoleAPI, roles.Deps{Config: f.load(t, config.RoleAPI), OpenPool: openAs(u, dbtest.RoleAPI, t)},
+				"api", "metrics", "job-api")
+			waitBody(t, r.url("api", "/readyz"), 200, "ready")
+			m := waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_build_info`)
+			for _, want := range []string{`role="api"`, "plumbline_tasks_total", "plumbline_auth_requests_total", "plumbline_webhook_inbox_backlog ",
+				`plumbline_tls_certificate_expiry_timestamp_seconds{endpoint="job-api",role="api"}`} {
+				if !strings.Contains(m, want) {
+					t.Errorf("metrics of plumbline-api have no %s", want)
+				}
+			}
+			c, b, ct := get(t, r.url("api", "/metrics"))
+			switch {
+			case on && (c != 200 || !strings.Contains(b, "plumbline_build_info")):
+				t.Errorf("GET /metrics on 8080 with the switch on: %d", c)
+			case !on && (c != 404 || !strings.HasPrefix(ct, "text/html")):
+				t.Errorf("GET /metrics on 8080 with the switch off: %d %s, want 404 text/html", c, ct)
+			}
+			if c, _, _ := get(t, r.url("metrics", "/livez")); c != 404 {
+				t.Errorf("/livez on 9090 of plumbline-api: %d, want 404 (Spec 7.1: /metrics only)", c)
+			}
+			// Port 8444 answers with TLS; a request without the job token gets 401.
+			if c, _, _ := get(t, r.url("job-api", "/job/v1/repo-cache")); c != http.StatusUnauthorized {
+				t.Errorf("job API without a token: %d, want 401", c)
+			}
+		})
+	}
+
+	t.Run("controller", func(t *testing.T) {
+		f := newFixture(t, "")
+		r := start(t, config.RoleController, roles.Deps{
+			Config: f.load(t, config.RoleController), OpenPool: openAs(u, dbtest.RoleController, t),
+			MigrateConnString: dbtest.URLAs(t, u, dbtest.RoleMigrate), Kube: fake.NewClientset(), Images: alwaysRefused{},
+		}, "metrics")
+		waitBody(t, r.url("metrics", "/readyz"), 200, "ready")
+		m := waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_leader{lease="controller"} 1`)
+		for _, want := range []string{`plumbline_build_info{`, `role="controller"`, `plumbline_leader_epoch{lease="controller"}`,
+			`plumbline_dispatch_total{pool="default",result="claimed"} 0`, `plumbline_scheduler_fires_total`} {
+			if !strings.Contains(m, want) {
+				t.Errorf("metrics of the controller leader have no %s", want)
+			}
+		}
+	})
+}
+
+// TestControllerStartCheck: Spec 4.1.2: a failed GET /app at the first lease
+// take stops the process with a clear error.
+func TestControllerStartCheck(t *testing.T) {
+	u := dbtest.New(t)
+	f := newFixture(t, "")
+	f.gh.FailNext("GET /app", 401, 401, 401, 401, 401, 401)
+	d := roles.Deps{
+		Config: f.load(t, config.RoleController), OpenPool: openAs(u, dbtest.RoleController, t),
+		MigrateConnString: dbtest.URLAs(t, u, dbtest.RoleMigrate), Kube: fake.NewClientset(), Images: alwaysRefused{},
+		Log: slog.New(slog.DiscardHandler), Addr: func(string, int) string { return "127.0.0.1:0" },
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	err := roles.Run(ctx, config.RoleController, d)
+	if err == nil || !strings.Contains(err.Error(), "GET /app") {
+		t.Fatalf("Run: %v, want the start check error", err)
+	}
+}
+
+// TestDepotHTTPRefused: depot-http is milestone M2; the binary refuses it.
+func TestDepotHTTPRefused(t *testing.T) {
+	if err := roles.Run(context.Background(), config.RoleDepotHTTP, roles.Deps{}); !errors.Is(err, roles.ErrDepotHTTPNotAvailable) {
+		t.Errorf("depot-http: %v", err)
+	}
+}
+
+// selfSigned writes a certificate and key for the job API and returns the
+// CA PEM (the same certificate).
+func selfSigned(t *testing.T, dir string) (certFile, keyFile string, certPEM []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "plumbline-api"},
+		DNSNames: []string{"plumbline-api"}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kd, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	certFile, keyFile = filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	if err := os.WriteFile(certFile, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kd}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certFile, keyFile, certPEM
+}

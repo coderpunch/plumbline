@@ -1,0 +1,516 @@
+package restapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/coderpunch/plumbline/internal/restapi/auth"
+)
+
+// auditRow is one audit_log row.
+type auditRow struct {
+	Actor, ActorKind, Action, Result string
+	Target                           *string
+	Details                          map[string]any
+}
+
+func (e *env) audits(t *testing.T, action string) []auditRow {
+	t.Helper()
+	rows, err := e.Admin.Query(context.Background(), `SELECT actor, actor_kind, action, result, target, details
+  FROM plumbline.audit_log WHERE action = $1 ORDER BY id`, action)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []auditRow
+	for rows.Next() {
+		var a auditRow
+		if err := rows.Scan(&a.Actor, &a.ActorKind, &a.Action, &a.Result, &a.Target, &a.Details); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// EE-114, Spec 7.3.2 requestAppSync: one task app-sync with executor
+// controller; a waiting task absorbs the second request; both answer 200
+// with the OA message; each call writes the audit row sync.request (Spec
+// 8.3). Both modes, both header forms; a bad secret gets 401.
+func TestRequestAppSync(t *testing.T) {
+	e := newEnv(t)
+	for mode, h := range e.handlers() {
+		for _, a := range []string{authBearer, authPlain} {
+			w := do(h, "POST", "/system/v1/sync", "", a)
+			if w.Code != http.StatusOK || w.Body.String() != `{"message":"sync task successfully enqueued"}`+"\n" {
+				t.Fatalf("%s: %d %s", mode, w.Code, w.Body.String())
+			}
+		}
+		if w := do(h, "POST", "/system/v1/sync", "", authBad); w.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: bad secret %d", mode, w.Code)
+		}
+	}
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.task WHERE action = 'app-sync' AND executor = 'controller'
+   AND type = 'internal' AND reason = 'api-request' AND dedup_key = 'app-sync:all'`); n != 1 {
+		t.Fatalf("%d app-sync tasks", n)
+	}
+	rows := e.audits(t, "sync.request")
+	if len(rows) != 4 {
+		t.Fatalf("%d audit rows", len(rows))
+	}
+	for _, r := range rows {
+		if r.Actor != "server-secret" || r.ActorKind != "server-secret" || r.Result != "ok" || r.Target != nil || len(r.Details) != 0 {
+			t.Fatalf("audit row %+v", r)
+		}
+	}
+}
+
+// EE-116, Spec 7.3.2 enqueueRepoJob: the rules 1 to 4 and the table of
+// the upsert results; the audit row job.enqueue (Spec 8.3).
+func TestEnqueueRepoJob(t *testing.T) {
+	e := newEnv(t)
+	_, repoID := e.Repo(t, "CoderPunch/H3xinfra")
+	orgRemoved, removed := e.Repo(t, "gone/repo")
+	e.Exec(t, `UPDATE plumbline.repo SET state = 'removed', removed_at = now() WHERE id = $1`, removed)
+	_ = orgRemoved
+	orgSusp, _ := e.Repo(t, "susp/repo")
+	e.Exec(t, `UPDATE plumbline.org SET suspended = true WHERE id = $1`, orgSusp)
+
+	const path = "/system/v1/jobs/add"
+	bad := []struct {
+		name, body string
+		status     int
+		code, msg  string
+	}{
+		{"empty body", "", 400, "invalid-body", MessageMissingRepository},
+		{"no repository", `{"checkedBranches":["a"]}`, 400, "invalid-body", MessageMissingRepository},
+		{"empty repository", `{"repository":""}`, 400, "invalid-body", MessageMissingRepository},
+		{"unknown field", `{"repository":"coderpunch/h3xinfra","x":1}`, 400, "invalid-body", ""},
+		{"not JSON", `{"repository":`, 400, "invalid-body", ""},
+		{"wrong type", `{"repository":"coderpunch/h3xinfra","checkedBranches":"main"}`, 400, "invalid-body", ""},
+		{"one segment", `{"repository":"coderpunch"}`, 400, "invalid-org-repo", ""},
+		{"unknown", `{"repository":"coderpunch/nothing"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
+		{"removed", `{"repository":"gone/repo"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
+		{"suspended", `{"repository":"susp/repo"}`, 404, "installation-suspended", MessageRepoNotInstalled},
+		{"too large", `{"repository":"` + strings.Repeat("a", BodyLimit) + `"}`, 400, "body-too-large", ""},
+	}
+	for mode, h := range e.handlers() {
+		for _, tc := range bad {
+			w := do(h, "POST", path, tc.body, authBearer)
+			b := wantError(t, w, tc.status, tc.code)
+			if tc.msg != "" && b.Message != tc.msg {
+				t.Fatalf("%s %s: message %q", mode, tc.name, b.Message)
+			}
+			if b.Reason != http.StatusText(tc.status) {
+				t.Fatalf("%s %s: reason %q", mode, tc.name, b.Reason)
+			}
+		}
+	}
+
+	type resp struct{ Message, JobID, Status, Change string }
+	steps := []struct {
+		body   string
+		status int
+		change string
+		msg    string
+	}{
+		{`{"repository":"coderpunch/h3xinfra"}`, 201, "inserted", MessageJobInserted},
+		{`{"repository":"CODERPUNCH/h3xinfra"}`, 200, "unchanged", MessageJobUnchanged},
+		{`{"repository":"coderpunch/h3xinfra","checkedBranches":["renovate/lodash-4.x"]}`, 200, "updated", MessageJobUpdated},
+	}
+	var jobID string
+	for i, s := range steps {
+		h := e.strict
+		if i%2 == 1 {
+			h = e.ee
+		}
+		w := do(h, "POST", path, s.body, authPlain)
+		if w.Code != s.status {
+			t.Fatalf("step %d: %d %s", i, w.Code, w.Body.String())
+		}
+		r := decode[resp](t, w)
+		if r.Change != s.change || r.Message != s.msg || r.Status != "pending" {
+			t.Fatalf("step %d: %+v", i, r)
+		}
+		if jobID == "" {
+			jobID = r.JobID
+		} else if r.JobID != jobID {
+			t.Fatalf("step %d names job %s, want %s", i, r.JobID, jobID)
+		}
+	}
+	var (
+		prio     int
+		reason   string
+		by       string
+		branches []string
+	)
+	if err := e.Admin.QueryRow(context.Background(), `SELECT priority, reason, requested_by, checked_branches
+  FROM plumbline.job WHERE id = $1 AND repo_id = $2 AND state = 'pending'`, jobID, repoID).Scan(&prio, &reason, &by, &branches); err != nil {
+		t.Fatal(err)
+	}
+	if prio != 130 || reason != "api-request" || by != "server-secret" || len(branches) != 1 {
+		t.Fatalf("job row: %d %s %s %v", prio, reason, by, branches)
+	}
+
+	// Spec 3.3.2 / ADR-004: a running job and no pending entry give a new
+	// follow-up entry, 201.
+	e.Exec(t, `UPDATE plumbline.job SET state = 'running', claimed_at = now(), claimed_epoch = 1, pool = 'default',
+  queue_at_dequeue = 'main', attempts = 1 WHERE id = $1`, jobID)
+	w := do(e.strict, "POST", path, `{"repository":"coderpunch/h3xinfra"}`, authBearer)
+	if r := decode[resp](t, w); w.Code != 201 || r.JobID == jobID || r.Status != "pending" {
+		t.Fatalf("follow-up: %d %+v", w.Code, r)
+	}
+
+	ok := e.audits(t, "job.enqueue")
+	var okRows, failed int
+	for _, a := range ok {
+		switch a.Result {
+		case "ok":
+			okRows++
+			if a.Target == nil || *a.Target != "repo:CoderPunch/H3xinfra" || a.Details["jobId"] == nil || a.Details["enqueueResult"] == nil {
+				t.Fatalf("ok row %+v", a)
+			}
+		case "failed":
+			failed++
+			if _, has := a.Details["code"]; !has {
+				t.Fatalf("failed row without code %+v", a)
+			}
+		}
+	}
+	if okRows != 4 || failed != 2*len(bad) {
+		t.Fatalf("audit rows: %d ok, %d failed", okRows, failed)
+	}
+	if w := do(e.strict, "POST", path, `{"repository":"coderpunch/h3xinfra"}`, authBad); w.Code != 401 {
+		t.Fatalf("bad secret: %d", w.Code)
+	}
+}
+
+// EE-131, Spec 7.3.4 enqueueRepoJobPublic (S in M1): the path names the
+// repository; the body is empty, {} or EnqueueJobOptions; no audit row
+// (Spec 8.3: an operation that needs only RBAC scopes).
+func TestEnqueueRepoJobPublic(t *testing.T) {
+	e := newEnv(t)
+	e.Repo(t, "coderpunch/warren")
+	const path = "/api/v1/repos/coderpunch/warren/-/jobs/run"
+	for mode, h := range e.handlers() {
+		wantError(t, do(h, "POST", path, `{"repository":"x/y"}`, authBearer), 400, "invalid-body")
+		wantError(t, do(h, "POST", "/api/v1/repos/coderpunch/-/jobs/run", "", authBearer), 400, "invalid-org-repo")
+		wantError(t, do(h, "POST", "/api/v1/repos/coderpunch/none/-/jobs/run", "", authBearer), 404, "repo-not-installed")
+		if w := do(h, "POST", path, "", authBad); w.Code != 401 {
+			t.Fatalf("%s: bad secret %d", mode, w.Code)
+		}
+	}
+	for i, s := range []struct {
+		body   string
+		status int
+		change string
+	}{
+		{"", 201, "inserted"}, {"{}", 200, "unchanged"}, {`{"checkedBranches":["main"]}`, 200, "updated"},
+	} {
+		w := do(e.strict, "POST", path, s.body, authBearer)
+		if w.Code != s.status || !strings.Contains(w.Body.String(), `"change":"`+s.change+`"`) {
+			t.Fatalf("step %d: %d %s", i, w.Code, w.Body.String())
+		}
+	}
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.audit_log`); n != 0 {
+		t.Fatalf("%d audit rows", n)
+	}
+}
+
+// fixture jobs of the queue, status and detail tests.
+func (e *env) pendingJob(t *testing.T, repoID int64, prio int, added time.Time) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	e.Exec(t, `INSERT INTO plumbline.job (id, repo_id, reason, priority, added_at, order_at, not_before)
+VALUES ($1, $2, 'schedule-hot', $3, $4, $4, $4)`, id, repoID, prio, added)
+	return id
+}
+
+// EE-121, Spec 7.3.2 getJobQueue: running then pending, the Job fields,
+// queueName (effective for pending, at dequeue for active), plumblinePool,
+// 100 jobs together and the cursor pages (Spec 7.2).
+func TestGetJobQueue(t *testing.T) {
+	e := newEnv(t)
+	active := e.ActiveJob(t, "coderpunch/active")
+	_, assigned := e.Repo(t, "coderpunch/assigned")
+	e.Exec(t, `INSERT INTO plumbline.worker_queue (name) VALUES ('canary')`)
+	e.Exec(t, `INSERT INTO plumbline.queue_assignment (scope, target, queue_name) VALUES ('repo', 'coderpunch/assigned', 'canary')`)
+	base := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
+	high := e.pendingJob(t, assigned, 130, base.Add(time.Hour))
+	for i := range 104 {
+		_, r := e.Repo(t, "bulk/r"+strings.Repeat("x", i%3)+uuid.NewString()[:8])
+		e.pendingJob(t, r, 10, base.Add(time.Duration(i)*time.Second))
+	}
+
+	type page struct {
+		Running []map[string]any `json:"running"`
+		Pending []map[string]any `json:"pending"`
+	}
+	w := do(e.strict, "GET", "/system/v1/jobs/queue", "", authBearer)
+	if w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	p := decode[page](t, w)
+	if len(p.Running)+len(p.Pending) != 100 || len(p.Running) != 1 {
+		t.Fatalf("%d running, %d pending", len(p.Running), len(p.Pending))
+	}
+	r := p.Running[0]
+	if r["jobId"] != active.ID.String() || r["queueName"] != "main" || r["plumblinePool"] != "default" ||
+		r["repository"] != "coderpunch/active" || r["organizationName"] != "coderpunch" || r["attempts"] != 1.0 ||
+		r["startedAt"] != "2026-11-28T10:30:00.000Z" {
+		t.Fatalf("running job %v", r)
+	}
+	if v, has := r["plumblineOutcome"]; !has || v != nil {
+		t.Fatalf("plumblineOutcome of an active job: %v", r)
+	}
+	first := p.Pending[0]
+	if first["jobId"] != high.String() || first["queueName"] != "canary" || first["plumblinePool"] != nil {
+		t.Fatalf("first pending %v", first)
+	}
+	if _, has := first["startedAt"]; has {
+		t.Fatalf("a pending job has startedAt: %v", first)
+	}
+	cur := w.Header().Get("x-next-cursor")
+	if cur == "" || !strings.HasPrefix(w.Header().Get("Link"), "</system/v1/jobs/queue?cursor=") {
+		t.Fatalf("no next page: %v", w.Header())
+	}
+	w = do(e.ee, "GET", "/system/v1/jobs/queue?cursor="+cur, "", authPlain)
+	p2 := decode[page](t, w)
+	if w.Code != 200 || len(p2.Running) != 0 || len(p2.Pending) != 6 || w.Header().Get("Link") != "" ||
+		w.Header().Get("x-next-cursor") != "" {
+		t.Fatalf("page 2: %d %d %d %v", w.Code, len(p2.Running), len(p2.Pending), w.Header())
+	}
+	seen := map[any]bool{}
+	for _, j := range append(p.Pending, p2.Pending...) {
+		if seen[j["jobId"]] {
+			t.Fatalf("job %v twice", j["jobId"])
+		}
+		seen[j["jobId"]] = true
+	}
+	if len(seen) != 105 {
+		t.Fatalf("%d pending jobs over the pages", len(seen))
+	}
+	wantError(t, do(e.strict, "GET", "/system/v1/jobs/queue?cursor=bogus", "", authBearer), 400, "invalid-cursor")
+	other := EncodeCursor("getTaskQueue", "", []string{"0", "2026-11-28T09:00:00Z", "x"})
+	wantError(t, do(e.strict, "GET", "/system/v1/jobs/queue?cursor="+other, "", authBearer), 400, "invalid-cursor")
+	if w := do(e.strict, "GET", "/system/v1/jobs/queue", "", ""); w.Code != 401 {
+		t.Fatalf("no auth %d", w.Code)
+	}
+}
+
+// EE-120, Spec 7.3.2 and Spec 4.10.4 getTaskQueue: the Task fields, the id
+// as a string (EE-096), the organization of an external task, the claim
+// order, 100 items and the cursor pages.
+func TestGetTaskQueue(t *testing.T) {
+	e := newEnv(t)
+	orgID, _ := e.Repo(t, "coderpunch/h3xinfra")
+	e.Exec(t, `INSERT INTO plumbline.task (executor, type, action, reason, priority, org_id, repositories, dedup_key)
+VALUES ('controller', 'external', 'app-sync', 'webhook', 80, $1, '{coderpunch/h3xinfra}', 'app-sync:1')`, orgID)
+	e.Exec(t, `INSERT INTO plumbline.task (executor, type, action, reason, priority, added_at)
+SELECT 'api', 'internal', 'log-expire', 'cron', 10, now() - make_interval(secs => g) FROM generate_series(1, 102) g`)
+	type page []map[string]any
+	w := do(e.strict, "GET", "/system/v1/tasks/queue", "", authBearer)
+	p := decode[page](t, w)
+	if w.Code != 200 || len(p) != 100 {
+		t.Fatalf("%d, %d items", w.Code, len(p))
+	}
+	ext := p[0]
+	if _, ok := ext["id"].(string); !ok || ext["action"] != "app-sync" || ext["type"] != "external" ||
+		ext["organizationName"] != "coderpunch" || ext["installationId"] == nil || ext["suspended"] != false ||
+		ext["attempts"] != 0.0 || ext["reason"] != "webhook" {
+		t.Fatalf("external task %v", ext)
+	}
+	if repos, _ := ext["repositories"].([]any); len(repos) != 1 {
+		t.Fatalf("repositories %v", ext["repositories"])
+	}
+	in := p[1]
+	if _, has := in["organizationName"]; has || in["type"] != "internal" {
+		t.Fatalf("internal task %v", in)
+	}
+	if repos, ok := in["repositories"].([]any); !ok || len(repos) != 0 {
+		t.Fatalf("internal repositories %v", in["repositories"])
+	}
+	cur := w.Header().Get("x-next-cursor")
+	w = do(e.ee, "GET", "/system/v1/tasks/queue?cursor="+cur, "", authBearer)
+	p2 := decode[page](t, w)
+	if w.Code != 200 || len(p2) != 3 || w.Header().Get("Link") != "" {
+		t.Fatalf("page 2: %d %d", w.Code, len(p2))
+	}
+	seen := map[any]bool{}
+	for _, it := range append(p, p2...) {
+		seen[it["id"]] = true
+	}
+	if len(seen) != 103 {
+		t.Fatalf("%d tasks over the pages", len(seen))
+	}
+	wantError(t, do(e.strict, "GET", "/system/v1/tasks/queue?cursor="+EncodeCursor("getTaskQueue", "", []string{"x", "y", "z"}), "", authBearer),
+		400, "invalid-cursor")
+}
+
+// EE-119, U-20, Spec 7.3.8 getStatus: the field rules and the extension
+// field build.
+func TestGetStatus(t *testing.T) {
+	e := newEnv(t)
+	active := e.ActiveJob(t, "coderpunch/active")
+	done := e.ActiveJob(t, "coderpunch/done")
+	e.Finish(t, done, time.Minute)
+	e.Exec(t, `UPDATE plumbline.job_history SET outcome = 'cli-error', termination = 'cli-error', error_name = 'cli-error',
+  queue_at_dequeue = 'main', started_at = now() - interval '2 minutes' WHERE id = $1`, done.ID)
+	e.Exec(t, `INSERT INTO plumbline.job_result (job_id, attempt, repo_id, artifact_errors) VALUES ($1, 1, $2, '{"a":[{"fileName":"x"}]}')`,
+		done.ID, done.RepoID)
+	old := e.ActiveJob(t, "coderpunch/old")
+	e.Finish(t, old, 3*time.Hour) // before bootTime: not processed
+	_, pend := e.Repo(t, "coderpunch/pending")
+	e.pendingJob(t, pend, 10, time.Now())
+	_, gone := e.Repo(t, "coderpunch/gone")
+	e.Exec(t, `UPDATE plumbline.repo SET state = 'removed', removed_at = now() WHERE id = $1`, gone)
+	e.Exec(t, `UPDATE plumbline.platform SET last_valid_webhook_at = '2026-11-28T10:11:42.007Z'`)
+	e.Exec(t, `INSERT INTO plumbline.scheduler_state (name, cron, last_scheduling) VALUES
+  ('schedule-hot', '5 * * * *', '2026-11-28T10:05:00Z'), ('app-sync', '0 */4 * * *', NULL)`)
+
+	for mode, h := range e.handlers() {
+		w := do(h, "GET", "/system/v1/status", "", authBearer)
+		if w.Code != 200 {
+			t.Fatalf("%s: %d %s", mode, w.Code, w.Body.String())
+		}
+		var st map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
+			t.Fatal(err)
+		}
+		get := func(path string) any {
+			var v any = st
+			for _, k := range strings.Split(path, ".") {
+				v = v.(map[string]any)[k]
+			}
+			return v
+		}
+		want := map[string]any{
+			"bootTime":                                   FormatTime(e.boot),
+			"platform":                                   "github",
+			"endpoint":                                   "https://api.github.com/",
+			"app.repositoryCount":                        4.0,
+			"app.organizationCount":                      1.0,
+			"scheduler.hotJobs.cron":                     "5 * * * *",
+			"scheduler.hotJobs.lastScheduling":           "2026-11-28T10:05:00.000Z",
+			"scheduler.sync.cron":                        "0 */4 * * *",
+			"scheduler.sync.lastScheduling":              nil,
+			"scheduler.allJobs.cron":                     "30 0 1 * *",
+			"scheduler.allJobs.lastScheduling":           nil,
+			"webhooks.lastValidWebhookReceived":          "2026-11-28T10:11:42.007Z",
+			"jobs.history.processed":                     1.0,
+			"jobs.queue.size":                            1.0,
+			"jobs.history.lastFinished.jobId":            done.ID.String(),
+			"jobs.history.lastFinished.status":           "cli-error",
+			"jobs.history.lastFinished.plumblineOutcome": "cli-error",
+			"jobs.history.lastFinished.err.name":         "cli-error",
+			"jobs.history.lastFinished.queueName":        "main",
+			"renovateVersion":                            "45.3.2",
+			"build.version":                              testVersion,
+			"build.commit":                               "0123abc",
+			"build.renovateVersion":                      "45.3.2",
+			"build.jobImageDigest":                       testDigest,
+		}
+		for k, v := range want {
+			if got := get(k); got != v {
+				t.Errorf("%s: %s = %v, want %v", mode, k, got, v)
+			}
+		}
+		if lf := get("jobs.history.lastFinished").(map[string]any); lf["artifactErrors"] == nil || lf["finishedAt"] == nil {
+			t.Errorf("%s: lastFinished %v", mode, lf)
+		}
+		if lic, ok := st["license"].(map[string]any); !ok || len(lic) != 0 {
+			t.Errorf("%s: license %v", mode, st["license"])
+		}
+		inProg := get("jobs.queue.inProgress").([]any)
+		if len(inProg) != 1 || inProg[0].(map[string]any)["jobId"] != active.ID.String() {
+			t.Errorf("%s: inProgress %v", mode, inProg)
+		}
+		for _, k := range []string{"jobs.history.lastEnqueueDate", "jobs.history.lastDispatchDate"} {
+			if s, _ := get(k).(string); !strings.HasSuffix(s, "Z") || len(s) != len(TimeFormat) {
+				t.Errorf("%s: %s = %v", mode, k, get(k))
+			}
+		}
+	}
+	if w := do(e.strict, "GET", "/system/v1/status", "", authBad); w.Code != 401 {
+		t.Fatalf("bad secret %d", w.Code)
+	}
+}
+
+// Spec 7.3.8 on an empty database: no lastFinished, the counts 0, an empty
+// inProgress list.
+func TestGetStatusEmpty(t *testing.T) {
+	e := newEnv(t)
+	w := do(e.strict, "GET", "/system/v1/status", "", authBearer)
+	body := w.Body.String()
+	if w.Code != 200 || strings.Contains(body, "lastFinished") || !strings.Contains(body, `"inProgress":[]`) ||
+		!strings.Contains(body, `"lastEnqueueDate":null`) || !strings.Contains(body, `"processed":0`) {
+		t.Fatalf("%d %s", w.Code, body)
+	}
+}
+
+// seamAuth is an Authenticator of the M3 seam: one principal for any
+// credential.
+type seamAuth struct{ p *auth.Principal }
+
+func (s seamAuth) AuthenticateAPI(_ context.Context, r *http.Request) (*auth.Principal, error) {
+	if r.Header.Get("Authorization") == "" {
+		return nil, auth.ErrUnauthenticated
+	}
+	return s.p, nil
+}
+
+// Spec 8.1, Spec 8.3, Spec 8.4 through the Authenticator seam: a principal
+// without system gets 403 with an ErrorResponse on a System operation, and
+// an operation of the audit catalogue writes the row denied; a repository
+// grant passes the scoped operations; podName and nodeName are null for a
+// caller without system (Spec 7.4).
+func TestAuthenticatorSeam(t *testing.T) {
+	e := newEnv(t)
+	e.Repo(t, "coderpunch/h3xinfra")
+	run := e.ActiveJob(t, "coderpunch/running")
+	e.Exec(t, `UPDATE plumbline.job SET pod_name = 'plb-job-x', node_name = 'node-1' WHERE id = $1`, run.ID)
+	key := &auth.Principal{Kind: auth.KindAPIKey, Subject: "api-key:3f9c0a7e5d1b2c48", ActorKind: "api-key",
+		Grants: []auth.Grant{{Scope: auth.ScopeRepoWrite, Org: "coderpunch", Repo: "h3xinfra"},
+			{Scope: auth.ScopeRepoRead, Org: "coderpunch", Repo: "running"}}}
+	o := testOptions(e.API, testConfig("strict"))
+	o.Authenticator = seamAuth{p: key}
+	h := New(o)
+
+	b := wantError(t, do(h, "POST", "/system/v1/sync", "", "Bearer x"), 403, "")
+	if b.Reason != "Forbidden" {
+		t.Fatalf("403 body %+v", b)
+	}
+	wantError(t, do(h, "GET", "/system/v1/status", "", "Bearer x"), 403, "")
+	rows := e.audits(t, "sync.request")
+	if len(rows) != 1 || rows[0].Result != "denied" || rows[0].Actor != "api-key:3f9c0a7e5d1b2c48" ||
+		rows[0].ActorKind != "api-key" || len(rows[0].Details) != 0 {
+		t.Fatalf("audit %+v", rows)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.task`); n != 0 {
+		t.Fatal("a denied sync added a task")
+	}
+
+	if w := do(h, "POST", "/api/v1/repos/coderpunch/h3xinfra/-/jobs/run", "", "Bearer x"); w.Code != 201 {
+		t.Fatalf("repo:write: %d %s", w.Code, w.Body.String())
+	}
+	wantError(t, do(h, "POST", "/api/v1/repos/coderpunch/running/-/jobs/run", "", "Bearer x"), 403, "")
+	m := decode[map[string]any](t, do(h, "GET", "/plumbline/v1/jobs/"+run.ID.String(), "", "Bearer x"))
+	if m["podName"] != nil || m["nodeName"] != nil || m["jobId"] != run.ID.String() {
+		t.Fatalf("detail for a caller without system: %v", m)
+	}
+	wantError(t, do(h, "POST", "/plumbline/v1/jobs/"+run.ID.String()+"/cancel", "", "Bearer x"), 403, "")
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.job_cancel`); n != 0 {
+		t.Fatal("a cancel ran without repo:write")
+	}
+	// With the server secret the detail has the Pod.
+	m = decode[map[string]any](t, do(e.strict, "GET", "/plumbline/v1/jobs/"+run.ID.String(), "", authBearer))
+	if m["podName"] != "plb-job-x" || m["nodeName"] != "node-1" {
+		t.Fatalf("detail for the secret: %v", m)
+	}
+}

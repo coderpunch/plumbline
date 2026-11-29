@@ -438,7 +438,7 @@ func chk08(in *checkInput) []Problem {
 			out = append(out, problem(fmt.Sprintf("pools[%d].image", i), "%q does not match the admission pattern %s (Spec 5.8)", p.Image, re))
 		}
 		for _, name := range sortedKeys(p.Env) {
-			if err := checkJobEnvName(name, true); err != nil {
+			if err := CheckJobEnvName(name, true); err != nil {
 				out = append(out, problem(fmt.Sprintf("pools[%d].env.%s", i, name), "%v", err))
 			}
 		}

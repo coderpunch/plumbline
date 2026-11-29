@@ -289,6 +289,12 @@ func TestEventMapLists(t *testing.T) {
 			func(v *platform.RepoView) { v.RebaseLabel = "please-rebase" }, nil, ign(RulePROther)},
 		{"bot match: login without regard to case", ev(EventPush, "", push("refs/heads/renovate/x", platform.Actor{Login: "MY-RENOVATE[BOT]"})), nil, nil,
 			ign(RulePushOtherBranch)},
+		// Spec 4.5.3 term Bot: with a known bot user ID, the ID decides and
+		// the login does not.
+		{"bot match: bot login with another ID is not the bot", ev(EventPush, "", push("refs/heads/renovate/x", platform.Actor{Login: testBot.Login, ID: testBot.UserID + 1})), nil, nil,
+			enq(model.ReasonPRUpdate, RulePushBotBranch)},
+		{"bot match: bot ID with another login is the bot", ev(EventPush, "", push("refs/heads/renovate/x", platform.Actor{Login: "someone-else", ID: testBot.UserID})), nil, nil,
+			ign(RulePushOtherBranch)},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
