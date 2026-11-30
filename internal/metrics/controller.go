@@ -1,16 +1,20 @@
 package metrics
 
 import (
+	"slices"
+
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/coderpunch/plumbline/internal/model"
 )
 
-// Controller holds the metrics of the plumbline-controller leader (Spec
-// 10.4.5). They are registered at the start of the role but exported only
-// while this replica holds the lease controller: a standby exports only the
-// metrics of all roles and plumbline_leader. TakeLease and LoseLease switch
-// the export.
+// Controller holds the metrics of plumbline-controller (Spec 10.4.5). They
+// are registered at the start of the role. The leader metrics are exported
+// only while this replica holds the lease controller; TakeLease and
+// LoseLease switch the export. A standby exports only the metrics of all
+// roles, plumbline_leader and TokenOperations: the token operations of the
+// process are no leader series (D-13), because a revoke in back-off goes on
+// after a lease loss (Spec 5.5.3).
 type Controller struct {
 	gate  *gate
 	reset []interface{ Reset() } // the gauges of the leader view, cleared at a lease loss
@@ -39,7 +43,7 @@ type Controller struct {
 	JobDuration             *prometheus.HistogramVec // pool, class, outcome
 	JobRetries              *prometheus.CounterVec   // pool, cause
 	RepoInfraFailureRepeats *prometheus.CounterVec   // pool
-	TokenOperations         *prometheus.CounterVec   // op, result
+	TokenOperations         *prometheus.CounterVec   // op, result; exported also without the lease (D-13)
 	GitHubRateRemaining     *prometheus.GaugeVec     // org, resource
 	GitHubRateLimit         *prometheus.GaugeVec     // org, resource
 	GitHubRateReset         *prometheus.GaugeVec     // org, resource
@@ -66,8 +70,8 @@ type Controller struct {
 	RetentionLastSuccess  *prometheus.GaugeVec     // task
 	EventsDropped         *prometheus.CounterVec   // stream (always "typed" here), sink
 	DBTableBytes          *prometheus.GaugeVec     // table
-	Tasks                 *prometheus.CounterVec   // type, result (D-2: the labels of Spec 10.4.4)
-	TaskDuration          *prometheus.HistogramVec // type
+	Tasks                 *prometheus.CounterVec   // type, action, result (D-2, D-12: the labels of Spec 10.4.4)
+	TaskDuration          *prometheus.HistogramVec // type, action
 	WrapperInputRefused   *prometheus.CounterVec   // pool (Spec 5.9.3 rule 10)
 }
 
@@ -80,8 +84,10 @@ type LeaderSets struct {
 	RetentionTargets []string // the targets of the cleanups (Spec 3.6)
 }
 
-// NewController registers the leader metrics of plumbline-controller on reg.
-// They stay hidden until TakeLease.
+// NewController registers the metrics of plumbline-controller on reg. The
+// leader metrics stay hidden until TakeLease. TokenOperations is exported
+// from the start, with the series of its fixed label sets at 0 (Spec 10.4.1,
+// Spec 10.4.5).
 func NewController(reg prometheus.Registerer) (*Controller, error) {
 	b := newBuilder(controllerDefs)
 	m := &Controller{
@@ -137,10 +143,17 @@ func NewController(reg prometheus.Registerer) (*Controller, error) {
 		WrapperInputRefused:     b.counterVec("plumbline_job_wrapper_input_refused_total"),
 	}
 	b.checkAllUsed()
-	m.gate = &gate{cs: b.cs}
+	// D-13: the token operations count the work of the process, not of the
+	// term; Prometheus sums the replicas (Spec 10.4.5).
+	process := prometheus.Collector(m.TokenOperations)
+	m.gate = &gate{cs: slices.DeleteFunc(b.cs, func(c prometheus.Collector) bool { return c == process })}
 	if err := reg.Register(m.gate); err != nil {
 		return nil, err
 	}
+	if err := reg.Register(process); err != nil {
+		return nil, err
+	}
+	ZeroInit(m.TokenOperations, tokenOps, tokenResults)
 	// Design choice: the gauge vectors that describe the view of the leader
 	// (active jobs, gates, rate snapshots, ...) are cleared at a lease loss,
 	// so a later take on the same replica does not export old values before
@@ -168,7 +181,6 @@ func (m *Controller) TakeLease(epoch int64, sets LeaderSets) {
 	ZeroInit(m.JobFlags, strs(model.Flags))
 	ZeroInit(m.JobRetries, pools, retryCauses)
 	ZeroInit(m.RepoInfraFailureRepeats, pools)
-	ZeroInit(m.TokenOperations, tokenOps, tokenResults)
 	ZeroInit(m.LogCaptureErrors, logCaptureKinds)
 	ZeroInit(m.DepotKVACLOperations, aclOps, aclResults)
 	ZeroInit(m.RetentionDeleted, sets.RetentionTargets)

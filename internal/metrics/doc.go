@@ -8,7 +8,8 @@
 //   - plumbline-webhook: NewWebhook (Spec 10.4.3);
 //   - plumbline-api: NewAPI (Spec 10.4.4);
 //   - plumbline-controller: NewController (Spec 10.4.5), exported only while
-//     the replica holds the lease controller (TakeLease, LoseLease);
+//     the replica holds the lease controller (TakeLease, LoseLease), except
+//     plumbline_token_operations_total, which each replica exports (D-13);
 //   - depot-http: NewDepotHTTP (Spec 10.4.6).
 //
 // Each counter whose label values are a fixed set exists with the value 0

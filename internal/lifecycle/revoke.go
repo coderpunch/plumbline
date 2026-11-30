@@ -73,7 +73,9 @@ func (c *Controller) revoke(ctx context.Context, repo platform.Repository, jobID
 	}
 	// Design choice: the background revoke outlives the term (a new leader
 	// cannot revoke a token whose Secret is gone); it ends at expires_at or
-	// at the process stop (StopRevokes).
+	// at the process stop (StopRevokes). Its tries still count in
+	// plumbline_token_operations_total, which the replica exports also
+	// without the lease (Spec 10.4.5, D-13).
 	bg, stop, ok := c.revokes.start(expires)
 	if !ok {
 		c.abandonRevoke(jobID, expires)

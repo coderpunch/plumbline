@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,4 +128,38 @@ func joinLines(ls [][]byte) []byte {
 		b = append(append(b, l...), '\n')
 	}
 	return b
+}
+
+// TestRevokeCountsAfterLeaseLoss (Spec 10.4.5, D-13): a revoke in back-off
+// goes on after the term ends, and its tries still count in
+// plumbline_token_operations_total. The replica exports the counter also
+// without the lease, so PlumblineTokenRevokeFailed and the revoke result
+// stay visible (Spec 10.5.2).
+func TestRevokeCountsAfterLeaseLoss(t *testing.T) {
+	h := newHarness(t, nil)
+	h.run()
+	lost := make(chan struct{})
+	tries := make(chan struct{}, 10)
+	h.iss.revokeErrs = []error{retryableErr{true}, retryableErr{true}, nil}
+	var n atomic.Int32
+	h.iss.onRevoke = func(string) {
+		if n.Add(1) > 1 {
+			<-lost // every retry runs after the lease loss
+		}
+		tries <- struct{}{}
+	}
+	h.c.revoke(context.Background(), platform.Repository{FullName: "coderpunch/app", Organization: "coderpunch"},
+		"job-lease-loss", platform.JobToken{Value: "ghs_leaseloss", ExpiresAt: time.Now().Add(time.Hour)})
+	<-tries // the first try failed in the term
+
+	h.stop()
+	h.m.LoseLease()
+	close(lost)
+	h.eventually("the revoke passes after the lease loss", func() bool {
+		return h.counter("plumbline_token_operations_total", map[string]string{"op": "revoke", "result": "ok"}) == 1
+	})
+	if v := h.counter("plumbline_token_operations_total", map[string]string{"op": "revoke", "result": "error"}); v != 2 {
+		t.Errorf("revoke error = %v, want 2 (one try in the term, one after the lease loss)", v)
+	}
+	h.c.StopRevokes(context.Background())
 }

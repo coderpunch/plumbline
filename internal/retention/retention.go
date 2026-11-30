@@ -5,8 +5,9 @@
 // transaction (Spec 3.6.3). plumbline-api runs SessionExpire (task
 // session-expire), LogExpire (task log-expire) and InboxCleanup (the inbox
 // worker, each hour). The callers count the results in
-// plumbline_retention_deleted_total and plumbline_events_dropped_total
-// (Spec 10.4).
+// plumbline_retention_deleted_total and
+// plumbline_retention_last_success_timestamp_seconds (Recorder) and in
+// plumbline_events_dropped_total (Spec 10.4.4, Spec 10.4.5).
 package retention
 
 import (
@@ -97,7 +98,9 @@ var ControllerTargets = []string{
 	TargetEventOutbox, TargetAuditLog, TargetRepoCache, TargetRepo, TargetOrg,
 }
 
-// APITargets lists the targets of the cleanups of plumbline-api.
+// APITargets lists the targets of the cleanups of plumbline-api: the
+// series of plumbline_retention_deleted_total that the api role makes with 0
+// at its start (Spec 10.4.4, D-14).
 var APITargets = []string{TargetUISession, TargetAPIKey, TargetWebhookInbox, TargetLog}
 
 // Result is the result of one cleanup run.

@@ -108,6 +108,10 @@ func (f *fixture) load(t *testing.T, role config.Role) *config.Config {
 
 // running is one role started by start.
 type running struct {
+	// mu guards addrs: OnListen writes it from the goroutine of the role,
+	// also after start returns (the api role binds job-api only after the
+	// schema wait), while the test reads it through url.
+	mu    sync.Mutex
 	addrs map[string]string
 	done  chan error
 	stop  context.CancelFunc
@@ -130,13 +134,12 @@ func (b *syncBuffer) Write(p []byte) (int, error) {
 func start(t *testing.T, role config.Role, d roles.Deps, want ...string) *running {
 	t.Helper()
 	r := &running{addrs: map[string]string{}, done: make(chan error, 1), log: &bytes.Buffer{}}
-	var mu sync.Mutex
 	bound := make(chan struct{}, 8)
 	d.Addr = func(string, int) string { return "127.0.0.1:0" }
 	d.OnListen = func(name string, a net.Addr) {
-		mu.Lock()
+		r.mu.Lock()
 		r.addrs[name] = a.String()
-		mu.Unlock()
+		r.mu.Unlock()
 		bound <- struct{}{}
 	}
 	sb := &syncBuffer{}
@@ -151,14 +154,14 @@ func start(t *testing.T, role config.Role, d roles.Deps, want ...string) *runnin
 	go func() { r.done <- roles.Run(ctx, role, d) }()
 	deadline := time.After(20 * time.Second)
 	for {
-		mu.Lock()
+		r.mu.Lock()
 		all := true
 		for _, w := range want {
 			if _, ok := r.addrs[w]; !ok {
 				all = false
 			}
 		}
-		mu.Unlock()
+		r.mu.Unlock()
 		if all {
 			break
 		}
@@ -189,7 +192,10 @@ func (r *running) url(listener, path string) string {
 	if listener == "job-api" || listener == "https" {
 		scheme = "https"
 	}
-	return scheme + "://" + r.addrs[listener] + path
+	r.mu.Lock()
+	addr := r.addrs[listener]
+	r.mu.Unlock()
+	return scheme + "://" + addr + path
 }
 
 var insecure = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{

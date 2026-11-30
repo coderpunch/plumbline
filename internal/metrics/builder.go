@@ -132,7 +132,9 @@ func (b *builder) register(reg prometheus.Registerer) error {
 
 // gate is one collector for a set of collectors that it exposes only while
 // on. The controller uses it for its leader metrics: a standby exports only
-// the metrics of all roles and plumbline_leader (Spec 10.4.5).
+// the metrics of all roles, plumbline_leader and
+// plumbline_token_operations_total, which NewController registers outside
+// the gate (Spec 10.4.5, D-13).
 //
 // Design choice: the values stay in the process while the gate is off, so
 // a counter never goes back after a lease loss and a new take on the same

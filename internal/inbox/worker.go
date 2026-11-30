@@ -113,8 +113,12 @@ type Options struct {
 	// JobsEnqueued is plumbline_jobs_enqueued_total of metrics.Common (labels
 	// reason and result); nil counts nothing.
 	JobsEnqueued *prometheus.CounterVec
-	Timing       Timing
-	Log          *slog.Logger
+	// CleanupDone gets the number of inbox rows that each hourly cleanup
+	// deleted and its error (Spec 3.6.3). The api role counts them in the
+	// retention metrics of Spec 10.4.4 (D-14). nil counts nothing.
+	CleanupDone func(deleted int64, err error)
+	Timing      Timing
+	Log         *slog.Logger
 }
 
 // Worker is one inbox-map worker.
@@ -209,6 +213,9 @@ func (w *Worker) listen(ctx context.Context) {
 // (Spec 3.6.3: the inbox worker, each hour, batches of 1000).
 func (w *Worker) cleanup(ctx context.Context) {
 	n, err := retention.InboxCleanup(ctx, w.o.Pool, w.o.Settings.RetentionDays)
+	if w.o.CleanupDone != nil {
+		w.o.CleanupDone(n, err)
+	}
 	if err != nil && ctx.Err() == nil {
 		w.log.Warn("inbox: deleting old rows failed", "error", err.Error())
 		return

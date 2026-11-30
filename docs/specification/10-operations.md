@@ -102,7 +102,7 @@ Rule U-19 (design decision): all periodic tasks start on the controller leader. 
 | HOT, COLD, CAPPED, ALL | Controller leader | Cron | `0 * * * *`, `10 0 * * *`, `20 0 * * 0`, `30 0 1 * *`. The coderpunch COLD value is `5 * * * *`. | EE-024 to EE-027; ADR-021 |
 | Dispatcher | Controller leader | `NOTIFY plumbline_jobs`, and a poll each 5 s | — | ADR-004 |
 | Pod watch, adoption and stdout capture | Controller leader | Continuous | — | ADR-006, ADR-023 |
-| Token revoke retry | Controller leader | After a failed revoke, until the token expires | — | ADR-008 |
+| Token revoke retry | Controller replica that made the first try (started by the leader) | After a failed revoke, until the token expires or the process stops. It goes on after a lease loss (Section 10.4.5). | — | ADR-008 |
 | Valkey ACL reconcile | Controller leader | Each 30 s (initial) | Delete the users of ended jobs. Create the users of active jobs again after a `run_id` change. | Design decision of this section; ADR-009 |
 | Valkey `INFO` read | Controller leader | Each 30 s (initial) | Feeds the `plumbline_depot_kv_*` metrics and the cold-L1 rule. | Design decision of this section; I-03 |
 | GitHub `GET /rate_limit` snapshot | Controller leader | After each job. Also each 5 min (initial) while a hold is active. In M1, one snapshot of each organization each `rateLimits.github.staleAfter` ([Section 6.7](06-depot.md), design decision). | — | ADR-009 |
@@ -346,6 +346,8 @@ The API replicas compute the queue gauges from the database at each scrape, with
 | `plumbline_task_queue_size` | gauge | `type`, `executor` | Tasks that wait | EE-048 |
 | `plumbline_tasks_total` | counter | `type`, `action`, `result` | Tasks by result: `success`, `failed` and `cancelled` as in `task_history.result` ([Section 3.2](03-data-model.md)), and `retried` for a failure that is not final. `type` is `task.type` and `action` is `task.action` ([Section 4.10](04-discovery-scheduling.md)) | EE-048 |
 | `plumbline_task_duration_seconds` | histogram | `type`, `action` | Task run time | — |
+| `plumbline_retention_deleted_total` | counter | `target` | Rows or log objects that a cleanup of `plumbline-api` deleted. `target`: `log` (the log objects of the task `log-expire`), `ui_session` and `api_key` (the task `session-expire`), `webhook_inbox` (the inbox cleanup of [Section 3.6](03-data-model.md)). The series of each target exists with 0 from the start. | EE-102, EE-103 |
+| `plumbline_retention_last_success_timestamp_seconds` | gauge | `task` | End of the last cleanup of this replica without errors. `task`: `log-expire`, `session-expire`, `inbox-cleanup` (the hourly delete of the inbox worker, which has no task row). The series of a task is absent until the first such cleanup of the replica. | EE-102, EE-103 |
 | `plumbline_ingest_total` | counter | `kind`, `result` | Job uploads. `kind`: `log`, `report`, `repo-cache`, `stats`. `result`: `stored`, `kept-old`, `too-large` (`413` `upload-too-large`), `invalid` (`400` `invalid-body`, `415`, and `422` `content-sha256-mismatch`), `unauthorized` (`401`), `conflict` (`409`, for example `attempt-not-active`), `error`. [Section 7.5](07-api-reporting-events.md) gives the codes. | EE-063 |
 | `plumbline_ingest_bytes_total` | counter | `kind` | Bytes of the accepted uploads | — |
 | `plumbline_repo_cache_requests_total` | counter | `result` | Repository cache reads of jobs (`hit`, `miss`) | EE-233 |
@@ -370,9 +372,11 @@ The API replicas compute the queue gauges from the database at each scrape, with
 The two job statistics histograms use data from the VM. A job can send false values. Use them only to size the classes. (Design decision.)
 
 The ingest field checks of [Section 7.6](07-api-reporting-events.md) write warnings to the log of `plumbline-api` only. No metric counts them. A refused upload counts in `plumbline_ingest_total` with its `result`. (Design decision.)
+
+The two retention metrics have the names and the labels of Section 10.4.5. `plumbline-api` exports the targets and the tasks of its own cleanups. The controller exports the targets and the task of its task `retention`. Thus each target and each task comes from one role only. A run of the task `log-expire` or `session-expire` runs on one API replica at a time. Each API replica runs `inbox-cleanup` (its inbox worker). Use `sum by (target)` for the deleted rows and `max by (task)` over the replicas for the last success. (Design decision.)
 ### 10.4.5 Metrics of `plumbline-controller`
 
-The leader exports the job and dispatch metrics. A standby exports only the metrics of all roles and `plumbline_leader`.
+The leader exports the job and dispatch metrics. A standby exports only the metrics of all roles, `plumbline_leader` and `plumbline_token_operations_total`.
 
 | Metric | Type | Labels | Meaning | EE row |
 | --- | --- | --- | --- | --- |
@@ -401,7 +405,7 @@ The leader exports the job and dispatch metrics. A standby exports only the metr
 | `plumbline_job_wrapper_input_refused_total` | counter | `pool` | Jobs whose wrapper refused the job input with exit code 80 (rule 10 of [Section 5.9.3](05-execution.md), ADR-035). The series of each pool exists with 0 from the start. | — |
 | `plumbline_job_retries_total` | counter | `pool`, `cause` | Retries (`infra-failure`, `access-token-error`) | EE-075 |
 | `plumbline_repo_infra_failure_repeats_total` | counter | `pool` | One increase each time a repository gets its second infrastructure failure in a row (ADR-022) | — |
-| `plumbline_token_operations_total` | counter | `op`, `result` | Token mint and revoke (`mint`, `revoke`; `ok`, `expired`, `error`) | EE-003 |
+| `plumbline_token_operations_total` | counter | `op`, `result` | Token mints and revokes of this process (`mint`, `revoke`; `ok`, `expired`, `error`). Each replica exports it, also without the lease. The series exist with 0 from the start of the role. | EE-003 |
 | `plumbline_github_rate_remaining` | gauge | `org`, `resource` | Last `GET /rate_limit` value (`core`, `graphql`) | EE-013 |
 | `plumbline_github_rate_limit` | gauge | `org`, `resource` | Limit of the same snapshot | EE-013 |
 | `plumbline_github_rate_reset_timestamp_seconds` | gauge | `org`, `resource` | Reset time of the same snapshot | EE-013 |
@@ -420,12 +424,14 @@ The leader exports the job and dispatch metrics. A standby exports only the metr
 | `plumbline_depot_kv_restarts_total` | counter | — | Changes of the Valkey `run_id` | ADR-009 |
 | `plumbline_depot_kv_acl_users` | gauge | — | Per-job ACL users | ADR-009 |
 | `plumbline_depot_kv_acl_operations_total` | counter | `op`, `result` | ACL operations (`create`, `delete`, `recreate`) | ADR-009 |
-| `plumbline_retention_deleted_total` | counter | `target` | Rows or log objects that a cleanup deleted | EE-102, EE-103 |
-| `plumbline_retention_last_success_timestamp_seconds` | gauge | `task` | End of the last cleanup without errors | EE-102, EE-103 |
+| `plumbline_retention_deleted_total` | counter | `target` | Rows that the task `retention` deleted. `target`: the tables of the controller cleanups of [Section 3.6](03-data-model.md). Section 10.4.4 gives the targets of `plumbline-api`. | EE-102, EE-103 |
+| `plumbline_retention_last_success_timestamp_seconds` | gauge | `task` | End of the last cleanup without errors. `task`: `retention`. Section 10.4.4 gives the tasks of `plumbline-api`. | EE-102, EE-103 |
 | `plumbline_tasks_total` | counter | `type`, `action`, `result` | Tasks of the executor `controller` by action and result. Examples of `action` are `app-sync`, `schedule-fire` and `retention` ([Section 4.10](04-discovery-scheduling.md)). The names, the labels and the values are those of Section 10.4.4. | EE-048 |
 | `plumbline_task_duration_seconds` | histogram | `type`, `action` | Run time of the tasks of the executor `controller`, as in Section 10.4.4 | — |
 | `plumbline_events_dropped_total` | counter | `stream`, `sink` | Lost events of the typed stream: `event_outbox` rows that the history cleanup deleted while they still named the sink in `pending_sinks` (`stream="typed"`, [Section 3.6](03-data-model.md)) | ADR-015 |
 | `plumbline_db_table_bytes` | gauge | `table` | `pg_total_relation_size` of each table of the schema `plumbline`, read each 10 min (initial) with the query of [Section 3.9.2](03-data-model.md) | EE-092 |
+
+`plumbline_token_operations_total` counts the token operations of the process, not of the lease term. A revoke in back-off goes on after a lease loss until the token expires or the process stops ([Section 5.5](05-execution.md)). Its tries still count, and the replica exports them without the lease. Thus each controller replica exports the counter, and the alert `PlumblineTokenRevokeFailed` takes the sum of the replicas (Section 10.5). (Design decision.)
 
 The controller reads Valkey `INFO` itself with its admin connection (I-03). Plumbline thus needs no separate Valkey exporter image. (Design decision of this section.) The `plumbline_depot_kv_*` gauges have no series before the first `INFO` read. (Design decision.)
 
@@ -573,7 +579,7 @@ groups:
 
 The memory peak of one job is `max_over_time(plumbline:job_memory_working_set_bytes{job_id="<jobId>"}[1h])`. The working set is a sample each 30 s. A short peak between two samples does not show. Use these values to size the classes, together with the outcome `kernel-out-of-memory`.
 
-Sources: ADR-010, ADR-011, ADR-015, ADR-019, ADR-022, ADR-023, ADR-025, ADR-026, ADR-030, ADR-031, ADR-034; OD-4; Appendix A; I-03, I-08 (Section 2.5); r1 EE-013, EE-033, EE-035, EE-043, EE-068, EE-092, EE-113, EE-198 to EE-205, U-24; r2 §7.5; r3 §5.11, §7; P1 §7.8; P2 §6.8, §7.11; Renovate spec Section 6.11; Sections 3.2.8, 3.6, 3.9.2, 6.10, 7.6, 7.9, 12.2.6, 12.7.1; `renovate-ce-ee/docs/prometheus-metrics.md:L1-L154`; `renovate-ce-ee/docs/openapi-enterprise.yaml:L59-L71` (`/metrics` without security); `renovate-ce-ee/docs/openapi-enterprise.yaml:L2528-L2553` (23 job reasons); `terraform/layers/22-monitoring/gha-runners-monitoring.tf:L1-L24`; `terraform/layers/22-monitoring/kube-prometheus-stack-values.yaml:L287-L300`.
+Sources: ADR-010, ADR-011, ADR-015, ADR-019, ADR-022, ADR-023, ADR-025, ADR-026, ADR-030, ADR-031, ADR-034; OD-4; Appendix A; I-03, I-08 (Section 2.5); r1 EE-013, EE-033, EE-035, EE-043, EE-068, EE-092, EE-113, EE-198 to EE-205, U-24; r2 §7.5; r3 §5.11, §7; P1 §7.8; P2 §6.8, §7.11; Renovate spec Section 6.11; Sections 3.2.8, 3.6, 3.9.2, 5.5.3, 6.10, 7.6, 7.9, 12.2.6, 12.7.1; `renovate-ce-ee/docs/prometheus-metrics.md:L1-L154`; `renovate-ce-ee/docs/openapi-enterprise.yaml:L59-L71` (`/metrics` without security); `renovate-ce-ee/docs/openapi-enterprise.yaml:L2528-L2553` (23 job reasons); `terraform/layers/22-monitoring/gha-runners-monitoring.tf:L1-L24`; `terraform/layers/22-monitoring/kube-prometheus-stack-values.yaml:L287-L300`.
 
 ## 10.5 Alerts
 
@@ -1383,7 +1389,7 @@ The token is valid until it expires, at most 1 h after the mint (ADR-008). The c
 
 Actions:
 
-1. Read the controller log for the revoke error and the job ID.
+1. Read the logs of all controller replicas for the revoke error and the job ID. A replica that lost the lease goes on with its revokes in back-off and counts them (Section 10.4.5).
 2. If GitHub is down, wait. The token expires by itself.
 3. If the revoke fails for another reason and the job VM is still there, delete the job Pod.
 

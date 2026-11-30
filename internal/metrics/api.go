@@ -21,8 +21,10 @@ type API struct {
 	WebhookInboxBacklog     prometheus.Gauge
 	WebhookInboxOldest      prometheus.Gauge
 	TaskQueueSize           *prometheus.GaugeVec     // type, executor
-	Tasks                   *prometheus.CounterVec   // type, result
-	TaskDuration            *prometheus.HistogramVec // type
+	Tasks                   *prometheus.CounterVec   // type, action, result
+	TaskDuration            *prometheus.HistogramVec // type, action
+	RetentionDeleted        *prometheus.CounterVec   // target (D-14)
+	RetentionLastSuccess    *prometheus.GaugeVec     // task (D-14); no series until the first cleanup without errors
 	Ingest                  *prometheus.CounterVec   // kind, result
 	IngestBytes             *prometheus.CounterVec   // kind
 	RepoCacheRequests       *prometheus.CounterVec   // result
@@ -49,6 +51,7 @@ type API struct {
 type APISets struct {
 	Sinks                []string // the configured event sinks
 	RemediateScanResults []string // the results of the remediate-scan task
+	RetentionTargets     []string // the targets of the cleanups of plumbline-api (Spec 10.4.4): retention.APITargets
 }
 
 // NewAPI registers the metrics of plumbline-api on reg and makes the series
@@ -68,6 +71,8 @@ func NewAPI(reg prometheus.Registerer, sets APISets) (*API, error) {
 		TaskQueueSize:           b.gaugeVec("plumbline_task_queue_size"),
 		Tasks:                   b.counterVec("plumbline_tasks_total"),
 		TaskDuration:            b.histogramVec("plumbline_task_duration_seconds"),
+		RetentionDeleted:        b.counterVec("plumbline_retention_deleted_total"),
+		RetentionLastSuccess:    b.gaugeVec("plumbline_retention_last_success_timestamp_seconds"),
 		Ingest:                  b.counterVec("plumbline_ingest_total"),
 		IngestBytes:             b.counterVec("plumbline_ingest_bytes_total"),
 		RepoCacheRequests:       b.counterVec("plumbline_repo_cache_requests_total"),
@@ -93,6 +98,7 @@ func NewAPI(reg prometheus.Registerer, sets APISets) (*API, error) {
 	}
 	classes := strs(model.SizeClasses)
 	ZeroInit(m.Tasks, strs(model.TaskTypes), taskActions(model.ExecutorAPI), append(strs(model.TaskResults), taskRetried))
+	ZeroInit(m.RetentionDeleted, sets.RetentionTargets)
 	ZeroInit(m.Ingest, ingestKinds, ingestResults)
 	ZeroInit(m.IngestBytes, ingestKinds)
 	ZeroInit(m.RepoCacheRequests, hitMiss)

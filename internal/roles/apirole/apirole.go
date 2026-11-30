@@ -92,7 +92,7 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 		return err
 	}
 
-	am, err := metrics.NewAPI(d.Registry, metrics.APISets{Sinks: cfg.Events.Sinks})
+	am, err := metrics.NewAPI(d.Registry, apiSets(cfg.Events.Sinks))
 	if err != nil {
 		return err
 	}
@@ -167,6 +167,7 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 		Pool: pool, Mapper: d.Platform.NewEventMapper(), Jobs: jobs, Tasks: taskQueue,
 		Settings: inbox.SettingsFrom(cfg), Priority: priority,
 		SuspectPush: am.SuspectPush, JobsEnqueued: p.Common.JobsEnqueued, Log: d.Log.With("component", "inbox"),
+		CleanupDone: inboxDone(recorder(am, d.Now)),
 	})
 	if err != nil {
 		return err
@@ -256,19 +257,9 @@ func newTaskRunner(d *rolebase.Deps, pool *pgxpool.Pool, stores *logstore.Stores
 	if err != nil {
 		return nil, err
 	}
-	ing := ingest.New(opts)
-	handlers := map[model.TaskAction]tasks.Handler{
-		model.TaskIngest: ing,
-		model.TaskPurge:  tasks.PurgeHandler{Queue: jobs},
-		model.TaskLogExpire: tasks.HandlerFunc(func(ctx context.Context, _ tasks.Run) error {
-			_, err := retention.LogExpire(ctx, pool, stores.Delete)
-			return err
-		}),
-		model.TaskSessionExpire: tasks.HandlerFunc(func(ctx context.Context, _ tasks.Run) error {
-			_, err := retention.SessionExpire(ctx, pool)
-			return err
-		}),
-	}
+	handlers := cleanupHandlers(pool, stores.Delete, recorder(am, d.Now))
+	handlers[model.TaskIngest] = ingest.New(opts)
+	handlers[model.TaskPurge] = tasks.PurgeHandler{Queue: jobs}
 	for a, h := range handlers {
 		if err := r.Register(a, h); err != nil {
 			return nil, err
@@ -278,6 +269,45 @@ func newTaskRunner(d *rolebase.Deps, pool *pgxpool.Pool, stores *logstore.Stores
 		return nil, fmt.Errorf("the api task runner has no handler for %v", m)
 	}
 	return r, nil
+}
+
+// apiSets are the fixed label sets of the metrics of plumbline-api: the
+// configured event sinks and the targets of the api cleanups (Spec 10.4.4).
+func apiSets(sinks []string) metrics.APISets {
+	return metrics.APISets{Sinks: sinks, RetentionTargets: retention.APITargets}
+}
+
+// recorder counts the api cleanups in the retention metrics of Spec 10.4.4
+// (D-14).
+func recorder(am *metrics.API, now func() time.Time) retention.Recorder {
+	return retention.Recorder{Deleted: am.RetentionDeleted, LastSuccess: am.RetentionLastSuccess, Now: now}
+}
+
+// cleanupHandlers are the handlers of the api cleanup tasks log-expire and
+// session-expire (Spec 3.6.3). Each run counts its deleted log objects
+// (target log) or rows (targets ui_session, api_key) and, without errors,
+// sets the last-success time of its task (Spec 10.4.4, D-14).
+func cleanupHandlers(pool *pgxpool.Pool, del retention.DeleteFunc, rec retention.Recorder) map[model.TaskAction]tasks.Handler {
+	return map[model.TaskAction]tasks.Handler{
+		model.TaskLogExpire: tasks.HandlerFunc(func(ctx context.Context, _ tasks.Run) error {
+			n, err := retention.LogExpire(ctx, pool, del)
+			rec.Done(retention.TaskLogExpire, map[string]int64{retention.TargetLog: n}, err)
+			return err
+		}),
+		model.TaskSessionExpire: tasks.HandlerFunc(func(ctx context.Context, _ tasks.Run) error {
+			res, err := retention.SessionExpire(ctx, pool)
+			rec.Done(retention.TaskSessionExpire, res.Deleted, err)
+			return err
+		}),
+	}
+}
+
+// inboxDone counts the hourly inbox cleanup of the inbox worker (target
+// webhook_inbox, task inbox-cleanup; Spec 10.4.4, D-14).
+func inboxDone(rec retention.Recorder) func(int64, error) {
+	return func(n int64, err error) {
+		rec.Done(retention.TaskInboxCleanup, map[string]int64{retention.TargetWebhookInbox: n}, err)
+	}
 }
 
 // inboxGauges keeps the inbox gauges of Spec 10.4.4 up to date:

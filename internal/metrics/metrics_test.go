@@ -219,10 +219,10 @@ func TestCatalogueMatchesSpec(t *testing.T) {
 		names[r.name] = true
 	}
 	// Spec 10.4: 104 metric names; plumbline_events_dropped_total,
-	// plumbline_tasks_total and plumbline_task_duration_seconds are in two
-	// tables (Spec 10.4.4 and Spec 10.4.5).
-	if len(names) != 104 || len(rows) != 107 {
-		t.Fatalf("parsed %d names in %d rows, want 104 in 107", len(names), len(rows))
+	// plumbline_tasks_total, plumbline_task_duration_seconds and the two
+	// retention metrics (D-14) are in two tables (Spec 10.4.4 and Spec 10.4.5).
+	if len(names) != 104 || len(rows) != 109 {
+		t.Fatalf("parsed %d names in %d rows, want 104 in 109", len(names), len(rows))
 	}
 	for role, sections := range roleSections {
 		t.Run(role, func(t *testing.T) {
@@ -433,6 +433,10 @@ func TestZeroInitFromRoleStart(t *testing.T) {
 			{"plumbline_rbac_cache_requests_total", nil, 4, 0},
 			{"plumbline_graphql_requests_total", nil, 12, 0},
 			{"plumbline_remediate_scans_total", map[string]string{"result": "success"}, 1, 0},
+			// D-14 (Spec 10.4.4): the targets of the cleanups of plumbline-api.
+			{"plumbline_retention_deleted_total", nil, 4, 0},
+			{"plumbline_retention_deleted_total", map[string]string{"target": "log"}, 1, 0},
+			{"plumbline_retention_deleted_total", map[string]string{"target": "job_history"}, 0, 0},
 		}},
 		{"depot-http", []zeroCase{
 			{"plumbline_depot_http_purges_total", nil, 2, 0},
@@ -450,7 +454,8 @@ func TestZeroInitFromRoleStart(t *testing.T) {
 			case "webhook":
 				_, err = NewWebhook(reg, []string{"github"}, []string{"push", "installation"})
 			case "api":
-				_, err = NewAPI(reg, APISets{Sinks: []string{"kafka", "webhook"}, RemediateScanResults: []string{"success"}})
+				_, err = NewAPI(reg, APISets{Sinks: []string{"kafka", "webhook"}, RemediateScanResults: []string{"success"},
+					RetentionTargets: []string{"ui_session", "api_key", "webhook_inbox", "log"}})
 			case "depot-http":
 				_, err = NewDepotHTTP(reg)
 			}
@@ -462,11 +467,11 @@ func TestZeroInitFromRoleStart(t *testing.T) {
 	}
 }
 
-// TestControllerLease: a standby exports only the metrics of all roles and
-// plumbline_leader (Spec 10.4.5). Each lease take makes the leader series of
-// the counters with fixed label sets with 0 (Spec 10.4.1), including the
-// counters of the first-event alerts PlumblineJobInfraFailuresRepeated,
-// PlumblineJobPodCreateDenied, PlumblineTokenRevokeFailed and
+// TestControllerLease: a standby exports only the metrics of all roles,
+// plumbline_leader and plumbline_token_operations_total (Spec 10.4.5, D-13).
+// Each lease take makes the leader series of the counters with fixed label
+// sets with 0 (Spec 10.4.1), including the counters of the first-event
+// alerts PlumblineJobInfraFailuresRepeated, PlumblineJobPodCreateDenied and
 // PlumblineEventsDropped (typed stream) of Spec 10.5.2.
 func TestControllerLease(t *testing.T) {
 	reg := prometheus.NewPedanticRegistry()
@@ -482,7 +487,7 @@ func TestControllerLease(t *testing.T) {
 	leaderOnly := func(mfs map[string]*dto.MetricFamily) []string {
 		var out []string
 		for _, d := range controllerDefs {
-			if _, ok := mfs[d.name]; ok {
+			if _, ok := mfs[d.name]; ok && d.name != "plumbline_token_operations_total" {
 				out = append(out, d.name)
 			}
 		}
@@ -495,6 +500,13 @@ func TestControllerLease(t *testing.T) {
 	if _, ok := mfs["plumbline_leader"]; !ok {
 		t.Fatal("standby does not export plumbline_leader")
 	}
+	// D-13 (Spec 10.4.5): the token operations of the process are no leader
+	// series; their series exist with 0 from the start of the role, so the
+	// first event fires PlumblineTokenRevokeFailed (Spec 10.5.2).
+	checkZero(t, mfs, []zeroCase{
+		{"plumbline_token_operations_total", map[string]string{"op": "revoke", "result": "error"}, 1, 0},
+		{"plumbline_token_operations_total", nil, 6, 0},
+	})
 
 	sets := LeaderSets{
 		Pools:            []string{"default", "untrusted"},
@@ -546,6 +558,13 @@ func TestControllerLease(t *testing.T) {
 	if got := leaderOnly(mfs); len(got) != 0 {
 		t.Fatalf("after the lease loss the replica exports %v", got)
 	}
+	// D-13 (Spec 10.4.5): a revoke that goes on after the lease loss still
+	// counts, and the replica exports it without the lease.
+	ctl.TokenOperations.WithLabelValues("revoke", "ok").Inc()
+	checkZero(t, gather(t, reg), []zeroCase{
+		{"plumbline_token_operations_total", map[string]string{"op": "revoke", "result": "error"}, 1, 1},
+		{"plumbline_token_operations_total", map[string]string{"op": "revoke", "result": "ok"}, 1, 1},
+	})
 	ctl.TakeLease(9, sets)
 	checkZero(t, gather(t, reg), []zeroCase{
 		{"plumbline_leader_epoch", nil, 1, 9},
