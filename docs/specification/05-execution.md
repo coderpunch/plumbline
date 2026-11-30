@@ -426,6 +426,8 @@ stringData:
     OSV_OFFLINE_DATABASE_URL=https://depot-http.plumbline.svc:8443/m/github.com/renovatebot/osv-offline/releases/latest/download/osv-offline.zip
     PLUMBLINE_JOB_ID=<jobId>
     PLUMBLINE_REPO_CACHE_FILE=/tmp/renovate/cache/renovate/repository/github/coderpunch/h3xinfra-apps.json
+    PLUMBLINE_CACHE_RESTORE_TIMEOUT=30
+    PLUMBLINE_CACHE_UPLOAD_ATTEMPTS=3
     PLUMBLINE_REPORT_FILE=/tmp/plumbline/report.json
     PLUMBLINE_LOG_MAX_BYTES=134217728
     PLUMBLINE_REPORT_MAX_BYTES=16777216
@@ -475,6 +477,8 @@ This table is the list of the job-internal `PLUMBLINE_*` names. The controller w
 | `PLUMBLINE_LOG_MAX_BYTES` | Cap of `PUT /job/v1/log`, initial `134217728` | `limits.uploads.logMaxBytes` |
 | `PLUMBLINE_REPORT_MAX_BYTES` | Cap of `PUT /job/v1/report`, initial `16777216` | `limits.uploads.reportMaxBytes` |
 | `PLUMBLINE_CACHE_MAX_BYTES` | Cap of `PUT /job/v1/repo-cache`, initial `33554432` | `depot.state.maxBytes` |
+| `PLUMBLINE_CACHE_RESTORE_TIMEOUT` | Time limit in seconds of `GET /job/v1/repo-cache`, initial `30`. The controller writes it with `PLUMBLINE_REPO_CACHE_FILE`. | `depot.state.restoreTimeout` |
+| `PLUMBLINE_CACHE_UPLOAD_ATTEMPTS` | Tries of `PUT /job/v1/repo-cache`, initial `3`. The controller writes it with `PLUMBLINE_REPO_CACHE_FILE`. | `depot.state.uploadAttempts` |
 | `PLUMBLINE_DISK_FILTERS` | The disk filter, entries separated by spaces | `limits.diskUsage.filter` |
 | `PLUMBLINE_DISK_WARN_THRESHOLD` | The warning threshold in percent | `limits.diskUsage.warnThresholdPercent` |
 | `PLUMBLINE_RELEASE` | The Plumbline release. It is a build argument of the job image, not a line of the `env` key. It sets the label `plumbline.h3x.cat/release` (Section 5.3.1). | CI of the job image |
@@ -500,12 +504,12 @@ Sources: design Part C.1, C.4; ADR-006, ADR-007, ADR-008, ADR-019, ADR-025, ADR-
 
 ### 5.3.1 Image
 
-The job image is `ghcr.io/coderpunch/plumbline-job:<renovate-version>` (ADR-007). It is the default (slim) Renovate image with two additions. It has no CA of a deployment, so one image works for each deployment (ADR-027). The Dockerfile lives in the Plumbline repository.
+The job image is `ghcr.io/coderpunch/plumbline-job:<renovate-version>` (ADR-007). It is the default (slim) Renovate image with two additions. It has no CA of a deployment, so one image works for each deployment (ADR-027). The Dockerfile is `images/job/Dockerfile` of the Plumbline repository. Its build context is the directory `images/`.
 
 ```dockerfile
 # syntax=docker/dockerfile:1
 # Renovate updates this digest through a normal pull request. It never automerges it.
-FROM ghcr.io/renovatebot/renovate:45.3.2@sha256:<index digest>
+FROM ghcr.io/renovatebot/renovate:45.3.2@sha256:d0358088501c7665688673c8932474b02517941703a16e970e8b4fcf235299cb
 
 ARG PLUMBLINE_RELEASE
 # No CA of a deployment in the image. The wrapper reads the internal CA of
@@ -515,7 +519,7 @@ ENV RENOVATE_X_EXEC_GPID_HANDLE=true
 LABEL plumbline.h3x.cat/renovate-version="45.3.2" \
       plumbline.h3x.cat/job-protocol="1" \
       plumbline.h3x.cat/release="${PLUMBLINE_RELEASE}" \
-      plumbline.h3x.cat/dockerfile="https://github.com/coderpunch/plumbline/blob/main/job/Dockerfile"
+      plumbline.h3x.cat/dockerfile="https://github.com/coderpunch/plumbline/blob/main/images/job/Dockerfile"
 USER 12021
 ```
 
@@ -562,7 +566,7 @@ The wrapper is a bash script of approximately 200 lines. It has two modes. The P
 4. It gets the repository cache from `GET /job/v1/repo-cache` with a timeout of 30 s. It writes the file to the `local` path of the CLI (Renovate spec Section 5.7). A `404` means that no cache exists. Another error gives a warning, and the run starts cold. Without `PLUMBLINE_REPO_CACHE_FILE`, the wrapper skips this step and the cache upload ([Section 6.2](06-depot.md)).
 5. It runs `/usr/local/sbin/renovate` and keeps its exit code. If `RENOVATE_NODE_OPTIONS` has a value, the CLI process gets it as `NODE_OPTIONS`. This is the EE meaning of the name (EE-070; renovate-ce-ee/docs/tls.md:L293-L298). The OSS image does not read `RENOVATE_NODE_OPTIONS` (renovate/tools/docker/bin/renovate:L13). A SIGTERM before this step ends the wrapper with 143 and no upload.
 6. It measures the two work disks with `df`. It logs a warning for each disk above the threshold (EE-068).
-7. It uploads, in this order, each with a size cap: the disk data, the debug log, the report, and the repository cache. Before the upload of the debug log and the report, it replaces each value of the Secret key `redact` with `**redacted**`. If this step fails, that file does not go up. The cache goes up only after exit code 0 or a `Repository finished` line, and never after SIGTERM (P3 §5.5). An unchanged cache does not go up.
+7. It uploads, in this order, each with a size cap: the disk data, the debug log, the report, and the repository cache. Before the upload of the debug log and the report, it replaces each value of the Secret key `redact` with `**redacted**`. If this step fails, that file does not go up. A report that is larger than its cap after this step does not go up. The cache goes up only after exit code 0 or a `Repository finished` line, and never after SIGTERM (P3 §5.5). An unchanged cache does not go up.
 8. It exits with the exit code of the CLI, or with 143 after SIGTERM.
 
 Each upload has the header `Plumbline-Content-SHA256` with the SHA-256 of the decoded body. The job API checks it for the repository cache (Section 6.2). Each upload has at most 3 tries. The job API answers `400` with the code `invalid-body` for a report or a repository cache whose format it cannot read. It answers `422` only for a `Plumbline-Content-SHA256` value that does not match ([Section 7.5](07-api-reporting-events.md)). The wrapper logs each answer that is not `2xx` and continues.
@@ -612,7 +616,7 @@ set -u
 readonly JOB_DIR="${PLUMBLINE_JOB_DIR:?PLUMBLINE_JOB_DIR is not set}"
 readonly WORK=/tmp/plumbline
 readonly EXPORT_RE='^(LOG_LEVEL|LOG_FORMAT|LOG_FILE|LOG_FILE_LEVEL|LOG_CONTEXT|RENOVATE_CONFIG_FILE|RENOVATE_REDIS_URL|RENOVATE_X_[A-Z0-9_]+|URL_REPLACE_[0-9]+_(FROM|TO)|OSV_OFFLINE_[A-Z0-9_]+|NODE_OPTIONS|RENOVATE_NODE_OPTIONS|RENOVATE_NODE_ARGS|PIP_INDEX_URL|HTTP_PROXY|HTTPS_PROXY|NO_PROXY)$'
-readonly SETTING_RE='^PLUMBLINE_(JOB_ID|REPO_CACHE_FILE|REPORT_FILE|LOG_MAX_BYTES|REPORT_MAX_BYTES|CACHE_MAX_BYTES|DISK_WARN_THRESHOLD|DISK_FILTERS)$'
+readonly SETTING_RE='^PLUMBLINE_(JOB_ID|REPO_CACHE_FILE|REPORT_FILE|LOG_MAX_BYTES|REPORT_MAX_BYTES|CACHE_MAX_BYTES|CACHE_RESTORE_TIMEOUT|CACHE_UPLOAD_ATTEMPTS|DISK_WARN_THRESHOLD|DISK_FILTERS)$'
 
 # One JSON line on stdout in the bunyan shape of the CLI (30 info, 40 warn, 50 error).
 say() { printf '{"name":"plumbline-job","level":%d,"msg":"%s","time":"%s"}\n' "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"; }
@@ -703,9 +707,14 @@ if [ -n "${RENOVATE_REDIS_URL:-}" ]; then
 fi
 
 # 4. Get the repository cache, if the pool uses depot-state. HTTP 404 means that no cache exists.
+# depot.state.restoreTimeout and depot.state.uploadAttempts (Section 6.2 steps 1 and 6)
+# come with the cache file; the image has no own default.
 restored_sha=""
 if [ -n "${PLUMBLINE_REPO_CACHE_FILE:-}" ]; then
-  code="$(curl -sS --proto '=https' --max-time 30 --retry 2 --retry-connrefused --compressed \
+  [[ "${PLUMBLINE_CACHE_RESTORE_TIMEOUT:-}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && \
+    [[ "${PLUMBLINE_CACHE_UPLOAD_ATTEMPTS:-}" =~ ^[1-9][0-9]*$ ]] || \
+    { say 50 "job settings of the repository cache are absent or not valid"; exit 80; }
+  code="$(curl -sS --proto '=https' --max-time "$PLUMBLINE_CACHE_RESTORE_TIMEOUT" --retry 2 --retry-connrefused --compressed \
     -H @<(auth) -o "$WORK/cache.in" -w '%{http_code}' "$JOB_API/job/v1/repo-cache")" || code=000
   case "$code" in
     200) mkdir -p "$(dirname "$PLUMBLINE_REPO_CACHE_FILE")" && mv "$WORK/cache.in" "$PLUMBLINE_REPO_CACHE_FILE"
@@ -749,25 +758,31 @@ done < <(df --output=source,target,size,used,pcent -B1 /tmp /opt/containerbase |
 sig=false; [ "$term" -eq 1 ] && sig=true
 printf '{"exitCode":%d,"sigterm":%s,"disks":[%s]}\n' "$rc" "$sig" "$disks" > "$WORK/stats.json"
 
-# 7. Upload the results with size caps, at most 3 tries each. The job API applies the same caps.
+# 7. Upload the results with size caps, at most 3 tries each (the repository cache: PLUMBLINE_CACHE_UPLOAD_ATTEMPTS).
+#    The job API applies the same caps.
 # redact replaces each line of the Secret key redact with **redacted**, the text of the CLI.
 # Node.js is the runtime of the CLI in the image (renovate/tools/docker/Dockerfile:L99-L102).
 redact() { # $1 file, changed in place
   [ -s "$JOB_DIR/redact" ] || return 0
   /usr/local/renovate/node -e '
     const fs = require("fs");
-    const values = fs.readFileSync(process.argv[1], "utf8").split("\n").filter((v) => v.length >= 8);
+    // Longest first: a value that is a part of a longer value must not cut the longer one.
+    const values = fs.readFileSync(process.argv[1], "utf8").split("\n").filter((v) => v.length >= 8)
+      .sort((a, b) => b.length - a.length);
     let text = fs.readFileSync(process.argv[2], "utf8");
     for (const v of values) text = text.split(v).join("**redacted**");
     fs.writeFileSync(process.argv[2], text);' "$JOB_DIR/redact" "$1"
 }
-put() { # $1 API path, $2 file, $3 cap in bytes, $4 options: "tail" keeps the end of a large file, "redact"
-  local path="$1" file="$2" cap="$3" opts=" ${4:-} " size sha extra=()
+put() { # $1 API path, $2 file, $3 cap in bytes, $4 options: "tail" keeps the end of a large file, "redact",
+         # $5 tries (default 3); curl repeats only a timeout, a refused connection or 408/429/5xx
+  local path="$1" file="$2" cap="$3" opts=" ${4:-} " tries="${5:-3}" size sha extra=()
   [ -s "$file" ] || return 0
   size="$(stat -c %s "$file")"
+  # A cut can fall inside a line and inside a redact value. No value holds a line feed,
+  # so the kept end starts after the first line feed: it holds no part of a cut value.
   if [ "$size" -gt "$cap" ]; then
     if [[ "$opts" != *" tail "* ]]; then say 40 "upload $path skipped: over the size cap"; return 0; fi
-    tail -c "$cap" "$file" > "$WORK/put.raw"
+    tail -c "$cap" "$file" | tail -n +2 > "$WORK/put.raw"
     extra=(-H 'Plumbline-Truncated: true')
   else
     cp "$file" "$WORK/put.raw"
@@ -775,9 +790,18 @@ put() { # $1 API path, $2 file, $3 cap in bytes, $4 options: "tail" keeps the en
   if [[ "$opts" == *" redact "* ]] && ! redact "$WORK/put.raw"; then
     rm -f "$WORK/put.raw"; say 40 "upload $path skipped: the redaction failed"; return 0
   fi
+  # **redacted** is longer than a value of 8 to 11 bytes: the redacted text can pass the cap.
+  if [ "$(stat -c %s "$WORK/put.raw")" -gt "$cap" ]; then
+    if [[ "$opts" != *" tail "* ]]; then rm -f "$WORK/put.raw"; say 40 "upload $path skipped: over the size cap"; return 0; fi
+    tail -c "$cap" "$WORK/put.raw" | tail -n +2 > "$WORK/put.cut"; mv "$WORK/put.cut" "$WORK/put.raw"
+    extra=(-H 'Plumbline-Truncated: true')
+  fi
+  if [ ! -s "$WORK/put.raw" ]; then
+    rm -f "$WORK/put.raw"; say 40 "upload $path skipped: no whole line in the kept end"; return 0
+  fi
   sha="$(sha256sum "$WORK/put.raw" | cut -d' ' -f1)"
   gzip -c "$WORK/put.raw" > "$WORK/put.gz"
-  code="$(curl -sS --proto '=https' --max-time 300 --retry 2 --retry-connrefused \
+  code="$(curl -sS --proto '=https' --max-time 300 --retry "$((tries - 1))" --retry-connrefused \
     -H @<(auth) -H 'Content-Type: application/octet-stream' -H 'Content-Encoding: gzip' \
     -H "Plumbline-Content-SHA256: $sha" "${extra[@]}" \
     -T "$WORK/put.gz" -o /dev/null -w '%{http_code}' "$JOB_API$path")" || code=000
@@ -793,7 +817,7 @@ if [ -n "${PLUMBLINE_REPO_CACHE_FILE:-}" ] && [ "$term" -eq 0 ] && \
      [ "$(sha256sum "$PLUMBLINE_REPO_CACHE_FILE" | cut -d' ' -f1)" = "$restored_sha" ]; then
     say 30 "repository cache did not change; no upload"
   else
-    put /job/v1/repo-cache "$PLUMBLINE_REPO_CACHE_FILE" "$PLUMBLINE_CACHE_MAX_BYTES"
+    put /job/v1/repo-cache "$PLUMBLINE_REPO_CACHE_FILE" "$PLUMBLINE_CACHE_MAX_BYTES" "" "$PLUMBLINE_CACHE_UPLOAD_ATTEMPTS"
   fi
 fi
 
@@ -807,6 +831,7 @@ Notes on the script:
 - The CLI writes its debug file as JSON lines unless `LOG_FILE_FORMAT=pretty`. It creates the directory of the file (renovate/lib/logger/bunyan.ts:L51-L84). The wrapper never sets `LOG_FILE_FORMAT`.
 - The `Repository finished` line has `result`, `status`, `exitCode` and `durationMs` (renovate/lib/workers/repository/index.ts:L229-L240).
 - The `depot-kv` check makes the job fail open. Without it, the CLI can wait for ever in its Redis connect (Section 6.8; test V2).
+- The host parse of step 3 needs a URL of the form `rediss://<user>:<password>@<host>:<port>`. The controller always writes `RENOVATE_REDIS_URL` in this form (Section 5.2.4). A URL without `@` gives a wrong host, and the job then uses the file cache. (Design decision.)
 - The CLI has no SIGTERM handler. The containerbase entrypoint ends with `exec dumb-init -- "$@"` (r3 §2.3). (Inference: `dumb-init` sends SIGTERM to the process group of its child, so the CLI gets it too.)
 - The image build stage uses `curl` on the same base image (r3 §5.3). (Inference: `curl`, `gzip` and GNU `df` are in the final image. M0 checks the pinned image.)
 - The job API token reaches `curl` through a file descriptor, not through the argument list. Job code can read the Secret file anyway (Section 5.13).
@@ -835,6 +860,7 @@ The wrapper measures the disks after the CLI ends. At the end of a run, the CLI 
 - Renovate never automerges the job image digest. A canary pool with one repository gets a new digest first ([Section 10.7](10-operations.md); P1 §13.1 R-7).
 - The Renovate rule that updates the base digest also updates the label `plumbline.h3x.cat/renovate-version` and the tag.
 - The server image `ghcr.io/coderpunch/plumbline` is a different image. The job image contains no Plumbline server code.
+- The server embeds only a derived extract of `renovate-global-schema.json` of the pinned CLI, not the full file. The script `tools/renovate-schema` reads the file from the pinned base image and writes `internal/config/renovate/global-schema-extract.json`. CI makes the extract again from the pinned image and fails on a difference. The same pull request that updates the base digest thus also updates the extract ([Section 9.5](09-configuration.md), ADR-018). (Design decision.)
 - The release workflow refuses to push an image with the label `plumbline.h3x.cat/stub="true"`. Only the stub job image of the tests has this label. CI and `kind` load the stub into the nodes. No workflow pushes it to a registry ([Section 13.1](13-testing-milestones.md), ADR-035).
 
 Sources: ADR-006, ADR-007, ADR-018, ADR-025, ADR-027, ADR-033, ADR-035; EE-061, EE-068, EE-071, EE-072, EE-073; U-38, U-52; r2 §8.8; r3 §2.3, §5.3, §5.4; P2 §5.4; P3 §5.5; P1 §13.1; Renovate spec Sections 2.7, 2.25, 5.1, 5.7, 5.8, 5.9, 5.13, 7.17, 10.4; renovate/tools/docker/Dockerfile:L87-L121; renovate/tools/docker/bin/renovate:L13; renovate/lib/util/exec/common.ts:L261-L268; renovate/lib/logger/bunyan.ts:L51-L84; renovate/lib/workers/repository/index.ts:L204-L240; renovate/lib/config/options/index.ts:L1256-L1262; renovate/lib/proxy.ts:L7-L40; renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate-ce-ee/docs/tls.md:L293-L298; tests/tool-versions.env:L28; design Part C.1; context.md.
@@ -1960,7 +1986,7 @@ Sources: ADR-005, ADR-008, ADR-020, ADR-022, ADR-025, ADR-026; U-14, U-15, U-17;
 - The controller follows `pods/log` of the container `renovate` with `follow=true` and `timestamps=true` from the Pod start (ADR-023).
 - It cuts the stream at line ends into chunks of at most 1 s or 256 KiB (initial). The controller cuts a line longer than 1 MiB (initial).
 - The controller flushes the stdout of one job at most one time each second (initial). One flush stores all chunks that wait ([Section 3.3](03-data-model.md)).
-- Before it stores a chunk, it replaces the exact bytes of the secrets that it knows with `**redacted**`. These are the job token, the preset token, the Valkey password, the job API token and the tenant secrets of the job. This is a byte replace, not a parse (ADR-013, ADR-023).
+- Before it stores a chunk, it replaces the exact bytes of the secrets that it knows with `**redacted**`. These are the job token, the preset token, the Valkey password, the job API token and the tenant secrets of the job. The tenant secrets are each host-rule `token`, `password` and `httpsPrivateKey`, and each value of `renovateSecretsFile` and `jobEnvFile`. This is a byte replace, not a parse (ADR-013, ADR-023).
 - It stores each chunk as opaque zstd bytes in PostgreSQL within approximately 1 s ([Section 3.5](03-data-model.md)). The chunks feed the live view of the UI, the EE raw event stream ([Section 7.9](07-api-reporting-events.md)) and the fallback log.
 - After a leader change, the new leader follows the log again with `sinceTime`. It drops the lines whose timestamp is not later than the last stored line.
 
@@ -1970,7 +1996,7 @@ Limit: the kubelet rotates container logs at 10 Mi, and a follower of a rotated 
 
 - The log of record is the debug file `LOG_FILE=/tmp/plumbline/log.ndjson` with `LOG_FILE_LEVEL=debug`. The wrapper uploads it with `PUT /job/v1/log` at the end or after SIGTERM (ADR-023).
 - The level `debug` is necessary. The statistics lines that the ingest reads, and the line `PR created`, are at `debug` (Section 5.2.4). The CLI also uses `debug` for `LOG_FILE` when `LOG_FILE_LEVEL` is absent (renovate/lib/logger/bunyan.ts:L56). The fixed line makes the level independent of that default.
-- The upload cap is `PLUMBLINE_LOG_MAX_BYTES` (initial 128 MiB). A larger file goes up as its last part, with the header `Plumbline-Truncated: true`.
+- The upload cap is `PLUMBLINE_LOG_MAX_BYTES` (initial 128 MiB). A larger file goes up as its last part, with the header `Plumbline-Truncated: true`. The last part starts after the first line feed after the cut. A cut can fall inside a value of the Secret key `redact`, and no value has a line feed. Thus, the last part has no piece of a cut value. The redaction can make the text longer, because `**redacted**` is longer than a value of 8 to 11 bytes. If the redacted part is larger than the cap, the wrapper cuts it again in the same way. If no whole line is left, the log does not go up.
 - `LOG_CONTEXT` is the job ID. The CLI uses `LOG_CONTEXT` if the variable has a value (renovate/lib/logger/index.ts:L22-L25).
 - The S3 and filesystem stores use the EE key layout `<org>/<repo>/<YYYYMMDD_HHmmss>_<logContext>.log` with the job start time in UTC (EE-097; U-27). [Section 3.5](03-data-model.md) gives the stores. [Section 3.6](03-data-model.md) gives the retention of 30 days.
 - A node loss or an OOM of QEMU on the node can stop the upload. The stored stdout chunks are then the log of the job. The API returns them (EE-100; [Section 7.3](07-api-reporting-events.md)).
@@ -2295,7 +2321,7 @@ stringData:
 Rules for the Secret:
 
 - It has the one key `config.json` with the check configuration of Section 5.16.2. It has no key `ca.crt`, because the check Pod has no network (ADR-027).
-- Each secret value in it is the fixed text `redacted`. These are `token`, each `token` and `password` of a host rule, `privateKey`, `npmrc`, each value of `secrets` and the placeholder of Merge Confidence.
+- Each secret value in it is the fixed text `redacted`. These are `token`, each `token`, `password` and `httpsPrivateKey` of a host rule, `privateKey`, `npmrc`, each value of `secrets` and the placeholder of Merge Confidence.
 - Thus, the Secret and the check Pod hold no secret value.
 - The create order is that of Section 5.2.6: Secret, Pod, then the patch.
 
@@ -2341,6 +2367,7 @@ After the write, the controller deletes the Pod and the Secret and waits until b
 - A create that fails is not a retry of this list. The row stays `pending`, and the controller tries the create again each 30 s (initial), without a count (Section 5.16.5).
 - A restart with the same checksum and a `passed` row starts no new check.
 - A leader change is not a start. The new leader reads the rows and continues the retries of an `error` row from its `attempts` value.
+- A replica counts as started at its process start. Its first lease take resets only the `error` rows that ended before that time. (Design decision.)
 
 Adoption at each lease take (Section 5.10.6):
 

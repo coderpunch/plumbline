@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -188,7 +189,41 @@ func lookupRepo(ctx context.Context, q pgx.Tx, name string) (*repoRef, error) {
 // priority of Spec 4.6 (130, ADR-021) and not_before now(). The answer
 // always names the pending entry. The audit row job.enqueue of the System
 // operation commits with the upsert (Spec 8.3).
+// The bounds of checkedBranches (Spec 7.3.2, Spec 11.5.5 TM-22).
+//
+// Design choice: the OA schema (AddJobRequest, EnqueueJobOptions) and the
+// spec give no bounds. 100 items of at most 255 bytes keep one request
+// far below the 1 MiB of a job Secret (Spec 5.4); a branch name is a git
+// ref name, which has no control character and is not empty.
+const (
+	MaxCheckedBranches = 100
+	MaxBranchBytes     = 255
+)
+
+// checkBranches refuses a checkedBranches list outside the bounds with 400
+// invalid-body, before the enqueue: PostgreSQL text refuses a NUL byte, and
+// the controller copies the list into config.json of the job.
+func checkBranches(branches []string) error {
+	if len(branches) > MaxCheckedBranches {
+		return apierr.Newf(apierr.CodeInvalidBody, "checkedBranches has more than %d items", MaxCheckedBranches)
+	}
+	for i, b := range branches {
+		switch {
+		case b == "":
+			return apierr.Newf(apierr.CodeInvalidBody, "checkedBranches[%d] is empty", i)
+		case len(b) > MaxBranchBytes:
+			return apierr.Newf(apierr.CodeInvalidBody, "checkedBranches[%d] is longer than %d bytes", i, MaxBranchBytes)
+		case strings.ContainsFunc(b, unicode.IsControl):
+			return apierr.Newf(apierr.CodeInvalidBody, "checkedBranches[%d] has a control character", i)
+		}
+	}
+	return nil
+}
+
 func (h *Handler) enqueue(c *call, name string, branches []string) error {
+	if err := checkBranches(branches); err != nil {
+		return err
+	}
 	ctx := c.ctx()
 	var res queue.EnqueueResult
 	err := h.inTx(ctx, func(tx pgx.Tx) error {

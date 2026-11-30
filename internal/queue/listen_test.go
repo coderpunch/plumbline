@@ -189,3 +189,67 @@ func TestListenReopens(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+// TestListenOwnConnection: Spec 3.1.1, "Each process has one connection
+// outside the pool for LISTEN. It opens this connection again after an error
+// and after 30 minutes." The LISTEN connection is a new connection, not an
+// idle pool connection that is already old, and the 30 minutes (shortened
+// here) count from its connect. So the connection never lives longer than
+// the interval, and each reopen gives a PayloadResync.
+func TestListenOwnConnection(t *testing.T) {
+	const recycle = 400 * time.Millisecond
+	defer queue.SetListenTimings(recycle, 10*time.Millisecond)()
+	e := newListenEnv(t)
+	// An idle pool connection that is older than the interval.
+	ctx, cancel := context.WithCancel(context.Background())
+	var pooled int64
+	if err := e.pool.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pooled); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * recycle)
+	before := e.pool.Stat().TotalConns()
+
+	r := newRecorder()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = queue.Listen(ctx, e.pool, r.wake, queue.ChannelJobs)
+	}()
+	defer func() { cancel(); wg.Wait() }()
+	r.waitFor(t, queue.ChannelJobs+":"+queue.PayloadResync, 1)
+	first := listenPID(t, e.Env)
+	if first == pooled {
+		t.Fatalf("the LISTEN connection is the idle pool connection %d", pooled)
+	}
+	if got := e.pool.Stat().TotalConns(); got != before {
+		t.Errorf("pool connections %d, want %d: the LISTEN connection is outside the pool", got, before)
+	}
+	if e.Int(`SELECT count(*) FROM pg_stat_activity WHERE pid = $1`, pooled) != 1 {
+		t.Error("the idle pool connection was closed")
+	}
+	// The age of the first LISTEN backend when the next one replaces it.
+	var age time.Duration
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var ms float64
+		e.Scan(`SELECT COALESCE(max(EXTRACT(EPOCH FROM clock_timestamp() - backend_start) * 1000), -1)::float8
+ FROM pg_stat_activity WHERE pid = $1`, []any{first}, &ms)
+		if ms < 0 || e.Int(`SELECT count(*) FROM pg_stat_activity
+ WHERE datname = current_database() AND pid <> $1 AND query LIKE 'LISTEN %'`, first) > 0 {
+			break
+		}
+		age = time.Duration(ms) * time.Millisecond
+		if time.Now().After(deadline) {
+			t.Fatalf("the LISTEN backend %d was not replaced", first)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if limit := recycle + 300*time.Millisecond; age > limit {
+		t.Errorf("the LISTEN connection lived %s, want at most %s from its connect", age, limit)
+	}
+	r.waitFor(t, queue.ChannelJobs+":"+queue.PayloadResync, 2)
+	if again := listenPID(t, e.Env); again == first || again == pooled {
+		t.Errorf("the LISTEN backend after the reopen is %d (first %d, pooled %d)", again, first, pooled)
+	}
+}

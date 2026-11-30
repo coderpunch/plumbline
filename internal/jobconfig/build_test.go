@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/credprovider"
@@ -382,16 +383,20 @@ func TestEnvAllowlist(t *testing.T) {
 		"HTTP_PROXY":               "http://proxy:3128", "HTTPS_PROXY": "http://proxy:3128",
 		"NO_PROXY": "example.org,.svc,.cluster.local", "RENOVATE_X_YARN_PROXY": "1",
 		"RENOVATE_X_IGNORE_RE2": "true", "RENOVATE_NODE_OPTIONS": "--max-old-space-size=3000",
-		"RENOVATE_NODE_ARGS":            "--report-on-fatalerror",
-		"PIP_INDEX_URL":                 "https://user:pipsecret0123@pypi.example/simple",
-		"PLUMBLINE_JOB_ID":              string(testJobID),
-		"PLUMBLINE_REPO_CACHE_FILE":     "/tmp/renovate/cache/renovate/repository/github/coderpunch/h3xinfra-apps.json",
-		"PLUMBLINE_REPORT_FILE":         ReportPath,
-		"PLUMBLINE_LOG_MAX_BYTES":       "134217728",
-		"PLUMBLINE_REPORT_MAX_BYTES":    "16777216",
-		"PLUMBLINE_CACHE_MAX_BYTES":     "33554432",
-		"PLUMBLINE_DISK_WARN_THRESHOLD": "70",
-		"PLUMBLINE_DISK_FILTERS":        "/dev/**",
+		"RENOVATE_NODE_ARGS":         "--report-on-fatalerror",
+		"PIP_INDEX_URL":              "https://user:pipsecret0123@pypi.example/simple",
+		"PLUMBLINE_JOB_ID":           string(testJobID),
+		"PLUMBLINE_REPO_CACHE_FILE":  "/tmp/renovate/cache/renovate/repository/github/coderpunch/h3xinfra-apps.json",
+		"PLUMBLINE_REPORT_FILE":      ReportPath,
+		"PLUMBLINE_LOG_MAX_BYTES":    "134217728",
+		"PLUMBLINE_REPORT_MAX_BYTES": "16777216",
+		"PLUMBLINE_CACHE_MAX_BYTES":  "33554432",
+		// Spec 6.2 steps 1 and 6, Spec 9.2: depot.state.restoreTimeout (30 s)
+		// and depot.state.uploadAttempts (3), initial values.
+		"PLUMBLINE_CACHE_RESTORE_TIMEOUT": "30",
+		"PLUMBLINE_CACHE_UPLOAD_ATTEMPTS": "3",
+		"PLUMBLINE_DISK_WARN_THRESHOLD":   "70",
+		"PLUMBLINE_DISK_FILTERS":          "/dev/**",
 	}
 	for k, v := range want {
 		if env[k] != v {
@@ -453,7 +458,8 @@ func TestDepotSwitches(t *testing.T) {
 		{"no Valkey user", "", false, []string{"RENOVATE_REDIS_URL"}, []string{"URL_REPLACE_0_FROM", "PLUMBLINE_REPO_CACHE_FILE"}},
 		{"pool depot.kv off", "    depot: {kv: \"off\"}\n", true, []string{"RENOVATE_REDIS_URL"}, nil},
 		{"pool depot.http false", "    depot: {http: false}\n", true, []string{"URL_REPLACE_0_FROM", "OSV_OFFLINE_DATABASE_URL"}, []string{"RENOVATE_REDIS_URL"}},
-		{"pool depot.state false", "    depot: {state: false}\n", true, []string{"PLUMBLINE_REPO_CACHE_FILE"}, nil},
+		{"pool depot.state false", "    depot: {state: false}\n", true,
+			[]string{"PLUMBLINE_REPO_CACHE_FILE", "PLUMBLINE_CACHE_RESTORE_TIMEOUT", "PLUMBLINE_CACHE_UPLOAD_ATTEMPTS"}, nil},
 		{"the M1 file", "depot:\n  kv: {enabled: false}\n  http: {enabled: false}\n  state: {enabled: false}\n", true,
 			[]string{"RENOVATE_REDIS_URL", "URL_REPLACE_0_FROM", "OSV_OFFLINE_DATABASE_URL", "PLUMBLINE_REPO_CACHE_FILE"}, nil},
 	}
@@ -723,5 +729,22 @@ func TestCATwoCertificates(t *testing.T) {
 	f, _ := build(t, b, j)
 	if got := f.SecretData()[KeyCA]; !bytes.Equal(got, j.CA) {
 		t.Fatalf("ca.crt =\n%s\nwant\n%s", got, j.CA)
+	}
+}
+
+// TestDepotStateSettings (Spec 6.2 depot-state steps 1 and 6, Spec 9.2
+// depot.state.restoreTimeout and depot.state.uploadAttempts): the two
+// settings reach the wrapper through the env key, so a changed value takes
+// effect in the job.
+func TestDepotStateSettings(t *testing.T) {
+	files := baseFiles()
+	b := load(t, baseYAML, files)
+	b.cfg.Depot.State.RestoreTimeout = 1500 * time.Millisecond
+	b.cfg.Depot.State.UploadAttempts = 5
+	f, _ := build(t, b, testJob(t, b, files))
+	env := envNames(t, f.Env)
+	if env["PLUMBLINE_CACHE_RESTORE_TIMEOUT"] != "1.5" || env["PLUMBLINE_CACHE_UPLOAD_ATTEMPTS"] != "5" {
+		t.Fatalf("restore timeout %q, upload attempts %q; want 1.5 and 5",
+			env["PLUMBLINE_CACHE_RESTORE_TIMEOUT"], env["PLUMBLINE_CACHE_UPLOAD_ATTEMPTS"])
 	}
 }

@@ -2,7 +2,14 @@
 with a port metrics. The selector is app.kubernetes.io/part-of: plumbline,
 so one release can cover the roles of other releases. No jobLabel: the
 Prometheus Operator sets job to the Service name, and PlumblineDepotHttpDown
-reads up{job="depot-http"} (Spec 10.5.2). */ -}}
+reads up{job="depot-http"} (Spec 10.5.2).
+honorLabels stays false, so a job cannot set a target label. The Prometheus
+Operator sets the target label endpoint (the port name metrics), which
+renames the metric label endpoint of Spec 10.4.2 to exported_endpoint. The
+metricRelabelings give it back (PlumblineTlsCertificateExpiring groups by
+it, Spec 10.5.2); they run after that rename, and the regex (.+) keeps the
+target value on a series without the label. Spec 10.4.9 has the same
+collision for pod (job_pod). */ -}}
 {{- if .Values.serviceMonitors.enabled }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
@@ -23,4 +30,12 @@ spec:
       path: /metrics
       scheme: http
       interval: 30s
+      metricRelabelings:
+        - sourceLabels: [exported_endpoint]
+          regex: (.+)
+          targetLabel: endpoint
+          replacement: $1
+          action: replace
+        - regex: exported_endpoint
+          action: labeldrop
 {{- end }}

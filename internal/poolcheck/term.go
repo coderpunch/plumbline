@@ -131,12 +131,12 @@ func (t *term) adopt(ctx context.Context) error {
 		return err
 	}
 	pods, err := r.client.CoreV1().Pods(jobpod.Namespace).List(ctx, metav1.ListOptions{LabelSelector: checkSelector})
-	r.observe(err)
+	r.observe(dispatch.KubeVerbList, "pods", err)
 	if err != nil {
 		return err
 	}
 	secrets, err := r.client.CoreV1().Secrets(jobpod.Namespace).List(ctx, metav1.ListOptions{LabelSelector: checkSelector})
-	r.observe(err)
+	r.observe(dispatch.KubeVerbList, "secrets", err)
 	if err != nil {
 		return err
 	}
@@ -406,7 +406,7 @@ func (t *term) create(ctx context.Context, c *check, now time.Time) error {
 
 	secrets := r.client.CoreV1().Secrets(jobpod.Namespace)
 	_, err = secrets.Create(ctx, sec, metav1.CreateOptions{})
-	r.observe(err)
+	r.observe(dispatch.KubeVerbCreate, "secrets", err)
 	if err != nil {
 		t.createFailed(ctx, c, "Secret", err, now)
 		return nil
@@ -420,7 +420,7 @@ func (t *term) create(ctx context.Context, c *check, now time.Time) error {
 		return nil
 	}
 	created, err := r.client.CoreV1().Pods(jobpod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
-	r.observe(err)
+	r.observe(dispatch.KubeVerbCreate, "pods", err)
 	if err != nil {
 		t.createFailed(ctx, c, "Pod", err, now)
 		return nil
@@ -501,7 +501,7 @@ func (t *term) patchOwner(ctx context.Context, pod *corev1.Pod) {
 	patch, err := jobpod.OwnerPatch(pod)
 	if err == nil {
 		_, err = t.r.client.CoreV1().Secrets(jobpod.Namespace).Patch(ctx, pod.Name, types.MergePatchType, patch, metav1.PatchOptions{})
-		t.r.observe(err)
+		t.r.observe(dispatch.KubeVerbPatch, "secrets", err)
 	}
 	if err != nil {
 		t.r.log.Warn("configuration check: ownerReference patch of the Secret failed", "secret", pod.Name, "error", err)
@@ -515,7 +515,7 @@ func (t *term) watch(ctx context.Context, c *check, now time.Time) error {
 	if apierrors.IsNotFound(err) {
 		// The cache can miss a Pod that was just created: ask the API server.
 		pod, err = t.r.client.CoreV1().Pods(jobpod.Namespace).Get(ctx, c.name, metav1.GetOptions{})
-		t.r.observe(err)
+		t.r.observe(dispatch.KubeVerbGet, "pods", err)
 		if apierrors.IsNotFound(err) {
 			return t.finish(ctx, c, ending{state: model.PoolCheckError, message: msgPodDeleted}, now)
 		}
@@ -633,13 +633,13 @@ func (t *term) cleanupPass(ctx context.Context, now time.Time) {
 func (t *term) deleteObjects(ctx context.Context, name string, grace *int64) bool {
 	ok := true
 	err := t.r.client.CoreV1().Pods(jobpod.Namespace).Delete(ctx, name, metav1.DeleteOptions{GracePeriodSeconds: grace})
-	t.r.observe(err)
+	t.r.observe(dispatch.KubeVerbDelete, "pods", err)
 	if err != nil && !apierrors.IsNotFound(err) {
 		t.r.log.Warn("configuration check Pod delete failed", "pod", name, "error", err)
 		ok = false
 	}
 	err = t.r.client.CoreV1().Secrets(jobpod.Namespace).Delete(ctx, name, metav1.DeleteOptions{})
-	t.r.observe(err)
+	t.r.observe(dispatch.KubeVerbDelete, "secrets", err)
 	if err != nil && !apierrors.IsNotFound(err) {
 		t.r.log.Warn("configuration check Secret delete failed", "secret", name, "error", err)
 		ok = false
@@ -651,11 +651,11 @@ func (t *term) deleteObjects(ctx context.Context, name string, grace *int64) boo
 // Kubernetes API.
 func (t *term) gone(ctx context.Context, name string) bool {
 	_, err := t.r.client.CoreV1().Pods(jobpod.Namespace).Get(ctx, name, metav1.GetOptions{})
-	t.r.observe(err)
+	t.r.observe(dispatch.KubeVerbGet, "pods", err)
 	if !apierrors.IsNotFound(err) {
 		return false
 	}
 	_, err = t.r.client.CoreV1().Secrets(jobpod.Namespace).Get(ctx, name, metav1.GetOptions{})
-	t.r.observe(err)
+	t.r.observe(dispatch.KubeVerbGet, "secrets", err)
 	return apierrors.IsNotFound(err)
 }

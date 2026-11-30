@@ -4,18 +4,19 @@ Real-cluster tests of Plumbline spec Section 13.2 on a kind cluster:
 
 | Test | File | What it checks |
 | --- | --- | --- |
-| KT-01 | `kt01_test.go` (and the adoption and check parts of `kt07_test.go`) | The stub job image with each exit code and log line of Section 5.9.3; the Pod, the Secret, the mint, the cancel and the token revoke; the retry; the deletion of the objects; the gate `quota` and the gate `config-check`; the configuration check job (`passed`, `failed`, `error` with retries); the adoption of a check Pod without a row; no new check after a restart with a `passed` row; the shape of a check Pod |
-| KT-02 | `kt02_test.go` (and the gate `quota` in `kt01_test.go`) | On three Kata nodes: the cluster cap min(`clusterMaxJobs`, ready Kata nodes x `perNodeMaxJobs`) and the per-node cap of the topology spread; the gate `config-check` of the other pools; the queue list; the start rate of a tenant; one node cordoned: 2 job Pods on each other node with `nodeTaintsPolicy: Honor`, and 1 each with 2 `Pending` for `Ignore`; a Pod that stays `Pending` until `maxPending` (`infra-failure`, revoke, retry); a full ResourceQuota: the answer `403` with `exceeded quota`, the release of the claim, the gate `quota` closed until the quota has room |
-| KT-03 | `kt03_test.go` | The real wrapper with the fake CLI: the DAD wait, the cache restore and the upload rule of the cache, the disk report and its warning, the uploads over TLS with the internal CA, `RENOVATE_NODE_OPTIONS` as `NODE_OPTIONS`, the five CA names, `**redacted**` in the uploaded debug log and report, `SIGTERM` |
+| KT-01 | `kt01_test.go` (and the adoption and check parts of `kt07_test.go`) | The stub job image with each exit code and log line of Section 5.9.3; the Pod, the Secret, the mint, the cancel and the token revoke; the retry; the deletion of the objects; the gate `quota` and the gate `config-check`; the configuration check job (`passed`, `failed`, `error` with retries); a check whose create the full ResourceQuota refuses (the row stays `pending` with `attempts` 0, new tries, then the run); the adoption of a check Pod with a `running` row at a leader change (same Pod, `passed`) and of one without a row; no new check after a restart with a `passed` row; the shape of a check Pod |
+| KT-02 | `kt02_test.go` (and the gate `quota` in `kt01_test.go`) | On three Kata nodes: the cluster cap min(`clusterMaxJobs`, ready Kata nodes x `perNodeMaxJobs`) and the per-node cap of the topology spread; the gate `config-check` of the other pools, and of the pool `slowcheck` while its check is `pending` and `running`, then its job after `passed` (`TestKT01ConfigCheckHoldGateAdopt` in `kt01_test.go`); the queue list; the start rate of a tenant; one node cordoned: 2 job Pods on each other node with `nodeTaintsPolicy: Honor`, and 1 each with 2 `Pending` for `Ignore`; a Pod that stays `Pending` until `maxPending` (`infra-failure`, revoke, retry); a full ResourceQuota: the answer `403` with `exceeded quota`, the release of the claim, the gate `quota` closed until the quota has room |
+| KT-03 | `kt03_test.go` | The real wrapper with the fake CLI: no DAD wait without a tentative address (the wait and its 10 s bound are cases of `images/job/test/wrapper_test.sh`, because a job Pod cannot make a tentative address), the cache restore and the upload rule of the cache, the disk report and its warning, the uploads over TLS with the internal CA, `RENOVATE_NODE_OPTIONS` as `NODE_OPTIONS`, the five CA names, `**redacted**` in the uploaded debug log and in a report that held the token and the tenant secret, `SIGTERM` |
 | KT-04 | `kt04_test.go` | Live stdout capture: the latency from the print to the stored chunk (target 1 s) and the redaction of the tenant secret |
 | KT-07 | `kt07_test.go` | Delete the leader Pod, restart both controllers, restart PostgreSQL while three stub jobs run; each job keeps its row and its Pod |
 | SP-16 | `sp16_test.go` | A declared assignment for a repository that the installation does not have; the test adds the repository and requests an App Sync; the first job runs from the declared queue in its pool |
 | ST-07 | `st07_test.go` | The admission policy of the chart `plumbline-job-namespace`: the exact job Pod and the exact validate Pod pass; one Pod for each refused rule is refused (server-side dry run) |
+| ST-16 | `st16_test.go` | A stub job prints its token and its job API token: the stored chunks and the uploaded debug log show `**redacted**` in place of each value (the report half is in KT-03; M1 has no Valkey password of a job) |
 
 ## Run
 
 Tools: Docker, `kind`, `kubectl`, `helm` (v4), Go, `openssl`, `python3`.
-The CI workflow `.github/workflows/kind.yaml` pins and checks each of them.
+The job `kind` of the CI workflow `.github/workflows/ci.yml` pins and checks each of them; the job `ci-ok` needs it, so the kind tests are a merge gate (Section 13.1.5).
 
 ```sh
 export KT_WORK=/tmp/plumbline-kind        # keys, passwords and archives
@@ -106,7 +107,9 @@ repository rule (`renovateConfig.variables.plumblineStub`; `variables` is a
 real CLI option, so the layer passes the structure check of Spec 9.5 check
 1): `kt/exit-<code>` for the exit codes, `kt/timeout` (deadline 60 s), `kt/sleep-*` (150 s), `kt/cancel`,
 `kt/live`, `kt/cache-*`, `kt/check-failed` and `kt/check-error` (queues of the
-pools whose configuration check fails or ends with an error). `kt/rate-*`,
+pools whose configuration check fails or ends with an error), `kt/check-slow`
+(queue `kt-slow` of the pool `slowcheck`, whose check Pod runs 120 s with the
+stub key `validateSleepSeconds`, then passes). `kt/rate-*`,
 `kt/pending` and `kt/quota` have no rule: the stub exits 0 at once.
 `kt/late-sp16` (SP-16) is assigned to the queue `kt-late` of the pool `late`.
 

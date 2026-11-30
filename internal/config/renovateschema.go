@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -10,21 +11,25 @@ import (
 	"sync"
 )
 
-// renovateGlobalSchema is renovate-global-schema.json of the pinned CLI
-// version (images/job/Dockerfile), copied as data from the CLI image
-// (/usr/local/renovate/renovate-global-schema.json; Renovate generates it
-// with renovate/tools/generate-schema.ts:L24-L27). Spec 9.5 check 1 and
-// ADR-018: the server uses the published schema as data and never imports
-// Renovate code. The CI test TestRenovateSchemaVersion keeps it at the
-// version of the job image.
+// renovateSchemaExtract is the extract of renovate-global-schema.json of the
+// pinned CLI version (images/job/Dockerfile) that the structure check reads:
+// for each top-level option its JSON types, its enum and the root flag of
+// force. tools/renovate-schema generates it from the file
+// /usr/local/renovate/renovate-global-schema.json of the pinned CLI image
+// (Renovate generates that file with renovate/tools/generate-schema.ts:L24-L27),
+// and CI generates it again and fails on a difference (D-11). Spec 9.5
+// check 1 and ADR-018: the server uses the published schema as data and
+// never imports Renovate code. The test TestRenovateSchemaVersion keeps it at
+// the version and the digest of the job image.
 //
-//go:embed renovate/renovate-global-schema.json
-var renovateGlobalSchema []byte
+//go:embed renovate/global-schema-extract.json
+var renovateSchemaExtract []byte
 
 // renovateSchema is the part of the schema that the structure check reads:
 // for each option the JSON types and the enum of its definition.
 type renovateSchema struct {
 	version string
+	source  string
 	options map[string]schemaOption
 }
 
@@ -32,38 +37,6 @@ type schemaOption struct {
 	types []string // JSON Schema types; empty: any type
 	enum  []any    // empty: no enum
 	root  bool     // "$ref": "#", the option holds a whole configuration (force)
-}
-
-type schemaDef struct {
-	Type  any         `json:"type"`
-	Enum  []any       `json:"enum"`
-	Ref   string      `json:"$ref"`
-	OneOf []schemaDef `json:"oneOf"`
-	AnyOf []schemaDef `json:"anyOf"`
-}
-
-func (d schemaDef) typeList() []string {
-	switch t := d.Type.(type) {
-	case string:
-		return []string{t}
-	case []any:
-		var out []string
-		for _, v := range t {
-			if s, ok := v.(string); ok {
-				out = append(out, s)
-			}
-		}
-		return out
-	}
-	var out []string
-	for _, alt := range append(slices.Clone(d.OneOf), d.AnyOf...) {
-		ts := alt.typeList()
-		if len(ts) == 0 {
-			return nil // an alternative of any type: no type check
-		}
-		out = append(out, ts...)
-	}
-	return out
 }
 
 var (
@@ -75,21 +48,24 @@ var (
 func loadRenovateSchema() (*renovateSchema, error) {
 	schemaOnce.Do(func() {
 		var doc struct {
-			Version     string               `json:"x-renovate-version"`
-			Definitions map[string]schemaDef `json:"definitions"`
-			Properties  map[string]schemaDef `json:"properties"`
+			Notice  string `json:"notice"`
+			Source  string `json:"source"`
+			Version string `json:"version"`
+			Options map[string]struct {
+				Types []string `json:"types"`
+				Enum  []any    `json:"enum"`
+				Root  bool     `json:"root"`
+			} `json:"options"`
 		}
-		if err := json.Unmarshal(renovateGlobalSchema, &doc); err != nil {
-			schemaErr = fmt.Errorf("config: the embedded renovate-global-schema.json: %w", err)
+		d := json.NewDecoder(bytes.NewReader(renovateSchemaExtract))
+		d.DisallowUnknownFields()
+		if err := d.Decode(&doc); err != nil {
+			schemaErr = fmt.Errorf("config: the embedded global-schema-extract.json: %w", err)
 			return
 		}
-		s := &renovateSchema{version: doc.Version, options: map[string]schemaOption{}}
-		for name, p := range doc.Properties {
-			d := p
-			if ref, ok := strings.CutPrefix(p.Ref, "#/definitions/"); ok {
-				d = doc.Definitions[ref]
-			}
-			s.options[name] = schemaOption{types: d.typeList(), enum: d.Enum, root: d.Ref == "#"}
+		s := &renovateSchema{version: doc.Version, source: doc.Source, options: map[string]schemaOption{}}
+		for name, o := range doc.Options {
+			s.options[name] = schemaOption{types: o.Types, enum: o.Enum, root: o.Root}
 		}
 		schemaParsed = s
 	})

@@ -42,5 +42,5 @@ depotKv: {enabled: false}
 depotHttp: {enabled: false}
 podDisruptionBudget: {enabled: false}
 serviceMonitors: {enabled: true, namespaces: [plumbline-system, plumbline]}
-prometheusRules: {enabled: true, namespace: monitoring, labels: {app.kubernetes.io/part-of: kube-prometheus-stack, release: h3xinfra-monitoring-main}}
+prometheusRules: {enabled: true, namespace: monitoring, depotAlerts: false, labels: {app.kubernetes.io/part-of: kube-prometheus-stack, release: h3xinfra-monitoring-main}}   # depotAlerts: no depot in M1
 grafanaDashboard: {enabled: true, namespace: monitoring, folder: Plumbline}

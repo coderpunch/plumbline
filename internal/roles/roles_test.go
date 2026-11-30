@@ -223,6 +223,19 @@ func waitBody(t *testing.T, url string, code int, want string) string {
 	}
 }
 
+// seriesOf gives the lines of the metrics text m that have the metric name
+// of the series want, for a failure message.
+func seriesOf(m, want string) string {
+	name, _, _ := strings.Cut(want, "{")
+	var out []string
+	for _, l := range strings.Split(m, "\n") {
+		if strings.HasPrefix(l, name+"{") || strings.HasPrefix(l, name+" ") {
+			out = append(out, l)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 func truncate(s string) string {
 	if len(s) > 400 {
 		return s[:400] + "..."
@@ -292,8 +305,11 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 				"api", "metrics", "job-api")
 			waitBody(t, r.url("api", "/readyz"), 200, "ready")
 			// The queue gauges of Spec 10.4.4 from the database (D-7). The
-			// wait is on the gauge that Apply sets last, so the scrape holds
-			// the whole first refresh.
+			// wait is on the gauge that Apply sets last. A scrape that runs
+			// during the first Apply can show that gauge without the ones
+			// that it collected before the set, so the checks read a second
+			// scrape, which starts after the whole first refresh.
+			waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_task_queue_size{executor="api",type="internal"}`)
 			m := waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_task_queue_size{executor="api",type="internal"}`)
 			for _, want := range []string{`role="api"`, `plumbline_queue_size{queue_type="requested"} 0`, "plumbline_tasks_total", "plumbline_auth_requests_total", "plumbline_webhook_inbox_backlog ",
 				`plumbline_tls_certificate_expiry_timestamp_seconds{endpoint="job-api",role="api"}`,
@@ -303,7 +319,7 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 				`plumbline_worker_queue_pools{queue="main"} 1`, `plumbline_repositories{status="new"} 0`,
 				`plumbline_task_queue_size{executor="api",type="internal"}`} {
 				if !strings.Contains(m, want) {
-					t.Errorf("metrics of plumbline-api have no %s", want)
+					t.Errorf("metrics of plumbline-api have no %s; series of the metric:\n%s", want, seriesOf(m, want))
 				}
 			}
 			c, b, ct := get(t, r.url("api", "/metrics"))

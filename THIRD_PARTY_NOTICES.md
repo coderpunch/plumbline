@@ -85,11 +85,32 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ## Renovate CLI
 
-No entry for the server image: the server never imports, links or bundles
-Renovate code (Section 11.10.3). The job image `ghcr.io/coderpunch/plumbline-job`
-redistributes the AGPL-3.0 Renovate CLI without changes. It starts
-`FROM ghcr.io/renovatebot/renovate`, keeps the upstream license files and the
-label `org.opencontainers.image.licenses=AGPL-3.0-only`, and points
+Source: https://github.com/renovatebot/renovate, version 45.3.2, the image
+`ghcr.io/renovatebot/renovate:45.3.2@sha256:d0358088501c7665688673c8932474b02517941703a16e970e8b4fcf235299cb`
+(the base image of `images/job/Dockerfile`). License: AGPL-3.0-only (the
+file `/usr/local/renovate/license` of the image, also
+https://github.com/renovatebot/renovate/blob/45.3.2/license, and `"license"`
+of its `package.json`).
+
+The server never imports or links Renovate code (Section 11.10.3). It embeds
+one file of generated Renovate data, used as data (ADR-018, Section 9.5):
+
+| Plumbline path | Content | Made from |
+| --- | --- | --- |
+| `internal/config/renovate/global-schema-extract.json` | A minimal derived extract of `renovate-global-schema.json`: for each top-level option its JSON types, its enum and the root flag of `force`. No descriptions, defaults or nested definitions. The structure check of Section 9.5 reads it. | `/usr/local/renovate/renovate-global-schema.json` of the image above, which Renovate generates (`renovate/tools/generate-schema.ts`). The generator `tools/renovate-schema` makes the extract; the CI job `images` makes it again from the pinned image and fails on a difference. The member `notice` of the file names its source and license. |
+| `internal/config/renovate/cli-names-extract.json` | Two name lists of the CLI: the datasource names (the keys of the datasource map) and the `RENOVATE_X_*` names that the env parser converts to configuration options. The datasource label of Section 10.4.1 and the refused names of Section 9.2 read it. | `/usr/local/renovate/dist/modules/datasource/api.js` and `/usr/local/renovate/dist/workers/global/config/parse/env.js` of the image above (`renovate/lib/modules/datasource/api.ts`, `renovate/lib/workers/global/config/parse/env.ts`). The same generator and CI job make it. The member `notice` of the file names its source and license. |
+
+The test fixtures of `internal/conformance/cli/testdata/45.3.2/` (CT-07) also
+come from that image: `options.json` (the name, type, allowed values and
+parents of each option, dumped by `dump-options.mjs`) and the recorded
+reports and logs of two dry runs. They are test data only; no image contains
+them. `SOURCE` in that directory names the image and the SHA-256 of each
+file.
+
+The job image `ghcr.io/coderpunch/plumbline-job` redistributes the AGPL-3.0
+Renovate CLI without changes. It starts `FROM ghcr.io/renovatebot/renovate`,
+keeps the upstream license files and the label
+`org.opencontainers.image.licenses=AGPL-3.0-only`, and points
 `org.opencontainers.image.source` to the upstream source
 (https://github.com/renovatebot/renovate).
 

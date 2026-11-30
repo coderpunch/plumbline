@@ -246,52 +246,68 @@ func (g *QuotaGate) Allows(q *corev1.ResourceQuota, n corev1.ResourceList) bool 
 	return q != nil && Fits(q, n)
 }
 
-// startRate is the start-rate bucket of each tenant (Spec 4.9.3, ADR-009):
-// a token bucket in the memory of the leader with perMinute tokens that
-// refills perMinute tokens each minute. A new term starts with full buckets
-// (design decision of Spec 4.9.3).
+// startRate is the gate start-rate of each tenant (Spec 4.9.2, Spec 4.9.3,
+// ADR-009): a sliding window of one minute in the memory of the leader. It
+// keeps the start times of each tenant and allows a start only while fewer
+// than perMinute starts are in the last minute, as the gate table of
+// Spec 4.9.2 says. A new term starts with empty windows (design decision of
+// Spec 4.9.3).
 type startRate struct {
 	clock     Clock
-	perMinute float64
-	buckets   map[string]*bucket
+	perMinute int
+	starts    map[string][]time.Time
 }
 
-type bucket struct {
-	tokens float64
-	at     time.Time
-}
+// startRateWindow is the length of the window of the gate start-rate
+// (Spec 4.9.2: "in the last minute").
+const startRateWindow = time.Minute
 
 func newStartRate(clock Clock, perMinute int) *startRate {
-	return &startRate{clock: clock, perMinute: float64(perMinute), buckets: map[string]*bucket{}}
+	return &startRate{clock: clock, perMinute: perMinute, starts: map[string][]time.Time{}}
 }
 
-func (s *startRate) get(tenant string) *bucket {
+// recent drops the start times of the tenant that are one minute old or
+// older and returns the rest, oldest first.
+func (s *startRate) recent(tenant string) []time.Time {
 	now := s.clock.Now()
-	b, ok := s.buckets[tenant]
-	if !ok {
-		b = &bucket{tokens: s.perMinute, at: now}
-		s.buckets[tenant] = b
+	ts := s.starts[tenant]
+	i := 0
+	for i < len(ts) && now.Sub(ts[i]) >= startRateWindow {
+		i++
 	}
-	if d := now.Sub(b.at); d > 0 {
-		b.tokens = min(s.perMinute, b.tokens+d.Minutes()*s.perMinute)
+	ts = ts[i:]
+	if len(ts) == 0 {
+		delete(s.starts, tenant)
+		return nil
 	}
-	b.at = now
-	return b
+	s.starts[tenant] = ts
+	return ts
 }
 
-// allow reports whether the tenant has a start left.
-func (s *startRate) allow(tenant string) bool { return s.get(tenant).tokens >= 1 }
+// allow reports whether the tenant has fewer than perMinute starts in the
+// last minute.
+func (s *startRate) allow(tenant string) bool { return len(s.recent(tenant)) < s.perMinute }
 
-// take uses one start of the tenant.
-func (s *startRate) take(tenant string) { s.get(tenant).tokens-- }
+// take records one start of the tenant now.
+func (s *startRate) take(tenant string) {
+	s.starts[tenant] = append(s.recent(tenant), s.clock.Now())
+}
 
-// refund gives back the start of a released claim.
+// refund removes the start of a released claim: the newest start time of the
+// tenant, which take recorded for that claim just before the start.
 //
 // Design choice: a release did not start a job (Spec 5.1.5), so it does not
 // use up a start of the tenant.
 func (s *startRate) refund(tenant string) {
-	b := s.get(tenant)
-	b.tokens = min(s.perMinute, b.tokens+1)
+	ts := s.recent(tenant)
+	if len(ts) == 0 {
+		return
+	}
+	if len(ts) == 1 {
+		delete(s.starts, tenant)
+		return
+	}
+	s.starts[tenant] = ts[:len(ts)-1]
 }
 
 // Overhead is the Pod overhead of the RuntimeClass kata-ci (Spec 5.6.2).

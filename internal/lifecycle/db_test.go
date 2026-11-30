@@ -26,7 +26,7 @@ type dbHarness struct {
 
 func newDBHarness(t *testing.T) (*dbHarness, *queue.Claimed) {
 	t.Helper()
-	env := queuetest.New(t) // skips without TEST_DATABASE_URL
+	env := queuetest.New(t) // skips without the tag integration or a database URL
 	ctrl := env.Pool(dbtest.RoleController)
 	api := env.Pool(dbtest.RoleAPI)
 	pg := queue.New(ctrl, leader.PoolFencer{Pool: ctrl})

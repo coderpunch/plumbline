@@ -1,6 +1,9 @@
 package ingest
 
-import "regexp"
+import (
+	"regexp"
+	"unicode/utf8"
+)
 
 // redacted is the replace text of the CLI (renovate/lib/util/sanitize.ts:L30-L45).
 const redacted = "**redacted**"
@@ -28,4 +31,28 @@ func Redact(s string) string {
 		s = r.re.ReplaceAllString(s, r.repl)
 	}
 	return s
+}
+
+// cutUserinfo is the user information of a URL that the cut of a string
+// ended before its closing @: everything after :// to the end.
+var cutUserinfo = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@'"]*$`)
+
+// redactCut redacts a string of the decoder (Spec 7.6 step 2) and cuts it
+// to MaxStringBytes again (Spec 7.6 "Artifact errors (EE-079)": redacted,
+// at most 64 KiB). The decoder cuts each string at 64 KiB before the
+// redaction, so a cut inside https://user:secret@ leaves a URL with no
+// closing @ that the pattern of the user information does not match. A
+// string that can be such a cut (at least MaxStringBytes-3 bytes: cut
+// keeps whole UTF-8 sequences) also loses the text after the :// of a URL
+// at its end.
+//
+// Design choice: a string of that length that the decoder did not cut is
+// treated the same; it loses at most the host of a URL at its end.
+func redactCut(s string) string {
+	maybeCut := len(s) >= MaxStringBytes-(utf8.UTFMax-1)
+	s = Redact(s)
+	if maybeCut {
+		s = cutUserinfo.ReplaceAllString(s, "${1}"+redacted)
+	}
+	return cut(s)
 }

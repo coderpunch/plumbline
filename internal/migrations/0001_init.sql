@@ -46,6 +46,7 @@ CREATE TABLE org (
     enabled              boolean     NOT NULL DEFAULT true,
     suspended            boolean     NOT NULL DEFAULT false,
     installed_at         timestamptz,
+    repos_listed_at      timestamptz,                    -- end of the last complete repository list (Section 4.2.4)
     removed_at           timestamptz,
     rate_hold_until      timestamptz,
     last_dispatch_at     timestamptz,

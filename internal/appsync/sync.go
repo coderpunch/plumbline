@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/coderpunch/plumbline/internal/appsync/rules"
 	"github.com/coderpunch/plumbline/internal/config"
@@ -46,7 +47,11 @@ type Options struct {
 	Queue   queue.Queue
 	Tasks   queue.Tasks
 	Metrics *metrics.Controller // optional
-	Log     *slog.Logger
+	// JobsEnqueued is plumbline_jobs_enqueued_total of metrics.Common,
+	// curried with the role (labels reason, result; Spec 10.4.2, EE-045).
+	// Optional.
+	JobsEnqueued *prometheus.CounterVec
+	Log          *slog.Logger
 	// OnBot is called after App Sync stored a new bot identity in the
 	// platform row (Spec 4.1.2 step 3). The controller computes the pool
 	// checksums again in the same epoch (Spec 5.16.2, D-5). nil: no call.
@@ -113,6 +118,11 @@ type Request struct {
 	// periodic sync. It writes last_scheduling (step 9), makes the children
 	// of the mode batch and runs the redelivery of Spec 4.2.6.
 	FireAt *time.Time
+	// ParentFireAt is the fire time of the parent of a child of the mode
+	// batch (Spec 4.2.5), and TaskID the ID of the child task. They decide
+	// whether the child ends the App Sync of that fire (complete).
+	ParentFireAt *time.Time
+	TaskID       string
 }
 
 func (r Request) scoped() bool { return r.Installations != nil }
@@ -163,6 +173,16 @@ type syncRun struct {
 	res  *Result
 	log  *slog.Logger
 	errs []error
+	// pending holds the enqueue results of the open fenced transaction;
+	// they count only after it committed (withFence).
+	pending []enqueued
+}
+
+// enqueued is the result of one enqueue: the labels reason and result of
+// plumbline_jobs_enqueued_total (Spec 10.4.2).
+type enqueued struct {
+	reason model.Reason
+	change string
 }
 
 // Handle is the handler of the app-sync task (Spec 4.10.2).
@@ -174,7 +194,8 @@ func (s *Syncer) Handle(ctx context.Context, r tasks.Run) error {
 	if err := tasks.Decode(r.Task.Payload, &p); err != nil {
 		return tasks.Permanent(err)
 	}
-	req := Request{FromWebhook: p.FromWebhook, Startup: p.Startup, FireAt: p.FireAt, Installations: p.Installations}
+	req := Request{FromWebhook: p.FromWebhook, Startup: p.Startup, FireAt: p.FireAt, Installations: p.Installations,
+		ParentFireAt: p.ParentFireAt, TaskID: r.Task.ID}
 	if p.InstallationID != 0 {
 		req.Installations = append(req.Installations, p.InstallationID)
 	}
@@ -201,7 +222,7 @@ func (s *Syncer) Sync(ctx context.Context, f leader.Fence, req Request) (Result,
 			mode = "bulk"
 		}
 		s.o.Metrics.AppSyncDuration.WithLabelValues(mode).Observe(s.o.Now().Sub(start).Seconds())
-		if err == nil {
+		if err == nil && run.complete() {
 			s.o.Metrics.AppSyncLastSuccess.Set(float64(s.o.Now().Unix()))
 		}
 	}
@@ -214,8 +235,67 @@ func (s *Syncer) Sync(ctx context.Context, f leader.Fence, req Request) (Result,
 	return res, nil
 }
 
+// complete reports whether this sync, which ended without errors, ends one
+// App Sync of all installations: the end that
+// plumbline_app_sync_last_success_timestamp_seconds shows (Spec 10.4.5,
+// Spec 10.5.1 PlumblineAppSyncStale).
+//
+// Design choice: Spec 10.4.5 says "End of the last App Sync without
+// errors" and does not name the syncs that count. An unscoped sync counts
+// (the periodic sync of the mode bulk, the start-up sync and its retry
+// task). A scoped sync of some installations (a webhook sync) does not.
+// The periodic parent of the mode batch (Spec 4.2.5) that inserted
+// children does not: the App Sync of its fire ends when its last child
+// ends while no child of that fire failed (fireComplete). LastSuccess
+// applies the same rule to task_history.
+func (r *syncRun) complete() bool {
+	switch {
+	case r.res.Children > 0:
+		return false
+	case r.req.ParentFireAt != nil:
+		return r.fireComplete()
+	default:
+		return !r.req.scoped()
+	}
+}
+
+// fireComplete reports whether this child of the mode batch is the last
+// child of its parent fire, and no child of that fire failed. A failed read
+// only logs: the gauge then stays, and LastSuccess reads the end at the
+// next lease take.
+func (r *syncRun) fireComplete() bool {
+	var open bool
+	err := r.fenced(func(tx pgx.Tx) error {
+		return tx.QueryRow(r.ctx, fireOpenSQL, string(model.TaskAppSync), r.req.TaskID, *r.req.ParentFireAt).Scan(&open)
+	})
+	if err != nil {
+		r.log.Warn("appsync: the other children of the batch fire are not known", "error", err)
+		return false
+	}
+	return !open
+}
+
 func (r *syncRun) fenced(fn func(tx pgx.Tx) error) error {
-	return r.s.o.Fencer.WithFence(r.ctx, r.f, fn)
+	return r.withFence(r.ctx, fn)
+}
+
+// withFence runs fn in a fenced transaction. The enqueues of fn count in
+// Result.Enqueued and plumbline_jobs_enqueued_total only if the
+// transaction committed, so a rolled-back transaction or a lost fence
+// counts nothing (Spec 10.4.2).
+func (r *syncRun) withFence(ctx context.Context, fn func(tx pgx.Tx) error) error {
+	r.pending = r.pending[:0]
+	err := r.s.o.Fencer.WithFence(ctx, r.f, fn)
+	if err == nil {
+		r.res.Enqueued += len(r.pending)
+		if m := r.s.o.JobsEnqueued; m != nil {
+			for _, e := range r.pending {
+				m.WithLabelValues(string(e.reason), e.change).Inc()
+			}
+		}
+	}
+	r.pending = r.pending[:0]
+	return err
 }
 
 // fail records the error of one installation; a failed fence stops the sync.
@@ -288,6 +368,9 @@ func (r *syncRun) do() error {
 			return err
 		}
 	}
+	if err := r.cancelRemovedOrgs(); err != nil {
+		return err
+	}
 	if !r.req.scoped() && r.req.FireAt != nil && cfg.Sync.Mode == "batch" {
 		if err := r.batchChildren(ids, orgIDs); err != nil {
 			return err
@@ -325,7 +408,7 @@ func (r *syncRun) do() error {
 				}
 				// Design choice: a failed redelivery step does not fail the
 				// sync; the next periodic sync lists the deliveries again.
-				r.log.Warn("appsync: redelivery of failed deliveries stopped", "err", err)
+				r.log.Warn("appsync: redelivery of failed deliveries stopped", "error", err)
 			}
 		}
 	}
@@ -351,7 +434,7 @@ func (r *syncRun) botIdentity() {
 	}
 	bot, err := r.s.o.Discoverer.Bot(r.ctx)
 	if err != nil {
-		r.log.Warn("appsync: bot identity not resolved", "err", err)
+		r.log.Warn("appsync: bot identity not resolved", "error", err)
 		return
 	}
 	var stored bool
@@ -360,7 +443,7 @@ func (r *syncRun) botIdentity() {
 		stored = tag.RowsAffected() == 1
 		return err
 	}); err != nil {
-		r.log.Warn("appsync: bot identity not written", "err", err)
+		r.log.Warn("appsync: bot identity not written", "error", err)
 		return
 	}
 	if stored && r.s.o.OnBot != nil {
@@ -436,8 +519,8 @@ func (r *syncRun) upsertOrg(in platform.Installation, tenant string, cur *orgRow
 }
 
 // removeOrg: Spec 4.3.5 "Installation not in the list": org.removed_at =
-// now, and each repository of the organization gets the removal effect;
-// each active job gets a system stop with the reason removed (Spec 4.3.4).
+// now, and each repository of the organization gets the removal effect.
+// The system stop of the active jobs follows in cancelRemovedOrgs.
 func (r *syncRun) removeOrg(o *orgRow) error {
 	err := r.fenced(func(tx pgx.Tx) error {
 		if _, err := tx.Exec(r.ctx, orgRemoveSQL, o.id); err != nil {
@@ -455,7 +538,41 @@ func (r *syncRun) removeOrg(o *orgRow) error {
 	}
 	r.res.RemovedOrgs++
 	r.log.Info("appsync: installation removed", "installation", o.installationID, "account", o.name)
-	return r.systemCancel(queue.SystemCancelOrg, o.id, model.CancelRequestRemoved)
+	return nil
+}
+
+// cancelRemovedOrgs requests the system stop with the reason removed for
+// each removed organization that still has an active job without a
+// job_cancel row (Spec 4.3.5 "Installation not in the list", Spec 3.3.9).
+//
+// Design choice: the request runs at each sync, not only at the sync that
+// removed the organization. The removal and the request are two fenced
+// transactions; if the request fails, the task retries (Spec 4.10.3), and
+// the retried sync finds the organization already removed. ON CONFLICT DO
+// NOTHING of the request makes the repeat safe.
+func (r *syncRun) cancelRemovedOrgs() error {
+	var ids []int64
+	if err := r.fenced(func(tx pgx.Tx) error {
+		ids = ids[:0]
+		rows, err := tx.Query(r.ctx, removedOrgsActiveSQL)
+		if err != nil {
+			return err
+		}
+		var id int64
+		_, err = pgx.ForEachRow(rows, []any{&id}, func() error {
+			ids = append(ids, id)
+			return nil
+		})
+		return err
+	}); err != nil {
+		return fmt.Errorf("appsync: active jobs of removed organizations: %w", err)
+	}
+	for _, id := range ids {
+		if err := r.systemCancel(queue.SystemCancelOrg, id, model.CancelRequestRemoved); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // purge runs queue.PurgeOrg in the fenced transaction tx of the
@@ -485,10 +602,11 @@ func (r *syncRun) enqueueAllowed() bool {
 }
 
 // enqueue adds one App Sync entry with not_before = now + random(0,
-// schedulers.spread) (Spec 4.2.4, Spec 4.7.2).
+// schedulers.spread) (Spec 4.2.4, Spec 4.7.2). tx is the transaction of
+// withFence, which counts the result after the commit.
 func (r *syncRun) enqueue(ctx context.Context, tx pgx.Tx, repoID int64, fullName string, reason model.Reason) error {
 	res := r.s.resolver.Resolve(fullName)
-	_, err := r.s.o.Queue.Enqueue(ctx, tx, queue.EnqueueRequest{
+	er, err := r.s.o.Queue.Enqueue(ctx, tx, queue.EnqueueRequest{
 		RepoID: repoID, Reason: string(reason),
 		Priority:    rules.Priority(r.s.o.Config, reason, res.PriorityOffset, false),
 		Delay:       r.s.o.Jitter(r.s.o.Config.Schedulers.Spread),
@@ -497,7 +615,7 @@ func (r *syncRun) enqueue(ctx context.Context, tx pgx.Tx, repoID int64, fullName
 	if err != nil {
 		return fmt.Errorf("enqueue of %s: %w", fullName, err)
 	}
-	r.res.Enqueued++
+	r.pending = append(r.pending, enqueued{reason: reason, change: er.Change})
 	return nil
 }
 
@@ -550,19 +668,19 @@ func (r *syncRun) installation(in platform.Installation, o *orgRow, isNew bool) 
 	if !isNew {
 		// Spec 4.2.4 "an installation that is new to Plumbline".
 		//
-		// Design choice: the installation is also new while no repo row of
-		// its organization was installed at or after org.installed_at: the
-		// sync that inserted the row, or wrote the row of a reinstall,
-		// failed before step 7, or a batch child runs after the parent wrote
-		// the row. An installation that Plumbline knows, whose repositories
-		// are all removed, is not new: it has rows from before.
-		var has bool
+		// Design choice: the installation is also new while no complete
+		// repository list of its organization ended at or after
+		// org.installed_at (org.repos_listed_at, which step 8 sets): the
+		// sync that inserted the row, or wrote the row of a reinstall, ended
+		// before the end of step 7, or a batch child runs after the parent
+		// wrote the row. An installation that Plumbline knows is not new
+		// after one complete list, also when the list had no repository or
+		// all its repositories are removed.
 		if err := r.fenced(func(tx pgx.Tx) error {
-			return tx.QueryRow(r.ctx, orgHasReposSinceInstallSQL, o.id).Scan(&has)
+			return tx.QueryRow(r.ctx, orgNewSQL, o.id).Scan(&isNew)
 		}); err != nil {
 			return err
 		}
-		isNew = !has
 	}
 	reason := model.ReasonRepositoriesAddedSync
 	switch {
@@ -590,10 +708,18 @@ func (r *syncRun) installation(in platform.Installation, o *orgRow, isNew bool) 
 		return fmt.Errorf("appsync: repositories of installation %d (%s): %w", in.Ref.ID, in.Ref.Account, err)
 	}
 	r.res.Repositories += len(seen)
-	// Step 8: each repo row of the installation that is not in the list is removed (Spec 4.3.5).
-	var removed []int64
+	// Step 8: each repo row of the installation that is not in the list is
+	// removed (Spec 4.3.5), and each removed repository with an active job
+	// gets the system stop with the reason removed.
+	//
+	// Design choice: the stop covers each removed repository of the
+	// organization with an active job without a job_cancel row, not only
+	// the rows that this sync removed: the removal and the request are two
+	// fenced transactions, and the sync that retries a failed request
+	// (Spec 4.10.3) finds the row already removed (see cancelRemovedOrgs).
+	var removed, cancel []int64
 	err = r.fenced(func(tx pgx.Tx) error {
-		removed = removed[:0]
+		removed, cancel = removed[:0], cancel[:0]
 		rows, err := tx.Query(r.ctx, repoRemoveSQL, o.id, seen)
 		if err != nil {
 			return err
@@ -604,12 +730,27 @@ func (r *syncRun) installation(in platform.Installation, o *orgRow, isNew bool) 
 		)
 		if _, err := pgx.ForEachRow(rows, []any{&id, &name}, func() error {
 			removed = append(removed, id)
-			log.Info("appsync: repository removed", "repository", name)
+			log.Info("appsync: repository removed", "repo", name)
+			return nil
+		}); err != nil {
+			return err
+		}
+		rows, err = tx.Query(r.ctx, removedReposActiveSQL, o.id)
+		if err != nil {
+			return err
+		}
+		if _, err := pgx.ForEachRow(rows, []any{&id}, func() error {
+			cancel = append(cancel, id)
 			return nil
 		}); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(r.ctx, orgEnabledSQL, o.id); err != nil {
+			return err
+		}
+		// The list of steps 6 and 7 is complete: the installation is known
+		// (Spec 4.2.4, see orgNewSQL).
+		if _, err := tx.Exec(r.ctx, orgListedSQL, o.id); err != nil {
 			return err
 		}
 		// Excluded, archived, disabled and removed repositories lose their pending entry.
@@ -619,7 +760,7 @@ func (r *syncRun) installation(in platform.Installation, o *orgRow, isNew bool) 
 		return err
 	}
 	r.res.RemovedRepos += len(removed)
-	for _, id := range removed {
+	for _, id := range cancel {
 		if err := r.systemCancel(queue.SystemCancelRepo, id, model.CancelRequestRemoved); err != nil {
 			return err
 		}
@@ -723,19 +864,15 @@ func (r *syncRun) enqueueAll(orgID *int64, reason model.Reason) error {
 	}
 	for start := 0; start < len(list); start += scheduler.BatchSize {
 		batch := list[start:min(start+scheduler.BatchSize, len(list))]
-		n := 0
 		err := r.fencedTimeout(queue.EnqueueTimeout, func(ctx context.Context, tx pgx.Tx) error {
-			n = 0
 			for _, x := range batch {
 				if err := r.enqueue(ctx, tx, x.id, x.name, reason); err != nil {
 					return err
 				}
-				n++
 			}
 			return nil
 		})
 		if err != nil {
-			r.res.Enqueued -= n // rolled back
 			return err
 		}
 	}
@@ -747,11 +884,12 @@ func (r *syncRun) enqueueAll(orgID *int64, reason model.Reason) error {
 func (r *syncRun) fencedTimeout(d time.Duration, fn func(context.Context, pgx.Tx) error) error {
 	ctx, cancel := context.WithTimeout(r.ctx, d)
 	defer cancel()
-	return r.s.o.Fencer.WithFence(ctx, r.f, func(tx pgx.Tx) error { return fn(ctx, tx) })
+	return r.withFence(ctx, func(tx pgx.Tx) error { return fn(ctx, tx) })
 }
 
 // batchChildren inserts one child app-sync task for each group of
-// sync.batchSize installations (Spec 4.2.5, U-41).
+// sync.batchSize installations (Spec 4.2.5, U-41). Each child names the
+// fire of the parent (tasks.AppSyncPayload.ParentFireAt).
 func (r *syncRun) batchChildren(ids, orgIDs []int64) error {
 	size := max(r.s.o.Config.Sync.BatchSize, 1)
 	return r.fenced(func(tx pgx.Tx) error {
@@ -761,7 +899,7 @@ func (r *syncRun) batchChildren(ids, orgIDs []int64) error {
 			if len(group) == 1 {
 				org = &orgIDs[i]
 			}
-			if _, _, err := r.s.o.Tasks.Add(r.ctx, tx, tasks.AppSyncBatchChild(group, org)); err != nil {
+			if _, _, err := r.s.o.Tasks.Add(r.ctx, tx, tasks.AppSyncBatchChild(group, org, *r.req.FireAt)); err != nil {
 				return err
 			}
 			r.res.Children++

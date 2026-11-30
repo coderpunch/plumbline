@@ -96,13 +96,18 @@ func (f *fleet) readStored(jobID string, attempt int) (chunks, debugLog, report 
 	return chunks, debugLog, report
 }
 
-// TestLogRedaction is ST-16 (Spec 5.11.1, Spec 5.3.3, NFR-SEC-007,
-// FR-EXEC-025): a job prints its job token, its preset token, its job API
-// token and the tenant secrets. The stored stdout chunks show **redacted**
-// in place of each value. The key redact of the job Secret holds each value,
-// so the uploaded debug log and report also show **redacted** (the wrapper
-// replaces the lines of the key; here the simulator plays the wrapper with
-// that key).
+// TestLogRedaction is ST-16 at the level pg, with the simulated kubelet
+// (Spec 5.11.1, Spec 5.3.3, NFR-SEC-007, FR-EXEC-025): a job prints its job
+// token, its preset token, its job API token and the tenant secrets. The
+// stored stdout chunks show **redacted** in place of each value. The key
+// redact of the job Secret must hold each value.
+//
+// The debug log and report part checks only the key redact and the
+// simulator: the simulator plays the wrapper and replaces the lines of the
+// key itself (kubelet_test.go, jobSecret.redact), so it does not test the
+// wrapper. The wrapper redaction of the debug log and the report is tested
+// by images/job/test/wrapper_test.sh and on kind by TestKT03Wrapper; ST-16
+// with the real kubelet log stream is test/kind TestST16LogRedaction.
 //
 // M1 has no Valkey user of a job (Spec 6.3 is M2): the job has no Valkey
 // password to print.

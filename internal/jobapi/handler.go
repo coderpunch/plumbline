@@ -6,8 +6,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,6 +45,73 @@ type Handler struct {
 	readDeadline  time.Duration
 	writeDeadline time.Duration
 	now           func() time.Time
+	authLog       *authLogLimit // shared by copies of the Handler
+}
+
+// The bound of the refusal log lines (Spec 10.10.14 step 1).
+//
+// Design choice: Spec 10.10.14 asks for the line, not for a rate. At most
+// AuthLogMax lines in each AuthLogWindow keep a flood of forged tokens from
+// filling the log; the alert PlumblineJobApiAuthFailures fires at 20 in
+// 15 minutes, so a burst under the bound has a line for each refusal. The
+// first line of a later window gives in suppressed the count of the lines
+// that the bound left out. The counter plumbline_auth_requests_total still
+// counts each refusal.
+const (
+	AuthLogMax    = 30
+	AuthLogWindow = time.Minute
+)
+
+// authLogLimit is a fixed window of AuthLogMax lines.
+type authLogLimit struct {
+	mu         sync.Mutex
+	start      time.Time
+	n          int
+	suppressed int
+}
+
+// take reports whether a line can be written at now, and the count of the
+// lines left out before it.
+func (l *authLogLimit) take(now time.Time) (bool, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Sub(l.start) >= AuthLogWindow {
+		l.start, l.n = now, 0
+	}
+	if l.n >= AuthLogMax {
+		l.suppressed++
+		return false, 0
+	}
+	l.n++
+	s := l.suppressed
+	l.suppressed = 0
+	return true, s
+}
+
+// logAuthFailure writes the warn line of a refused token (Spec 10.10.14
+// step 1: job_id and the client address). It never writes the header
+// Authorization, the token or its hash (Spec 10.6 rule 5), nor the query.
+// The path is one of the four job API paths (routeOf).
+func (h *Handler) logAuthFailure(w http.ResponseWriter, r *http.Request, err error) {
+	ok, suppressed := h.authLog.take(h.now())
+	if !ok {
+		return
+	}
+	result := authInvalid
+	attrs := []any{"client_addr", r.RemoteAddr, "method", r.Method, "path", r.URL.Path,
+		"request_id", apierr.RequestID(w)}
+	var ae *AuthError
+	if errors.As(err, &ae) {
+		result = ae.Result
+		if ae.Job != nil {
+			attrs = append(attrs, "job_id", ae.Job.JobID, "attempt", ae.Job.Attempt)
+		}
+	}
+	attrs = append(attrs, "result", result)
+	if suppressed > 0 {
+		attrs = append(attrs, "suppressed", suppressed)
+	}
+	h.log.Warn("job API token refused", attrs...)
 }
 
 // NewHandler returns the handler of the job API. version is the Plumbline
@@ -52,7 +121,7 @@ func NewHandler(svc *Service, version string, m *metrics.API, log *slog.Logger) 
 		log = slog.Default()
 	}
 	return &Handler{svc: svc, version: version, metrics: m, log: log,
-		readDeadline: UploadReadDeadline, writeDeadline: ResponseWriteDeadline, now: time.Now}
+		readDeadline: UploadReadDeadline, writeDeadline: ResponseWriteDeadline, now: time.Now, authLog: &authLogLimit{}}
 }
 
 // NewServer returns the http.Server of the job API with the limits of the
@@ -87,8 +156,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeStatus(w, r, http.StatusNotFound, "no job API path "+strconv.Quote(r.URL.EscapedPath()))
 		return
 	}
-	if allow := allowed(kind); !strings.Contains(allow, r.Method) {
-		hd.Set("Allow", allow)
+	if methods := allowedMethods(kind); !slices.Contains(methods, r.Method) {
+		hd.Set("Allow", strings.Join(methods, ", "))
 		writeStatus(w, r, http.StatusMethodNotAllowed, "method "+r.Method+" is not allowed")
 		return
 	}
@@ -101,6 +170,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	job, err := h.svc.Authenticate(r.Context(), r.Header.Get("Authorization"))
 	if err != nil {
+		if errors.Is(err, ErrUnauthorized) {
+			h.logAuthFailure(w, r, err)
+		}
 		if r.Method == http.MethodPut {
 			h.count(kind, resultOf(err))
 		}
@@ -145,13 +217,14 @@ func routeOf(path string) string {
 	return ""
 }
 
-// allowed is the Allow header of a kind: each path takes PUT; the
-// repository cache also GET.
-func allowed(kind string) string {
+// allowedMethods is the exact method list of a kind (Spec 7.5
+// "Endpoints"): each path takes PUT; the repository cache also GET. The
+// Allow header of a 405 joins it with ", ".
+func allowedMethods(kind string) []string {
 	if kind == KindRepoCache {
-		return "GET, PUT"
+		return []string{http.MethodGet, http.MethodPut}
 	}
-	return "PUT"
+	return []string{http.MethodPut}
 }
 
 // put runs one upload. n is the decoded size that the API read.
@@ -168,7 +241,7 @@ func (h *Handler) put(r *http.Request, kind string, job JobIdentity) (n int64, k
 		}
 		if !hashMatches(sha, body.sum.Sum(nil)) {
 			h.log.Warn("job upload: Plumbline-Content-SHA256 does not match the body", "kind", kind,
-				"job", job.JobID, "attempt", job.Attempt)
+				"job_id", job.JobID, "attempt", job.Attempt)
 		}
 		var st JobStats
 		if err := apierr.DecodeStrictBytes(data, &st); err != nil {
@@ -212,7 +285,7 @@ func (h *Handler) getRepoCache(w http.ResponseWriter, r *http.Request, rc *http.
 	if !acceptsGzip(r.Header.Values("Accept-Encoding")) {
 		w.WriteHeader(http.StatusOK)
 		if _, err := io.Copy(w, body); err != nil {
-			h.log.Warn("job API: repository cache response not sent", "job", job.JobID, "error", err.Error())
+			h.log.Warn("job API: repository cache response not sent", "job_id", job.JobID, "error", err.Error())
 		}
 		return
 	}
@@ -222,10 +295,10 @@ func (h *Handler) getRepoCache(w http.ResponseWriter, r *http.Request, rc *http.
 	if _, err := io.Copy(gz, body); err == nil {
 		err = gz.Close()
 		if err != nil {
-			h.log.Warn("job API: repository cache response not sent", "job", job.JobID, "error", err.Error())
+			h.log.Warn("job API: repository cache response not sent", "job_id", job.JobID, "error", err.Error())
 		}
 	} else {
-		h.log.Warn("job API: repository cache response not sent", "job", job.JobID, "error", err.Error())
+		h.log.Warn("job API: repository cache response not sent", "job_id", job.JobID, "error", err.Error())
 	}
 }
 

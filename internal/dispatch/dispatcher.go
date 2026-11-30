@@ -173,7 +173,7 @@ func (d *Dispatcher) Wake() {
 // and queue.ErrNotLeader when the fence failed: the process lost the lease
 // and the dispatch stops (Spec 4.9.5).
 func (d *Dispatcher) Run(ctx context.Context, f queue.Fence) error {
-	// A new term starts with full start-rate buckets and an open gate quota
+	// A new term starts with empty start-rate windows and an open gate quota
 	// (Spec 4.9.3; the quota status is read again in each pass).
 	d.quota = NewQuotaGate(d.clock)
 	d.rate = newStartRate(d.clock, d.cfg.Limits.TenantStartsPerMinute)
@@ -183,6 +183,10 @@ func (d *Dispatcher) Run(ctx context.Context, f queue.Fence) error {
 	defer func() {
 		cancel()
 		wg.Wait()
+		// A plain gauge keeps its value at a lease loss; a later take on
+		// this replica must not export the age of a job of the old term
+		// before its first pass (PlumblineJobStuck, Spec 10.5.1).
+		d.m.JobsOldestActive.Set(0)
 	}()
 	if d.listen != nil {
 		wg.Go(func() { d.listenLoop(ctx) })
@@ -244,11 +248,19 @@ func (d *Dispatcher) probeLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
-		if d.kube.Probe(ctx, d.probe) {
+		if d.kube.Probe(ctx, d.countedProbe) {
 			d.log.Info("dispatch: the gate kube-api opened after a good probe")
 			d.Wake()
 		}
 	}
+}
+
+// countedProbe sends the probe (the namespace read of NamespaceProbe) and
+// counts it in plumbline_kube_requests_total (Spec 10.4.5).
+func (d *Dispatcher) countedProbe(ctx context.Context) error {
+	err := d.probe(ctx)
+	CountKubeRequest(d.m, KubeVerbGet, "namespaces", err)
+	return err
 }
 
 func errText(err error) string {
@@ -279,11 +291,29 @@ func (d *Dispatcher) pass(ctx context.Context, f queue.Fence) error {
 	held := map[string]bool{}
 	defer d.setHeld(held)
 
+	// The gauges of the active jobs and the cluster (Spec 10.4.5) come
+	// before the gates: active jobs continue while a gate of the scope
+	// "all" holds (Spec 4.9.2, Spec 10.1.2), and PlumblineJobStuck reads
+	// plumbline_jobs_oldest_active_seconds (Spec 10.5.1).
+	capacity := d.capacity()
+	checksums := map[string]string{}
+	for _, p := range d.pools {
+		if sum, ok := d.checksums.Checksum(p.Name); ok {
+			checksums[p.Name] = sum
+		}
+	}
+	st, stErr := d.state.Read(ctx, checksums)
+	if stErr == nil {
+		d.setActive(st.Active)
+		d.m.JobsOldestActive.Set(st.OldestActive)
+		d.setConfigChecks(st.PoolChecks)
+	}
+
 	// The gates of the scope "all" (Spec 4.9.2): the dispatcher does not
 	// run the claim (Spec 4.9.5).
 	//
-	// Design choice: while one of them holds, the pass reads nothing else,
-	// so the other gates show 0.
+	// Design choice: while one of them holds, the pass evaluates no other
+	// gate, so the other gates show 0.
 	if !d.cfg.Process.DispatchEnabled {
 		held[GatePaused] = true
 		return nil
@@ -296,6 +326,10 @@ func (d *Dispatcher) pass(ctx context.Context, f queue.Fence) error {
 		held[GateKubeAPI] = true
 		return nil
 	}
+	if stErr != nil {
+		d.log.Warn("dispatch: state read failed; no claim in this pass", "error", stErr.Error())
+		return nil
+	}
 
 	// Step 1: the active entries by pool and tenant (Spec 3.3.5).
 	cctx, cancel := context.WithTimeout(ctx, countTimeout)
@@ -303,17 +337,6 @@ func (d *Dispatcher) pass(ctx context.Context, f queue.Fence) error {
 	cancel()
 	if err != nil {
 		d.log.Warn("dispatch: count query failed; no claim in this pass", "error", err.Error())
-		return nil
-	}
-	checksums := map[string]string{}
-	for _, p := range d.pools {
-		if sum, ok := d.checksums.Checksum(p.Name); ok {
-			checksums[p.Name] = sum
-		}
-	}
-	st, err := d.state.Read(ctx, checksums)
-	if err != nil {
-		d.log.Warn("dispatch: state read failed; no claim in this pass", "error", err.Error())
 		return nil
 	}
 	c := passCounts{total: counts.Total, byPool: map[string]int{}, byTenant: map[string]int{}}
@@ -324,11 +347,7 @@ func (d *Dispatcher) pass(ctx context.Context, f queue.Fence) error {
 		c.byTenant[k] = v
 	}
 
-	// Step 2: the cluster cap (Spec 4.9.3, Spec 5.12.2).
-	capacity := d.capacity()
-	d.setActive(st.Active)
-	d.m.JobsOldestActive.Set(st.OldestActive) // Spec 10.4.5, PlumblineJobStuck
-	d.setConfigChecks(st.PoolChecks)
+	// Step 2: the cluster cap (Spec 4.9.3, Spec 5.12.2) is capacity above.
 
 	// Organization gates: rate-hold (a WHERE condition of the claim) and
 	// content-limit (the list of the held organizations, Spec 4.9.5).
@@ -452,12 +471,12 @@ func (d *Dispatcher) start(ctx context.Context, f queue.Fence, job *queue.Claime
 	res, err := d.starter.Start(ctx, f, job, p.Name)
 	if err != nil {
 		if errors.Is(err, queue.ErrNotLeader) {
-			d.log.Warn("dispatch: the fence failed in the start; the dispatch stops", "job", job.JobID.String())
+			d.log.Warn("dispatch: the fence failed in the start; the dispatch stops", "job_id", job.JobID.String())
 			return true, err
 		}
 		// Design choice: the state of the entry is not known; the pass
 		// ends and the next pass reads the counts again.
-		d.log.Warn("dispatch: start failed", "job", job.JobID.String(), "pool", p.Name, "error", err.Error())
+		d.log.Warn("dispatch: start failed", "job_id", job.JobID.String(), "pool", p.Name, "error", err.Error())
 		return true, nil
 	}
 	if label, ok := res.dispatchResult(); ok {
@@ -475,7 +494,7 @@ func (d *Dispatcher) start(ctx context.Context, f queue.Fence, job *queue.Claime
 		// Design choice: the pool claims no more in this pass, so a lagging
 		// quota status does not give a row of refusals.
 		*usable = false
-		d.log.Info("dispatch: the ResourceQuota refused a create; the gate quota closes", "job", job.JobID.String(), "pool", p.Name)
+		d.log.Info("dispatch: the ResourceQuota refused a create; the gate quota closes", "job_id", job.JobID.String(), "pool", p.Name)
 	case StartReleasedAPI:
 		d.kube.Failed()
 		c.add(p.Name, job.TenantID, -1)

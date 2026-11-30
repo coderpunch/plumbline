@@ -176,6 +176,25 @@ func named(what string, err error) error {
 	return fmt.Errorf("%s: %w", what, err)
 }
 
+// ingestOptions are the options of the ingest handler. The datasource label
+// values are the datasource names of the pinned CLI (Spec 10.4.1), from the
+// embedded name extract of the job base image (D-11).
+func ingestOptions(d *rolebase.Deps, pool *pgxpool.Pool, reader *logstore.Reader, am *metrics.API) (ingest.Options, error) {
+	sources, err := config.RenovateDatasources()
+	if err != nil {
+		return ingest.Options{}, err
+	}
+	return ingest.Options{
+		DB: pool, Logs: reader, ReportMaxBytes: d.Config.Limits.Uploads.ReportMaxBytes.Bytes(),
+		Metrics: am, Log: d.Log.With("component", "ingest"), DepotHosts: d.Config.Depot.HTTP.Hosts,
+		Datasources: sources,
+	}, nil
+}
+
+// apiTaskWorkers is the number of task workers in each plumbline-api
+// replica: Spec 10.2.3, "Task workers in each API replica | 4 (initial)".
+const apiTaskWorkers = 4
+
 // newTaskRunner registers the handlers of the api actions of M1 (Spec 4.10.2):
 // ingest, purge, log-expire and session-expire. A missing handler stops the
 // start.
@@ -186,16 +205,17 @@ func newTaskRunner(d *rolebase.Deps, pool *pgxpool.Pool, stores *logstore.Stores
 		return nil, err
 	}
 	r, err := tasks.New(tasks.Config{
-		Executor: model.ExecutorAPI, Holder: holder, Results: am.Tasks, Duration: am.TaskDuration,
-		Log: d.Log.With("component", "tasks"),
+		Executor: model.ExecutorAPI, Holder: holder, Workers: apiTaskWorkers,
+		Results: am.Tasks, Duration: am.TaskDuration, Log: d.Log.With("component", "tasks"),
 	})
 	if err != nil {
 		return nil, err
 	}
-	ing := ingest.New(ingest.Options{
-		DB: pool, Logs: reader, ReportMaxBytes: d.Config.Limits.Uploads.ReportMaxBytes.Bytes(),
-		Metrics: am, Log: d.Log.With("component", "ingest"),
-	})
+	opts, err := ingestOptions(d, pool, reader, am)
+	if err != nil {
+		return nil, err
+	}
+	ing := ingest.New(opts)
 	handlers := map[model.TaskAction]tasks.Handler{
 		model.TaskIngest: ing,
 		model.TaskPurge:  tasks.PurgeHandler{Queue: jobs},

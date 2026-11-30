@@ -205,7 +205,9 @@ func activeIDs(t *testing.T, ids []string) (active, pending []string) {
 // pools whose check failed or ended with an error start nothing, and the
 // pool default continues (gate config-check, Spec 4.9.2). The queue list
 // shows the running and the pending jobs with their pool and queue (Spec
-// 7.3.2). A cancel frees a slot, and the pending job then starts.
+// 7.3.2). A cancel frees a slot, and the pending job then starts. The gate
+// config-check of a pool whose check is pending or running, and the start of
+// its job after passed, are in TestKT01ConfigCheckHoldGateAdopt.
 func TestKT02CapsAndQueue(t *testing.T) {
 	prepareKT02(t)
 	repos := []string{"kt/sleep-1", "kt/sleep-2", "kt/sleep-3", "kt/sleep-4", "kt/sleep-5", "kt/sleep-6"}

@@ -2,9 +2,7 @@ package lifecycle
 
 import (
 	"context"
-	"errors"
 	"io"
-	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -13,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/coderpunch/plumbline/internal/dispatch"
 	"github.com/coderpunch/plumbline/internal/jobpod"
 )
 
@@ -33,11 +32,11 @@ func (p PodLogs) Follow(ctx context.Context, namespace, pod string, since time.T
 
 // Kubernetes verbs and resources of plumbline_kube_requests_total (Spec 10.4.5).
 const (
-	verbCreate = "create"
-	verbGet    = "get"
-	verbList   = "list"
-	verbPatch  = "patch"
-	verbDelete = "delete"
+	verbCreate = dispatch.KubeVerbCreate
+	verbGet    = dispatch.KubeVerbGet
+	verbList   = dispatch.KubeVerbList
+	verbPatch  = dispatch.KubeVerbPatch
+	verbDelete = dispatch.KubeVerbDelete
 	resPods    = "pods"
 	resSecrets = "secrets"
 )
@@ -46,18 +45,7 @@ const (
 // and reports it to the gate kube-api (Spec 4.9.2). The creates of Start
 // do not go to the gate: the dispatcher counts their result itself.
 func (c *Controller) observe(verb, resource string, err error, gate bool) {
-	code := "200"
-	if verb == verbCreate {
-		code = "201"
-	}
-	if err != nil {
-		code = "error"
-		var st apierrors.APIStatus
-		if errors.As(err, &st) && st.Status().Code != 0 {
-			code = strconv.Itoa(int(st.Status().Code))
-		}
-	}
-	c.o.Metrics.KubeRequests.WithLabelValues(verb, resource, code).Inc()
+	dispatch.CountKubeRequest(c.o.Metrics, verb, resource, err)
 	if gate {
 		c.o.KubeAPI.Observe(err)
 	}

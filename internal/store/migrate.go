@@ -125,6 +125,15 @@ func parseMigration(version int, name string, data []byte) (Migration, error) {
 	if minSchema > version {
 		return Migration{}, fmt.Errorf("min-binary-schema %d is newer than the file version %d", minSchema, version)
 	}
+	// Spec 3.7.4: min-binary-schema is at most the version before, so that
+	// the binaries of the release before keep running on the new schema.
+	// The file 0001 creates the schema and has no version before it.
+	// This per-file check is necessary, not sufficient: one release can
+	// ship more than one file. A test checks the embedded files against
+	// RequiredSchemaAPI, the schemaVersion of the release before.
+	if version > 1 && minSchema > version-1 {
+		return Migration{}, fmt.Errorf("min-binary-schema %d must be at most the version before (%d), for the binaries of the release before", minSchema, version-1)
+	}
 	return Migration{
 		Version:         version,
 		Name:            name,

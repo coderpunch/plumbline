@@ -6,7 +6,7 @@ set -u
 readonly JOB_DIR="${PLUMBLINE_JOB_DIR:?PLUMBLINE_JOB_DIR is not set}"
 readonly WORK=/tmp/plumbline
 readonly EXPORT_RE='^(LOG_LEVEL|LOG_FORMAT|LOG_FILE|LOG_FILE_LEVEL|LOG_CONTEXT|RENOVATE_CONFIG_FILE|RENOVATE_REDIS_URL|RENOVATE_X_[A-Z0-9_]+|URL_REPLACE_[0-9]+_(FROM|TO)|OSV_OFFLINE_[A-Z0-9_]+|NODE_OPTIONS|RENOVATE_NODE_OPTIONS|RENOVATE_NODE_ARGS|PIP_INDEX_URL|HTTP_PROXY|HTTPS_PROXY|NO_PROXY)$'
-readonly SETTING_RE='^PLUMBLINE_(JOB_ID|REPO_CACHE_FILE|REPORT_FILE|LOG_MAX_BYTES|REPORT_MAX_BYTES|CACHE_MAX_BYTES|DISK_WARN_THRESHOLD|DISK_FILTERS)$'
+readonly SETTING_RE='^PLUMBLINE_(JOB_ID|REPO_CACHE_FILE|REPORT_FILE|LOG_MAX_BYTES|REPORT_MAX_BYTES|CACHE_MAX_BYTES|CACHE_RESTORE_TIMEOUT|CACHE_UPLOAD_ATTEMPTS|DISK_WARN_THRESHOLD|DISK_FILTERS)$'
 
 # One JSON line on stdout in the bunyan shape of the CLI (30 info, 40 warn, 50 error).
 say() { printf '{"name":"plumbline-job","level":%d,"msg":"%s","time":"%s"}\n' "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"; }
@@ -97,9 +97,14 @@ if [ -n "${RENOVATE_REDIS_URL:-}" ]; then
 fi
 
 # 4. Get the repository cache, if the pool uses depot-state. HTTP 404 means that no cache exists.
+# depot.state.restoreTimeout and depot.state.uploadAttempts (Section 6.2 steps 1 and 6)
+# come with the cache file; the image has no own default.
 restored_sha=""
 if [ -n "${PLUMBLINE_REPO_CACHE_FILE:-}" ]; then
-  code="$(curl -sS --proto '=https' --max-time 30 --retry 2 --retry-connrefused --compressed \
+  [[ "${PLUMBLINE_CACHE_RESTORE_TIMEOUT:-}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && \
+    [[ "${PLUMBLINE_CACHE_UPLOAD_ATTEMPTS:-}" =~ ^[1-9][0-9]*$ ]] || \
+    { say 50 "job settings of the repository cache are absent or not valid"; exit 80; }
+  code="$(curl -sS --proto '=https' --max-time "$PLUMBLINE_CACHE_RESTORE_TIMEOUT" --retry 2 --retry-connrefused --compressed \
     -H @<(auth) -o "$WORK/cache.in" -w '%{http_code}' "$JOB_API/job/v1/repo-cache")" || code=000
   case "$code" in
     200) mkdir -p "$(dirname "$PLUMBLINE_REPO_CACHE_FILE")" && mv "$WORK/cache.in" "$PLUMBLINE_REPO_CACHE_FILE"
@@ -143,25 +148,31 @@ done < <(df --output=source,target,size,used,pcent -B1 /tmp /opt/containerbase |
 sig=false; [ "$term" -eq 1 ] && sig=true
 printf '{"exitCode":%d,"sigterm":%s,"disks":[%s]}\n' "$rc" "$sig" "$disks" > "$WORK/stats.json"
 
-# 7. Upload the results with size caps, at most 3 tries each. The job API applies the same caps.
+# 7. Upload the results with size caps, at most 3 tries each (the repository cache: PLUMBLINE_CACHE_UPLOAD_ATTEMPTS).
+#    The job API applies the same caps.
 # redact replaces each line of the Secret key redact with **redacted**, the text of the CLI.
 # Node.js is the runtime of the CLI in the image (renovate/tools/docker/Dockerfile:L99-L102).
 redact() { # $1 file, changed in place
   [ -s "$JOB_DIR/redact" ] || return 0
   /usr/local/renovate/node -e '
     const fs = require("fs");
-    const values = fs.readFileSync(process.argv[1], "utf8").split("\n").filter((v) => v.length >= 8);
+    // Longest first: a value that is a part of a longer value must not cut the longer one.
+    const values = fs.readFileSync(process.argv[1], "utf8").split("\n").filter((v) => v.length >= 8)
+      .sort((a, b) => b.length - a.length);
     let text = fs.readFileSync(process.argv[2], "utf8");
     for (const v of values) text = text.split(v).join("**redacted**");
     fs.writeFileSync(process.argv[2], text);' "$JOB_DIR/redact" "$1"
 }
-put() { # $1 API path, $2 file, $3 cap in bytes, $4 options: "tail" keeps the end of a large file, "redact"
-  local path="$1" file="$2" cap="$3" opts=" ${4:-} " size sha extra=()
+put() { # $1 API path, $2 file, $3 cap in bytes, $4 options: "tail" keeps the end of a large file, "redact",
+         # $5 tries (default 3); curl repeats only a timeout, a refused connection or 408/429/5xx
+  local path="$1" file="$2" cap="$3" opts=" ${4:-} " tries="${5:-3}" size sha extra=()
   [ -s "$file" ] || return 0
   size="$(stat -c %s "$file")"
+  # A cut can fall inside a line and inside a redact value. No value holds a line feed,
+  # so the kept end starts after the first line feed: it holds no part of a cut value.
   if [ "$size" -gt "$cap" ]; then
     if [[ "$opts" != *" tail "* ]]; then say 40 "upload $path skipped: over the size cap"; return 0; fi
-    tail -c "$cap" "$file" > "$WORK/put.raw"
+    tail -c "$cap" "$file" | tail -n +2 > "$WORK/put.raw"
     extra=(-H 'Plumbline-Truncated: true')
   else
     cp "$file" "$WORK/put.raw"
@@ -169,9 +180,18 @@ put() { # $1 API path, $2 file, $3 cap in bytes, $4 options: "tail" keeps the en
   if [[ "$opts" == *" redact "* ]] && ! redact "$WORK/put.raw"; then
     rm -f "$WORK/put.raw"; say 40 "upload $path skipped: the redaction failed"; return 0
   fi
+  # **redacted** is longer than a value of 8 to 11 bytes: the redacted text can pass the cap.
+  if [ "$(stat -c %s "$WORK/put.raw")" -gt "$cap" ]; then
+    if [[ "$opts" != *" tail "* ]]; then rm -f "$WORK/put.raw"; say 40 "upload $path skipped: over the size cap"; return 0; fi
+    tail -c "$cap" "$WORK/put.raw" | tail -n +2 > "$WORK/put.cut"; mv "$WORK/put.cut" "$WORK/put.raw"
+    extra=(-H 'Plumbline-Truncated: true')
+  fi
+  if [ ! -s "$WORK/put.raw" ]; then
+    rm -f "$WORK/put.raw"; say 40 "upload $path skipped: no whole line in the kept end"; return 0
+  fi
   sha="$(sha256sum "$WORK/put.raw" | cut -d' ' -f1)"
   gzip -c "$WORK/put.raw" > "$WORK/put.gz"
-  code="$(curl -sS --proto '=https' --max-time 300 --retry 2 --retry-connrefused \
+  code="$(curl -sS --proto '=https' --max-time 300 --retry "$((tries - 1))" --retry-connrefused \
     -H @<(auth) -H 'Content-Type: application/octet-stream' -H 'Content-Encoding: gzip' \
     -H "Plumbline-Content-SHA256: $sha" "${extra[@]}" \
     -T "$WORK/put.gz" -o /dev/null -w '%{http_code}' "$JOB_API$path")" || code=000
@@ -187,7 +207,7 @@ if [ -n "${PLUMBLINE_REPO_CACHE_FILE:-}" ] && [ "$term" -eq 0 ] && \
      [ "$(sha256sum "$PLUMBLINE_REPO_CACHE_FILE" | cut -d' ' -f1)" = "$restored_sha" ]; then
     say 30 "repository cache did not change; no upload"
   else
-    put /job/v1/repo-cache "$PLUMBLINE_REPO_CACHE_FILE" "$PLUMBLINE_CACHE_MAX_BYTES"
+    put /job/v1/repo-cache "$PLUMBLINE_REPO_CACHE_FILE" "$PLUMBLINE_CACHE_MAX_BYTES" "" "$PLUMBLINE_CACHE_UPLOAD_ATTEMPTS"
   fi
 fi
 

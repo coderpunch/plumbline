@@ -56,13 +56,15 @@ RETURNING id`
                         WHERE org_id = $1 AND enabled AND state = 'installed') AS enabled) e
  WHERE o.id = $1 AND o.enabled IS DISTINCT FROM e.enabled`
 
-	// orgHasReposSinceInstallSQL: the newness of an installation (see
-	// installation): true if a repo row of the organization was installed
-	// at or after org.installed_at, in any state. orgUpdateSQL sets a new
-	// org.installed_at at a reinstall, and repoUpsertSQL a new
-	// repo.installed_at at a re-add.
-	orgHasReposSinceInstallSQL = `SELECT EXISTS (SELECT 1 FROM plumbline.repo r JOIN plumbline.org o ON o.id = r.org_id
-                WHERE r.org_id = $1 AND r.installed_at >= o.installed_at)`
+	// orgNewSQL: the newness of an installation (see installation): true if
+	// no complete repository list of the organization ended at or after
+	// org.installed_at. orgUpdateSQL sets a new org.installed_at at a
+	// reinstall; orgListedSQL sets repos_listed_at in step 8.
+	orgNewSQL = `SELECT NOT coalesce(repos_listed_at >= installed_at, false)
+  FROM plumbline.org WHERE id = $1`
+
+	// orgListedSQL: step 8 after a complete list of steps 6 and 7.
+	orgListedSQL = `UPDATE plumbline.org SET repos_listed_at = now() WHERE id = $1`
 
 	// repoUpsertSQL is step 7: the upsert by the platform repository ID
 	// (repo.platform_key), so a rename or a transfer keeps the history, the
@@ -108,6 +110,26 @@ RETURNING id, full_name`
        disabled_reason = coalesce(disabled_reason, 'platform-disabled'), updated_at = now()
  WHERE org_id = $1 AND state = 'installed'`
 
+	// removedOrgsActiveSQL and removedReposActiveSQL list the removed
+	// organizations, and the removed repositories of one organization ($1),
+	// that still have an active job without a job_cancel row: the targets
+	// of the system stop with the reason removed (Spec 4.3.5, Spec 3.3.9).
+	// An active job is a job row that is not pending (systemCancelSQL of
+	// internal/queue).
+	removedOrgsActiveSQL = `SELECT DISTINCT r.org_id
+  FROM plumbline.job j
+  JOIN plumbline.repo r ON r.id = j.repo_id
+  JOIN plumbline.org o ON o.id = r.org_id
+ WHERE o.removed_at IS NOT NULL AND j.state <> 'pending'
+   AND NOT EXISTS (SELECT 1 FROM plumbline.job_cancel c WHERE c.job_id = j.id)
+ ORDER BY r.org_id`
+	removedReposActiveSQL = `SELECT DISTINCT r.id
+  FROM plumbline.job j
+  JOIN plumbline.repo r ON r.id = j.repo_id
+ WHERE r.org_id = $1 AND r.state = 'removed' AND j.state <> 'pending'
+   AND NOT EXISTS (SELECT 1 FROM plumbline.job_cancel c WHERE c.job_id = j.id)
+ ORDER BY r.id`
+
 	// enabledReposSQL lists the enabled repositories of one organization
 	// ($1), or of all organizations that are not suspended and not removed
 	// ($1 NULL). The list of one organization ignores org.suspended: the
@@ -125,6 +147,16 @@ RETURNING id, full_name`
 	botNeededSQL = `SELECT bot_user_id IS NULL FROM plumbline.platform WHERE id = 1`
 	botSQL       = `UPDATE plumbline.platform SET bot_user_id = $1, bot_login = $2, updated_at = now()
  WHERE id = 1 AND bot_user_id IS NULL`
+
+	// fireOpenSQL: true while another child of the batch fire $3 is in the
+	// task table, or a child that ended at or after the fire failed (see
+	// complete). $2 is the ID of the child that asks.
+	fireOpenSQL = `SELECT EXISTS (SELECT 1 FROM plumbline.task
+                WHERE action = $1 AND id <> $2 AND payload ? 'parentFireAt'
+                  AND (payload->>'parentFireAt')::timestamptz = $3)
+    OR EXISTS (SELECT 1 FROM plumbline.task_history
+                WHERE action = $1 AND payload ? 'parentFireAt' AND result <> 'success'
+                  AND completed_at >= $3)`
 
 	// lastSchedulingSQL: step 9 (EE-031).
 	lastSchedulingSQL = `UPDATE plumbline.scheduler_state SET last_scheduling = $2, updated_at = now()

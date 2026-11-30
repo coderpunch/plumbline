@@ -45,21 +45,33 @@ func New(pool *pgxpool.Pool, fencer leader.Fencer) *PG {
 }
 
 // fenced runs fn in one fenced transaction with the call timeout d
-// (Spec 3.3.12, Spec 3.4.3).
-func (q *PG) fenced(ctx context.Context, d time.Duration, f Fence, fn func(pgx.Tx) error) error {
+// (Spec 3.3.12, Spec 3.4.3). fn gets the context of the call: its
+// statements end at the call timeout, so that a fenced transaction stays
+// short and does not hold the lease row past it.
+func (q *PG) fenced(ctx context.Context, d time.Duration, f Fence, fn func(context.Context, pgx.Tx) error) error {
 	if q.fencer == nil {
 		return ErrNotLeader
 	}
-	ctx, cancel := context.WithTimeout(ctx, d)
-	defer cancel()
-	return q.fencer.WithFence(ctx, f, fn)
+	return fencedCall(ctx, q.fencer, d, f, fn)
 }
 
-// inTx runs fn in one transaction without a fence, with the call timeout d.
-func inTx(ctx context.Context, pool *pgxpool.Pool, d time.Duration, fn func(pgx.Tx) error) error {
+func fencedCall(ctx context.Context, fencer leader.Fencer, d time.Duration, f Fence, fn func(context.Context, pgx.Tx) error) error {
 	ctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
-	return pgx.BeginFunc(ctx, pool, fn)
+	return fencer.WithFence(ctx, f, func(tx pgx.Tx) error { return fn(ctx, tx) })
+}
+
+// inTx runs fn in one transaction without a fence, with the call timeout d
+// (Spec 3.3.12). fn gets the context of the call, and each statement on its
+// tx ends at the call timeout (leader.Bound).
+func inTx(ctx context.Context, pool *pgxpool.Pool, d time.Duration, fn func(context.Context, pgx.Tx) error) error {
+	ctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		btx, release := leader.Bound(ctx, tx)
+		defer release()
+		return fn(ctx, btx)
+	})
 }
 
 // notify sends one notification at the commit of tx (Spec 3.3.2, I-06).

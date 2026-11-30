@@ -38,7 +38,7 @@ spec:
           env:
             {{- include "plumbline.env" (list $ $comp "plumbline_controller") | nindent 12 }}
           ports:
-            - {name: metrics, containerPort: 9090, protocol: TCP}
+            - {name: metrics, containerPort: {{ include "plumbline.port" (list $ "metricsPort") }}, protocol: TCP}
           {{- include "plumbline.probes" "metrics" | nindent 10 }}
           resources:
             {{- toYaml $vals.resources | nindent 12 }}

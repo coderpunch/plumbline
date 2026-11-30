@@ -79,9 +79,11 @@ func TestKT03Wrapper(t *testing.T) {
 		}
 	}
 
-	// DAD wait: the wrapper waits at most 10 s for tentative IPv6 addresses
-	// and warns after that. A kind Pod has no tentative address at start:
-	// no warning, and the CLI ran.
+	// DAD wait (Spec 5.3.3 step 2): a kind Pod has no tentative address at
+	// start, so here the wrapper must not wait or warn, and the CLI ran. The
+	// wait until DAD ends and the warning after 10 s are cases of
+	// images/job/test/wrapper_test.sh: a job Pod cannot make a tentative
+	// address (no NET_ADMIN, Spec 5.2).
 	if contains(stdout, "still tentative") {
 		t.Errorf("the DAD wait timed out: %v", stdout)
 	}
@@ -102,7 +104,9 @@ func TestKT03Wrapper(t *testing.T) {
 		t.Errorf("NODE_EXTRA_CA_CERTS = %q", in.Env["NODE_EXTRA_CA_CERTS"])
 	}
 	// Redaction: the debug log holds the config.json with the GitHub token
-	// and the tenant secret; each line of the key redact is **redacted**.
+	// and the tenant secret, and the stub report holds both values
+	// (reportSecrets, deploy/config.yaml.tmpl); each line of the key redact
+	// is **redacted**.
 	tokens := mintsFor(t, "inspect")
 	if len(tokens) == 0 {
 		t.Fatal("no mint for kt/inspect")
@@ -110,13 +114,30 @@ func TestKT03Wrapper(t *testing.T) {
 	if !bytes.Contains(log, []byte("**redacted**")) {
 		t.Errorf("the debug log has no **redacted**")
 	}
+	report := artifact(t, id, "report")
 	for _, secret := range []string{tokens[len(tokens)-1], tenantSecret} {
 		if bytes.Contains(log, []byte(secret)) {
 			t.Errorf("the uploaded debug log holds a secret of the key redact")
 		}
-		if bytes.Contains(artifact(t, id, "report"), []byte(secret)) {
+		if bytes.Contains(report, []byte(secret)) {
 			t.Errorf("the uploaded report holds a secret of the key redact")
 		}
+	}
+	// The report had both values before the upload: each is **redacted** now.
+	var rep struct {
+		PlumblineStub *struct {
+			Token   string   `json:"token"`
+			Secrets []string `json:"secrets"`
+		} `json:"plumblineStub"`
+	}
+	if err := json.Unmarshal(report, &rep); err != nil || rep.PlumblineStub == nil {
+		t.Fatalf("the uploaded report has no member plumblineStub: %v", err)
+	}
+	if rep.PlumblineStub.Token != "**redacted**" {
+		t.Errorf("the token in the uploaded report is not **redacted**")
+	}
+	if len(rep.PlumblineStub.Secrets) != 1 || rep.PlumblineStub.Secrets[0] != "**redacted**" {
+		t.Errorf("the tenant secrets in the uploaded report: %d values, want one **redacted**", len(rep.PlumblineStub.Secrets))
 	}
 }
 

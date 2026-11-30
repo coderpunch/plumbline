@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -185,7 +186,11 @@ func NewLogger(w io.Writer, o LogOptions) *slog.Logger {
 // SecretValues returns the values of the secret files that the role read
 // (Spec 10.6 rule 5: "the secret files of the role"): the Secret fields of
 // config.Secrets, each line of a file with two lines, and the tenant values
-// of the controller.
+// of the controller: each host-rule token, password and httpsPrivateKey
+// (Spec 9.8 CHK-21) and each value of renovateSecretsFile and jobEnvFile.
+// A tenant value with more than one line also gives each non-empty line
+// with a trailing CR removed, the split of the job Secret key redact
+// (Spec 5.3.4).
 //
 // Design choice: the GitHub App key is parsed at load and its PEM text is
 // not kept, so it is not in the list; the key never goes into a log line.
@@ -206,25 +211,42 @@ func SecretValues(s config.Secrets) []string {
 		s.GitHubOAuthClientSecret, s.ValkeyAdminPassword, s.DepotHTTPAdminToken, s.MergeConfidenceKey,
 		s.S3AccessKeyID, s.S3SecretAccessKey, s.EventsHTTPHMACSecret, s.GitHubComToken, s.GitLabPAT,
 		s.BitbucketPAT, s.WebhookAdminToken)
+	addText := func(vs ...string) {
+		for _, v := range vs {
+			if v == "" {
+				continue
+			}
+			out = append(out, v)
+			if !strings.Contains(v, "\n") {
+				continue
+			}
+			for _, line := range strings.Split(v, "\n") {
+				if line = strings.TrimSuffix(line, "\r"); line != "" {
+					out = append(out, line)
+				}
+			}
+		}
+	}
+	hostRules := func(rules []config.HostRule) {
+		for _, hr := range rules {
+			addText(hr.Token, hr.Password, hr.HTTPSPrivateKey)
+		}
+	}
 	for _, ts := range s.Tenants {
 		if ts == nil {
 			continue
 		}
 		add(ts.PrivateKey, ts.Npmrc)
-		for _, hr := range ts.HostRules {
-			out = append(out, hr.Token, hr.Password)
-		}
+		hostRules(ts.HostRules)
 		for _, v := range ts.Secrets {
-			out = append(out, v)
+			addText(v)
 		}
 		for _, l := range ts.JobEnv {
 			add(l.Value)
 		}
 	}
 	for _, rules := range s.RuleHostRules {
-		for _, hr := range rules {
-			out = append(out, hr.Token, hr.Password)
-		}
+		hostRules(rules)
 	}
 	return out
 }

@@ -154,7 +154,7 @@ var controllerDefs = []def{
 	{name: "plumbline_scheduler_next_fire_timestamp_seconds", kind: kindGauge, labels: []string{"scheduler"},
 		help: "Next due time of each cron"},
 	{name: "plumbline_app_sync_last_success_timestamp_seconds", kind: kindGauge,
-		help: "End of the last App Sync without errors"},
+		help: "End of the last App Sync without errors. At each lease take, the leader sets it from the newest app-sync row with result success in task_history. The start-up App Sync also writes such a row (Section 4.2.7)."},
 	{name: "plumbline_app_sync_duration_seconds", kind: kindHistogram, labels: []string{"mode"},
 		help: "App Sync time (bulk, batch)"},
 	{name: "plumbline_appsync_unassigned_installations", kind: kindGauge,

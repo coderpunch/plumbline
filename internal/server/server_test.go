@@ -281,6 +281,11 @@ func TestInstrument(t *testing.T) {
 	if !strings.Contains(logBuf.String(), `"route":"GET /items/{id}"`) {
 		t.Errorf("the request log has no route template: %s", logBuf.String())
 	}
+	// Spec 10.6 rule 3: one line for each request; a RouteSkip handler
+	// writes its own line.
+	if n := strings.Count(logBuf.String(), `"msg":"http request"`); n != 3 {
+		t.Errorf("%d request lines, want 3 (none for the skipped route): %s", n, logBuf.String())
+	}
 }
 
 // TestMetricsMux: port 9090 serves /metrics, and the probes only when asked

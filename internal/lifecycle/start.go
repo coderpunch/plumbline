@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -32,7 +33,8 @@ import (
 // ended because the create was refused or its objects are not valid, the
 // create-failed of Spec 10.4.5), StartEnded (the job ended before a create:
 // a mint failure, a cancel, a build step that failed for a GitHub, database
-// or file error, or the row left the state claimed).
+// or file error, a second 409 of Spec 5.1.5, or the row left the state
+// claimed).
 // The error is queue.ErrNotLeader when the fence failed; the dispatcher
 // then stops.
 func (c *Controller) Start(ctx context.Context, f queue.Fence, cl *queue.Claimed, pool string) (dispatch.StartResult, error) {
@@ -49,7 +51,7 @@ func (c *Controller) Start(ctx context.Context, f queue.Fence, cl *queue.Claimed
 	}
 	job, err := c.claimedJob(cl, a, pool, f.Epoch)
 	if err != nil {
-		c.o.Log.Error("lifecycle: claimed job has no valid run values", "job", cl.JobID.String(), "error", err.Error())
+		c.o.Log.Error("lifecycle: claimed job has no valid run values", "job_id", cl.JobID.String(), "error", err.Error())
 		js := newJobState(job, cl.JobID)
 		js.state = model.JobClaimed
 		_, ferr := c.conclude(ctx, f, js, ending{pod: jobpod.PodFacts{NeverStarted: jobpod.NeverStartedCreateRefused}})
@@ -145,7 +147,7 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 	}
 	js := newJobState(job, id.UUID())
 	js.state = model.JobClaimed
-	log := c.o.Log.With("job", job.ID, "repository", job.Repository, "attempt", job.Attempt)
+	log := c.o.Log.With("job_id", job.ID, "repo", job.Repository, "attempt", job.Attempt)
 
 	// Spec 5.10.1: a cancel request for a claimed row stops the start steps.
 	if cancel != "" {
@@ -222,6 +224,13 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 		return c.startInfra(ctx, f, js, log, "job configuration", err, dispatch.StartEnded)
 	}
 	js.secrets = redactLines(files.Redact)
+	// Spec 10.6 rule 5: the job secrets that the controller made are known
+	// secrets of the component log. The tenant files are read at each
+	// dispatch (Spec 9.3), so a value rotated after the process start
+	// reaches the redaction here.
+	for _, v := range js.secrets {
+		c.o.Redact(v)
+	}
 	secret, err := jobpod.BuildJobSecretData(job.ID, job.Tenant, job.Pool, files.SecretData())
 	if err != nil {
 		return c.startInfra(ctx, f, js, log, "job Secret", err, dispatch.StartFailed)
@@ -264,6 +273,10 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 		if derr := c.deleteSecret(ctx, js.podName); derr != nil {
 			log.Warn("lifecycle: delete of the Secret after a failed Pod create failed", "error", derr.Error())
 		}
+		if errors.Is(err, errLeaseMargin) {
+			// As the lease check before the Pod create above.
+			return c.releaseNotLeader(ctx, f, js)
+		}
 		return c.createFailed(ctx, f, js, log, resPods, err)
 	}
 	js.createdAt = time.Now()
@@ -271,7 +284,13 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 	if err := c.patchOwner(ctx, created); err != nil {
 		log.Warn("lifecycle: owner patch of the Secret failed; adoption repairs it", "error", err.Error())
 	}
-	c.track(js)
+	if c.track(js) == nil {
+		// Spec 5.10.5: the term of this start ended during the creates. The
+		// Pod and the Secret exist; the adoption of the next term takes the
+		// row with them and the tokens from the Secret (Spec 5.10.6).
+		log.Warn("lifecycle: the term ended during the start; the next leader adopts the job")
+		return dispatch.StartEnded, queue.ErrNotLeader
+	}
 	digest, version := imageParts(p.Image)
 	st := queue.Starting{
 		JobID: js.id, Attempt: job.Attempt, PodName: js.podName, ImageDigest: digest,
@@ -335,7 +354,7 @@ func (c *Controller) retryStarting(ctx context.Context, f queue.Fence, js *jobSt
 	}
 	if err != nil {
 		if !errors.Is(err, queue.ErrNotLeader) {
-			c.o.Log.Warn("lifecycle: the write starting failed again", "job", js.job.ID, "error", err.Error())
+			c.o.Log.Warn("lifecycle: the write starting failed again", "job_id", js.job.ID, "error", err.Error())
 		}
 		return err
 	}
@@ -348,6 +367,10 @@ func (c *Controller) retryStarting(ctx context.Context, f queue.Fence, js *jobSt
 	return nil
 }
 
+// errLeaseMargin: the lease margin of Spec 5.10.5 ended during the wait of
+// create before the second Pod create.
+var errLeaseMargin = errors.New("lifecycle: the lease margin ended before the Pod create")
+
 // create runs one create. An answer 409 means that an old object of the job
 // exists: the controller deletes the old Pod and Secret, waits, and tries
 // one more time; a second 409 is an error (Spec 5.1.5, Spec 5.10.2).
@@ -357,7 +380,10 @@ func (c *Controller) create(ctx context.Context, resource string, js *jobState, 
 	if err == nil || classifyCreate(err, dispatch.IsQuotaRefusal, dispatch.IsAPIUnavailable) != createConflict {
 		return err
 	}
-	c.o.Log.Warn("lifecycle: an old object of the job exists; delete and wait", "job", js.job.ID, "resource", resource)
+	c.o.Log.Warn("lifecycle: an old object of the job exists; delete and wait", "job_id", js.job.ID, "resource", resource)
+	js.mu.Lock()
+	js.conflict = true // a retry of the row waits until the old objects are gone (Spec 5.10.2)
+	js.mu.Unlock()
 	// The deletes of the old objects are direct calls, not deleteObjects:
 	// they are not a delete of the Pod of this attempt, so a later delete of
 	// the new Pod by another client stays rule 5 (Spec 5.9.3).
@@ -372,6 +398,11 @@ func (c *Controller) create(ctx context.Context, resource string, js *jobState, 
 	if !c.waitGone(ctx, js, true, resource == resSecrets, c.t.DeleteWait, nil) {
 		return fmt.Errorf("lifecycle: the old objects of the job are still there: %w", err)
 	}
+	// Spec 5.10.5: the delete and the wait can take up to DeleteWait, so the
+	// lease is checked again just before the second Pod create.
+	if resource == resPods && !c.o.LeaseValid(leader.CreateMargin) {
+		return errLeaseMargin
+	}
 	err = do()
 	c.observe(verbCreate, resource, err, false)
 	return err
@@ -379,21 +410,47 @@ func (c *Controller) create(ctx context.Context, resource string, js *jobState, 
 
 // createFailed handles a failed create of step 5 or 6 (Spec 5.1.5).
 func (c *Controller) createFailed(ctx context.Context, f queue.Fence, js *jobState, log logger, resource string, err error) (dispatch.StartResult, error) {
-	switch classifyCreate(err, dispatch.IsQuotaRefusal, dispatch.IsAPIUnavailable) {
-	case createQuota:
+	switch kind := classifyCreate(err, dispatch.IsQuotaRefusal, dispatch.IsAPIUnavailable); kind {
+	case createQuota, createAPI:
+		// Spec 5.1.5 failure table, steps 5 and 6: revoke the token, delete
+		// the Secret, release the claim. After a failed Pod create the
+		// caller deleted the Secret already. After a failed Secret create,
+		// the API server can have stored the Secret although the answer was
+		// a timeout or a cut connection, so it is deleted here. A failed
+		// delete does not stop the release: the orphan sweep of the resync
+		// deletes a Secret without a Pod (Spec 5.10.6).
 		c.revokeTokens(ctx, js)
-		if _, rerr := c.o.Queue.Release(ctx, f, js.id, true); rerr != nil {
+		if resource == resSecrets {
+			if derr := c.deleteSecret(ctx, js.podName); derr != nil {
+				log.Warn("lifecycle: delete of the Secret after a failed Secret create failed", "error", derr.Error())
+			}
+		}
+		follow, rerr := c.o.Queue.Release(ctx, f, js.id, kind == createQuota)
+		if rerr != nil {
 			return c.releaseCancelled(ctx, f, js, rerr)
 		}
-		log.Info("lifecycle: the ResourceQuota refused the create; released", "resource", resource)
-		return dispatch.StartReleasedQuota, nil
-	case createAPI:
-		c.revokeTokens(ctx, js)
-		if _, rerr := c.o.Queue.Release(ctx, f, js.id, false); rerr != nil {
-			return c.releaseCancelled(ctx, f, js, rerr)
+		res := dispatch.StartReleasedAPI
+		if kind == createQuota {
+			res = dispatch.StartReleasedQuota
+			log.Info("lifecycle: the ResourceQuota refused the create; released", "resource", resource)
+		} else {
+			log.Warn("lifecycle: the API server did not answer the create; released", "resource", resource, "error", err.Error())
 		}
-		log.Warn("lifecycle: the API server did not answer the create; released", "resource", resource, "error", err.Error())
-		return dispatch.StartReleasedAPI, nil
+		return res, c.releasedFollowUp(ctx, f, js, log, follow)
+	case createConflict:
+		// Spec 5.1.5: "A second 409 gives infra-failure." The old objects of
+		// the job are still there after the delete and the wait. This is
+		// no admission denial and no object that is not valid, so it is no
+		// create-failed of Spec 10.4.5 (alert PlumblineJobPodCreateDenied):
+		// Start reports StartEnded. Rule 4 keeps the retry.
+		log.Warn("lifecycle: the old objects of the job are still there after the delete and the wait; infra-failure",
+			"resource", resource, "error", err.Error())
+		e := ending{pod: jobpod.PodFacts{NeverStarted: jobpod.NeverStartedCreateRefused}, message: err.Error()}
+		if c.concludeInTerm(f, js, e) {
+			return dispatch.StartEnded, nil
+		}
+		_, ferr := c.conclude(ctx, f, js, e)
+		return dispatch.StartEnded, ferr
 	}
 	// An admission denial or an object that is not valid: a Plumbline bug
 	// (alert PlumblineJobPodCreateDenied through plumbline_dispatch_total).
@@ -402,6 +459,66 @@ func (c *Controller) createFailed(ctx context.Context, f queue.Fence, js *jobSta
 		pod: jobpod.PodFacts{NeverStarted: jobpod.NeverStartedCreateRefused}, message: err.Error(),
 	})
 	return dispatch.StartFailed, ferr
+}
+
+// concludeInTerm runs conclude in a goroutine of the running term, for a
+// claimed row whose create met an old object (Spec 5.10.2: "A retry of such
+// a row uses the same delete and wait. The row stays claimed during the
+// wait."). The hold cleanup has no time limit, so it must not block the
+// dispatcher. The job is tracked during the wait, so the adoption leaves it
+// alone. It reports false when no term of the job's epoch runs; the caller
+// then concludes itself.
+func (c *Controller) concludeInTerm(f queue.Fence, js *jobState, e ending) bool {
+	js.mu.Lock()
+	js.ending = true
+	js.mu.Unlock()
+	// The check of the term and the t.wg.Go are one section under c.mu, so
+	// the Add never comes after the Wait of the term end.
+	t := c.trackWith(js, func(t *term) {
+		_, err := c.conclude(t.ctx, f, js, e)
+		t.fail(err)
+	})
+	if t == nil {
+		js.mu.Lock()
+		js.ending = false
+		js.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+// releasedFollowUp handles the answer of a release that ran case B
+// (Spec 3.3.14, Spec 4.9.6): with a follow-up entry, the release finalized
+// the job with infra-failure and wrote its history row. The job is then a
+// finished job, so it counts as conclude counts one (plumbline_jobs_total
+// and plumbline_repo_infra_failure_repeats_total, Spec 10.4.5), and the
+// rule "always after the job end" runs. follow nil (case A, the row is
+// pending again) does nothing. The error is queue.ErrNotLeader when the
+// fence of the scheduler write failed.
+func (c *Controller) releasedFollowUp(ctx context.Context, f queue.Fence, js *jobState, log logger, follow *uuid.UUID) error {
+	if follow == nil {
+		return nil
+	}
+	log.Info("lifecycle: the release merged the job into the follow-up entry; outcome infra-failure", "followUp", follow.String())
+	// The history row of the release is the newest row of the repository,
+	// so the infra-failures in a row before this job are one less.
+	infra, err := c.o.Facts.InfraInARow(ctx, js.job.RepoID)
+	if err != nil {
+		log.Warn("lifecycle: read of the infra-failures in a row failed", "error", err.Error())
+	}
+	infra = max(infra-1, 0)
+	o := model.OutcomeInfraFailure
+	c.count(js, Classification{Outcome: o, EESummary: string(o.Termination()), ErrName: o.ErrName()}, infra, true)
+	if c.o.Scheduler != nil {
+		if _, err := c.o.Scheduler.AfterJobEnd(ctx, f, js.job.RepoID, time.Time{}); err != nil {
+			log.Warn("lifecycle: the rule always after the job end failed", "error", err.Error())
+			if errors.Is(err, queue.ErrNotLeader) {
+				return err
+			}
+		}
+	}
+	c.wakeDispatcher()
+	return nil
 }
 
 type logger interface {
@@ -468,12 +585,14 @@ func (c *Controller) startStopped(ctx context.Context, f queue.Fence, js *jobSta
 // claim (Spec 3.3.14) and reports the fence error, so the dispatch stops.
 func (c *Controller) releaseNotLeader(ctx context.Context, f queue.Fence, js *jobState) (dispatch.StartResult, error) {
 	c.revokeTokens(ctx, js)
-	_, err := c.o.Queue.Release(ctx, f, js.id, false)
+	follow, err := c.o.Queue.Release(ctx, f, js.id, false)
 	if _, ok := queue.CancelRequestOf(err); ok {
 		_, err = c.releaseCancelled(ctx, f, js, err)
+	} else if err == nil {
+		err = c.releasedFollowUp(ctx, f, js, c.o.Log.With("job_id", js.job.ID), follow)
 	}
 	if err != nil && !errors.Is(err, queue.ErrNotLeader) {
-		c.o.Log.Warn("lifecycle: release at the lease end failed", "job", js.job.ID, "error", err.Error())
+		c.o.Log.Warn("lifecycle: release at the lease end failed", "job_id", js.job.ID, "error", err.Error())
 	}
 	return dispatch.StartEnded, queue.ErrNotLeader
 }

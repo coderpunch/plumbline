@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -41,6 +42,17 @@ func TestLoadMigrations(t *testing.T) {
 		{name: "min-binary-schema above version", files: map[string]string{
 			"0001_a.sql": "-- plumbline:min-binary-schema 2\n-- plumbline:transaction on\nSELECT 1;\n",
 		}, wantErr: "newer than the file version"},
+		// Spec 3.7.4: min-binary-schema is at most the version before, so
+		// that the binaries of the release before keep running.
+		{name: "min-binary-schema equal to a later version", files: map[string]string{
+			"0001_a.sql": header,
+			"0002_b.sql": "-- plumbline:min-binary-schema 2\n-- plumbline:transaction on\nSELECT 2;\n",
+		}, wantErr: "at most the version before"},
+		{name: "min-binary-schema of the version before", files: map[string]string{
+			"0001_a.sql": header,
+			"0002_b.sql": "-- plumbline:min-binary-schema 1\n-- plumbline:transaction off\nSELECT 2;\n",
+			"0003_c.sql": "-- plumbline:min-binary-schema 2\n-- plumbline:transaction on\nSELECT 3;\n",
+		}, want: []int{1, 2, 3}},
 		{name: "gap", files: map[string]string{
 			"0001_a.sql": header, "0003_c.sql": header,
 		}, wantErr: "without a gap"},
@@ -98,6 +110,49 @@ func TestEmbeddedMigrations(t *testing.T) {
 	}
 	if n := strings.Count(first.SQL, "CREATE TABLE "); n != 34 {
 		t.Fatalf("0001 has %d CREATE TABLE statements, want 34", n)
+	}
+}
+
+// Spec 3.7.4: each embedded migration works with the binaries of the
+// release before. A file newer than the schemaVersion of the release before
+// (RequiredSchemaAPI, Spec 3.7.3) has a min-binary-schema of at most that
+// version, so the old api and webhook stay ready during the upgrade
+// (Spec 3.7.5).
+func TestEmbeddedMigrationsAllowTheReleaseBefore(t *testing.T) {
+	migs, err := store.Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range migs {
+		if m.Version > store.RequiredSchemaAPI && m.MinBinarySchema > store.RequiredSchemaAPI {
+			t.Errorf("%04d_%s: min-binary-schema %d is newer than %d, the schemaVersion of the release before",
+				m.Version, m.Name, m.MinBinarySchema, store.RequiredSchemaAPI)
+		}
+	}
+}
+
+// sqlCommentRE matches the -- line comments and the /* */ block comments.
+var sqlCommentRE = regexp.MustCompile(`(?s)--[^\n]*|/\*.*?\*/`)
+
+// Spec 3.7.4: a migration must not contain TRUNCATE (also Spec 3.6: the
+// cleanup never uses TRUNCATE). The other statements of the list (a DELETE
+// of user data, a DROP that a supported binary reads) are allowed as contract
+// steps or on other data; the review checks them.
+func TestEmbeddedMigrationsHaveNoTruncate(t *testing.T) {
+	migs, err := store.Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncate := regexp.MustCompile(`(?i)\bTRUNCATE\b`)
+	for _, m := range migs {
+		if truncate.MatchString(sqlCommentRE.ReplaceAllString(m.SQL, "")) {
+			t.Errorf("%04d_%s contains TRUNCATE", m.Version, m.Name)
+		}
+	}
+	// The check itself: a statement is found, a comment is not.
+	if !truncate.MatchString(sqlCommentRE.ReplaceAllString("-- note\ntruncate plumbline.job;", "")) ||
+		truncate.MatchString(sqlCommentRE.ReplaceAllString("-- never TRUNCATE\n/* TRUNCATE */ SELECT 1;", "")) {
+		t.Fatal("the TRUNCATE check does not work")
 	}
 }
 

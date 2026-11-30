@@ -322,7 +322,11 @@ func (r *Runner) fenced(ctx context.Context, f leader.Fence, fn func(pgx.Tx) err
 	return r.fencer.WithFence(ctx, f, fn)
 }
 
-func (r *Runner) observe(err error) {
+// observe counts one Kubernetes API call of the runner in
+// plumbline_kube_requests_total (Spec 10.4.5) and reports it to the gate
+// kube-api (Spec 4.9.2).
+func (r *Runner) observe(verb, resource string, err error) {
+	dispatch.CountKubeRequest(r.m, verb, resource, err)
 	if r.kube != nil {
 		r.kube.Observe(err)
 	}

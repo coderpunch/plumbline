@@ -284,6 +284,8 @@ type outcome struct {
 // ProcessOne claims and maps the oldest open row (Spec 3.3.11). ok is false
 // if no row is claimable. A parse, map or database error rolls back; the
 // worker then counts the attempt in a new transaction and returns the error.
+// If ctx ends while the row maps (the worker stops), the row rolls back and
+// stays claimable with its attempts unchanged (Spec 4.5.2).
 func (w *Worker) ProcessOne(ctx context.Context) (ok bool, err error) {
 	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, w.t.RowTimeout)
@@ -308,6 +310,12 @@ func (w *Worker) ProcessOne(ctx context.Context) (ok bool, err error) {
 	}
 	if err != nil {
 		_ = tx.Rollback(context.WithoutCancel(ctx))
+		if parent.Err() != nil {
+			// Spec 4.5.2: "A worker that stops in the middle leaves the row
+			// claimable. The next worker repeats it." A stop of the worker
+			// is no attempt; the RowTimeout is one.
+			return true, fmt.Errorf("inbox: delivery %s: the worker stops: %w", r.deliveryID, err)
+		}
 		w.recordFailure(context.WithoutCancel(ctx), r, err)
 		return true, fmt.Errorf("inbox: delivery %s: %w", r.deliveryID, err)
 	}
@@ -316,7 +324,7 @@ func (w *Worker) ProcessOne(ctx context.Context) (ok bool, err error) {
 			w.o.JobsEnqueued.WithLabelValues(e.reason, e.change).Inc()
 		}
 	}
-	w.log.Debug("inbox: mapped delivery", "delivery", r.deliveryID, "event", r.event,
+	w.log.Debug("inbox: mapped delivery", "delivery_id", r.deliveryID, "event", r.event,
 		"result", string(out.result), "jobs", out.jobs, "rule", out.errText)
 	if out.suspect != nil {
 		w.startSuspectCheck(parent, *out.suspect)
@@ -329,7 +337,7 @@ func (w *Worker) recordFailure(ctx context.Context, r row, cause error) {
 	ctx, cancel := context.WithTimeout(ctx, queue.WriteTimeout)
 	defer cancel()
 	if _, err := w.o.Pool.Exec(ctx, failSQL, r.deliveryID, truncate(cause.Error(), maxErrorText), w.t.MaxAttempts); err != nil {
-		w.log.Warn("inbox: recording a failed attempt failed", "delivery", r.deliveryID, "error", err.Error())
+		w.log.Warn("inbox: recording a failed attempt failed", "delivery_id", r.deliveryID, "error", err.Error())
 	}
 }
 

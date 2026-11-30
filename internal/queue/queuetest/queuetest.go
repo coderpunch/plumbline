@@ -23,8 +23,9 @@ type Env struct {
 	Admin *pgx.Conn
 }
 
-// New creates a migrated scratch database. It skips the test without
-// PLUMBLINE_TEST_DATABASE_URL or TEST_DATABASE_URL (dbtest.BaseURL).
+// New creates a migrated scratch database. It skips the test without the
+// build tag integration, or without PLUMBLINE_TEST_DATABASE_URL or
+// TEST_DATABASE_URL (dbtest.BaseURL, Spec 13.1.5).
 func New(t testing.TB) *Env {
 	t.Helper()
 	u := dbtest.New(t)

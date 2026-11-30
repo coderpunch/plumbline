@@ -46,10 +46,10 @@ func (c *Controller) revoke(ctx context.Context, repo platform.Repository, jobID
 	}
 	c.o.Metrics.TokenOperations.WithLabelValues(opRevoke, resultError).Inc()
 	if !retryable(err) {
-		c.o.Log.Error("lifecycle: token revoke failed", "job", jobID, "error", err.Error())
+		c.o.Log.Error("lifecycle: token revoke failed", "job_id", jobID, "error", err.Error())
 		return
 	}
-	c.o.Log.Warn("lifecycle: token revoke failed; it goes on in the background", "job", jobID, "error", err.Error())
+	c.o.Log.Warn("lifecycle: token revoke failed; it goes on in the background", "job_id", jobID, "error", err.Error())
 	expires := t.ExpiresAt
 	if expires.IsZero() {
 		expires = time.Now().Add(time.Hour) // a token lives at most one hour (Spec 5.5.1)
@@ -68,7 +68,7 @@ func (c *Controller) revokeBackoff(ctx context.Context, repo platform.Repository
 	for {
 		if !sleep(ctx, wait) {
 			c.o.Metrics.TokenOperations.WithLabelValues(opRevoke, resultExpired).Inc()
-			c.o.Log.Warn("lifecycle: token expired before its revoke passed", "job", jobID)
+			c.o.Log.Warn("lifecycle: token expired before its revoke passed", "job_id", jobID)
 			return
 		}
 		err := c.o.Issuer.RevokeJobToken(ctx, repo, jobID, t)
@@ -82,7 +82,7 @@ func (c *Controller) revokeBackoff(ctx context.Context, repo platform.Repository
 		}
 		c.o.Metrics.TokenOperations.WithLabelValues(opRevoke, resultError).Inc()
 		if !retryable(err) {
-			c.o.Log.Error("lifecycle: token revoke failed", "job", jobID, "error", err.Error())
+			c.o.Log.Error("lifecycle: token revoke failed", "job_id", jobID, "error", err.Error())
 			return
 		}
 		wait = min(wait*2, c.t.RevokeMaxBackoff)

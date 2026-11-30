@@ -24,6 +24,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/tasks"
@@ -62,6 +63,15 @@ type Options struct {
 	Reporter       Reporter     // nil in M1
 	Metrics        *metrics.API // optional
 	Log            *slog.Logger
+	// DepotHosts is depot.http.hosts, the depot-http allowlist. Its hosts,
+	// api.github.com and github.com are the host and registry_host label
+	// values (Spec 10.4.1). The ingest reads it also while depot.http.enabled
+	// is false (M1).
+	DepotHosts []config.DepotHost
+	// Datasources are the datasource names of the pinned CLI, the datasource
+	// label values (Spec 10.4.1). A name that is not in the list counts as
+	// other; with no list, every datasource counts as other.
+	Datasources []string
 }
 
 // Ingester runs the task ingest.
@@ -79,7 +89,11 @@ func New(o Options) *Ingester {
 	if o.Log == nil {
 		o.Log = slog.Default()
 	}
-	return &Ingester{o: o, hosts: newLabelCap(maxLabelValues), sources: newLabelCap(maxLabelValues)}
+	hosts := []string{"api.github.com", "github.com"}
+	for _, h := range o.DepotHosts {
+		hosts = append(hosts, h.Host)
+	}
+	return &Ingester{o: o, hosts: newLabelCap(maxLabelValues, hosts), sources: newLabelCap(maxLabelValues, o.Datasources)}
 }
 
 // Handle implements tasks.Handler for the action ingest (Spec 4.10.2).
@@ -162,8 +176,23 @@ ON CONFLICT (job_id, attempt) DO UPDATE
        content_created = EXCLUDED.content_created,
        artifact_errors = EXCLUDED.artifact_errors`
 
+// The row of the attempt, locked for the transaction of step 4, and
+// whether an earlier ingest of the attempt read its debug log: only such an
+// ingest writes content_created (Spec 7.6 "Job result (I-08)"). The insert
+// waits for a concurrent ingest that inserts the same row, so two ingest
+// tasks of the job see each other.
+const (
+	resultRowSQL = `
+INSERT INTO plumbline.job_result (job_id, attempt, repo_id) VALUES ($1, $2, $3)
+ON CONFLICT (job_id, attempt) DO NOTHING`
+	resultCountedSQL = `
+SELECT content_created IS NOT NULL FROM plumbline.job_result
+ WHERE job_id = $1 AND attempt = $2
+   FOR UPDATE`
+)
+
 func (g *Ingester) attempt(ctx context.Context, in Input) error {
-	log := g.o.Log.With("job", in.JobID.String(), "attempt", in.Attempt)
+	log := g.o.Log.With("job_id", in.JobID.String(), "attempt", in.Attempt)
 
 	// Steps 1 to 3: the report.
 	report, err := g.loadReport(ctx, in, log)
@@ -190,6 +219,13 @@ func (g *Ingester) attempt(ctx context.Context, in Input) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := tx.Exec(ctx, resultRowSQL, in.JobID, in.Attempt, in.RepoID); err != nil {
+		return err
+	}
+	var counted bool
+	if err := tx.QueryRow(ctx, resultCountedSQL, in.JobID, in.Attempt).Scan(&counted); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, resultSQL, in.JobID, in.Attempt, in.RepoID, res.cliStatus, res.cliResult,
 		res.durationMS, res.reportPresent, res.httpRequests, res.contentCreated, res.artifactErrors); err != nil {
 		return err
@@ -202,7 +238,9 @@ func (g *Ingester) attempt(ctx context.Context, in Input) error {
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	g.count(facts)
+	if debugLog && !counted {
+		g.count(facts)
+	}
 	return nil
 }
 
@@ -348,8 +386,13 @@ func (g *Ingester) check(in Input, f *logFacts, log *slog.Logger) result {
 // count updates the counters of the CLI statistics (Spec 7.6, Spec 6.10).
 // They have no repository label.
 //
-// Design choice: a rerun of the ingest of the same attempt counts again;
-// the counters are for the depot measurement, not for billing.
+// Design choice: the counters count the debug log of each attempt once.
+// Run ingests every attempt of the job, and Spec 7.5 starts a new ingest
+// task for each later upload, so attempt counts only at the first commit
+// that writes content_created of the attempt (the first ingest with the
+// debug log; stdout chunks have no statistics). A process that stops
+// between that commit and count leaves the attempt uncounted: the counters
+// are for the depot measurement, not for billing.
 func (g *Ingester) count(f *logFacts) {
 	m := g.o.Metrics
 	if m == nil {
@@ -368,26 +411,43 @@ func (g *Ingester) count(f *logFacts) {
 }
 
 // maxLabelValues is the bound of distinct host values of each process
-// (Spec 6.10: 100, initial); the others count as other.
+// (Spec 6.10: 100, initial); the others count as other. It is a backstop
+// behind the allowlist of Spec 10.4.1.
 const maxLabelValues = 100
 
-// labelCap keeps at most n distinct label values.
+// labelOther is the label value of a host or datasource outside the
+// allowlist or the cap (Spec 10.4.1, Spec 6.10).
+const labelOther = "other"
+
+// labelCap gives the label value of a host or a datasource: the value
+// itself only when the allowlist has it (Spec 10.4.1: "a job cannot add
+// label values"), and at most n distinct values (Spec 6.10).
 type labelCap struct {
-	mu   sync.Mutex
-	n    int
-	seen map[string]bool
+	mu      sync.Mutex
+	n       int
+	allowed map[string]bool
+	seen    map[string]bool
 }
 
-func newLabelCap(n int) *labelCap { return &labelCap{n: n, seen: map[string]bool{}} }
+func newLabelCap(n int, allowed []string) *labelCap {
+	c := &labelCap{n: n, allowed: map[string]bool{}, seen: map[string]bool{}}
+	for _, v := range allowed {
+		c.allowed[strings.ToLower(v)] = true
+	}
+	return c
+}
 
 func (c *labelCap) label(v string) string {
+	if !c.allowed[v] {
+		return labelOther
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.seen[v] {
 		return v
 	}
 	if len(c.seen) >= c.n {
-		return "other"
+		return labelOther
 	}
 	c.seen[v] = true
 	return v

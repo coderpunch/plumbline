@@ -84,7 +84,7 @@ func (q *PG) Claim(ctx context.Context, f Fence, c ClaimFilter) (*Claimed, error
 		held = []int64{}
 	}
 	var out *Claimed
-	err := q.fenced(ctx, ClaimTimeout, f, func(tx pgx.Tx) error {
+	err := q.fenced(ctx, ClaimTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
 		out = nil
 		var cl Claimed
 		err := tx.QueryRow(ctx, claimSQL, f.Epoch, textArray(c.Tenants), c.AllQueues, textArray(c.Queues), c.Pool, held).Scan(
@@ -183,7 +183,7 @@ func (q *PG) Release(ctx context.Context, f Fence, id uuid.UUID, quota bool) (*u
 
 func (q *PG) release(ctx context.Context, f Fence, id uuid.UUID, quota bool) (*uuid.UUID, error) {
 	var row *activeRow
-	err := q.fenced(ctx, WriteTimeout, f, func(tx pgx.Tx) error {
+	err := q.fenced(ctx, WriteTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
 		var err error
 		row, err = readActive(ctx, tx, id)
 		if err != nil {

@@ -21,6 +21,11 @@ image:
 # The YAML file of Spec 9.2. The chart writes it into the ConfigMap
 # plumbline-config, key config.yaml. existingConfigMap and checksum are chart
 # keys; the chart removes them before it writes config.yaml (Spec 9.8).
+# Helm reads this value as YAML 1.1 before the schema and the template see
+# it: a bare yes, no, on or off is already a boolean, and config.yaml holds
+# true or false. Quote such a value of a string key ("off"). Only a file that
+# the binary reads as is (config.existingConfigMap) gets the strict YAML 1.2
+# checks of Spec 9.8.
 config: {}
 #  existingConfigMap: ""   # a ConfigMap with the key config.yaml; the chart then renders none
 #  checksum: ""            # SHA-256 of that file for checksum/config; required with existingConfigMap

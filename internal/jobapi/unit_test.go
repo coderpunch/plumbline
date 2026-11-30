@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -195,5 +197,35 @@ func TestCheckStats(t *testing.T) {
 	}
 	if err := checkStats(JobStats{Disks: make([]DiskUse, 17)}); !errors.Is(err, ErrInvalidBody) {
 		t.Error("17 disks accepted")
+	}
+}
+
+// TestMethodListExact checks Spec 7.5 "Endpoints": each upload path takes
+// PUT, the repository cache also GET. Every other method, also one that is a
+// part of an allowed name ("PU", "T", "GE", "E"), gets 405 with the Allow
+// header before the service runs. The handler has no service: a call of the
+// service would panic.
+func TestMethodListExact(t *testing.T) {
+	h := NewHandler(nil, "1.2.3", nil, nil)
+	for _, c := range []struct{ method, path, allow string }{
+		{"PU", PathStats, "PUT"},
+		{"T", PathStats, "PUT"},
+		{"UT", PathLog, "PUT"},
+		{"P", PathReport, "PUT"},
+		{"GE", PathRepoCache, "GET, PUT"},
+		{"E", PathRepoCache, "GET, PUT"},
+		{"T", PathRepoCache, "GET, PUT"},
+		{"put", PathStats, "PUT"},
+		{http.MethodGet, PathStats, "PUT"},
+		{http.MethodPost, PathRepoCache, "GET, PUT"},
+	} {
+		r := httptest.NewRequest(http.MethodPut, c.path, strings.NewReader(`{}`))
+		r.Method = c.method
+		r.Header.Set("Authorization", "Bearer x")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != c.allow {
+			t.Errorf("%s %s: %d Allow %q, want 405 Allow %q", c.method, c.path, w.Code, w.Header().Get("Allow"), c.allow)
+		}
 	}
 }

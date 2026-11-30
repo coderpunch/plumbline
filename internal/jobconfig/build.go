@@ -290,9 +290,10 @@ func credentialRule(r credprovider.HostRule, sec secretFunc) map[string]any {
 
 // privateKeyText returns the httpsPrivateKey of a host rule as text.
 //
-// Design choice: a value that is not a string (config.ParseHostRules does
-// not refuse it) counts as its JSON text, so it never reaches a check Pod
-// or the redact list unchanged.
+// Design choice: config.ParseHostRules refuses a tenant httpsPrivateKey that
+// is not a string (CHK-21), but the host rules of the platform adapter do
+// not pass that check; such a value counts as its JSON text, so it never
+// reaches a check Pod or the redact list unchanged.
 func privateKeyText(m map[string]any) (string, bool) {
 	v, ok := m["httpsPrivateKey"]
 	if !ok || v == nil {
@@ -668,6 +669,11 @@ func (b *Builder) envFile(j Job, p *config.Pool, depot config.PoolDepot, cred Cr
 	e.add("PLUMBLINE_JOB_ID", string(j.ID))
 	if depot.State {
 		e.add("PLUMBLINE_REPO_CACHE_FILE", CacheDir+"/renovate/repository/"+j.Platform.Platform+"/"+j.Repository+".json")
+		// Spec 6.2 steps 1 and 6: the restore timeout in seconds and the
+		// number of tries of the upload (depot.state.restoreTimeout and
+		// depot.state.uploadAttempts).
+		e.add("PLUMBLINE_CACHE_RESTORE_TIMEOUT", strconv.FormatFloat(b.cfg.Depot.State.RestoreTimeout.Seconds(), 'f', -1, 64))
+		e.add("PLUMBLINE_CACHE_UPLOAD_ATTEMPTS", strconv.Itoa(b.cfg.Depot.State.UploadAttempts))
 	}
 	e.add("PLUMBLINE_REPORT_FILE", ReportPath)
 	e.add("PLUMBLINE_LOG_MAX_BYTES", strconv.FormatInt(b.cfg.Limits.Uploads.LogMaxBytes.Bytes(), 10))

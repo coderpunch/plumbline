@@ -2,10 +2,12 @@ package logstore
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -155,15 +157,50 @@ func (w *ChunkWriter) cut() {
 }
 
 // Redact replaces each exact secret value in b with **redacted** (Spec
-// 5.11.1). It returns b when no value occurs.
+// 5.11.1, Spec 11.3.2 rule 10). It returns b when no value occurs.
+//
+// It finds the places of all values in b first and replaces each run of
+// overlapping places with one **redacted**. So the order of secrets does
+// not matter: a value that is a part of a longer value, or that overlaps
+// another value, leaves no part of the other value in clear text. A
+// replace in the order of the list would replace the shorter value first,
+// and the rest of the longer value would no longer match.
 func Redact(b []byte, secrets [][]byte) []byte {
+	var spans []span
 	for _, s := range secrets {
-		if len(s) > 0 && bytes.Contains(b, s) {
-			b = bytes.ReplaceAll(b, s, []byte(Redacted))
+		if len(s) == 0 {
+			continue
+		}
+		for i := 0; i+len(s) <= len(b); {
+			j := bytes.Index(b[i:], s)
+			if j < 0 {
+				break
+			}
+			spans = append(spans, span{i + j, i + j + len(s)})
+			i += j + 1
 		}
 	}
-	return b
+	if len(spans) == 0 {
+		return b
+	}
+	slices.SortFunc(spans, func(x, y span) int { return cmp.Compare(x.start, y.start) })
+	out := make([]byte, 0, len(b))
+	done := 0 // b[:done] is in out or replaced
+	cur := spans[0]
+	for _, sp := range spans[1:] {
+		if sp.start < cur.end {
+			cur.end = max(cur.end, sp.end)
+			continue
+		}
+		out = append(append(out, b[done:cur.start]...), Redacted...)
+		done, cur = cur.end, sp
+	}
+	out = append(append(out, b[done:cur.start]...), Redacted...)
+	return append(out, b[cur.end:]...)
 }
+
+// span is the place b[start:end] of a secret value in a line.
+type span struct{ start, end int }
 
 // Resume returns the seq of the next chunk and the time of the last stored
 // line of an attempt, for the writer of a new leader (Spec 5.11.1). An

@@ -101,14 +101,16 @@ func TestInvalidHostRulesFailFast(t *testing.T) {
 		`{"an":"object"}`:                  "JSON array",
 		`["x"]`:                            "JSON object",
 		`[{"matchHost": "x", "token": 5}]`: "must be a string",
-		`[] []`:                            "strict JSON",
+		// CHK-21 (Spec 9.8): httpsPrivateKey is a credential and a string.
+		`[{"matchHost": "x", "httpsPrivateKey": {"k": "v"}}]`: "httpsPrivateKey must be a string",
+		`[] []`: "strict JSON",
 	} {
 		if _, err := ParseHostRules([]byte(bad)); err == nil || !strings.Contains(err.Error(), text) {
 			t.Errorf("%s: got %v, want %q", bad, err, text)
 		}
 	}
-	rules, err := ParseHostRules([]byte(`[{"matchHost":"x","token":"t"}]`))
-	if err != nil || len(rules) != 1 || rules[0].Token != "t" {
+	rules, err := ParseHostRules([]byte(`[{"matchHost":"x","token":"t","httpsPrivateKey":"k"}]`))
+	if err != nil || len(rules) != 1 || rules[0].Token != "t" || rules[0].HTTPSPrivateKey != "k" {
 		t.Errorf("valid host rules: %v %v", rules, err)
 	}
 }

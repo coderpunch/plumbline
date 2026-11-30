@@ -213,14 +213,15 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 	redeliverer, _ := c.disc.(github.Redeliverer)
 	c.syncer, err = appsync.New(appsync.Options{
 		Config: cfg, Discoverer: c.disc, Redeliverer: redeliverer, Fencer: c.fencer,
-		Queue: c.queue, Tasks: c.tasks, Metrics: m, Log: d.Log, OnBot: c.onBot,
+		Queue: c.queue, Tasks: c.tasks, Metrics: m, JobsEnqueued: p.Common.JobsEnqueued, Log: d.Log, OnBot: c.onBot,
 	})
 	if err != nil {
 		return nil, err
 	}
 	c.scheduler, err = scheduler.New(scheduler.Options{
 		Config: cfg, Fires: leader.NewFireStore(pool, c.fencer), Fencer: c.fencer, Queue: c.queue,
-		RenewEvery: timings.RenewEvery, Metrics: m, Log: d.Log.With("component", "scheduler"),
+		RenewEvery: timings.RenewEvery, Metrics: m, JobsEnqueued: p.Common.JobsEnqueued,
+		Log: d.Log.With("component", "scheduler"),
 	})
 	if err != nil {
 		return nil, err

@@ -3,11 +3,16 @@ package ingest
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/metrics"
 )
 
 // TestDecodeLimits checks the strict decoder of Spec 7.6 step 2: a depth
@@ -121,6 +126,57 @@ func TestScanLog(t *testing.T) {
 	}
 }
 
+// TestArtifactErrorCutUserinfo checks Spec 7.6 "Artifact errors (EE-079)":
+// artifact_errors is redacted and at most 64 KiB for each stderr. The
+// decoder of step 2 cuts each string at 64 KiB before the redaction, so a
+// cut inside the user information of a URL leaves no closing @; no byte of
+// the password may stay in the stored value.
+func TestArtifactErrorCutUserinfo(t *testing.T) {
+	const password = "secretpassword"
+	tail := " https://user:" + password + "@example.com/repo.git"
+	for keep := 1; keep < len(" https://user:"+password+"@"); keep++ {
+		// The cut of step 2 falls after keep bytes of tail.
+		head := strings.Repeat("a", MaxStringBytes-keep)
+		value := head + tail
+		line := fmt.Sprintf(`{"msg":"artifactErrors","branch":"b","artifactErrors":[{"fileName":%q,"stderr":%q}]}`,
+			value, value) + "\n"
+		f, err := scanLog(strings.NewReader(line), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		errs := f.artifactErrors["b"]
+		if len(errs) != 1 {
+			t.Fatalf("keep %d: artifact errors %d", keep, len(errs))
+		}
+		for name, got := range map[string]string{"fileName": errs[0].FileName, "stderr": errs[0].Stderr} {
+			if len(got) > MaxStringBytes {
+				t.Errorf("keep %d: %s has %d bytes, above 64 KiB", keep, name, len(got))
+			}
+			if !strings.HasPrefix(got, head) {
+				t.Errorf("keep %d: %s lost the text before the URL", keep, name)
+			}
+			rest := got[len(head):]
+			for i := 1; i <= len(password); i++ {
+				if strings.Contains(rest, "user:"+password[:i]) || strings.Contains(rest, ":"+password[:i]) {
+					t.Errorf("keep %d: %s holds %d bytes of the password: %q", keep, name, i, rest)
+					break
+				}
+			}
+			if strings.Contains(rest, "user") {
+				t.Errorf("keep %d: %s holds the user name: %q", keep, name, rest)
+			}
+		}
+	}
+	// A string below the cut keeps an unterminated URL as it is: it was not cut.
+	f, err := scanLog(strings.NewReader(`{"msg":"artifactErrors","branch":"b","artifactErrors":[{"fileName":"f","stderr":"see https://example.com"}]}`+"\n"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.artifactErrors["b"][0].Stderr; got != "see https://example.com" {
+		t.Errorf("short stderr %q", got)
+	}
+}
+
 // TestScanLogHostLimit checks the bound of 200 hosts (Spec 6.10) and the
 // skip of a line above the line limit.
 func TestScanLogHostLimit(t *testing.T) {
@@ -196,10 +252,72 @@ func TestCheck(t *testing.T) {
 }
 
 // TestLabelCap checks the bound of distinct host values of each process
-// (Spec 6.10: 100; the others count as other).
+// (Spec 6.10: 100; the others count as other) behind the allowlist (Spec
+// 10.4.1).
 func TestLabelCap(t *testing.T) {
-	c := newLabelCap(2)
-	if c.label("a") != "a" || c.label("b") != "b" || c.label("c") != "other" || c.label("a") != "a" {
+	c := newLabelCap(2, []string{"a", "b", "c"})
+	if c.label("a") != "a" || c.label("b") != "b" || c.label("c") != "other" || c.label("a") != "a" ||
+		c.label("d") != "other" {
 		t.Error("label cap")
+	}
+}
+
+// TestLabelAllowlist checks Spec 10.4.1: a host or registry_host label has
+// only the hosts of the depot-http allowlist, api.github.com and github.com;
+// a datasource label has only the datasource names of the pinned CLI. All
+// other values become other, so a job cannot add label values, also not by
+// filling the cap of Spec 6.10 first.
+func TestLabelAllowlist(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m, err := metrics.NewAPI(reg, metrics.APISets{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := New(Options{Metrics: m, Log: slog.New(slog.DiscardHandler),
+		DepotHosts:  []config.DepotHost{{Host: "registry.npmjs.org"}, {Host: "nodejs.org"}},
+		Datasources: []string{"npm", "github-tags"}})
+	// A forged log first: 200 made-up hosts and 100 made-up datasources.
+	forged := &logFacts{}
+	for i := range MaxHosts {
+		h := fmt.Sprintf("h%d.attacker.example", i)
+		forged.httpRequests = append(forged.httpRequests, hostCount{host: h, count: 1})
+		forged.revalidated = append(forged.revalidated, hostCount{host: h, count: 1})
+	}
+	for i := range maxLabelValues {
+		forged.datasource = append(forged.datasource,
+			dsCount{datasource: fmt.Sprintf("ds%d", i), registryHost: fmt.Sprintf("r%d.attacker.example", i), action: "hit", count: 1})
+	}
+	g.count(forged)
+	g.count(&logFacts{
+		httpRequests: []hostCount{{"api.github.com", 5}, {"github.com", 2}, {"registry.npmjs.org", 3}},
+		revalidated:  []hostCount{{"api.github.com", 4}},
+		datasource:   []dsCount{{"npm", "registry.npmjs.org", "hit", 7}, {"github-tags", "api.github.com", "miss", 1}},
+	})
+	got := map[string][]string{}
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range mfs {
+		for _, mt := range mf.GetMetric() {
+			var parts []string
+			for _, l := range mt.GetLabel() {
+				parts = append(parts, l.GetName()+"="+l.GetValue())
+			}
+			got[mf.GetName()] = append(got[mf.GetName()], strings.Join(parts, ",")+fmt.Sprintf(" %v", mt.GetCounter().GetValue()))
+		}
+	}
+	want := map[string][]string{
+		"plumbline_job_upstream_requests_total": {"host=api.github.com 5", "host=github.com 2", "host=other 200", "host=registry.npmjs.org 3"},
+		"plumbline_job_http_revalidated_total":  {"host=api.github.com 4", "host=other 200"},
+		"plumbline_job_datasource_cache_total": {
+			"action=hit,datasource=npm,registry_host=registry.npmjs.org 7",
+			"action=hit,datasource=other,registry_host=other 100",
+			"action=miss,datasource=github-tags,registry_host=api.github.com 1"},
+	}
+	for name, w := range want {
+		if strings.Join(got[name], "; ") != strings.Join(w, "; ") {
+			t.Errorf("%s:\n got %v\nwant %v", name, got[name], w)
+		}
 	}
 }

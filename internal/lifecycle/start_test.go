@@ -93,6 +93,7 @@ func TestStartCreateFailures(t *testing.T) {
 // again.
 func TestStartConflict(t *testing.T) {
 	h := newHarness(t, nil)
+	h.run() // Spec 5.10.5: a start runs in a leader term
 	cl := h.claim("app", 1)
 	old := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: podName(cl.JobID), Namespace: jobpod.Namespace}}
 	if _, err := h.kube.CoreV1().Secrets(jobpod.Namespace).Create(context.Background(), old, metav1.CreateOptions{}); err != nil {
@@ -223,6 +224,7 @@ func TestRunValues(t *testing.T) {
 `
 	cfg, files := loadConfig(t, yaml)
 	h := newHarness(t, func(o *Options) { o.Config, o.ReadFile, o.Builder = cfg, files.read, nil })
+	h.run() // Spec 5.10.5: a start runs in a leader term
 	for _, c := range []struct {
 		repo, class string
 		minutes     int
@@ -428,11 +430,55 @@ func TestCATwoCertificatesInSecret(t *testing.T) {
 			return read(p)
 		}
 	})
+	h.run() // Spec 5.10.5: a start runs in a leader term
 	cl := h.claim("app", 1)
 	if res := h.start(cl); res != dispatch.StartOK {
 		t.Fatalf("Start = %v", res)
 	}
 	if got := string(h.secret(cl.JobID).Data[jobconfig.KeyCA]); got != two {
 		t.Fatalf("ca.crt = %q, want both certificates", got)
+	}
+}
+
+// TestLeaseMarginAfterConflictWait (Spec 5.10.5: "The leader creates a Pod
+// only while its lease is valid by its own clock. It keeps a margin of 5 s
+// before the TTL ends"): the Pod create gets 409 for an old Pod of the job,
+// and the delete and the wait take the margin away. The controller checks
+// the lease again before the second Pod create: it creates no Pod, revokes
+// the tokens before the delete of the Secret (Spec 5.2), releases the claim
+// and reports ErrNotLeader.
+func TestLeaseMarginAfterConflictWait(t *testing.T) {
+	var calls atomic.Int32
+	h := newHarness(t, func(o *Options) {
+		// Valid at the check of the start and at the check before the Pod
+		// create; gone after the wait of the 409.
+		o.LeaseValid = func(time.Duration) bool { return calls.Add(1) <= 2 }
+	})
+	cl := h.claim("app", 1)
+	h.create(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podName(cl.JobID), Namespace: jobpod.Namespace}})
+	secretAtRevoke := true
+	h.iss.onRevoke = func(string) { secretAtRevoke = secretAtRevoke && h.secret(cl.JobID) != nil }
+	_, err := h.c.Start(context.Background(), h.f, cl, "default")
+	if !errors.Is(err, queue.ErrNotLeader) {
+		t.Fatalf("Start = %v, want ErrNotLeader", err)
+	}
+	var order []string
+	for _, a := range h.kube.Actions() {
+		if a.GetVerb() == "create" || a.GetVerb() == "delete" {
+			order = append(order, a.GetVerb()+" "+a.GetResource().Resource)
+		}
+	}
+	// The first create is the old Pod of the test.
+	if want := []string{"create pods", "create secrets", "create pods", "delete pods", "delete secrets"}; !slices.Equal(order, want) {
+		t.Fatalf("Kubernetes writes %v, want %v (no second Pod create)", order, want)
+	}
+	if h.pod(cl.JobID) != nil || h.secret(cl.JobID) != nil {
+		t.Fatal("an object of the job remains")
+	}
+	if got := h.iss.revokedTokens(); !slices.Equal(got, []string{"ghs_jobtoken0001", "ghs_preset0002"}) || !secretAtRevoke {
+		t.Fatalf("revoked %v (Secret there at each revoke: %v), want both tokens before the Secret delete", got, secretAtRevoke)
+	}
+	if s := h.q.snapshot(); !slices.Equal(s.releases, []bool{false}) || len(s.retries)+len(s.finals) != 0 {
+		t.Fatalf("releases %v, retries %d, finals %d; want one release and no outcome", s.releases, len(s.retries), len(s.finals))
 	}
 }

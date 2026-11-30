@@ -115,13 +115,15 @@ func (s *Scheduler) enqueueSelection(ctx context.Context, f leader.Fence, e Entr
 	trigger := fmt.Sprintf("%s@%s", e.Name, base.UTC().Format(time.RFC3339))
 	for start := 0; start < len(list); start += BatchSize {
 		batch := list[start:min(start+BatchSize, len(list))]
+		changes := make([]string, 0, len(batch))
 		err := s.o.Fencer.WithFence(ctx, f, func(tx pgx.Tx) error {
+			changes = changes[:0]
 			now := s.o.Now()
 			for _, c := range batch {
 				// not_before = base + random(0, spread); the queue adds the
 				// delay to now() of the database.
 				d := max(base.Add(delay()).Sub(now), 0)
-				_, err := s.o.Queue.Enqueue(ctx, tx, queue.EnqueueRequest{
+				res, err := s.o.Queue.Enqueue(ctx, tx, queue.EnqueueRequest{
 					RepoID: c.id, Reason: string(reason),
 					Priority: rules.Priority(s.o.Config, reason, c.offset, c.vulnerable),
 					Delay:    d, RequestedBy: RequestedBy, TriggerRef: trigger,
@@ -129,12 +131,14 @@ func (s *Scheduler) enqueueSelection(ctx context.Context, f leader.Fence, e Entr
 				if err != nil {
 					return fmt.Errorf("enqueue of repository %d: %w", c.id, err)
 				}
+				changes = append(changes, res.Change)
 			}
 			return nil
 		})
 		if err != nil {
 			return start, err
 		}
+		s.countEnqueued(reason, changes)
 	}
 	return len(list), nil
 }
@@ -202,7 +206,10 @@ func AlwaysReason(cfg *config.Config, res rules.Resolved, st model.RepoStatus) (
 // finalize path calls it after the finalize transaction committed. It returns the reason, or "" if no
 // scheduler applies.
 func (s *Scheduler) AfterJobEnd(ctx context.Context, f leader.Fence, repoID int64, startedAt time.Time) (model.Reason, error) {
-	var reason model.Reason
+	var (
+		reason model.Reason
+		change string
+	)
 	err := s.o.Fencer.WithFence(ctx, f, func(tx pgx.Tx) error {
 		reason = ""
 		var (
@@ -229,15 +236,19 @@ func (s *Scheduler) AfterJobEnd(ctx context.Context, f leader.Fence, repoID int6
 			base = s.o.Now()
 		}
 		delay := max(base.Add(s.o.Config.Schedulers.AlwaysMinInterval).Sub(s.o.Now()), 0)
-		if _, err := s.o.Queue.Enqueue(ctx, tx, queue.EnqueueRequest{
+		er, err := s.o.Queue.Enqueue(ctx, tx, queue.EnqueueRequest{
 			RepoID: repoID, Reason: string(r),
 			Priority: rules.Priority(s.o.Config, r, res.PriorityOffset, vulnerable),
 			Delay:    delay, RequestedBy: RequestedBy, TriggerRef: model.CronAlways,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
-		reason = r
+		reason, change = r, er.Change
 		return nil
 	})
+	if err == nil && reason != "" {
+		s.countEnqueued(reason, []string{change})
+	}
 	return reason, err
 }

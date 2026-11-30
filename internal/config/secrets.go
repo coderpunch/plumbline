@@ -166,16 +166,21 @@ func DeriveGitHost(apiURL string) (string, error) {
 
 // HostRule is one Renovate host rule of a tenant file (Spec 9.2
 // tenants[].hostRulesFile). Fields keeps all keys of the rule; the typed
-// fields are the credentials that CHK-21 checks.
+// fields are the credentials that CHK-21 checks (Spec 9.8: each token,
+// password and httpsPrivateKey of a host rule).
 type HostRule struct {
-	Fields   map[string]any
-	Token    string
-	Password string
+	Fields          map[string]any
+	Token           string
+	Password        string
+	HTTPSPrivateKey string
 }
 
 // ParseHostRules is the strict JSON check of host rules: strict JSON (no
 // JSON5), an array, each item an object (prototype:internal/config/
-// config.go:L384-L392; Spec 2.8.3). The error never holds a value.
+// config.go:L384-L392; Spec 2.8.3). The credentials token, password and
+// httpsPrivateKey and the keys username, matchHost and hostType must be
+// strings (CHK-21 checks the length of each credential). The error never
+// holds a value.
 func ParseHostRules(data []byte) ([]HostRule, error) {
 	var v any
 	if err := strictJSON(data, &v); err != nil {
@@ -192,7 +197,7 @@ func ParseHostRules(data []byte) ([]HostRule, error) {
 			return nil, fmt.Errorf("item %d must be a JSON object", i)
 		}
 		r := HostRule{Fields: obj}
-		for _, k := range []string{"token", "password", "username", "matchHost", "hostType"} {
+		for _, k := range []string{"token", "password", "httpsPrivateKey", "username", "matchHost", "hostType"} {
 			if val, ok := obj[k]; ok {
 				if _, isString := val.(string); !isString {
 					return nil, fmt.Errorf("item %d: %s must be a string", i, k)
@@ -201,6 +206,7 @@ func ParseHostRules(data []byte) ([]HostRule, error) {
 		}
 		r.Token, _ = obj["token"].(string)
 		r.Password, _ = obj["password"].(string)
+		r.HTTPSPrivateKey, _ = obj["httpsPrivateKey"].(string)
 		out = append(out, r)
 	}
 	return out, nil
@@ -359,7 +365,15 @@ func CheckJobEnvName(name string, pool bool) error {
 	if contains(refusedRenovateXNames, name) {
 		return fmt.Errorf("the name %s is refused (Spec 9.2)", name)
 	}
-	if strings.HasPrefix(name, "RENOVATE_X_") || name == "PIP_INDEX_URL" {
+	if strings.HasPrefix(name, "RENOVATE_X_") {
+		// The wrapper exports only RENOVATE_X_[A-Z0-9_]+ and stops a job
+		// with exit code 80 for any other name (Spec 5.3.3).
+		if !IsWrapperEnvName(name) {
+			return fmt.Errorf("the name %s does not have the form RENOVATE_X_[A-Z0-9_]+ of the wrapper allowlist (Spec 5.3.3)", name)
+		}
+		return nil
+	}
+	if name == "PIP_INDEX_URL" {
 		return nil
 	}
 	if pool && (name == "NODE_OPTIONS" || name == "RENOVATE_NODE_OPTIONS" || name == "RENOVATE_NODE_ARGS") {

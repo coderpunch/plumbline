@@ -35,17 +35,32 @@ func (c *Controller) Run(ctx context.Context, f queue.Fence) error {
 	c.mu.Lock()
 	c.term = t
 	c.bot = nil // read the bot again in each term
+	// Only the jobs of this term are tracked: skipLocked and the adoption see
+	// no state of an earlier term (Spec 5.10.6).
+	for id, js := range c.jobs {
+		if js.job.Epoch != f.Epoch {
+			c.dropLocked(id, js)
+		}
+	}
 	c.mu.Unlock()
 	defer func() {
+		// closed first: from now on track, trackWith and runIn add no
+		// goroutine to t.wg, so no Add comes concurrently with the Wait.
+		c.mu.Lock()
+		t.closed = true
+		c.mu.Unlock()
 		cancel(nil)
 		t.wg.Wait()
 		c.markAdopted(f.Epoch)
 		c.mu.Lock()
 		delete(c.adopted, f.Epoch)
-		c.term = nil
+		if c.term == t {
+			c.term = nil
+		}
 		for id, js := range c.jobs {
-			delete(c.jobs, id)
-			c.o.Metrics.JobInfo.DeleteLabelValues(js.podName, js.job.ID, js.job.SizeClass)
+			if js.job.Epoch == f.Epoch {
+				c.dropLocked(id, js)
+			}
 		}
 		c.mu.Unlock()
 	}()
@@ -79,14 +94,6 @@ func (c *Controller) Run(ctx context.Context, f queue.Fence) error {
 		c.o.Log.Warn("lifecycle: adoption failed; the resync tries again", "error", err.Error())
 	}
 	c.markAdopted(f.Epoch)
-	// The jobs that Start added before the term began get their supervisor now.
-	c.mu.Lock()
-	for _, js := range c.jobs {
-		if !js.supervisedIn(t) {
-			c.superviseLocked(t, js)
-		}
-	}
-	c.mu.Unlock()
 
 	cancels := make(chan struct{}, 1)
 	if c.o.Listen != nil {
@@ -252,7 +259,7 @@ func (c *Controller) checkNodes(nodes corelisters.NodeLister) {
 		if err != nil || !nodeLost(n, now, c.t.NodeLostAfter) {
 			continue
 		}
-		c.o.Log.Warn("lifecycle: the node of the job is lost", "job", js.job.ID, "node", node)
+		c.o.Log.Warn("lifecycle: the node of the job is lost", "job_id", js.job.ID, "node", node)
 		// A job that already ends (the retry hold of Spec 5.10.2) reads
 		// nodeLost; another job stops with CancelNodeLost, unless a stop
 		// runs already.
@@ -336,7 +343,7 @@ func (c *Controller) step(t *term, js *jobState) (done bool, err error) {
 		// watch saw it run; the end status still names the start time.
 		if v.started && !running {
 			if err := c.markRunning(ctx, f, js, pod); err != nil {
-				c.o.Log.Warn("lifecycle: mark running of an ended job", "job", js.job.ID, "err", err)
+				c.o.Log.Warn("lifecycle: mark running of an ended job", "job_id", js.job.ID, "error", err.Error())
 			}
 		}
 		c.startCapture(t, js) // a short job can end before the watch saw it run
@@ -347,7 +354,7 @@ func (c *Controller) step(t *term, js *jobState) (done bool, err error) {
 		if !js.claimEnd() {
 			return true, nil
 		}
-		c.o.Log.Warn("lifecycle: another client deleted the job Pod", "job", js.job.ID)
+		c.o.Log.Warn("lifecycle: another client deleted the job Pod", "job_id", js.job.ID)
 		e := ending{pod: v.facts(running), reason: v.k8sReason(), message: v.message}
 		e.pod.DeletedByOther = true
 		_, err := c.conclude(ctx, f, js, e)

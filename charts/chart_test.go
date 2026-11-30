@@ -59,7 +59,9 @@ func render(t *testing.T, chart string, args ...string) ([]object, error) {
 	var docs []object
 	for _, part := range regexp.MustCompile(`(?m)^---\s*$`).Split(stdout.String(), -1) {
 		var o object
-		if err := yaml.Unmarshal([]byte(part), &o); err != nil {
+		// Strict: YAML 1.2 forbids a duplicate mapping key, and strict
+		// consumers (kubeconform -strict, kustomize) refuse one.
+		if err := yaml.UnmarshalStrict([]byte(part), &o); err != nil {
 			t.Fatalf("render of %s is not YAML: %v\n%s", chart, err, part)
 		}
 		if o != nil {

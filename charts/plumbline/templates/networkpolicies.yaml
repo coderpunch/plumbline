@@ -42,7 +42,7 @@ spec:
     - fromEndpoints:
         - {{ toJson $prometheus }}
       toPorts:
-        - ports: [{port: "9090", protocol: TCP}]
+        - ports: [{port: "{{ include "plumbline.port" (list $ "metricsPort") }}", protocol: TCP}]
   egress:
     - {{ toJson $dns }}
     - toEndpoints:
@@ -73,11 +73,11 @@ spec:
     - fromEndpoints:
         - {{ toJson $jobs }}
       toPorts:
-        - ports: [{port: "8444", protocol: TCP}]
+        - ports: [{port: "{{ include "plumbline.port" (list $ "jobApiPort") }}", protocol: TCP}]
     - fromEndpoints:
         - {{ toJson $prometheus }}
       toPorts:
-        - ports: [{port: "9090", protocol: TCP}]
+        - ports: [{port: "{{ include "plumbline.port" (list $ "metricsPort") }}", protocol: TCP}]
   egress:
     - {{ toJson $dns }}
     - toEndpoints:
@@ -115,10 +115,10 @@ spec:
     - fromEndpoints:
         - {{ toJson $prometheus }}
       toPorts:
-        - ports: [{port: "9090", protocol: TCP}]
+        - ports: [{port: "{{ include "plumbline.port" (list $ "metricsPort") }}", protocol: TCP}]
     - fromEntities: [host]
       toPorts:
-        - ports: [{port: "9090", protocol: TCP}]
+        - ports: [{port: "{{ include "plumbline.port" (list $ "metricsPort") }}", protocol: TCP}]
   egress:
     - {{ toJson $dns }}
     - toEntities: [kube-apiserver]
@@ -193,10 +193,10 @@ spec:
     - fromEndpoints:
         - {{ toJson $prometheus }}
       toPorts:
-        - ports: [{port: "9090", protocol: TCP}]
+        - ports: [{port: "{{ include "plumbline.port" (list $ "metricsPort") }}", protocol: TCP}]
     - fromEntities: [host]
       toPorts:
-        - ports: [{port: "9090", protocol: TCP}]
+        - ports: [{port: "{{ include "plumbline.port" (list $ "metricsPort") }}", protocol: TCP}]
   egress:
     - {{ toJson $dns }}
     - toFQDNs:

@@ -102,10 +102,25 @@ type fakeQueue struct {
 	retries  []queue.RetryRequest
 	releases []bool // quota
 	onAdd    func(queue.ActiveJob)
+	// followUp, when set, makes Release run case B of Spec 3.3.14: the
+	// repository has a follow-up entry, so the release finalizes the job
+	// with infra-failure (a history row) and returns the follow-up ID.
+	followUp *uuid.UUID
+	// lateCancel, when set, is a cancel request that lands just before the
+	// next Release or Retry, after the last read of the row (Spec 3.3.9,
+	// Spec 5.10.1).
+	lateCancel model.CancelRequestReason
 	// startingFaults are the answers of the next MarkStarting calls: err,
 	// after the write when commit is true (the commit succeeded, the answer
 	// was lost).
 	startingFaults []startingFault
+	// finishingErrs are the answers of the next MarkFinishing calls, before
+	// any change (a database error that is no fence failure).
+	finishingErrs []error
+	// onList, when set, runs once after the next ListActive has taken its
+	// snapshot, without the lock: the rows can change before the caller
+	// acts on the snapshot.
+	onList func()
 }
 
 type startingFault struct {
@@ -148,9 +163,33 @@ func (q *fakeQueue) Release(_ context.Context, f queue.Fence, id uuid.UUID, quot
 	if r == nil || r.State != model.JobClaimed {
 		return nil, queue.ErrStateChanged
 	}
+	if err := q.cancelRequested(r); err != nil {
+		return nil, err
+	}
 	delete(q.rows, id)
 	q.releases = append(q.releases, quota)
+	if q.followUp != nil {
+		// Case B: the history row with infra-failure (Spec 3.3.14).
+		o := model.OutcomeInfraFailure
+		q.finals = append(q.finals, queue.Final{
+			JobID: id, Outcome: o, Termination: o.Termination(), ErrName: o.ErrName(), RetriedInto: q.followUp,
+		})
+		q.infra[r.RepoID]++
+		return q.followUp, nil
+	}
 	return nil, nil
+}
+
+// cancelRequested is the check of Release and Retry (Spec 3.3.9): a row
+// with a cancel request does not go back to pending. q.mu is held.
+func (q *fakeQueue) cancelRequested(r *queue.ActiveJob) error {
+	if q.lateCancel != "" {
+		r.Cancel, q.lateCancel = q.lateCancel, ""
+	}
+	if r.Cancel != "" {
+		return &queue.CancelRequestedError{Reason: r.Cancel}
+	}
+	return nil
 }
 
 func (q *fakeQueue) AddJobToken(_ context.Context, f queue.Fence, t queue.JobTokenRow) error {
@@ -220,6 +259,11 @@ func (q *fakeQueue) MarkFinishing(_ context.Context, f queue.Fence, id uuid.UUID
 	if err := q.fence(f, "finishing"); err != nil {
 		return err
 	}
+	if len(q.finishingErrs) > 0 {
+		err := q.finishingErrs[0]
+		q.finishingErrs = q.finishingErrs[1:]
+		return err
+	}
 	r := q.rows[id]
 	if r == nil || (r.State != model.JobStarting && r.State != model.JobRunning) {
 		return queue.ErrStateChanged
@@ -249,8 +293,12 @@ func (q *fakeQueue) Retry(_ context.Context, f queue.Fence, r queue.RetryRequest
 	if err := q.fence(f, "retry"); err != nil {
 		return nil, err
 	}
-	if q.rows[r.Final.JobID] == nil {
+	row := q.rows[r.Final.JobID]
+	if row == nil {
 		return nil, queue.ErrStateChanged
+	}
+	if err := q.cancelRequested(row); err != nil {
+		return nil, err
 	}
 	delete(q.rows, r.Final.JobID)
 	q.retries = append(q.retries, r)
@@ -259,10 +307,15 @@ func (q *fakeQueue) Retry(_ context.Context, f queue.Fence, r queue.RetryRequest
 
 func (q *fakeQueue) ListActive(context.Context) ([]queue.ActiveJob, error) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	var out []queue.ActiveJob
 	for _, r := range q.rows {
 		out = append(out, *r)
+	}
+	hook := q.onList
+	q.onList = nil
+	q.mu.Unlock()
+	if hook != nil {
+		hook()
 	}
 	return out, nil
 }

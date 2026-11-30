@@ -494,6 +494,8 @@ flowchart LR
 
 Step C writes the declared objects of Section 4.8.4. If the start-up App Sync fails, the leader logs the error and continues with step E. The task retries later (Section 4.10.3).
 
+A start-up App Sync without errors writes an `app-sync` row with result `success` into `task_history` ([Section 3.2](03-data-model.md)). At each lease take, the new leader sets `plumbline_app_sync_last_success_timestamp_seconds` from the newest such row ([Section 10.4](10-operations.md)). (Design decision.)
+
 ### 4.2.8 Webhook reconcile (M7, EE-010)
 
 On GitLab and Bitbucket DC with `PLUMBLINE_WEBHOOK_URL`, each App Sync inserts one `webhook-reconcile` task for each enabled repository. The task lists the hooks of the repository and compares the URL and the events with the Plumbline hook. Then it adds or repairs the hook. A removed repository gets a remove call. EE adds hooks only to repositories that are not in its database (issue #762). Plumbline also covers repositories that are already in the database (EE-010).
@@ -1617,10 +1619,10 @@ The caps are the Q16 defaults ([Section B.3](appendix-b-decisions.md)). They app
 | Node | `limits.perNodeMaxJobs` | 2 | Topology spread `maxSkew: 1`, `DoNotSchedule`, and the cluster formula | ADR-006; Section 5.12 |
 | Pool | `pools[].maxConcurrentJobs` | 6 for `default` | Dispatcher | ADR-004 |
 | Tenant | `tenants[].maxConcurrentJobs` | 2 | Dispatcher | r3 §5.10 |
-| Start rate for each tenant | `limits.tenantStartsPerMinute` | 2 | Dispatcher (token bucket in memory) | ADR-009; Q16 |
+| Start rate for each tenant | `limits.tenantStartsPerMinute` | 2 | Dispatcher (sliding window of one minute in memory) | ADR-009; Q16 |
 | Kubernetes quota | ResourceQuota of `plumbline-jobs` | r3 §5.14 values | Kubernetes | ADR-020 |
 
-The start-rate bucket lives in the memory of the leader. A new leader starts with a full bucket. (Design decision.)
+The start-rate window lives in the memory of the leader. It keeps the start times of each tenant for one minute. A release of the claim removes the start time of that claim, because the release starts no job (Section 5.1.5). A new leader starts with empty windows. (Design decision.)
 
 r2 §8.5 also proposes a cap K for each GitHub installation. A tenant with one installation, as coderpunch has, gets this cap from the tenant cap. Thus, v1 has no separate installation cap. No source gives the safe value of K (not measured). r2 §9 gives the measurement ("safe K"). (Design decision.)
 
@@ -1706,7 +1708,7 @@ Each task insert sends `NOTIFY plumbline_tasks` in its transaction (I-06).
 
 | `action` | `type` | Executor | Trigger | `dedup_key` | Priority (initial) | Section |
 | --- | --- | --- | --- | --- | --- | --- |
-| `app-sync` | `internal` for all installations; `external` for one installation | controller | Cron, start-up, `POST /system/v1/sync`, webhook | `app-sync:all` or `app-sync:<installation ID>` | 80 | Section 4.2 |
+| `app-sync` | `internal` for all installations; `external` for one installation | controller | Cron, start-up, `POST /system/v1/sync`, webhook | `app-sync:all` or `app-sync:<installation ID>`; a batch child of Section 4.2.5 uses `app-sync:batch:<installation IDs>`, with the IDs separated by commas (design decision) | 80 | Section 4.2 |
 | `schedule-fire` | `internal` | controller | Scheduler fire | `<scheduler>@<fire_at>` | 0 (Section 3.4) | Section 4.4.5 |
 | `purge` | `internal` | api | `POST /system/v1/jobs/purge` | `purge` | 60 | Section 4.7.6 |
 | `webhook-reconcile` | `external` | controller | App Sync (M7) | `webhook-reconcile:<repository ID>` | 30 | Section 4.2.8 |
@@ -1737,6 +1739,7 @@ An insert does nothing if an open task with the same `dedup_key` waits (Section 
 | Retry | After a failure, the worker sets `state = pending`, `last_error`, and `not_before = now + 30 s x 2^(attempts - 1)`, at most 15 min (initial). |
 | Final failure | After 3 failed attempts (initial), the task moves to `task_history` with result `failed` (Section 3.3). The counter `plumbline_tasks_total{result="failed"}` counts it ([Section 10.4](10-operations.md)). |
 | Success | The task moves to `task_history` with result `success`. |
+| Claim above the maximum | A claim that gives `attempts` above the maximum completes the task with `failed` without a run. The earlier attempts ended without a result. (Design decision.) |
 
 ### 4.10.4 EE view (EE-048, EE-120)
 
@@ -1747,11 +1750,13 @@ An insert does nothing if an open task with the same `dedup_key` waits (Section 
 | `id` | `task.id`, always a string (EE-096) |
 | `action` | `task.action` |
 | `priority`, `reason`, `addedAt`, `attempts` | The task fields |
-| `type` | `task.type` |
+| `type` | `task.type`; see the rule below the table |
 | `organizationName`, `installationId`, `suspended`, `repositorySelection` | The `org` row, for `external` |
 | `repositories` | The repositories of the scope; empty for a whole installation |
 
-Sources: ADR-004, ADR-005, ADR-013; r1 EE-032, EE-048, EE-096, EE-120, U-19, U-49; P2 §4.9; P3 §4.8; [Section 2.5](02-architecture.md) (I-06, I-07); OA:L315-L344, OA:L2770-L2831.
+An `external` task whose `org` row does not exist yet (the `app-sync` task of a new installation, Section 4.2.2) shows `type` `internal` and no organization fields. The reason: OA `TaskExternal` requires `organizationName` (OA:L2596-L2604, OA:L2795-L2808). (Design decision.)
+
+Sources: ADR-004, ADR-005, ADR-013; r1 EE-032, EE-048, EE-096, EE-120, U-19, U-49; P2 §4.9; P3 §4.8; [Section 2.5](02-architecture.md) (I-06, I-07); OA:L315-L344, OA:L2596-L2604, OA:L2770-L2831, OA:L2795-L2808.
 
 ## 4.11 OSV remediate scheduler (class B substitute)
 

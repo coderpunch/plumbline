@@ -74,26 +74,52 @@ func (g *Group) Listen(name string, srv *http.Server) (net.Addr, error) {
 // Err returns the errors of listeners that stopped serving by themselves.
 func (g *Group) Err() <-chan error { return g.errc }
 
+// MaxDrainDelay is the upper bound of DrainDelay.
+//
+// Design choice (Spec 10.1.1 "No failed request except the requests in
+// flight", Spec 10.1.2 "The Service uses the other replica"): after SIGTERM
+// the endpoint removal of the Pod reaches kube-proxy or Cilium and the
+// gateway some time later (about 1 to 2 s). The spec gives no value; 5 s
+// covers that time with a margin.
+const MaxDrainDelay = 5 * time.Second
+
+// DrainDelay is the time between readiness off and the drain of the
+// listeners: a quarter of the grace, at most MaxDrainDelay. It is a part of
+// the grace, so the stop of a role stays within server.shutdownGrace and
+// below the terminationGracePeriodSeconds of the Pod (initial 30 s).
+func DrainDelay(grace time.Duration) time.Duration { return min(MaxDrainDelay, grace/4) }
+
 // Shutdown is the stop order of a role after SIGTERM (Spec 9.2
 // server.shutdownGrace, Spec 10.1.4):
 //
 //  1. readiness off: /readyz and /health answer 503 "not ready", so the
 //     Service takes the Pod out;
-//  2. drain: each listener stops accepting and waits for its open requests,
-//     for at most grace (server.shutdownGrace, initial 20 s);
-//  3. close: a listener whose requests did not end within grace is closed.
+//  2. drain delay: a group with a client listener (any listener but
+//     metrics) still accepts new connections for DrainDelay(grace), while
+//     the endpoint removal reaches the Service proxies and the gateway;
+//  3. drain: each listener stops accepting and waits for its open requests,
+//     until grace (server.shutdownGrace, initial 20 s) after the start of
+//     Shutdown;
+//  4. close: a listener whose requests did not end within grace is closed.
 //
 // Job Pods do not depend on it (U-15). It returns the error of a listener
 // that had to be closed.
 func (g *Group) Shutdown(grace time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
 	for _, p := range g.probes {
 		p.SetStopping()
 	}
 	g.mu.Lock()
 	ls := append([]*listener(nil), g.listeners...)
 	g.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), grace)
-	defer cancel()
+	for _, l := range ls {
+		if l.name != ListenerMetrics {
+			g.log.Info("readiness off; waiting before the drain", "delay", DrainDelay(grace).String())
+			time.Sleep(DrainDelay(grace))
+			break
+		}
+	}
 	var (
 		wg   sync.WaitGroup
 		mu   sync.Mutex

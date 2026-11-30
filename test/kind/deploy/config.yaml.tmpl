@@ -36,10 +36,12 @@ queues:
   - {name: kt-bad, description: "Pool with a failing configuration check (KT-01)"}
   - {name: kt-err, description: "Pool whose configuration check ends with an error (KT-01)"}
   - {name: kt-late, description: "Queue of a declared assignment before App Sync (SP-16)"}
+  - {name: kt-slow, description: "Pool with a slow configuration check (KT-01, KT-02)"}
 assignments:
   repos:
     kt/check-failed: kt-bad
     kt/check-error: kt-err
+    kt/check-slow: kt-slow
     # SP-16: the fake installation hides this repository until the test
     # adds it (test/kind/fakes, -hidden).
     kt/late-sp16: kt-late
@@ -78,6 +80,18 @@ pools:
     renovateConfig:
       variables:
         plumblineStub: {validateExitCode: 2, validateMessage: "kt: the validator crashed"}
+  # KT-01 and KT-02: the check Pod runs 120 s and then passes, so a test
+  # sees the row pending (a full quota) and running (the gate, the adoption).
+  - name: slowcheck
+    queues: [kt-slow]
+    class: s
+    image: @JOB_IMAGE@
+    maxConcurrentJobs: 1
+    depot: {kv: "off", http: false, state: false, mergeConfidence: false}
+    egress: public443
+    renovateConfig:
+      variables:
+        plumblineStub: {validateSleepSeconds: 120}
   # SP-16: the only pool of the queue kt-late.
   - name: late
     queues: [kt-late]
@@ -119,6 +133,12 @@ repositoryRules:
           sleepSeconds: 8
           logLines:
             - {level: 30, msg: "kt-live secret kt-tenant-secret-0f3a9c1e77 in stdout"}
+  # KT-03: the report holds the token and the tenant secret before the
+  # redaction of the wrapper.
+  - {match: [kt/inspect], renovateConfig: {variables: {plumblineStub: {reportSecrets: true}}}}
+  # ST-16: the job prints its token and its job API token; it runs 20 s,
+  # so the test reads the job Secret while the Pod runs.
+  - {match: [kt/st16], renovateConfig: {variables: {plumblineStub: {printSecrets: true, sleepSeconds: 20}}}}
   # KT-03: repository cache rules.
   - {match: [kt/cache-write], renovateConfig: {variables: {plumblineStub: {writeRepoCache: true}}}}
   - {match: [kt/cache-fail], renovateConfig: {variables: {plumblineStub: {writeRepoCache: true, exitCode: 2, finished: false}}}}

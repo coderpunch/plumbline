@@ -11,7 +11,7 @@ const WrapperExportPattern = `^(LOG_LEVEL|LOG_FORMAT|LOG_FILE|LOG_FILE_LEVEL|LOG
 // WrapperSettingPattern is the list of the PLUMBLINE_* names that the
 // wrapper keeps as its own settings (Spec 5.2.5, Spec 5.3.4). It equals
 // SETTING_RE of the wrapper script.
-const WrapperSettingPattern = `^PLUMBLINE_(JOB_ID|REPO_CACHE_FILE|REPORT_FILE|LOG_MAX_BYTES|REPORT_MAX_BYTES|CACHE_MAX_BYTES|DISK_WARN_THRESHOLD|DISK_FILTERS)$`
+const WrapperSettingPattern = `^PLUMBLINE_(JOB_ID|REPO_CACHE_FILE|REPORT_FILE|LOG_MAX_BYTES|REPORT_MAX_BYTES|CACHE_MAX_BYTES|CACHE_RESTORE_TIMEOUT|CACHE_UPLOAD_ATTEMPTS|DISK_WARN_THRESHOLD|DISK_FILTERS)$`
 
 var (
 	wrapperExportRe  = regexp.MustCompile(WrapperExportPattern)

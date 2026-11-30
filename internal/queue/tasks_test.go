@@ -206,3 +206,33 @@ func TestTasksFence(t *testing.T) {
 		t.Errorf("payload that is not an object = %v", err)
 	}
 }
+
+// TestTaskClaimWithNewerColumn: a later expand migration adds a nullable
+// column to plumbline.task. The binary of the release before must still
+// claim tasks and read the right fields (Spec 3.7.3, Spec 3.7.4 "New
+// column: Nullable, or with a constant default. The old binary does not
+// write it.", Spec 3.7.5).
+func TestTaskClaimWithNewerColumn(t *testing.T) {
+	s := setup(t)
+	s.Exec(`ALTER TABLE plumbline.task ADD COLUMN note text`)
+	q := queue.NewTasks(s.api, nil)
+	n := queue.NewTask{Executor: model.ExecutorAPI, Type: model.TaskInternal, Action: model.TaskLogExpire,
+		Reason: model.TaskReasonCron, Priority: 42, DedupKey: "log-expire:new-column",
+		Payload: json.RawMessage(`{"k": 1}`)}
+	id, added, err := q.Add(ctx, nil, n)
+	if err != nil || !added {
+		t.Fatalf("Add = %q, %v, %v", id, added, err)
+	}
+	c, err := q.Claim(ctx, "api", "w1", time.Minute)
+	if err != nil || c == nil {
+		t.Fatalf("Claim on a schema with a newer task column = %+v, %v", c, err)
+	}
+	if c.ID != id || c.Action != model.TaskLogExpire || c.Priority != 42 || c.DedupKey != n.DedupKey ||
+		c.ClaimedBy != "w1" || c.Attempts != 1 || c.State != model.TaskRunning || c.LeaseUntil.IsZero() ||
+		string(c.Payload) != `{"k": 1}` {
+		t.Fatalf("claimed task = %+v", c)
+	}
+	if err := q.Complete(ctx, id, "w1", "success", ""); err != nil {
+		t.Fatalf("Complete on a schema with a newer task column = %v", err)
+	}
+}

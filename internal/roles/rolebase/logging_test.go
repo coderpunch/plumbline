@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -104,6 +105,47 @@ func TestSecretValues(t *testing.T) {
 		"tenant-env-3", "tenant-npmrc-4", "rule-password-5"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("%s is not a known secret", want)
+		}
+	}
+}
+
+// TestSecretValuesHTTPSPrivateKey: Spec 10.6 rule 5 (the secret files of
+// the role are known secrets) and Spec 9.8 CHK-21 (each host-rule token,
+// password and httpsPrivateKey is a tenant secret): the client TLS key of a
+// tenant host rule and of a repository-rule host rule is redacted, as the
+// whole value and as each of its lines (the split of the job redact key).
+func TestSecretValuesHTTPSPrivateKey(t *testing.T) {
+	tenantKey := "-----BEGIN PRIVATE KEY-----\r\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7tenant\r\nAbCdEfGhIjKlMn==\r\n-----END PRIVATE KEY-----\r\n"
+	ruleKey := "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIBrulekeyrulekeyrulekeyrulekeyrulekeyruleke\n-----END EC PRIVATE KEY-----"
+	s := config.Secrets{
+		Tenants: map[string]*config.TenantSecrets{"t": {
+			HostRules: []config.HostRule{{HTTPSPrivateKey: tenantKey}},
+		}},
+		RuleHostRules: map[int][]config.HostRule{0: {{HTTPSPrivateKey: ruleKey}}},
+	}
+	var buf bytes.Buffer
+	w := NewRedactWriter(&buf, SecretValues(s)...)
+	log := NewLogger(w, LogOptions{Role: config.RoleController})
+	log.Info("whole", "tenant", tenantKey, "rule", ruleKey)
+	log.Error("line", "error", errors.New("bad key line AbCdEfGhIjKlMn== near MHcCAQEEIBrulekeyrulekeyrulekeyrulekeyrulekeyruleke"))
+	out := buf.String()
+	for _, leak := range []string{"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7tenant", "AbCdEfGhIjKlMn==", "MHcCAQEEIBrulekey"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("a line of an httpsPrivateKey reached the log (%s): %s", leak, out)
+		}
+	}
+	if n := strings.Count(out, Redacted); n != 4 {
+		t.Errorf("%d replacements, want 4: %s", n, out)
+	}
+	got := SecretValues(s)
+	for _, want := range []string{tenantKey, "AbCdEfGhIjKlMn==", "-----END PRIVATE KEY-----", ruleKey, "-----BEGIN EC PRIVATE KEY-----"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("%q is not a known secret", want)
+		}
+	}
+	for _, v := range got {
+		if v == "" || strings.HasSuffix(v, "\r") && !strings.Contains(v, "\n") {
+			t.Errorf("SecretValues holds %q: an empty line or a line with a trailing CR", v)
 		}
 	}
 }

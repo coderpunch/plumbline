@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -60,9 +61,10 @@ func TestRenovateStructure(t *testing.T) {
 	}
 }
 
-// TestRenovateSchemaVersion: the embedded schema is the one of the CLI
-// version that the job image pins (Spec 9.5: "of the CLI version of the
-// release").
+// TestRenovateSchemaVersion: the embedded extract is the one of the CLI
+// image that the job image pins (Spec 9.5: "of the CLI version of the
+// release"; D-11: tools/renovate-schema reads it from that image, tag and
+// digest).
 func TestRenovateSchemaVersion(t *testing.T) {
 	raw, err := os.ReadFile("../../images/job/Dockerfile")
 	if err != nil {
@@ -74,5 +76,53 @@ func TestRenovateSchemaVersion(t *testing.T) {
 	}
 	if got := RenovateSchemaVersion(); got != string(m[1]) {
 		t.Errorf("embedded schema of the CLI %q, the job image pins %q", got, m[1])
+	}
+	from := regexp.MustCompile(`(?m)^FROM (ghcr\.io/renovatebot/renovate:\S+@sha256:[0-9a-f]{64})\s*$`).FindSubmatch(raw)
+	if from == nil {
+		t.Fatal("the job image Dockerfile has no pinned FROM line")
+	}
+	s, err := loadRenovateSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := string(from[1]) + " /usr/local/renovate/renovate-global-schema.json"; s.source != want {
+		t.Errorf("the extract comes from %q, the job image pins %q: run go run ./tools/renovate-schema", s.source, want)
+	}
+	if len(s.options) < 100 || !s.options["force"].root {
+		t.Errorf("the extract has %d options, force root %v", len(s.options), s.options["force"].root)
+	}
+}
+
+// Spec 10.4.1 ("A datasource label has only the datasource names of the
+// pinned CLI"), D-11: the name extract comes from the pinned job base image
+// and has the datasource names of that CLI.
+func TestRenovateDatasources(t *testing.T) {
+	n, err := loadCLINames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := loadRenovateSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, _, _ := strings.Cut(s.source, " ")
+	if !strings.HasPrefix(n.Source, image+" ") || n.Version != s.version {
+		t.Errorf("cli-names-extract.json comes from %q (CLI %s), the schema extract from %q: run go run ./tools/renovate-schema", n.Source, n.Version, image)
+	}
+	ds, err := RenovateDatasources()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"npm", "docker", "github-tags", "pypi", "go"} {
+		if !slices.Contains(ds, want) {
+			t.Errorf("datasources %v have no %s", ds, want)
+		}
+	}
+	if !slices.IsSorted(ds) || len(slices.Compact(slices.Clone(ds))) != len(ds) {
+		t.Error("the datasource list is not sorted and unique")
+	}
+	ds[0] = "changed"
+	if again, _ := RenovateDatasources(); again[0] == "changed" {
+		t.Error("RenovateDatasources returns the shared slice")
 	}
 }

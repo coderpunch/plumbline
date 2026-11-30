@@ -7,7 +7,9 @@
 // because migration 0001 names them in its grants; the helper creates them
 // one time for the instance if they do not exist.
 //
-// The instance URL comes from PLUMBLINE_TEST_DATABASE_URL (Spec 9.3). It must
+// The tests that use it are tests of the level pg: they run only with the
+// build tag integration (Spec 13.1.5); without the tag they skip. The
+// instance URL comes from PLUMBLINE_TEST_DATABASE_URL (Spec 9.3). It must
 // name a superuser, or a role that can create roles and databases. Without
 // the variable, local runs skip the test and CI runs (CI set) fail.
 package dbtest
@@ -50,21 +52,48 @@ const rolesLockKey int64 = 0x706c62726f6c6573
 // BaseURL returns the URL of the test instance. It skips the test when no URL
 // is set, or fails it in CI (Spec 3.7.8, Spec 13.1).
 //
+// Spec 13.1.5: "Go build tags select the levels: no tag for go, integration
+// for pg". A database test is a pg test: without the build tag integration
+// it always skips, so that the go level `go test ./...` uses no database
+// (Spec 13.1.2), also in CI and with a URL. The CI fail rule applies only
+// with the tag.
+//
 // Design choice: TEST_DATABASE_URL, the prototype variable, is a fallback for
 // PLUMBLINE_TEST_DATABASE_URL, so existing development setups keep working.
+//
+// Design choice: the tag is read here, in the one helper that every
+// database test calls, and not in a build constraint of each test file, so
+// that the test files of a package that mix go and pg tests compile at both
+// levels and the go tests keep running at the go level.
 func BaseURL(t testing.TB) string {
 	t.Helper()
-	base := os.Getenv("PLUMBLINE_TEST_DATABASE_URL")
-	if base == "" {
-		base = os.Getenv("TEST_DATABASE_URL")
+	base, skip, fail := baseURL(os.Getenv)
+	if fail != "" {
+		t.Fatal(fail)
 	}
-	if base == "" {
-		if os.Getenv("CI") != "" {
-			t.Fatal("PLUMBLINE_TEST_DATABASE_URL is not set; database tests must run in CI")
-		}
-		t.Skip("PLUMBLINE_TEST_DATABASE_URL not set; skipping database integration test")
+	if skip != "" {
+		t.Skip(skip)
 	}
 	return base
+}
+
+// baseURL is the decision of BaseURL: the URL, or the reason to skip or to
+// fail the test.
+func baseURL(getenv func(string) string) (base, skip, fail string) {
+	if !integration {
+		return "", "database test of the level pg; run it with go test -tags integration (Spec 13.1.5)", ""
+	}
+	base = getenv("PLUMBLINE_TEST_DATABASE_URL")
+	if base == "" {
+		base = getenv("TEST_DATABASE_URL")
+	}
+	if base == "" {
+		if getenv("CI") != "" {
+			return "", "", "PLUMBLINE_TEST_DATABASE_URL is not set; database tests must run in CI"
+		}
+		return "", "PLUMBLINE_TEST_DATABASE_URL not set; skipping database integration test", ""
+	}
+	return base, "", ""
 }
 
 // New creates a scratch database, runs all migrations as plumbline_migrate

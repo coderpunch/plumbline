@@ -593,6 +593,8 @@ Job names. The controller writes them into the job Pod or into the `env` file of
 | `PLUMBLINE_LOG_MAX_BYTES` | `env` file | `limits.uploads.logMaxBytes` |
 | `PLUMBLINE_REPORT_MAX_BYTES` | `env` file | `limits.uploads.reportMaxBytes` |
 | `PLUMBLINE_CACHE_MAX_BYTES` | `env` file | `depot.state.maxBytes` (`33554432` for `32Mi`) |
+| `PLUMBLINE_CACHE_RESTORE_TIMEOUT` | `env` file | `depot.state.restoreTimeout` in seconds; not set with `pools[].depot.state: false` |
+| `PLUMBLINE_CACHE_UPLOAD_ATTEMPTS` | `env` file | `depot.state.uploadAttempts`; not set with `pools[].depot.state: false` |
 | `PLUMBLINE_DISK_WARN_THRESHOLD` | `env` file | `limits.diskUsage.warnThresholdPercent` |
 | `PLUMBLINE_DISK_FILTERS` | `env` file | `limits.diskUsage.filter`, separated by spaces |
 
@@ -925,7 +927,7 @@ A CI test of the Plumbline repository compares the list of exec options with the
 
 ### Checks
 
-1. **Structure.** Plumbline checks each `renovateConfig` against `renovate-global-schema.json` of the CLI version of the release. Renovate generates this file (renovate/tools/generate-schema.ts:L24-L27). Plumbline uses it as data (ADR-018).
+1. **Structure.** Plumbline checks each `renovateConfig` against `renovate-global-schema.json` of the CLI version of the release. Renovate generates this file (renovate/tools/generate-schema.ts:L24-L27). Plumbline uses it as data (ADR-018). The check covers the top-level options, their types and their enums, and the keys inside `force`. It refuses an unknown option, because the root of the schema has no `additionalProperties: false`. The server embeds only a derived extract of the file. The extract has the JSON types and the enum of each top-level option. It also marks each option whose value is a whole configuration (`force`). A script in `tools/` makes the extract from the pinned job base image, and CI fails on a difference ([Section 5.3.6](05-execution.md)). (Design decision.)
 2. **Policy.** Plumbline applies the table above.
 3. **Meaning.** The configuration check job of [Section 5.16](05-execution.md) runs `renovate-config-validator` for each pool (ADR-025, ADR-002). Section 5.16 owns the check configuration, the pool checksum, the states and the retries. This part does not copy them. The gate `config-check` holds a pool until the check of its current checksum has the state `passed`. The states `failed` and `error` raise the alert `PlumblineConfigCheckFailed` ([Section 10.5](10-operations.md)).
 
@@ -1089,7 +1091,7 @@ Sources: design.md Part C.5, F; owner-decisions.md (OD-4, Q5 to Q17); ADR-016; A
 - The Plumbline repository has one JSON Schema of the file, `config.schema.json`. It sets `additionalProperties: false` on each object except the free-form values.
 - The chart has a `values.schema.json`. Its `config` property is a copy of `config.schema.json`. A CI test makes sure that the two copies are equal.
 - The copy adds two chart keys to `config`: `existingConfigMap` and `checksum` ([Section 10.9](10-operations.md), ADR-027). The chart removes them before it writes `config.yaml`. They are not keys of the YAML file.
-- Thus, `helm template` in CI refuses a wrong value before Argo CD applies it (P1 §3.2). The binary checks the same schema at start.
+- Thus, `helm template` in CI refuses a wrong value before Argo CD applies it (P1 §3.2). The binary checks the same schema at start. It does not read `config.schema.json`. It uses the Go types that `config.schema.json` comes from. A CI test keeps the two equal. (Design decision.)
 - `plumbline config check --file <path>` runs all checks without the secret files. Use it in the CI of the deployment repository.
 
 ### Rules across keys
@@ -1116,7 +1118,7 @@ Sources: design.md Part C.5, F; owner-decisions.md (OD-4, Q5 to Q17); ADR-016; A
 | CHK-18 | `limits.jobPriorities` keys are job reasons of ADR-021 |
 | CHK-19 | `assignments` use declared queues, or `main` for a repository |
 | CHK-20 | A repository rule with `schedule` has a `name` that matches `^[a-z][a-z-]{0,30}$` ([Section 4.4](04-discovery-scheduling.md)) |
-| CHK-21 | Controller only. Each tenant secret value for the job Secret key `redact` has 8 characters or more. The values are each host-rule `token` and `password` (`tenants[].hostRulesFile`, `repositoryRules[].hostRulesFiles`) and each value of `renovateSecretsFile` and `jobEnvFile`. The wrapper does not redact a shorter value ([Section 5.3.4](05-execution.md), [Section 11.7](11-security.md)). |
+| CHK-21 | Controller only. Each tenant secret value for the job Secret key `redact` has 8 characters or more. The values are each host-rule `token`, `password` and `httpsPrivateKey` (`tenants[].hostRulesFile`, `repositoryRules[].hostRulesFiles`) and each value of `renovateSecretsFile` and `jobEnvFile`. The `redact` key has one line for each line of an `httpsPrivateKey`, so CHK-21 checks each of these lines. An `httpsPrivateKey` must be a string. (Design decision.) The wrapper does not redact a shorter value ([Section 5.3.4](05-execution.md), [Section 11.7](11-security.md)). |
 
 CHK-21 needs the tenant files. Thus `plumbline config check` without the secret files does not run it. The controller reads the tenant files again at each dispatch (Section 9.3). CHK-21 thus sees a rotated value only at the next start of the controller. Use 8 characters or more for each rotated tenant secret value. (Design decision.)
 

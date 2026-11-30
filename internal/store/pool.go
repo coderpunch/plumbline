@@ -68,6 +68,9 @@ func Open(ctx context.Context, o Options) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
+	if t, ok := ctx.Value(tracerKey{}).(pgx.QueryTracer); ok {
+		cfg.ConnConfig.Tracer = t
+	}
 	retry := o.StartRetry
 	if retry <= 0 {
 		retry = DefaultStartRetry
@@ -94,6 +97,18 @@ func Open(ctx context.Context, o Options) (*pgxpool.Pool, error) {
 		case <-t.C:
 		}
 	}
+}
+
+type tracerKey struct{}
+
+// WithTracer returns ctx with a pgx tracer that Open gives to each
+// connection of the pool. The roles count their database errors with it
+// (Spec 10.4.2 plumbline_db_errors_total).
+//
+// Design choice: the tracer comes through the context of Open, so the
+// injected Deps.OpenPool of the roles keeps its signature.
+func WithTracer(ctx context.Context, t pgx.QueryTracer) context.Context {
+	return context.WithValue(ctx, tracerKey{}, t)
 }
 
 func poolConfig(o Options) (*pgxpool.Config, error) {

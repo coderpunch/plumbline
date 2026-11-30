@@ -52,15 +52,35 @@ var refusedEverywhere = map[string]string{
 	"privateKeyOld":        "use the tenant files; the ConfigMap is not secret",
 	"npmToken":             "use the tenant files; the ConfigMap is not secret",
 	"npmrc":                "use tenants[].npmrcFile; the ConfigMap is not secret",
+	// Design choice (Spec 11.3.2 rule 3: no secret in a ConfigMap, the YAML
+	// file or Helm values): the PGP commit signing key of the CLI and its
+	// passphrase are secrets too. No tenant file holds them in version 1,
+	// so commit signing is not available.
+	"gitPrivateKey":           "it is a secret and the ConfigMap is not secret; version 1 has no tenant file for it (Spec 11.3.2)",
+	"gitPrivateKeyPassphrase": "it is a secret and the ConfigMap is not secret; version 1 has no tenant file for it (Spec 11.3.2)",
+	// Design choice (CT-07 review of the CLI 45.3.2, global-options.txt):
+	// with inheritConfigTrusted the host rules of the inherited
+	// configuration repository, which is repository content, can grant
+	// internal hosts (allowInternal) against the fixed key
+	// internalHostAccess: block; only the administrator host rules of
+	// Spec 5.4.4 grant them.
+	"inheritConfigTrusted": "the inherited configuration repository could then grant internal hosts against internalHostAccess: block (Spec 5.4.1, Spec 5.4.4, ADR-010)",
 }
 
 // ExecOptions are the options that let job code run: pool layer only
 // (Spec 9.5, Spec 5.4.5, ADR-016).
+//
+// Design choice (CT-07 review of the CLI 45.3.2, global-options.txt):
+// processEnv is an exec option as customEnvVariables is. The CLI copies it
+// into its own process.env when it reads config.json
+// (renovate/lib/workers/global/config/parse/file.ts), and PATH and HOME of
+// that environment reach every child process (renovate/lib/util/exec/env.ts
+// basicEnvVars): a PATH or HOME in the clone runs repository content.
 var ExecOptions = []string{
 	"allowedCommands", "allowShellExecutorForPostUpgradeCommands", "allowScripts",
 	"allowPlugins", "allowedUnsafeExecutions", "exposeAllEnv", "allowedEnv",
 	"customEnvVariables", "detectHostRulesFromEnv", "allowCustomCrateGitRegistries",
-	"allowCustomJuliaRegistries",
+	"allowCustomJuliaRegistries", "processEnv",
 }
 
 // TLSOffEnvNames are the environment names that turn TLS verification off
@@ -69,25 +89,38 @@ var ExecOptions = []string{
 var TLSOffEnvNames = []string{"NODE_TLS_REJECT_UNAUTHORIZED", "GIT_SSL_NO_VERIFY"}
 
 // envObjectOptions are the options whose object keys are environment names
-// of the child processes of the CLI (Spec 11.8.3: "customEnvVariables or
-// another configuration layer").
-var envObjectOptions = []string{"customEnvVariables", "env"}
+// of the CLI or of its child processes (Spec 11.8.3: "customEnvVariables or
+// another configuration layer"). processEnv sets the environment of the CLI
+// process itself, so NODE_TLS_REJECT_UNAUTHORIZED there turns TLS off for
+// the CLI.
+var envObjectOptions = []string{"customEnvVariables", "env", "processEnv"}
 
 // IsExecConfig reports an exec pool: allowedCommands or
 // allowedUnsafeExecutions not empty, or allowScripts or allowPlugins true
 // (Spec 9.5).
+//
+// Design choice: the same four conditions also apply to the keys of a
+// `force` object, because the CLI applies `force` over all other settings
+// (see CheckLayerPolicy). A pool with force.allowScripts is thus an exec
+// pool for CHK-10, the exec-pool queues and the depot-kv access (TM-23).
 func IsExecConfig(rc RenovateConfig) bool {
-	if l, ok := rc["allowedCommands"].([]any); ok && len(l) > 0 {
+	if hasExecOption(rc) {
 		return true
 	}
-	if l, ok := rc["allowedUnsafeExecutions"].([]any); ok && len(l) > 0 {
-		return true
+	force, ok := rc["force"].(map[string]any)
+	return ok && hasExecOption(force)
+}
+
+func hasExecOption(obj map[string]any) bool {
+	for _, k := range []string{"allowedCommands", "allowedUnsafeExecutions"} {
+		if l, ok := obj[k].([]any); ok && len(l) > 0 {
+			return true
+		}
 	}
-	if b, ok := rc["allowScripts"].(bool); ok && b {
-		return true
-	}
-	if b, ok := rc["allowPlugins"].(bool); ok && b {
-		return true
+	for _, k := range []string{"allowScripts", "allowPlugins"} {
+		if b, ok := obj[k].(bool); ok && b {
+			return true
+		}
 	}
 	return false
 }
@@ -111,6 +144,8 @@ func CheckLayerPolicy(layer Layer, path string, rc RenovateConfig) []Problem {
 		for _, k := range sortedKeys(obj) {
 			kp := joinPath(base, k)
 			switch {
+			case k == "dryRun":
+				add(kp, "dryRun is a fixed key of config.json; no layer can set it; use pools[].dryRun (Spec 5.4.1, Spec 9.2)")
 			case contains(FixedKeys, k):
 				add(kp, "%s is a fixed key of config.json; no layer can set it (Spec 5.4.1)", k)
 			case refusedEverywhere[k] != "":
@@ -153,6 +188,10 @@ func CheckLayerPolicy(layer Layer, path string, rc RenovateConfig) []Problem {
 
 // checkLayerHostRules: a host rule of a layer must not hold token, password
 // or username; credentials come from the files of Spec 9.3 (Spec 9.5).
+//
+// Design choice (Spec 11.3.2 rule 3; Spec 5.11.1 and CHK-21 take
+// httpsPrivateKey only from the tenant files): httpsPrivateKey is a
+// credential of a host rule too and is refused in a layer.
 func checkLayerHostRules(path string, v any) []Problem {
 	list, ok := v.([]any)
 	if !ok {
@@ -166,7 +205,7 @@ func checkLayerHostRules(path string, v any) []Problem {
 			out = append(out, Problem{Path: ip, Message: "must be a host rule object"})
 			continue
 		}
-		for _, k := range []string{"token", "password", "username"} {
+		for _, k := range []string{"token", "password", "username", "httpsPrivateKey"} {
 			if _, has := obj[k]; has {
 				out = append(out, Problem{Path: ip + "." + k, Message: k + " is refused in a host rule of a layer; credentials come from the tenant files (Spec 9.5)"})
 			}

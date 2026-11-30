@@ -66,19 +66,27 @@ func (c *Controller) markFinishing(ctx context.Context, f queue.Fence, js *jobSt
 	return nil
 }
 
-// conclude ends one attempt: the finishing write, the revoke, the ingest
+// conclude ends one attempt: the revoke, the finishing write, the ingest
 // wait, the status map, the delete of the Pod and the Secret, and the
 // history row or the retry (Spec 5.1.5 steps 11 to 14, Spec 5.10.2). It
 // returns queue.ErrNotLeader if the fence failed.
 func (c *Controller) conclude(ctx context.Context, f queue.Fence, js *jobState, e ending) (Classification, error) {
 	defer c.untrack(js)
-	log := c.o.Log.With("job", js.job.ID, "repository", js.job.Repository, "attempt", js.job.Attempt)
+	log := c.o.Log.With("job_id", js.job.ID, "repo", js.job.Repository, "attempt", js.job.Attempt)
+	// Step 12: revoke before the delete of the Pod and the Secret. Spec
+	// 5.5.3: "Revoke at the container end". The revoke comes before the
+	// database writes, so a write that fails (Spec 4.9.6: PostgreSQL down)
+	// does not keep the tokens of an ended attempt valid until a later
+	// adoption, which needs the database too. takeTokens makes a second
+	// revoke (after stopJob) a no-op.
+	c.revokeTokens(ctx, js)
 	if err := c.markFinishing(ctx, f, js, intPtr(e.pod.ExitCode), e.reason); err != nil {
+		// The Pod and the Secret stay; the adoption of the resync repairs
+		// the row (Spec 3.3.7, Spec 5.10.6).
 		return Classification{}, err
 	}
-	// Step 12: revoke before the delete of the Pod and the Secret.
-	c.revokeTokens(ctx, js)
-	c.drainCapture(js, !e.noWait)
+	// The log stream of a Pod on a lost node does not end; no wait for it.
+	c.drainCapture(js, !e.noWait && !e.pod.NodeLost)
 
 	// Step 13: the ingest wait, then the status map.
 	forClassify, row := c.waitResult(ctx, js, e.waitIngest)
@@ -88,6 +96,13 @@ func (c *Controller) conclude(ctx context.Context, f queue.Fence, js *jobState, 
 	}
 	if a == nil {
 		log.Warn("lifecycle: the job is no longer active; another step ended it")
+		return Classification{}, queue.ErrStateChanged
+	}
+	if a.Attempt != js.job.Attempt {
+		// Spec 5.10.5: only the objects of the current attempt are handled.
+		// The row is at another attempt (this state is stale), so the Pod
+		// and the Secret of that name and the row belong to it.
+		log.Warn("lifecycle: the job is at another attempt; this end changes nothing", "row_attempt", a.Attempt)
 		return Classification{}, queue.ErrStateChanged
 	}
 	cf := cancelFacts(a.Cancel, "")
@@ -207,7 +222,7 @@ func (c *Controller) count(js *jobState, cl Classification, infra int, finalized
 		// counts, so a repository that keeps failing keeps the alert.
 		m.RepoInfraFailureRepeats.WithLabelValues(pool).Inc()
 		c.o.Log.Warn("lifecycle: the repository failed for infrastructure reasons twice in a row",
-			"repository", js.job.Repository, "pool", pool)
+			"repo", js.job.Repository, "pool", pool)
 	}
 	if !finalized {
 		return
@@ -226,11 +241,13 @@ func (c *Controller) count(js *jobState, cl Classification, infra int, finalized
 
 // podMayExist: the attempt has or had a Pod. A claimed row normally has
 // none; then the delete of the Secret is complete when the call returns
-// (Spec 5.10.2).
+// (Spec 5.10.2). A create that got the answer 409 found an old Pod or
+// Secret of the job: "A retry of such a row uses the same delete and wait.
+// The row stays claimed during the wait." (Spec 5.10.2).
 func (c *Controller) podMayExist(js *jobState) bool {
 	js.mu.Lock()
 	defer js.mu.Unlock()
-	return js.state != model.JobClaimed || js.pod != nil || !js.createdAt.IsZero()
+	return js.state != model.JobClaimed || js.pod != nil || !js.createdAt.IsZero() || js.conflict
 }
 
 // deleteObjects deletes the Pod (grace nil: the grace of the Pod spec) and
@@ -303,19 +320,32 @@ func (c *Controller) holdUntilGone(ctx context.Context, js *jobState, log logger
 
 // forceGone deletes the Pod of a job on a lost node with gracePeriodSeconds
 // 0 and its Secret in the same step (Spec 5.10.2, Spec 5.10.4 step 2). The
-// Pod counts as gone when the force delete succeeds or answers NotFound.
+// Pod counts as gone when the force delete succeeds or answers NotFound;
+// the retry needs the Secret gone too ("The retry transaction of Section
+// 3.3 runs only when both objects are gone", Spec 5.10.2).
 func (c *Controller) forceGone(ctx context.Context, js *jobState, log logger) bool {
-	zero := int64(0)
-	perr := c.deletePod(ctx, js.podName, &zero)
-	if serr := c.deleteSecret(ctx, js.podName); serr != nil {
-		log.Warn("lifecycle: delete of the Secret on a lost node failed", "error", serr.Error())
-	}
-	if perr != nil {
-		log.Warn("lifecycle: force delete of the Pod on a lost node failed", "error", perr.Error())
+	perr, serr := c.forceDelete(ctx, js, log)
+	if perr != nil || serr != nil {
 		return false
 	}
 	log.Warn("lifecycle: the node of the job is lost; the Pod counts as gone after the force delete")
 	return true
+}
+
+// forceDelete deletes the Pod with gracePeriodSeconds 0 and then the
+// Secret (Spec 5.10.4 step 2). Each failure is logged and returned.
+func (c *Controller) forceDelete(ctx context.Context, js *jobState, log logger) (perr, serr error) {
+	js.mu.Lock()
+	js.ourDelete = true
+	js.mu.Unlock()
+	zero := int64(0)
+	if perr = c.deletePod(ctx, js.podName, &zero); perr != nil {
+		log.Warn("lifecycle: force delete of the Pod on a lost node failed", "error", perr.Error())
+	}
+	if serr = c.deleteSecret(ctx, js.podName); serr != nil {
+		log.Warn("lifecycle: delete of the Secret on a lost node failed", "error", serr.Error())
+	}
+	return perr, serr
 }
 
 // waitResult reads job_result (Spec 5.1.5 step 13). With wait, it polls
@@ -358,17 +388,20 @@ func (c *Controller) stopJob(ctx context.Context, f queue.Fence, js *jobState, w
 	if pod != nil {
 		v = viewOf(pod)
 	}
+	log := c.o.Log.With("job_id", js.job.ID, "repo", js.job.Repository)
 	// Step 1 of Spec 5.10.1 and Spec 5.10.4: from now on, the job cannot
 	// write to GitHub.
 	c.revokeTokens(ctx, js)
 	e := ending{reason: v.k8sReason(), message: v.message}
-	var grace *int64
+	nodeLost := why == CancelNodeLost
 	switch why {
 	case CancelNodeLost:
-		zero := int64(0)
-		grace = &zero // the kubelet of a lost node cannot confirm a normal delete
 		e.pod = jobpod.PodFacts{ReachedRunning: running || v.started, NodeLost: true}
-		e.reason, e.noWait = "NodeLost", true
+		e.reason = "NodeLost"
+		// The hold of conclude repeats the force delete until it succeeds.
+		js.mu.Lock()
+		js.nodeLost = true
+		js.mu.Unlock()
 	case CancelMaxPending:
 		e.pod = jobpod.PodFacts{NeverStarted: v.never}
 		if e.pod.NeverStarted == "" {
@@ -386,15 +419,33 @@ func (c *Controller) stopJob(ctx context.Context, f queue.Fence, js *jobState, w
 		e.ctrl = cancelFacts(req, why)
 	}
 	if err := c.markFinishing(ctx, f, js, nil, e.reason); err != nil {
-		return Classification{}, err
+		if errors.Is(err, queue.ErrNotLeader) {
+			// The term ends; the next leader adopts the row (Spec 5.10.6).
+			return Classification{}, err
+		}
+		// Design choice: a database error does not stop the stop. The
+		// tokens are dead already; the Pod and the Secret go now, and
+		// conclude writes finishing again. If that write fails too, its
+		// untrack lets the resync adopt and repair the row (Spec 3.3.7,
+		// Spec 5.10.6).
+		log.Warn("lifecycle: the write finishing of a stop failed; the stop goes on", "error", err.Error())
+	}
+	if nodeLost {
+		// Spec 5.10.4 step 2: the kubelet of a lost node cannot confirm a
+		// normal delete. Spec 5.10.2: the Pod counts as gone only after the
+		// force delete, and the Secret goes in the same step; else conclude
+		// holds the retry and repeats the force delete.
+		perr, serr := c.forceDelete(ctx, js, log)
+		e.noWait = perr == nil && serr == nil
+		return c.conclude(ctx, f, js, e)
 	}
 	js.mu.Lock()
 	js.ourDelete = true
 	js.mu.Unlock()
-	if err := c.deletePod(ctx, js.podName, grace); err != nil {
-		c.o.Log.Warn("lifecycle: delete of the job Pod failed", "job", js.job.ID, "error", err.Error())
+	if err := c.deletePod(ctx, js.podName, nil); err != nil {
+		log.Warn("lifecycle: delete of the job Pod failed", "error", err.Error())
 	}
-	if !e.noWait && c.podMayExist(js) {
+	if c.podMayExist(js) {
 		// The grace after the delete: the wrapper uploads the partial log
 		// and exits with 143 (Spec 5.10.1). A Pod that is still there after
 		// the grace and a margin is deleted with gracePeriodSeconds 0.
@@ -407,14 +458,14 @@ func (c *Controller) stopJob(ctx context.Context, f queue.Fence, js *jobState, w
 	js.mu.Lock()
 	if js.pod != nil {
 		last := viewOf(js.pod)
-		if e.pod.ExitCode == nil && why != CancelNodeLost && why != CancelMaxPending {
+		if e.pod.ExitCode == nil && why != CancelMaxPending {
 			e.pod.ExitCode, e.pod.TermReason = last.exit, last.term
 			e.pod.ReachedRunning = e.pod.ReachedRunning || last.started || js.running
 		}
 	}
 	js.mu.Unlock()
 	if err := c.deleteSecret(ctx, js.podName); err != nil {
-		c.o.Log.Warn("lifecycle: delete of the job Secret failed", "job", js.job.ID, "error", err.Error())
+		log.Warn("lifecycle: delete of the job Secret failed", "error", err.Error())
 	}
 	return c.conclude(ctx, f, js, e)
 }

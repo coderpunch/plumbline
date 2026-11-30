@@ -482,12 +482,13 @@ Sources: OD-2; r1 EE-001 to EE-010, §6 Q3; P1 §12; P2 §12; P3 §2.3; prototyp
   - `THIRD_PARTY_NOTICES.md` contains the MIT texts of mogenius and of the Mend OpenAPI and GraphQL files. Generated code keeps the source notice. The prototype code needs no entry (OD-1). [Section 2.8](02-architecture.md) gives the content.
   - The CLI runs as a separate program in the job image. The server never imports, links or bundles Renovate code.
   - Configuration checks use the published JSON schema as data, and the validator program inside a job.
+  - The server embeds only a minimal derived extract of `renovate-global-schema.json`, not the full generated file: the JSON types and the enum of each option. A generator script in `tools/` makes it from the pinned job base image. CI makes it again and fails on a difference. `THIRD_PARTY_NOTICES.md` names the source, the CLI version and the license of the extract ([Section 9.5](09-configuration.md)). This rule came from the M1 integration on 2026-11-30. (Design decision.)
   - The derived job image redistributes AGPL software without changes. It keeps the upstream license files, points `org.opencontainers.image.source` to the upstream source, and the Plumbline repository publishes the Dockerfile.
   - If Plumbline ever needs a Renovate patch, publish the patch under AGPL-3.0.
 - **Alternatives.** Apache-2.0 (patent grant). AGPL-3.0 (the same license as the CLI).
 - **Consequences.** The MIT license is the same as the public h3xinfra repository and the reused mogenius code.
 
-Sources: ctx (licensing facts); r4 §6.2, §7; P2 §13.1 K11; OD-1; Q11; h3xinfra/LICENSE:L1.
+Sources: ctx (licensing facts); r4 §6.2, §7; P2 §13.1 K11; OD-1; Q11; h3xinfra/LICENSE:L1; M1 integration of 2026-11-30 (owner records).
 
 ## B.22 ADR-019 Naming
 

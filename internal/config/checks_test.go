@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"slices"
 	"strings"
@@ -29,7 +30,7 @@ func runChk(t *testing.T, id string, cases []chkCase) {
 			if c.pass != nil {
 				c.pass.mustLoad(t)
 			}
-			c.fail.wantProblem(t, c.failPath, id+": ", c.failText)
+			c.fail.wantOneProblem(t, c.failPath, id+": ", c.failText)
 		})
 	}
 }
@@ -92,7 +93,10 @@ func TestCHK03(t *testing.T) {
 		{"depot-http token short", nil, with(newFixture(RoleAPI, minimalYAML), func(f *fixture) {
 			f.files["/etc/plumbline/secrets/depot-http/admin-token"] = secret32 + "\nshort"
 		}), "depot.http.adminTokenFile", "line 2 has 5 bytes"},
-		{"s3 keys", nil, newFixture(RoleAPI, minimalYAML+"logStore: {type: s3, s3: {url: \"s3://bucket/logs\"}}\n"), "logStore.s3.accessKeyIdFile", "needs this secret file"},
+		// One fault: the secret key file is there, the access key file is not.
+		{"s3 keys", nil, with(newFixture(RoleAPI, minimalYAML+"logStore: {type: s3, s3: {url: \"s3://bucket/logs\"}}\n"), func(f *fixture) {
+			f.files["/etc/plumbline/secrets/s3/secret-access-key"] = secret32 + "\n"
+		}), "logStore.s3.accessKeyIdFile", "needs this secret file"},
 		{"tenant host rules", newFixture(RoleController, minimalYAML+"tenants: [{id: t, orgs: [o]}]\n"),
 			newFixture(RoleController, minimalYAML+"tenants: [{id: t, orgs: [o], hostRulesFile: /run/t/host-rules.json}]\n"), "tenants[0].hostRulesFile", "cannot read"},
 		{"tenant host rules not strict JSON", nil, with(newFixture(RoleController, minimalYAML+"tenants: [{id: t, orgs: [o], hostRulesFile: /run/t/h.json}]\n"), func(f *fixture) {
@@ -166,7 +170,17 @@ func TestCHK06(t *testing.T) {
 			newFixture(RoleController, minimalYAML+"repositoryRules: [{match: [a/b], jobTimeoutMinutes: 0}]\n"), "repositoryRules[0].jobTimeoutMinutes", "from 1 to 50"},
 		{"env", nil, with(newFixture(RoleController, minimalYAML), func(f *fixture) { f.env["PLUMBLINE_JOB_EXECUTION_TIMEOUT"] = "60" }),
 			"limits.jobTimeoutMinutes", "token lives 1 hour"},
+		// Spec 5.5.2 check 4, Spec 5.6.3: maxPending + the largest timeout +
+		// the 300 s margin fit in the token life of 3600 s.
+		{"maxPending with pool timeout", newFixture(RoleController, minimalYAML+"limits: {maxPending: 300s}\n"+poolYAML("    jobTimeoutMinutes: 50\n")),
+			newFixture(RoleController, minimalYAML+"limits: {maxPending: 10m}\n"+poolYAML("    jobTimeoutMinutes: 50\n")), "limits.maxPending", "600 s maxPending + 3000 s job timeout (pools[0].jobTimeoutMinutes) + 300 s margin = 3900 s"},
+		{"maxPending with default timeout", newFixture(RoleController, minimalYAML+"limits: {maxPending: 20m}\n"),
+			newFixture(RoleController, minimalYAML+"limits: {maxPending: 30m}\n"), "limits.maxPending", "more than the token life of 3600 s"},
+		{"maxPending with rule timeout", nil,
+			newFixture(RoleController, minimalYAML+"limits: {maxPending: 6m}\nrepositoryRules: [{match: [a/b], jobTimeoutMinutes: 50}]\n"), "limits.maxPending", "360 s maxPending"},
 	})
+	// The range message names the configured maxPending (Spec 5.6.3).
+	newFixture(RoleController, minimalYAML+"limits: {jobTimeoutMinutes: 60, maxPending: 120s}\n").wantOneProblem(t, "limits.jobTimeoutMinutes", "120 s maxPending")
 }
 
 // TestCHK07: organizations in one tenant only; unique names; preset
@@ -198,12 +212,31 @@ func TestCHK08(t *testing.T) {
 			newFixture(RoleController, minimalYAML+poolYAML("    env: {SSL_CERT_FILE: /x}\n")), "pools[0].env.SSL_CERT_FILE", "not on the allowlist"},
 		{"refused name", nil, newFixture(RoleController, minimalYAML+poolYAML("    env: {RENOVATE_X_EXEC_GPID_HANDLE: \"true\"}\n")), "pools[0].env.RENOVATE_X_EXEC_GPID_HANDLE", "refused"},
 		{"converted name", nil, newFixture(RoleController, minimalYAML+poolYAML("    env: {RENOVATE_X_DOCKER_MAX_PAGES: \"5\"}\n")), "pools[0].env.RENOVATE_X_DOCKER_MAX_PAGES", "refused"},
+		// The name has the form of the wrapper allowlist RENOVATE_X_[A-Z0-9_]+
+		// (Spec 5.3.3: any other name stops the job with exit code 80).
+		{"lower-case suffix", nil, newFixture(RoleController, minimalYAML+poolYAML("    env: {RENOVATE_X_foo: \"1\"}\n")), "pools[0].env.RENOVATE_X_foo", "RENOVATE_X_[A-Z0-9_]+"},
+		{"empty suffix", nil, newFixture(RoleController, minimalYAML+poolYAML("    env: {RENOVATE_X_: \"1\"}\n")), "pools[0].env.RENOVATE_X_", "RENOVATE_X_[A-Z0-9_]+"},
+		{"dash in suffix", nil, newFixture(RoleController, minimalYAML+poolYAML("    env: {\"RENOVATE_X_A-B\": x}\n")), "pools[0].env.RENOVATE_X_A-B", "RENOVATE_X_[A-Z0-9_]+"},
+		// Spec 5.2.5: a value of the env key has no line break.
+		{"value line break", nil, newFixture(RoleController, minimalYAML+poolYAML("    env: {NODE_OPTIONS: \"a\\nb\"}\n")), "pools[0].env.NODE_OPTIONS", "line break"},
+		{"value carriage return", nil, newFixture(RoleController, minimalYAML+poolYAML("    env: {RENOVATE_X_FOO: \"a\\rb\"}\n")), "pools[0].env.RENOVATE_X_FOO", "line break"},
+		{"proxy line break", newFixture(RoleController, minimalYAML+poolYAML("    outboundProxy: {httpProxy: \"http://proxy:3128\", noProxy: \"a,b\"}\n")),
+			newFixture(RoleController, minimalYAML+poolYAML("    outboundProxy: {httpProxy: \"http://proxy:3128\\nX=1\"}\n")), "pools[0].outboundProxy.httpProxy", "line break"},
+		{"noProxy line break", nil, newFixture(RoleController, minimalYAML+poolYAML("    outboundProxy: {noProxy: \"a\\nb\"}\n")), "pools[0].outboundProxy.noProxy", "line break"},
+		{"httpsProxy line break", nil, newFixture(RoleController, minimalYAML+poolYAML("    outboundProxy: {httpsProxy: \"http://p\\r\"}\n")), "pools[0].outboundProxy.httpsProxy", "line break"},
 	})
+	// The jobEnvFile rule refuses the empty suffix too (Spec 9.2).
+	if err := CheckJobEnvName("RENOVATE_X_", false); err == nil {
+		t.Error("RENOVATE_X_ accepted for tenants[].jobEnvFile")
+	}
+	if err := CheckJobEnvName("RENOVATE_X_FOO_1", false); err != nil {
+		t.Errorf("RENOVATE_X_FOO_1: %v", err)
+	}
 	// The five CA names of Spec 5.3.3 step 1 come from the wrapper only; a pool env
 	// never sets one (Spec 9.2 pools[].env, UT-06).
 	for _, name := range []string{"SSL_CERT_FILE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"} {
 		t.Run("CA name "+name, func(t *testing.T) {
-			newFixture(RoleController, minimalYAML+poolYAML("    env: {"+name+": /x}\n")).wantProblem(t, "pools[0].env."+name, "not on the allowlist")
+			newFixture(RoleController, minimalYAML+poolYAML("    env: {"+name+": /x}\n")).wantOneProblem(t, "pools[0].env."+name, "not on the allowlist")
 		})
 	}
 }
@@ -225,6 +258,10 @@ func TestCHK09(t *testing.T) {
 		{"remediate preset", newFixture(RoleController, minimalYAML+"schedulers: {remediate: {orgs: {o: {preset: {vulnerabilityAlerts: {labels: [security]}}}}}}\n"),
 			newFixture(RoleController, minimalYAML+"schedulers: {remediate: {orgs: {o: {preset: {exposeAllEnv: true}}}}}\n"), "schedulers.remediate.orgs.o.preset.exposeAllEnv", "only the pool layer"},
 		{"rule layer", nil, newFixture(RoleController, minimalYAML+"repositoryRules: [{match: [a/b], renovateConfig: {customEnvVariables: {A: b}}}]\n"), "repositoryRules[0].renovateConfig.customEnvVariables", "only the pool layer"},
+		// CT-07 review of the CLI 45.3.2: processEnv is an exec option and
+		// inheritConfigTrusted is refused in every layer (Spec 5.4.5, Spec 9.5).
+		{"processEnv in tenant", newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {processEnv: {A: b}}\n")), tenant("      processEnv: {A: b}\n"), "tenants[0].renovateConfig.processEnv", "only the pool layer"},
+		{"inheritConfigTrusted", nil, newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {inheritConfigTrusted: true}\n")), "pools[0].renovateConfig.inheritConfigTrusted", "refused in every layer"},
 		{"shell needs commands", newFixture(RoleController, minimalYAML+poolYAML("    depot: {kv: ro}\n    queues: [q]\n    renovateConfig: {allowedCommands: [\"^x$\"], allowShellExecutorForPostUpgradeCommands: true}\nqueues: [{name: q}]\n")),
 			newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {allowShellExecutorForPostUpgradeCommands: true}\n")), "pools[0].renovateConfig.allowShellExecutorForPostUpgradeCommands", "needs allowedCommands"},
 	})
@@ -257,11 +294,36 @@ func TestCHK10(t *testing.T) {
 			newFixture(RoleController, minimalYAML+poolYAML(exec+"    queues: [trusted-exec]\nqueues: [{name: trusted-exec}]\n")), "pools[0].depot.kv", "ro or off"},
 		{"main", nil, newFixture(RoleController, minimalYAML+poolYAML(exec+"    depot: {kv: off}\n")), "pools[0].queues[0]", "not main and not all"},
 		{"undeclared", nil, newFixture(RoleController, minimalYAML+poolYAML(exec+"    depot: {kv: off}\n    queues: [later]\n")), "pools[0].queues[0]", "only queues of the queues section"},
+		// The CLI applies force over the global settings, so an exec option
+		// in force also makes an exec pool (Spec 9.5, TM-23).
+		{"force allowScripts", newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {force: {allowScripts: true}}\n    depot: {kv: ro}\n    queues: [x]\nqueues: [{name: x}]\n")),
+			newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {force: {allowScripts: true}}\n    depot: {kv: off}\n")), "pools[0].queues[0]", "not main and not all"},
+		{"force allowedCommands", nil,
+			newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {force: {allowedCommands: [\"^x$\"]}}\n    queues: [x]\nqueues: [{name: x}]\n")), "pools[0].depot.kv", "ro or off"},
 	})
+	for _, rc := range []string{`{"force": {"allowPlugins": true}}`, `{"force": {"allowedUnsafeExecutions": ["goGenerate"]}}`} {
+		if !IsExecConfig(mustRC(t, rc)) {
+			t.Errorf("IsExecConfig(%s) = false", rc)
+		}
+	}
+	for _, rc := range []string{`{"force": {"allowScripts": false}}`, `{"force": {"allowedCommands": []}}`, `{"force": true}`} {
+		if IsExecConfig(mustRC(t, rc)) {
+			t.Errorf("IsExecConfig(%s) = true", rc)
+		}
+	}
 	cfg := newFixture(RoleController, minimalYAML+poolYAML(exec+"    depot: {kv: ro}\n    queues: [x]\nqueues: [{name: x}]\n")).mustLoad(t)
 	if q := cfg.ExecPoolQueues(); len(q) != 1 || q[0] != "x" {
 		t.Errorf("ExecPoolQueues = %v", q)
 	}
+}
+
+func mustRC(t *testing.T, s string) RenovateConfig {
+	t.Helper()
+	var rc RenovateConfig
+	if err := json.Unmarshal([]byte(s), &rc); err != nil {
+		t.Fatal(err)
+	}
+	return rc
 }
 
 // TestCHK11: the UI sign-in modes and their keys.
@@ -273,11 +335,21 @@ func TestCHK11(t *testing.T) {
 			f.files["/etc/plumbline/secrets/ui/encryption-key"] = hexKey + "\n" + strings.Repeat("cd", 32) + "\n"
 		})
 	}
+	// UT-01: each bad case has one fault, so the oidc and github cases get
+	// the client secret file and only one key is missing.
+	clientSecrets := func(f *fixture) *fixture {
+		f.files["/etc/plumbline/secrets/oidc/client-secret"] = secret32 + "\n"
+		f.files["/etc/plumbline/secrets/github-oauth/client-secret"] = secret32 + "\n"
+		return f
+	}
+	oidc := "  oidc: {issuerUrl: \"https://auth.example.com/realms/x\", clientId: plumbline}\n"
 	runChk(t, "CHK-11", []chkCase{
-		{"gateway alone", api(gw), api(strings.Replace(gw, "[gateway]", "[gateway, oidc]", 1)), "ui.signInModes", "only mode"},
-		{"gateway keys", nil, api("ui: {signInModes: [gateway], publicUrl: \"https://x.example.com\"}\n"), "ui.gateway.issuerUrl", "is required"},
-		{"oidc keys", nil, api("ui: {signInModes: [oidc], publicUrl: \"https://x.example.com\"}\n"), "ui.oidc.clientId", "is required"},
-		{"github keys", nil, api("ui: {signInModes: [github], publicUrl: \"https://x.example.com\"}\n"), "ui.github.clientId", "is required"},
+		{"gateway alone", api(gw), clientSecrets(api(strings.Replace(gw, "[gateway]", "[gateway, oidc]", 1) + oidc)), "ui.signInModes", "only mode"},
+		{"gateway keys", nil, api("ui: {signInModes: [gateway], publicUrl: \"https://x.example.com\", gateway: {audience: plumbline}}\n"), "ui.gateway.issuerUrl", "is required"},
+		{"oidc keys", clientSecrets(api("ui: {signInModes: [oidc], publicUrl: \"https://x.example.com\", oidc: {issuerUrl: \"https://auth.example.com/realms/x\", clientId: p}}\n")),
+			clientSecrets(api("ui: {signInModes: [oidc], publicUrl: \"https://x.example.com\", oidc: {issuerUrl: \"https://auth.example.com/realms/x\"}}\n")), "ui.oidc.clientId", "is required"},
+		{"github keys", clientSecrets(api("ui: {signInModes: [github], publicUrl: \"https://x.example.com\", github: {clientId: p}}\n")),
+			clientSecrets(api("ui: {signInModes: [github], publicUrl: \"https://x.example.com\"}\n")), "ui.github.clientId", "is required"},
 		{"publicUrl", nil, api(strings.Replace(gw, "  publicUrl: https://plumbline.example.com\n", "", 1)), "ui.publicUrl", "is required"},
 		{"session key", nil, with(api(gw), func(f *fixture) { f.files["/etc/plumbline/secrets/ui/session-key"] = "abc\n" }), "ui.sessionKeyFile", "64 hexadecimal"},
 		{"session key two lines", nil, with(api(gw), func(f *fixture) { f.files["/etc/plumbline/secrets/ui/session-key"] = hexKey + "\n" + hexKey }), "ui.sessionKeyFile", "at most 1"},
@@ -285,7 +357,9 @@ func TestCHK11(t *testing.T) {
 	})
 	// http:// only in dev mode (Spec 8.7, Spec 9.3).
 	f := api(strings.Replace(gw, "https://plumbline", "http://plumbline", 1))
-	f.wantProblem(t, "ui.publicUrl", "https")
+	// UT-01: one line, from the url check of Spec 9.2 that CHK-11 relies on,
+	// and none for the derived ui.github.redirectUri.
+	f.wantOneProblem(t, "ui.publicUrl", "must use https://")
 	f.env["PLUMBLINE_DEV_MODE"] = "true"
 	cfg := f.mustLoad(t)
 	if got := cfg.Secrets.EncryptionKey.Lines(); len(got) != 2 {
@@ -338,11 +412,11 @@ func TestCHK14(t *testing.T) {
 	} {
 		f := newFixture(RoleAPI, minimalYAML)
 		f.env["PLUMBLINE_SERVER_HTTPS_CONFIG"] = value
-		f.wantProblem(t, "PLUMBLINE_SERVER_HTTPS_CONFIG", text)
+		f.wantOneProblem(t, "PLUMBLINE_SERVER_HTTPS_CONFIG", text)
 	}
 	f := newFixture(RoleAPI, minimalYAML)
 	f.env["PLUMBLINE_CLIENT_HTTPS_CONFIG"] = `{"rejectUnauthorized": false}`
-	f.wantProblem(t, "PLUMBLINE_CLIENT_HTTPS_CONFIG", "EE-235")
+	f.wantOneProblem(t, "PLUMBLINE_CLIENT_HTTPS_CONFIG", "EE-235")
 }
 
 // TestCHK15: the event sinks.
@@ -438,6 +512,25 @@ func TestCHK20(t *testing.T) {
 		{"name", newFixture(RoleController, minimalYAML+"repositoryRules: [{name: apps-hourly, match: [coderpunch/h3xinfra-apps], schedule: {cold: \"35 * * * *\", all: \"off\"}}]\n"),
 			newFixture(RoleController, minimalYAML+"repositoryRules: [{match: [coderpunch/h3xinfra-apps], schedule: {cold: \"35 * * * *\"}}]\n"), "repositoryRules[0].name", "needs a name"},
 	})
+	// UT-01: a set name that fails the key pattern of Spec 9.2 gives one
+	// line, the pattern line, not a second CHK-20 line.
+	newFixture(RoleController, minimalYAML+"repositoryRules: [{name: Hourly, match: [a/b], schedule: {hot: \"off\"}}]\n").
+		wantOneProblem(t, "repositoryRules[0].name", `"Hourly" does not match`)
+}
+
+// TestOneLineForOneFault: UT-01 (Spec 13.2) wants one problem line for one
+// bad value; a key rule and a CHK rule do not both report it.
+func TestOneLineForOneFault(t *testing.T) {
+	api := func(yaml string) *fixture {
+		return with(newFixture(RoleAPI, minimalYAML+yaml), func(f *fixture) {
+			f.files["/etc/plumbline/secrets/events/http-hmac"] = secret32
+		})
+	}
+	api("events: {sinks: [http], http: {url: \"http://x/\"}}\n").wantOneProblem(t, "events.http.url", "must use https://")
+	newFixture(RoleController, minimalYAML+poolYAML("    dryRun: full\n    renovateConfig: {dryRun: full}\n")).
+		wantOneProblem(t, "pools[0].renovateConfig.dryRun", "CHK-09: ", "fixed key", "use pools[].dryRun")
+	newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {dryRun: full}\n")).
+		wantOneProblem(t, "pools[0].renovateConfig.dryRun", "CHK-09: ", "use pools[].dryRun")
 }
 
 // TestCHK21: each tenant secret value for redact has 8 characters or more.
@@ -452,35 +545,83 @@ repositoryRules:
   - match: [o/a]
     hostRulesFiles: [/run/r/host-rules.json]
 `
-	files := func(hostToken, secret, envValue, ruleToken string) *fixture {
+	long := "12345678"
+	files := func(hostToken, secret, envValue, ruleToken string, tlsKey ...string) *fixture {
+		key := long
+		if len(tlsKey) > 0 {
+			key = tlsKey[0]
+		}
 		return with(newFixture(RoleController, yaml), func(f *fixture) {
-			f.files["/run/t/host-rules.json"] = `[{"matchHost": "ghcr.io", "username": "u", "password": "` + hostToken + `"}]`
+			f.files["/run/t/host-rules.json"] = `[{"matchHost": "ghcr.io", "username": "u", "password": "` + hostToken + `"},` +
+				`{"matchHost": "registry.example.com", "httpsCertificate": "c", "httpsPrivateKey": "` + key + `"}]`
 			f.files["/run/t/secrets.json"] = `{"NPM_TOKEN": "` + secret + `"}`
 			f.files["/run/t/env"] = "PIP_INDEX_URL=" + envValue + "\n"
 			f.files["/run/r/host-rules.json"] = `[{"matchHost": "x.io", "token": "` + ruleToken + `"}]`
 		})
 	}
-	long := "12345678"
 	runChk(t, "CHK-21", []chkCase{
 		{"host rule", files(long, long, long, long), files("1234567", long, long, long), "tenants[0].hostRulesFile", "password has fewer than 8"},
 		{"secrets", nil, files(long, "short", long, long), "tenants[0].renovateSecretsFile", "fewer than 8"},
 		{"job env", nil, files(long, long, "x", long), "tenants[0].jobEnvFile", "PIP_INDEX_URL has fewer than 8"},
 		{"rule host rules", nil, files(long, long, long, "tok"), "repositoryRules[0].hostRulesFiles", "token has fewer than 8"},
+		// Spec 9.8 CHK-21: each token, password and httpsPrivateKey of a host rule.
+		{"client TLS key", nil, files(long, long, long, long, "k-short"), "tenants[0].hostRulesFile", "host rule 1: httpsPrivateKey has fewer than 8"},
+		// Spec 9.8 CHK-21: "The redact key has one line for each line of an
+		// httpsPrivateKey, so CHK-21 checks each of these lines." The last
+		// base64 line of a PEM key can be short (here line 3, "AbC=").
+		{"client TLS key line", files(long, long, long, long, pemKey("AbCdEfGh")), files(long, long, long, long, pemKey("AbC=")),
+			"tenants[0].hostRulesFile", "host rule 1: line 3 of httpsPrivateKey has fewer than 8"},
+		{"client TLS key line, CRLF", files(long, long, long, long, crlf(pemKey("AbCdEfGh"))), files(long, long, long, long, crlf(pemKey("AbC="))),
+			"tenants[0].hostRulesFile", "host rule 1: line 3 of httpsPrivateKey has fewer than 8"},
+		{"rule client TLS key line", ruleKey(files(long, long, long, long), pemKey("AbCdEfGh")), ruleKey(files(long, long, long, long), pemKey("AbC=")),
+			"repositoryRules[0].hostRulesFiles", "host rule 0: line 3 of httpsPrivateKey has fewer than 8"},
+		// Spec 5.3.4: the redact key has one line for each line of every
+		// value, and the wrapper skips a line shorter than 8, so CHK-21
+		// checks each line of a token, password and renovateSecretsFile
+		// value too (Spec 9.8 CHK-21).
+		{"secrets line", files(long, `abcdefghij\nabcdefghijkl`, long, long), files(long, `short\nabcdefghijkl`, long, long),
+			"tenants[0].renovateSecretsFile", `line 1 of the value of "NPM_TOKEN" has fewer than 8`},
+		{"secrets line, CRLF", files(long, `abcdefghij\r\nabcdefghijkl\r\n`, long, long), files(long, `abcdefghij\r\nAw==\r\n`, long, long),
+			"tenants[0].renovateSecretsFile", `line 2 of the value of "NPM_TOKEN" has fewer than 8`},
+		{"password line", nil, files(`abcdefghij\nxyz`, long, long, long), "tenants[0].hostRulesFile", "host rule 0: line 2 of password has fewer than 8"},
+		{"rule token line", nil, files(long, long, long, `tok\nabcdefghij`), "repositoryRules[0].hostRulesFiles", "host rule 0: line 1 of token has fewer than 8"},
 	})
+	if _, problems := files(long, `q1w2\nabcdefghijkl`, long, long).load(); slices.ContainsFunc(problems, func(p Problem) bool { return strings.Contains(p.Message, "q1w2") }) {
+		t.Errorf("a problem holds a line of a secret: %v", problems)
+	}
+	if _, problems := files(long, long, long, long, pemKey("AbC=")).load(); slices.ContainsFunc(problems, func(p Problem) bool { return strings.Contains(p.Message, "AbC=") }) {
+		t.Errorf("a problem holds a line of the key: %v", problems)
+	}
 	cfg := files(long, long, long, long).mustLoad(t)
 	ts := cfg.Secrets.Tenants["t"]
-	if ts == nil || len(ts.HostRules) != 1 || ts.Secrets["NPM_TOKEN"] != long || ts.JobEnv[0].Name != "PIP_INDEX_URL" || len(cfg.Secrets.RuleHostRules[0]) != 1 {
+	if ts == nil || len(ts.HostRules) != 2 || ts.HostRules[1].HTTPSPrivateKey != long || ts.Secrets["NPM_TOKEN"] != long || ts.JobEnv[0].Name != "PIP_INDEX_URL" || len(cfg.Secrets.RuleHostRules[0]) != 1 {
 		t.Errorf("tenant secrets not loaded: %+v", ts)
 	}
 	// The messages never hold a value.
-	_, problems := files("1234567", "short", "x", "tok").load()
+	_, problems := files("1234567", "short", "x", "tok", "k-short").load()
 	for _, p := range problems {
-		for _, v := range []string{"1234567", "short\"", "=x"} {
+		for _, v := range []string{"1234567", "short\"", "=x", "k-short"} {
 			if strings.Contains(p.Message, v) {
 				t.Errorf("problem holds a secret value: %v", p)
 			}
 		}
 	}
+}
+
+// pemKey returns a PEM private key in the JSON string form (\n escapes)
+// whose last base64 line is last; the other lines have 8 characters or more.
+func pemKey(last string) string {
+	return `-----BEGIN PRIVATE KEY-----\n` + strings.Repeat("MIIEvQIBADANBgkq", 4) + `\n` + last + `\n-----END PRIVATE KEY-----\n`
+}
+
+// crlf returns a pemKey text with CRLF line ends.
+func crlf(key string) string { return strings.ReplaceAll(key, `\n`, `\r\n`) }
+
+// ruleKey sets a repository-rule host-rule file that holds one host rule
+// with the httpsPrivateKey key.
+func ruleKey(f *fixture, key string) *fixture {
+	f.files["/run/r/host-rules.json"] = `[{"matchHost": "x.io", "httpsCertificate": "c", "httpsPrivateKey": "` + key + `"}]`
+	return f
 }
 
 // TestChecksTable: the list has CHK-01 to CHK-21 in order.
@@ -583,21 +724,24 @@ func TestEffectiveDepot(t *testing.T) {
 // TestST17TLSOffInLayers is UT-01 and ST-17 (Spec 11.8.3, EE-235): when
 // customEnvVariables or another configuration layer sets
 // NODE_TLS_REJECT_UNAUTHORIZED or GIT_SSL_NO_VERIFY, the role does not
-// start: the pool layer (where customEnvVariables is allowed), a tenant
-// layer (env), a rule layer and a force object.
+// start: the pool layer (where customEnvVariables and processEnv are
+// allowed), a tenant layer (env), a rule layer and a force object.
 func TestST17TLSOffInLayers(t *testing.T) {
 	for _, name := range TLSOffEnvNames {
 		t.Run(name, func(t *testing.T) {
 			pool := newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {customEnvVariables: {"+name+": \"0\"}}\n"))
-			pool.wantProblem(t, "pools[0].renovateConfig.customEnvVariables."+name, "EE-235")
+			pool.wantOneProblem(t, "pools[0].renovateConfig.customEnvVariables."+name, "EE-235")
 			poolEnv := newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {env: {"+name+": \"0\"}}\n"))
-			poolEnv.wantProblem(t, "pools[0].renovateConfig.env."+name, "EE-235")
+			poolEnv.wantOneProblem(t, "pools[0].renovateConfig.env."+name, "EE-235")
 			tenant := newFixture(RoleController, minimalYAML+"tenants: [{id: t, orgs: [o], renovateConfig: {env: {"+name+": \"0\"}}}]\n")
-			tenant.wantProblem(t, "tenants[0].renovateConfig.env."+name, "Spec 11.8.3")
+			tenant.wantOneProblem(t, "tenants[0].renovateConfig.env."+name, "Spec 11.8.3")
 			rule := newFixture(RoleController, minimalYAML+"repositoryRules: [{match: [a/b], renovateConfig: {env: {"+name+": \"0\"}}}]\n")
-			rule.wantProblem(t, "repositoryRules[0].renovateConfig.env."+name, "EE-235")
+			rule.wantOneProblem(t, "repositoryRules[0].renovateConfig.env."+name, "EE-235")
 			force := newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {force: {customEnvVariables: {"+name+": \"0\"}}}\n"))
-			force.wantProblem(t, "pools[0].renovateConfig.force.customEnvVariables."+name, "EE-235")
+			force.wantOneProblem(t, "pools[0].renovateConfig.force.customEnvVariables."+name, "EE-235")
+			// processEnv sets the environment of the CLI process itself.
+			procEnv := newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {processEnv: {"+name+": \"0\"}}\n"))
+			procEnv.wantOneProblem(t, "pools[0].renovateConfig.processEnv."+name, "EE-235")
 		})
 	}
 	// Other names in the pool layer still pass.
@@ -618,7 +762,7 @@ func TestClientHTTPSKeyFromEnv(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(RoleController, minimalYAML)
 			f.env["PLUMBLINE_CLIENT_HTTPS_CONFIG"] = value
-			f.wantProblem(t, "PLUMBLINE_CLIENT_HTTPS_CONFIG", "key must be a file:// value in PLUMBLINE_CLIENT_HTTPS_CONFIG")
+			f.wantOneProblem(t, "PLUMBLINE_CLIENT_HTTPS_CONFIG", "key must be a file:// value in PLUMBLINE_CLIENT_HTTPS_CONFIG")
 			_, problems := f.load()
 			for _, p := range problems {
 				if strings.Contains(p.Message, keyData) || strings.Contains(p.Message, "AAAA") {
@@ -678,6 +822,67 @@ func TestChecksWarnings(t *testing.T) {
 	}
 }
 
+// TestCHK09CredentialOptions: Spec 11.3.2 rule 3 ("No secret is in a
+// ConfigMap, in the YAML configuration file or in Helm values"). The
+// credential options gitPrivateKey and gitPrivateKeyPassphrase are refused in
+// every layer, and httpsPrivateKey is refused in a host rule of a layer
+// (Spec 5.11.1 and CHK-21 take it only from the tenant files), at the top
+// level and in force.
+func TestCHK09CredentialOptions(t *testing.T) {
+	pool := func(rc string) *fixture {
+		return newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: "+rc+"\n"))
+	}
+	tenant := func(rc string) *fixture {
+		return newFixture(RoleController, minimalYAML+"tenants: [{id: t, orgs: [o], renovateConfig: "+rc+"}]\n")
+	}
+	rule := `[{matchHost: registry.example, httpsPrivateKey: "-----BEGIN PRIVATE KEY-----x"}]`
+	var cases []chkCase
+	for _, k := range []string{"gitPrivateKey", "gitPrivateKeyPassphrase"} {
+		cases = append(cases,
+			chkCase{k + " pool", nil, pool("{" + k + ": secret-value}"), "pools[0].renovateConfig." + k, "refused in every layer"},
+			chkCase{k + " pool force", nil, pool("{force: {" + k + ": secret-value}}"), "pools[0].renovateConfig.force." + k, "refused in every layer"},
+			chkCase{k + " tenant", nil, tenant("{" + k + ": secret-value}"), "tenants[0].renovateConfig." + k, "refused in every layer"},
+		)
+	}
+	cases = append(cases,
+		chkCase{"httpsPrivateKey pool", pool("{hostRules: [{matchHost: registry.example, enableHttp2: true}]}"), pool("{hostRules: " + rule + "}"),
+			"pools[0].renovateConfig.hostRules[0].httpsPrivateKey", "credentials come from the tenant files"},
+		chkCase{"httpsPrivateKey tenant force", nil, tenant("{force: {hostRules: " + rule + "}}"),
+			"tenants[0].renovateConfig.force.hostRules[0].httpsPrivateKey", "credentials come from the tenant files"},
+	)
+	runChk(t, "CHK-09", cases)
+}
+
+// TestST17ConvertedNamesOfPinnedCLI is the CI check of Spec 9.2 ("The CI
+// test of Section 9.5 checks the list at each CLI update"): the refused list
+// is exactly the RENOVATE_X_* names that the env parser of the pinned CLI
+// converts (cli-names-extract.json, which tools/renovate-schema reads from
+// env.js of the pinned image and CI generates again) plus
+// RENOVATE_X_EXEC_GPID_HANDLE of the job image. A converted name of a new
+// pin that the list does not classify fails here.
+func TestST17ConvertedNamesOfPinnedCLI(t *testing.T) {
+	n, err := loadCLINames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.Version != RenovateSchemaVersion() {
+		t.Errorf("cli-names-extract.json is of the CLI %q, the schema extract of %q: run go run ./tools/renovate-schema", n.Version, RenovateSchemaVersion())
+	}
+	got := slices.DeleteFunc(slices.Clone(refusedRenovateXNames), func(s string) bool { return s == "RENOVATE_X_EXEC_GPID_HANDLE" })
+	slices.Sort(got)
+	want := slices.Sorted(slices.Values(n.ConvertedEnvNames))
+	for _, name := range want {
+		if !slices.Contains(got, name) {
+			t.Errorf("the pinned CLI %s converts %s to an option, but Plumbline does not refuse it (Spec 9.2)", n.Version, name)
+		}
+	}
+	for _, name := range got {
+		if !slices.Contains(want, name) {
+			t.Errorf("%s is refused as a converted name, but the pinned CLI %s does not convert it (Spec 9.2)", name, n.Version)
+		}
+	}
+}
+
 // TestST17ConvertedNames is ST-17 (Spec 13.2.12, Spec 9.2): a pool env or a
 // tenant jobEnvFile with each converted RENOVATE_X_* name of Section 9.2
 // stops the start, and the refused list is exactly the 9 names of Section
@@ -702,15 +907,15 @@ func TestST17ConvertedNames(t *testing.T) {
 	for _, name := range want {
 		t.Run(name, func(t *testing.T) {
 			newFixture(RoleController, minimalYAML+poolYAML("    env: {"+name+": \"1\"}\n")).
-				wantProblem(t, "pools[0].env."+name, "refused")
+				wantOneProblem(t, "pools[0].env."+name, "refused")
 			with(newFixture(RoleController, minimalYAML+"tenants: [{id: t, orgs: [o], jobEnvFile: /run/t/env}]\n"), func(f *fixture) {
 				f.files["/run/t/env"] = name + "=12345678\n"
-			}).wantProblem(t, "tenants[0].jobEnvFile", "refused")
+			}).wantOneProblem(t, "tenants[0].jobEnvFile", "refused")
 		})
 	}
 	for _, role := range []Role{RoleAPI, RoleController} {
 		with(newFixture(role, minimalYAML+"server: {clientHttpsConfigFile: /run/c.json}\n"), func(f *fixture) {
 			f.files["/run/c.json"] = `{"rejectUnauthorized": false}`
-		}).wantProblem(t, "server.clientHttpsConfigFile", "EE-235")
+		}).wantOneProblem(t, "server.clientHttpsConfigFile", "EE-235")
 	}
 }

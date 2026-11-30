@@ -1,5 +1,6 @@
 {{- /* Spec 10.9.2 (EE-240): Deployment plumbline-webhook. Ports 8080
-(/webhook) and 9090 (metrics) (Spec 10.1.4). The probes use port 8080,
+(/webhook) and 9090 (metrics) (Spec 10.1.4); the container ports
+come from config.server (plumbline.port). The probes use the port http,
 where the network policy allows the host (Spec 12.4.5, Spec 7.10), or the
 https port with config.server.httpDisabled (plumbline.publicProbes). */ -}}
 {{- if .Values.webhook.enabled }}
@@ -24,6 +25,7 @@ spec:
       annotations:
         {{- include "plumbline.podAnnotations" (list $ $comp) | nindent 8 }}
     spec:
+      serviceAccountName: {{ include "plumbline.fullname" (list $ $comp) }}
       automountServiceAccountToken: false
       {{- include "plumbline.podCommon" (list $ $comp) | nindent 6 }}
       {{- include "plumbline.spread" (list $ $comp) | nindent 6 }}
@@ -36,7 +38,7 @@ spec:
             {{- include "plumbline.env" (list $ $comp "plumbline_webhook") | nindent 12 }}
           ports:
             {{- include "plumbline.publicPorts" (list $ $comp) | nindent 12 }}
-            - {name: metrics, containerPort: 9090, protocol: TCP}
+            - {name: metrics, containerPort: {{ include "plumbline.port" (list $ "metricsPort") }}, protocol: TCP}
           {{- include "plumbline.publicProbes" (list $ $comp) | nindent 10 }}
           resources:
             {{- toYaml $vals.resources | nindent 12 }}

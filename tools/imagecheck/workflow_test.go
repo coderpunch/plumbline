@@ -16,11 +16,14 @@ type workflow struct {
 	Permissions any            `json:"permissions"`
 	Jobs        map[string]struct {
 		If          string `json:"if"`
+		Needs       any    `json:"needs"`
 		Permissions any    `json:"permissions"`
 		Steps       []struct {
-			Name string `json:"name"`
-			Uses string `json:"uses"`
-			Run  string `json:"run"`
+			Name string         `json:"name"`
+			ID   string         `json:"id"`
+			Uses string         `json:"uses"`
+			Run  string         `json:"run"`
+			With map[string]any `json:"with"`
 		} `json:"steps"`
 	} `json:"jobs"`
 }
@@ -44,13 +47,21 @@ func readWorkflow(t *testing.T, name string) workflow {
 }
 
 // pushRE matches each command that can write an image to a registry.
-var pushRE = regexp.MustCompile(`docker\s+(image\s+)?push|docker\s+buildx\s+imagetools\s+create|--push\b|push=true|type=registry|crane\s+(push|copy|cp|append|mutate|tag|index)|skopeo\s+copy|oras\s+push|podman\s+push|publish-image\.sh`)
+var pushRE = regexp.MustCompile(`docker\s+(image\s+)?push|docker\s+buildx\s+imagetools\s+create|--push\b|push=true|type=registry|crane\s+(push|copy|cp|append|mutate|tag|index)|skopeo\s+copy|oras\s+push|podman\s+push|helm\s+push|publish-image\.sh|publish-chart\.sh`)
+
+// imagePushRE gives the target reference of a push through publish-image.sh.
+var imagePushRE = regexp.MustCompile(`publish-image\.sh\s+"[^"]+"\s+"([^"]+)"`)
+
+// chartPushRE matches a chart push through publish-chart.sh (not --check).
+var chartPushRE = regexp.MustCompile(`publish-chart\.sh\s+(charts/\S+)\s+"\$VERSION"\s+oci://ghcr\.io/coderpunch/charts\b`)
 
 var pinnedRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$`)
 
 // TestReleaseWorkflow: Spec 5.3.6 and Spec 13.1.2 (DT-01, ADR-035): the release
 // workflow pushes only through publish-image.sh, which runs the stub guard
-// first, and it never runs for a pull request.
+// first, and it never runs for a pull request. Spec 5.3.1 (EE-071): it pushes
+// three images, the server image, the job image and the full job image
+// (tag <version>-full).
 func TestReleaseWorkflow(t *testing.T) {
 	w := readWorkflow(t, "release.yaml")
 	for trigger := range w.On {
@@ -63,6 +74,7 @@ func TestReleaseWorkflow(t *testing.T) {
 		t.Errorf("release.yaml must start only on tags, got %v", w.On["push"])
 	}
 	published := 0
+	targets := map[string]bool{}
 	for name, job := range w.Jobs {
 		if !strings.Contains(job.If, "github.event_name == 'push'") {
 			t.Errorf("job %s: if %q does not limit it to a push", name, job.If)
@@ -75,11 +87,22 @@ func TestReleaseWorkflow(t *testing.T) {
 			if !pushRE.MatchString(s.Run) {
 				continue
 			}
+			chart := false
 			for _, line := range strings.Split(s.Run, "\n") {
 				m := pushRE.FindString(line)
-				if m != "" && m != "publish-image.sh" {
-					t.Errorf("job %s step %q pushes with %q, not through publish-image.sh", name, s.Name, m)
+				if m == "publish-chart.sh" {
+					chart = true
+					continue
 				}
+				if m != "" && m != "publish-image.sh" {
+					t.Errorf("job %s step %q pushes with %q, not through publish-image.sh or publish-chart.sh", name, s.Name, m)
+				}
+			}
+			if chart {
+				continue // TestReleaseCharts
+			}
+			if m := imagePushRE.FindStringSubmatch(s.Run); m != nil {
+				targets[m[1]] = true
 			}
 			if !guarded {
 				t.Errorf("job %s step %q pushes before the step that checks both layouts", name, s.Name)
@@ -87,8 +110,120 @@ func TestReleaseWorkflow(t *testing.T) {
 			published++
 		}
 	}
-	if published != 2 {
-		t.Errorf("release.yaml has %d push steps, want 2 (server image and job image)", published)
+	if published != 3 {
+		t.Errorf("release.yaml has %d image push steps, want 3 (server image, job image and full job image)", published)
+	}
+	for _, want := range []string{`$SERVER_IMAGE:$VERSION`, `$JOB_IMAGE:$RENOVATE`, `$JOB_IMAGE:$RENOVATE-full`} {
+		if !targets[want] {
+			t.Errorf("release.yaml does not push %s through publish-image.sh (pushed: %v)", want, targets)
+		}
+	}
+}
+
+// TestReleaseCharts: Spec 10.9.2 row EE-245 ("oci://ghcr.io/coderpunch/
+// charts/plumbline. The chart version equals the Plumbline version."),
+// Spec 10.9.6 (oci://ghcr.io/coderpunch/charts/plumbline-job-namespace) and
+// Spec 12.2/12.4 (h3xinfra vendors both charts from that address): the
+// release workflow checks the Chart.yaml version and appVersion of both
+// charts against the tag before the first push, pushes both charts through
+// publish-chart.sh after the images, and attests each chart digest.
+func TestReleaseCharts(t *testing.T) {
+	w := readWorkflow(t, "release.yaml")
+	job := w.Jobs["release"]
+	charts := []string{"charts/plumbline", "charts/plumbline-job-namespace"}
+	checked := map[string]int{}
+	pushed := map[string]int{}
+	firstImagePush, lastImagePush := -1, -1
+	for i, s := range job.Steps {
+		if strings.Contains(s.Run, "publish-image.sh") {
+			if firstImagePush < 0 {
+				firstImagePush = i
+			}
+			lastImagePush = i
+		}
+		for _, c := range charts {
+			if strings.Contains(s.Run, "publish-chart.sh --check "+c+" ") {
+				checked[c] = i
+			}
+		}
+		if m := chartPushRE.FindStringSubmatch(s.Run); m != nil {
+			pushed[m[1]] = i
+			if s.ID == "" {
+				t.Errorf("step %q pushes %s but has no id for the digest output", s.Name, m[1])
+			}
+			attested := false
+			for _, a := range job.Steps[i+1:] {
+				if strings.HasPrefix(a.Uses, "actions/attest-build-provenance@") &&
+					a.With["subject-name"] == "ghcr.io/coderpunch/charts/"+strings.TrimPrefix(m[1], "charts/") &&
+					a.With["subject-digest"] == "${{ steps."+s.ID+".outputs.digest }}" && a.With["push-to-registry"] == true {
+					attested = true
+				}
+			}
+			if !attested {
+				t.Errorf("the chart %s is not attested after its push (Spec 11.10.1)", m[1])
+			}
+		}
+	}
+	for _, c := range charts {
+		i, ok := checked[c]
+		if !ok || (firstImagePush >= 0 && i > firstImagePush) {
+			t.Errorf("%s: no version check before the first image push (step %d, first push %d)", c, i, firstImagePush)
+		}
+		j, ok := pushed[c]
+		if !ok {
+			t.Errorf("%s is not pushed to oci://ghcr.io/coderpunch/charts", c)
+		} else if j < lastImagePush {
+			t.Errorf("%s is pushed before the images", c)
+		}
+	}
+}
+
+// TestCIOKNeedsEveryGate: Spec 13.1.5 ("All tests with the environment go,
+// pg, kind and img" must pass before a merge) and the ci.yml header (ci-ok
+// is the one status check that the rulesets of Section 12.8 require): every
+// test job runs in ci.yml, ci-ok needs each other job of ci.yml and runs
+// always, and no other workflow runs for a pull request.
+func TestCIOKNeedsEveryGate(t *testing.T) {
+	w := readWorkflow(t, "ci.yml")
+	ok, found := w.Jobs["ci-ok"]
+	if !found {
+		t.Fatal("ci.yml has no job ci-ok")
+	}
+	if !strings.Contains(ok.If, "always()") {
+		t.Errorf("ci-ok: if %q, want always() so that a failed or skipped job fails it", ok.If)
+	}
+	needs := map[string]bool{}
+	list, _ := ok.Needs.([]any)
+	for _, n := range list {
+		needs[n.(string)] = true
+	}
+	for name := range w.Jobs {
+		if name != "ci-ok" && !needs[name] {
+			t.Errorf("ci-ok does not need the job %s", name)
+		}
+	}
+	kind := false
+	for _, job := range w.Jobs {
+		for _, s := range job.Steps {
+			if strings.Contains(s.Run, "go test -tags kind") {
+				kind = true
+			}
+		}
+	}
+	if !kind {
+		t.Error("ci.yml runs no kind tests (go test -tags kind): KT-01 to KT-04, KT-07, ST-07 and SP-16 are merge gates")
+	}
+	entries, err := os.ReadDir(workflowDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() == "ci.yml" || !(strings.HasSuffix(e.Name(), ".yml") || strings.HasSuffix(e.Name(), ".yaml")) {
+			continue
+		}
+		if _, pr := readWorkflow(t, e.Name()).On["pull_request"]; pr {
+			t.Errorf("%s runs for a pull request, but its result does not reach ci-ok", e.Name())
+		}
 	}
 }
 

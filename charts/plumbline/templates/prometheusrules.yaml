@@ -5,16 +5,17 @@ plumbline-ee-metric-names (ADR-011). The rule text is in files/rules/, a
 verbatim copy of the specification; charts/chart_test.go compares them. */ -}}
 {{- if .Values.prometheusRules.enabled }}
 {{- $ns := default .Release.Namespace .Values.prometheusRules.namespace }}
+{{- /* prometheusRules.labels replace a common label of the same name (the
+h3xinfra values set app.kubernetes.io/part-of: kube-prometheus-stack, Spec
+10.5.2), so no label key is in the mapping twice. */}}
+{{- $labels := mergeOverwrite (include "plumbline.commonLabels" . | fromYaml) (.Values.prometheusRules.labels | default dict) }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
   name: plumbline
   namespace: {{ $ns }}
   labels:
-    {{- include "plumbline.commonLabels" . | nindent 4 }}
-    {{- with .Values.prometheusRules.labels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
+    {{- toYaml $labels | nindent 4 }}
 spec:
   groups:
     {{- if .Values.prometheusRules.depotAlerts }}
@@ -40,10 +41,7 @@ metadata:
   name: plumbline-ee-metric-names
   namespace: {{ $ns }}
   labels:
-    {{- include "plumbline.commonLabels" . | nindent 4 }}
-    {{- with .Values.prometheusRules.labels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
+    {{- toYaml $labels | nindent 4 }}
 spec:
   groups:
     {{- .Files.Get "files/rules/plumbline-ee-metric-names.yaml" | nindent 4 }}

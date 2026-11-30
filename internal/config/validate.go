@@ -207,7 +207,11 @@ func (l *loader) applyDerived() {
 			p.JobTimeoutMinutes = c.Limits.JobTimeoutMinutes
 		}
 	}
-	if !c.IsSet("ui.github.redirectUri") && c.UI.PublicURL != "" {
+	// Design choice: the default is derived only from a ui.publicUrl that
+	// passes the url check (Spec 9.2), so a bad ui.publicUrl gives one
+	// problem line and no second line for a key the user did not set
+	// (UT-01, Spec 13.2.5).
+	if !c.IsSet("ui.github.redirectUri") && c.UI.PublicURL != "" && c.UI.PublicURL.check(c.Process.DevMode) == nil {
 		c.UI.GitHub.RedirectURI = URL(strings.TrimRight(string(c.UI.PublicURL), "/") + "/oauth/github/callback")
 	}
 	loc, err := time.LoadLocation(c.TimeZone)
@@ -239,6 +243,12 @@ func (l *loader) validateKeys() {
 	for i, p := range c.Sync.AutodiscoverFilter {
 		if err := checkFilterPattern(p); err != nil {
 			l.add(fmt.Sprintf("sync.autodiscoverFilter[%d]", i), "%v", err)
+		}
+	}
+	// limits.diskUsage.filter (Spec 9.2, Spec 5.3.5, EE-068).
+	for i, f := range c.Limits.DiskUsage.Filter {
+		if err := CheckDiskFilter(f); err != nil {
+			l.add(fmt.Sprintf("limits.diskUsage.filter[%d]", i), "%v", err)
 		}
 	}
 	l.validateWebhook()
@@ -284,11 +294,8 @@ func (l *loader) validateKeys() {
 		if len(p.Queues) == 0 {
 			l.add(fmt.Sprintf("pools[%d].queues", i), "must have at least one queue")
 		}
-		if p.DryRun == "full" {
-			if _, ok := p.RenovateConfig["dryRun"]; ok {
-				l.add(fmt.Sprintf("pools[%d].renovateConfig.dryRun", i), "no renovateConfig layer can set dryRun; use pools[].dryRun")
-			}
-		}
+		// A renovateConfig.dryRun is the CHK-09 fixed-key line (Spec 5.4.1);
+		// no second line here (UT-01).
 	}
 	// depot.http.hosts (Spec 6.6).
 	hostSeen := map[string]bool{}

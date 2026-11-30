@@ -329,3 +329,61 @@ func TestElectorFailover(t *testing.T) {
 		t.Fatal("two replicas led at the same time")
 	}
 }
+
+// TestWithFenceCallTimeout: Spec 3.3.12 gives a timeout for each call, and
+// Spec 3.4.3 says "a fenced transaction must be short. The lock_timeout and
+// the call timeouts of Section 3.3.12 limit it." The timeout of the fenced
+// call bounds every statement in the transaction, also a statement that the
+// callback runs with a context without a deadline. A call without a deadline
+// gets the call timeout of the fencer ("Other writes 10 s"). The statement is
+// cancelled, not only the commit, and the lease row is free after the call.
+func TestWithFenceCallTimeout(t *testing.T) {
+	const limit = 300 * time.Millisecond
+	for _, c := range []struct {
+		name   string
+		fencer func(*leader.PoolFencer)
+		ctx    func() (context.Context, context.CancelFunc)
+	}{
+		{"timeout of the caller", func(*leader.PoolFencer) {},
+			func() (context.Context, context.CancelFunc) { return context.WithTimeout(ctx, limit) }},
+		{"call timeout of the fencer", func(p *leader.PoolFencer) { p.CallTimeout = limit },
+			func() (context.Context, context.CancelFunc) { return context.WithCancel(ctx) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := queuetest.New(t)
+			pool := e.Pool(dbtest.RoleController)
+			f := e.Lease(pool, leader.LeaseController)
+			p := leader.PoolFencer{Pool: pool}
+			c.fencer(&p)
+			cctx, cancel := c.ctx()
+			defer cancel()
+			var stmtErr error
+			start := time.Now()
+			err := p.WithFence(cctx, f, func(tx pgx.Tx) error {
+				// A closure over a context without a deadline.
+				_, stmtErr = tx.Exec(context.Background(), `SELECT pg_sleep(3)`)
+				return stmtErr
+			})
+			d := time.Since(start)
+			if err == nil || stmtErr == nil {
+				t.Fatalf("WithFence = %v, statement = %v; want both to fail at the call timeout", err, stmtErr)
+			}
+			if d > limit+time.Second {
+				t.Errorf("the call ended after %s, want about %s", d, limit)
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for e.Int(`SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep(3)' AND state = 'active'`) != 0 {
+				if time.Now().After(deadline) {
+					t.Fatal("the statement still runs after the call timeout")
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			// The lease row is free: a renewal does not wait.
+			rctx, rcancel := context.WithTimeout(ctx, time.Second)
+			defer rcancel()
+			if _, ok, err := leader.NewStore(pool).Renew(rctx, f, time.Minute); err != nil || !ok {
+				t.Fatalf("renewal after the call = %v, %v", ok, err)
+			}
+		})
+	}
+}

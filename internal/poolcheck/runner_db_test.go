@@ -354,6 +354,16 @@ func TestCreateRefused(t *testing.T) {
 			if gauge(t, m, "default", "pending") != 1 {
 				t.Error("gauge pending is not 1")
 			}
+			// Spec 10.4.5 plumbline_kube_requests_total: "Kubernetes API
+			// calls of the controller" include the calls of the runner.
+			var st apierrors.APIStatus
+			if !errors.As(tt.err(tt.kind, name), &st) {
+				t.Fatal("the refusal has no status")
+			}
+			code := strconv.Itoa(int(st.Status().Code))
+			if got := kubeRequests(t, m, "create", tt.kind, code); got < 1 {
+				t.Errorf("kube_requests_total{create,%s,%s} = %v, want the refused creates", tt.kind, code, got)
+			}
 			v.refuseCreates(nil)
 			v.waitRow(t, "default", sum, model.PoolCheckRunning, 1)
 			v.waitPod(t, name)

@@ -318,7 +318,7 @@ func (f *logFacts) artifactErrorLine(rec Object) {
 		}
 		fileName, _ := obj.String("fileName")
 		stderr, _ := obj.String("stderr")
-		out = append(out, artifactError{FileName: cut(Redact(fileName)), Stderr: cut(Redact(stderr))})
+		out = append(out, artifactError{FileName: redactCut(fileName), Stderr: redactCut(stderr)})
 	}
 	if _, seen := f.artifactErrors[branch]; !seen {
 		if len(f.errorBranches) == maxErrorBranches {

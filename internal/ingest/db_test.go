@@ -61,8 +61,11 @@ func newIngestEnv(t *testing.T) *ienv {
 		t.Fatal(err)
 	}
 	rep := &fakeReporter{}
+	// The label allowlist of Spec 10.4.1: registry.npmjs.org as a
+	// depot-http host and npm as a datasource of the pinned CLI.
 	g := New(Options{DB: env.API, Logs: logstore.NewReader(env.API, stores, 30), Reporter: rep, Metrics: m,
-		Log: slog.New(slog.DiscardHandler)})
+		Log: slog.New(slog.DiscardHandler), DepotHosts: []config.DepotHost{{Host: "registry.npmjs.org"}},
+		Datasources: []string{"npm"}})
 	return &ienv{Env: env, arts: logstore.NewArtifacts(stores, 30, nil), g: g, m: m, rep: rep}
 }
 
@@ -146,13 +149,14 @@ VALUES ($1, 1, $2, 0, 800)`, j.ID, j.RepoID)
 	if s, _ := e.rep.calls[0].Report.String("defaultBranch"); s != "main" {
 		t.Errorf("report entry %v", e.rep.calls[0].Report)
 	}
-	if got := value(e.m.JobUpstreamRequests.WithLabelValues("api.github.com")); got != 24 {
+	// The counters count the statistics of the attempt once, also over two runs.
+	if got := value(e.m.JobUpstreamRequests.WithLabelValues("api.github.com")); got != 12 {
 		t.Errorf("upstream %v", got)
 	}
-	if got := value(e.m.JobHTTPRevalidated.WithLabelValues("api.github.com")); got != 6 {
+	if got := value(e.m.JobHTTPRevalidated.WithLabelValues("api.github.com")); got != 3 {
 		t.Errorf("revalidated %v", got)
 	}
-	if got := value(e.m.JobDatasourceCache.WithLabelValues("npm", "registry.npmjs.org", "hit")); got != 10 {
+	if got := value(e.m.JobDatasourceCache.WithLabelValues("npm", "registry.npmjs.org", "hit")); got != 5 {
 		t.Errorf("datasource %v", got)
 	}
 
@@ -164,6 +168,85 @@ VALUES ($1, 1, $2, 0, 800)`, j.ID, j.RepoID)
 	}
 	if r := e.row(t, j); *r.result != "before" {
 		t.Errorf("step 4 committed without steps 5 to 9: %q", *r.result)
+	}
+}
+
+// TestIngestCountsOnce checks that the counters of Spec 7.6 and Spec 6.10
+// (plumbline_job_upstream_requests_total, plumbline_job_http_revalidated_total,
+// plumbline_job_datasource_cache_total: the requests of the CLI from the HTTP
+// statistics) count the debug log of each attempt once. Run ingests every
+// attempt of the job, and Spec 7.5 starts a new ingest task for an upload
+// after the start of the previous task, and for the uploads of a retry
+// (Spec 5.10.2).
+func TestIngestCountsOnce(t *testing.T) {
+	e := newIngestEnv(t)
+	ctx := context.Background()
+	j := e.ActiveJob(t, "coderpunch/retry")
+	upstream := func() float64 { return value(e.m.JobUpstreamRequests.WithLabelValues("api.github.com")) }
+	revalidated := func() float64 { return value(e.m.JobHTTPRevalidated.WithLabelValues("api.github.com")) }
+	hits := func() float64 {
+		return value(e.m.JobDatasourceCache.WithLabelValues("npm", "registry.npmjs.org", "hit"))
+	}
+
+	// Attempt 1 has stdout chunks only at first: no statistics to count.
+	w, _ := logstore.NewChunkWriter(logstore.ChunkWriterConfig{JobID: j.ID, Attempt: 1})
+	w.WriteLine(time.Now(), []byte(`{"msg":"Repository finished","status":"activated","result":"done","durationMs":5}`))
+	c, _ := w.Flush()
+	for _, r := range c.Rows {
+		if _, err := e.Controller.Exec(ctx, `INSERT INTO plumbline.job_log_chunk
+       (job_id, attempt, seq, data, raw_bytes, line_count, first_time, last_time)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, c.JobID, c.Attempt, r.Seq, r.Data, r.RawBytes, r.LineCount, r.FirstTime, r.LastTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.g.Run(ctx, j.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := upstream(); got != 0 {
+		t.Errorf("stdout chunks counted: upstream %v", got)
+	}
+
+	// The debug log of attempt 1 arrives; two ingest tasks run.
+	e.upload(t, j, logstore.KindDebugLog, sampleLog)
+	for range 2 {
+		if err := e.g.Run(ctx, j.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := upstream(); got != 12 {
+		t.Errorf("attempt 1 ingested twice: upstream %v, want 12", got)
+	}
+
+	// The retry (attempt 2) uploads its debug log; its ingest task ingests
+	// attempts 1 and 2. A later upload of attempt 2 starts a third task.
+	e.Exec(t, `UPDATE plumbline.job SET attempts = 2 WHERE id = $1`, j.ID)
+	e.Exec(t, `INSERT INTO plumbline.job_attempt (job_id, attempt, repo_id, claimed_at, claimed_epoch, pool, queue_name, log_key)
+VALUES ($1, 2, $2, now(), 1, 'default', 'main', $3)`, j.ID, j.RepoID, j.LogKey)
+	j2 := j
+	j2.Attempt = 2
+	e.upload(t, j2, logstore.KindDebugLog, sampleLog)
+	if err := e.g.Run(ctx, j.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.upload(t, j2, logstore.KindReport, `{"repositories":{"coderpunch/retry":{"status":"activated"}}}`)
+	if err := e.g.Run(ctx, j.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := upstream(); got != 24 {
+		t.Errorf("upstream %v, want 24 (12 for each attempt)", got)
+	}
+	if got := revalidated(); got != 6 {
+		t.Errorf("revalidated %v, want 6", got)
+	}
+	if got := hits(); got != 10 {
+		t.Errorf("datasource hits %v, want 10", got)
+	}
+	for _, a := range []int{1, 2} {
+		ja := j
+		ja.Attempt = a
+		if r := e.row(t, ja); r.content == nil || *r.content != 4 || r.http["api.github.com"] != 12 {
+			t.Errorf("attempt %d row %+v", a, r)
+		}
 	}
 }
 

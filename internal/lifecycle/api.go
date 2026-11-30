@@ -251,8 +251,10 @@ type Options struct {
 	Timings     Timings
 	Namespace   string
 	// Redact gets each token that the controller mints for a job, each job
-	// API token, and the tokens of each adopted job, before the controller
-	// can log a line about the job (D-8). It must not keep the slice.
+	// API token, each line of the redact key of a job (its tenant secrets,
+	// read at each dispatch, Spec 9.3), and the tokens and the redact key of
+	// each adopted job, before the controller can log a line about the job
+	// (D-8, Spec 10.6 rule 5). It must not keep the slice.
 	Redact func(secret []byte)
 }
 

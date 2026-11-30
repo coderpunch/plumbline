@@ -3,6 +3,7 @@ package retention_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -126,5 +127,57 @@ RETURNING id`, repo, store, location, state, created, expires)
 	}
 	if count(e, "job_artifact", "state = 'writing'") != 1 || count(e, "job_artifact", "state = 'stored' AND expires_at > now()") != 1 {
 		t.Error("a young writing row or a valid row changed")
+	}
+}
+
+// TestLogExpirePassesFailedRows: rows whose object delete fails each time
+// (a store that is no longer configured, EACCES) must not stop the log TTL
+// of the newer rows behind them. One run walks past at least one full batch
+// of failed rows, deletes the newer rows and returns the error of the failed
+// rows (Spec 3.6.2 "Delete the data after the log TTL", Spec 3.6.3).
+func TestLogExpirePassesFailedRows(t *testing.T) {
+	e := queuetest.New(t)
+	api := e.Pool(dbtest.RoleAPI)
+	org := e.Org("default", "acme")
+	repo := e.Repo(org, "acme/a")
+	add := `INSERT INTO plumbline.job_artifact (job_id, attempt, repo_id, kind, store, location, encoding, state,
+        created_at, expires_at, stored_at, sha256)
+SELECT gen_random_uuid(), 1, $1, 'debug-log', $2, $2 || '/' || g, 'zstd', 'stored',
+       now() - interval '31 days', now() - interval '1 day', now() - interval '31 days', '\x00'::bytea
+  FROM generate_series(1, $3::int) g`
+	e.Exec(add, repo, "filesystem", int(retention.LogExpireBatch)*3/2)
+	e.Exec(add, repo, "postgres", 50)
+
+	var (
+		mu    sync.Mutex
+		calls = map[string]int{}
+	)
+	del := func(_ context.Context, store string, _ int64, _ string) error {
+		mu.Lock()
+		calls[store]++
+		mu.Unlock()
+		if store == "filesystem" {
+			return errors.New(`the store "filesystem" of the row is not configured`)
+		}
+		return nil
+	}
+	n, err := retention.LogExpire(ctx, api, del)
+	if n != 50 || err == nil {
+		t.Fatalf("LogExpire = %d, %v; want 50 and the error of the failed rows", n, err)
+	}
+	if calls["filesystem"] != 150 || calls["postgres"] != 50 {
+		t.Errorf("object deletes = %v; want each row once", calls)
+	}
+	if c := count(e, "job_artifact", "store = 'postgres' AND state = 'deleted'"); c != 50 {
+		t.Errorf("deleted postgres rows = %d, want 50", c)
+	}
+	if c := count(e, "job_artifact", "store = 'filesystem' AND state = 'stored'"); c != 150 {
+		t.Errorf("failed rows still stored = %d, want 150", c)
+	}
+	if !strings.Contains(err.Error(), "150 ") {
+		t.Errorf("error %q does not give the count of the failed rows", err)
+	}
+	if len(err.Error()) > 4096 {
+		t.Errorf("error of %d bytes; the failures must be summarized", len(err.Error()))
 	}
 }

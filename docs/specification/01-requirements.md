@@ -175,7 +175,7 @@ There is no EE Worker process. The controller starts one Kata Pod for each run (
 | FR-EXEC-007 | The controller must mint each job token with `repositories: ["<repo>"]` and the permission list of Renovate spec Section 5.3. | ADR-008 | Section 5.5 | T13 |
 | FR-EXEC-008 | The controller must revoke each job token at the Pod end, on cancel, after `maxPending`, on node loss and before each requeue. | ADR-008 | Section 5.5 | T14 |
 | FR-EXEC-009 | The job token must exist only in the job Secret, never in PostgreSQL. | ADR-008 | Section 5.5 | Section 13 (integration) |
-| FR-EXEC-010 | The job image must add the internal CA, the wrapper and `RENOVATE_X_EXEC_GPID_HANDLE=true` to the slim Renovate image; a pool can select the full image. | EE-071, EE-072, ADR-007 | Section 5.3 | Section 13 (integration) |
+| FR-EXEC-010 | The job image must add the wrapper and `RENOVATE_X_EXEC_GPID_HANDLE=true` to the slim Renovate image; the wrapper adds the internal CA at run time; a pool can select the full image. | EE-071, EE-072, ADR-007, ADR-027 | Section 5.3 | Section 13 (integration) |
 | FR-EXEC-011 | Each Plumbline release must pin one CLI version equal to the `RENOVATE_VERSION` of CI and report it as `renovateVersion`; a pool can pin another digest. | EE-073, R8, ADR-007 | Section 5.3 | Section 13 (integration) |
 | FR-EXEC-012 | The controller must watch the job Pod instead of a Worker health endpoint and export the resource use of each job. | EE-074, EE-200 | Section 5.1 | Section 13 (integration) |
 | FR-EXEC-013 | The wrapper must wait for IPv6 DAD, get the repository cache, run `renovate`, record disk use and upload the log and the report. | ADR-006 | Section 5.3 | T7 |

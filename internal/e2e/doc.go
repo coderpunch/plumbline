@@ -6,6 +6,7 @@
 // serves the container log, and plays the job API calls of the wrapper of
 // Spec 5.3 over TLS with the job API token of the job Secret.
 //
-// The package has no code outside its tests. The tests skip without
-// TEST_DATABASE_URL (internal/dbtest).
+// The package has no code outside its tests. The tests skip without the
+// build tag integration, or without PLUMBLINE_TEST_DATABASE_URL or
+// TEST_DATABASE_URL (internal/dbtest, Spec 13.1.5).
 package e2e

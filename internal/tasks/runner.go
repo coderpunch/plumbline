@@ -195,7 +195,7 @@ func (r *Runner) worker(ctx context.Context, q queue.Tasks, f *queue.Fence) erro
 			if errors.Is(err, leader.ErrNotLeader) {
 				return err
 			}
-			r.cfg.Log.Warn("tasks: claim failed", "executor", r.cfg.Executor, "err", err)
+			r.cfg.Log.Warn("tasks: claim failed", "executor", r.cfg.Executor, "error", err)
 		}
 		if ran && err == nil {
 			continue // a task ran: look for the next one at once
@@ -221,7 +221,7 @@ func (r *Runner) RunOnce(ctx context.Context, q queue.Tasks, f *queue.Fence) (ra
 }
 
 func (r *Runner) execute(ctx context.Context, q queue.Tasks, f *queue.Fence, t *queue.Task) error {
-	log := r.cfg.Log.With("task", t.ID, "action", t.Action, "attempt", t.Attempts)
+	log := r.cfg.Log.With("task_id", t.ID, "action", t.Action, "attempt", t.Attempts)
 	if t.Attempts > r.cfg.MaxAttempts {
 		// Spec 4.10.3: "After 3 failed attempts (initial), the task moves to
 		// task_history with result failed". Fail puts a task back to pending
@@ -282,7 +282,7 @@ func (r *Runner) execute(ctx context.Context, q queue.Tasks, f *queue.Fence, t *
 		if err := q.Complete(wctx, t.ID, r.cfg.Holder, string(model.TaskFailed), text); err != nil {
 			return r.writeErr(log, err)
 		}
-		log.Error("tasks: task failed without a retry", "err", herr)
+		log.Error("tasks: task failed without a retry", "error", herr)
 		r.count(t, string(model.TaskFailed))
 		return nil
 	}
@@ -292,10 +292,10 @@ func (r *Runner) execute(ctx context.Context, q queue.Tasks, f *queue.Fence, t *
 	}
 	if final {
 		// Spec 4.10.3: after the last attempt the task moves to task_history.
-		log.Error("tasks: task failed after the last attempt", "err", herr)
+		log.Error("tasks: task failed after the last attempt", "error", herr)
 		r.count(t, string(model.TaskFailed))
 	} else {
-		log.Warn("tasks: task attempt failed; it retries", "err", herr)
+		log.Warn("tasks: task attempt failed; it retries", "error", herr)
 		r.count(t, resultRetried)
 	}
 	return nil
@@ -343,7 +343,7 @@ func (r *Runner) renew(ctx context.Context, cancel context.CancelCauseFunc, q qu
 				return
 			case err != nil:
 				if ctx.Err() == nil {
-					r.cfg.Log.Warn("tasks: lease renew failed", "task", id, "err", err)
+					r.cfg.Log.Warn("tasks: lease renew failed", "task_id", id, "error", err)
 				}
 			case !ok:
 				cancel(errLost)

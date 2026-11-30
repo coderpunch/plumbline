@@ -9,6 +9,8 @@ import (
 	"time"
 	_ "time/tzdata" // Spec 4.4.4: the binary embeds the zone database
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/coderpunch/plumbline/internal/appsync/rules"
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/leader"
@@ -49,7 +51,11 @@ type Options struct {
 	// 3.4.4. Zero gives leader.DefaultRenewEvery.
 	RenewEvery time.Duration
 	Metrics    *metrics.Controller // optional
-	Log        *slog.Logger
+	// JobsEnqueued is plumbline_jobs_enqueued_total of metrics.Common,
+	// curried with the role (labels reason, result; Spec 10.4.2, EE-045).
+	// Optional.
+	JobsEnqueued *prometheus.CounterVec
+	Log          *slog.Logger
 	// Now and Jitter are the clock and the random spread; tests set them.
 	// Jitter returns a uniform random duration in [0, max].
 	Now    func() time.Time
@@ -175,7 +181,7 @@ func (s *Scheduler) Run(ctx context.Context, f leader.Fence) error {
 			if errors.Is(err, leader.ErrNotLeader) || ctx.Err() != nil {
 				return err
 			}
-			s.o.Log.Warn("scheduler: check failed", "err", err)
+			s.o.Log.Warn("scheduler: check failed", "error", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -234,10 +240,13 @@ func (t *Term) check(ctx context.Context, e Entry) error {
 			mark = *st.LastScheduling
 		}
 	}
-	t.logMissed(e, mark, p)
+	// The older missed fires (mark, p) are logged and counted only on a
+	// path that moves t.mark to p, so a failed RecordFire that the next
+	// check repeats counts them one time (Spec 3.4.5, Spec 4.4.6).
 	if !leader.ShouldRecord(p, st.ConfiguredAt) {
 		// Spec 3.4.5: a fire before configured_at is skipped, so a new
 		// installation or a changed value gives no immediate run.
+		t.logMissed(e, mark, p)
 		s.o.Log.Info("scheduler: fire before the last change of the value skipped", "scheduler", e.Name, "fireAt", p)
 		s.count(e, ResultSkipped, 1)
 		t.mark[e.Name] = p
@@ -254,13 +263,14 @@ func (t *Term) check(ctx context.Context, e Entry) error {
 	if err != nil {
 		return err
 	}
+	t.logMissed(e, mark, p)
 	t.mark[e.Name] = p
 	s.nextGauge(e, p)
 	switch {
 	case !res.Recorded:
 		s.count(e, ResultDuplicate, 1)
 	case replay:
-		s.o.Log.Info("scheduler: missed fire replayed", "scheduler", e.Name, "fireAt", p, "task", res.TaskID)
+		s.o.Log.Info("scheduler: missed fire replayed", "scheduler", e.Name, "fireAt", p, "task_id", res.TaskID)
 		s.count(e, ResultReplayed, 1)
 	default:
 		s.count(e, ResultFired, 1)
@@ -292,6 +302,19 @@ func (t *Term) logMissed(e Entry, from, p time.Time) {
 func (s *Scheduler) count(e Entry, result string, n int) {
 	if s.o.Metrics != nil {
 		s.o.Metrics.SchedulerFires.WithLabelValues(string(e.Name), result).Add(float64(n))
+	}
+}
+
+// countEnqueued adds the enqueue results of one committed fenced
+// transaction to plumbline_jobs_enqueued_total (Spec 10.4.2). The caller
+// calls it only after WithFence returned nil, so a rolled-back transaction
+// or a lost fence counts nothing.
+func (s *Scheduler) countEnqueued(reason model.Reason, changes []string) {
+	if s.o.JobsEnqueued == nil {
+		return
+	}
+	for _, c := range changes {
+		s.o.JobsEnqueued.WithLabelValues(string(reason), c).Inc()
 	}
 }
 

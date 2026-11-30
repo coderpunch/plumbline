@@ -67,7 +67,7 @@ func (q *PG) Finalize(ctx context.Context, f Fence, r Final) error {
 	}
 	var err error
 	for attempt := 1; ; attempt++ {
-		err = q.fenced(ctx, FinalizeTimeout, f, func(tx pgx.Tx) error {
+		err = q.fenced(ctx, FinalizeTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
 			return finalize(ctx, tx, r)
 		})
 		if errors.Is(err, ErrStateChanged) && attempt > 1 {
@@ -186,7 +186,7 @@ func (q *PG) Retry(ctx context.Context, f Fence, r RetryRequest) (*uuid.UUID, er
 	// Design choice: at most two rounds. A follow-up entry that a cancel or
 	// a purge removed between case A and case B gives case A again.
 	for range 2 {
-		err := q.fenced(ctx, WriteTimeout, f, func(tx pgx.Tx) error { return retryCaseA(ctx, tx, r) })
+		err := q.fenced(ctx, WriteTimeout, f, func(ctx context.Context, tx pgx.Tx) error { return retryCaseA(ctx, tx, r) })
 		if !errors.Is(err, errFollowUp) {
 			return nil, err
 		}
@@ -253,7 +253,7 @@ var errNoFollowUp = errors.New("queue: no follow-up entry")
 // new fenced transaction (Spec 3.3.8 case B).
 func (q *PG) retryCaseB(ctx context.Context, f Fence, r RetryRequest) (*uuid.UUID, error) {
 	var follow uuid.UUID
-	err := q.fenced(ctx, FinalizeTimeout, f, func(tx pgx.Tx) error {
+	err := q.fenced(ctx, FinalizeTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
 		// A cancel request that came after case A: the job ends with
 		// cancelled and does not merge (Spec 3.3.9).
 		if err := lockActive(ctx, tx, r.Final.JobID); err != nil {

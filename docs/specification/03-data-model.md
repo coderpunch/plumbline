@@ -1342,6 +1342,8 @@ INSERT INTO plumbline.job_cancel (job_id, requested_by) VALUES ($1, $2) ON CONFL
 SELECT pg_notify('plumbline_jobs', 'cancel');
 ```
 
+A release (Section 3.3.14) and a retry (Section 3.3.8) do not put a row with a `job_cancel` row back to `pending`. The job ends with `cancelled`. At each cancel scan, the controller ends each `pending` row that has a `job_cancel` row. It uses the cancel of a `pending` job above, with `requested_by` as the actor. Then it deletes the request. (Design decision.)
+
 The system stops an active job in the same way (ADR-026). When App Sync finds a suspended or removed organization or repository, the controller inserts one request for each active job of it. This is one fenced transaction. `$2` is `suspend` or `removed`, and `$3` selects the organization or the repository:
 
 ```sql

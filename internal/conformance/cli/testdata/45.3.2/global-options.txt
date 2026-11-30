@@ -6,7 +6,8 @@
 #   other    reviewed: no exec option by the table of Spec 5.4.5
 # The test fails when the CLI has a global-only option without a line here, or a line
 # names an option that the CLI no longer has. A note "review:" marks an option that
-# the owner checks against Spec 5.4.5 at this pin.
+# the owner checks against Spec 5.4.5 at this pin; a note "reviewed <date>:" gives the
+# decision of that check and its reason.
 allowCustomCrateGitRegistries exec
 allowCustomJuliaRegistries exec
 allowedCommands exec
@@ -41,10 +42,10 @@ deleteConfigFile other
 detectGlobalManagerConfig other
 detectHostRulesFromEnv exec
 dockerChildPrefix other  # no code run; binarySource is never docker
-dockerCliOptions other  # review: options of docker run; binarySource is never docker (Spec 5.4.5)
+dockerCliOptions other  # reviewed 2026-11-30: flags of docker run, used only with binarySource=docker; binarySource is a fixed key (install or global, Spec 5.4.1) and the VM has no Docker daemon (Spec 5.4.5), so the option is inert
 dockerMaxPages other
 dockerSidecarImage refused
-dockerUser other  # review: user of docker run; binarySource is never docker (Spec 5.4.5)
+dockerUser other  # reviewed 2026-11-30: UID and GID of docker run, used only with binarySource=docker; inert as dockerCliOptions (Spec 5.4.1, Spec 5.4.5)
 dryRun fixed
 encryptedWarning other
 endpoint fixed
@@ -57,13 +58,13 @@ forkCreation other
 forkOrg other
 forkToken other
 githubTokenWarn other
-gitNoVerify other  # review: git hooks of commit and push
+gitNoVerify other  # reviewed 2026-11-30: default [commit, push] skips the hooks; hooks come only from .git/hooks or core.hooksPath of the clone, which repository content can set only through an exec option that already runs repository code (pool only, Spec 5.4.5)
 gitPrivateKey other
 gitPrivateKeyPassphrase other
 gitTimeout other
 gitUrl other
 globalExtends other
-goEnvFromHostRules other  # review: experimental; GOPRIVATE and GOINSECURE from host rules for go commands
+goEnvFromHostRules other  # reviewed 2026-11-30: experimental; GOPROXY, GONOPROXY and GONOSUMDB from the administrator host rules for the go commands; no code run and no more of the VM (Spec 5.4.5)
 httpCacheTtlDays other
 ignorePrAuthor other
 includeMirrors other
@@ -71,7 +72,7 @@ inheritConfig other
 inheritConfigFileName other
 inheritConfigRepoName other
 inheritConfigStrict other
-inheritConfigTrusted other  # review: experimental; trusts the inherited configuration of the organization
+inheritConfigTrusted refused  # reviewed 2026-11-30: lets hostRules of the inherited configuration repository (repository content) grant internal hosts with allowInternal against the fixed key internalHostAccess: block (Spec 5.4.1, Spec 5.4.4, ADR-010)
 internalHostAccess fixed
 logContext other
 mergeConfidenceDatasources other
@@ -95,9 +96,9 @@ prCommitsPerRunLimit other
 presetCachePersistence other
 privateKey refused
 privateKeyOld refused
-privateKeyPath other  # review: reads a key file of the VM
-privateKeyPathOld other  # review: reads a key file of the VM
-processEnv other  # review: the process environment of child processes; not in the exec table of Spec 5.4.5
+privateKeyPath other  # reviewed 2026-11-30: read only when privateKey is not set, as the decryption key of encrypted values, never output; the VM holds no key file but the tenant privateKey of config.json (Spec 5.5.1); no code run (Spec 5.4.5)
+privateKeyPathOld other  # reviewed 2026-11-30: as privateKeyPath, for privateKeyOld
+processEnv exec  # reviewed 2026-11-30: the CLI copies it into its own process.env when it reads config.json (lib/workers/global/config/parse/file.ts); PATH and HOME reach each child process (lib/util/exec/env.ts basicEnvVars), so a PATH or HOME in the clone runs repository content; as customEnvVariables (Spec 5.4.5)
 productLinks other
 rebaseAllOpenBranches other
 redisPrefix fixed
@@ -115,7 +116,7 @@ s3PathStyle other
 secrets refused
 token fixed
 unicodeEmoji other
-useCloudMetadataServices other  # review: reads the cloud metadata service of the VM (Spec 5.4.5 'read more of the VM')
+useCloudMetadataServices other  # reviewed 2026-11-30: the default is true, so a layer can only turn the metadata access off; the CLI always blocks the metadata addresses (host-guard.ts:L22-L50, Spec 5.4.4) and the job network policy refuses 169.254.0.0/16 (Spec 5.7)
 userAgent other
 username fixed
 variables other

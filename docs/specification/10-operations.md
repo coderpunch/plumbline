@@ -105,7 +105,7 @@ Rule U-19 (design decision): all periodic tasks start on the controller leader. 
 | Token revoke retry | Controller leader | After a failed revoke, until the token expires | — | ADR-008 |
 | Valkey ACL reconcile | Controller leader | Each 30 s (initial) | Delete the users of ended jobs. Create the users of active jobs again after a `run_id` change. | Design decision of this section; ADR-009 |
 | Valkey `INFO` read | Controller leader | Each 30 s (initial) | Feeds the `plumbline_depot_kv_*` metrics and the cold-L1 rule. | Design decision of this section; I-03 |
-| GitHub `GET /rate_limit` snapshot | Controller leader | After each job. Also each 5 min (initial) while a hold is active. | — | ADR-009 |
+| GitHub `GET /rate_limit` snapshot | Controller leader | After each job. Also each 5 min (initial) while a hold is active. In M1, one snapshot of each organization each `rateLimits.github.staleAfter` ([Section 6.7](06-depot.md), design decision). | — | ADR-009 |
 | Log cleanup (`log-cleanup`), all log stores | Leader adds the task `log-expire`, an API replica runs it | `0 0 * * *` | TTL 30 days | EE-102, U-26; [Section 3.6.4](03-data-model.md) |
 | History cleanup (`history-cleanup`) | Controller leader (task `retention`). It then adds the API task `session-expire`. | `0 0 * * *` | TTL 120 days | EE-103; Section 3.6.4 |
 | Other retention ([Section 3.6](03-data-model.md)) | Controller leader | With the history cleanup | — | P2 §3.5 |
@@ -149,6 +149,8 @@ Probe periods of the chart (initial; [Section 7.10](07-api-reporting-events.md) 
 | --- | --- | --- | --- |
 | Liveness (`/livez`; `depot-kv` uses the exec check above with a period of 60 s) | 10 s | 2 s | 3 |
 | Readiness (`/readyz`, or TCP for `depot-kv`) | 5 s | 3 s | 2 |
+
+With `server.httpDisabled: true`, the probes of `plumbline-webhook` and `plumbline-api` use the port `https` with the scheme `HTTPS`. An HTTPS configuration adds the port `https` to the container, the Service and the network policy ([Section 9.2](09-configuration.md)). (Design decision.)
 
 The readiness timeout is longer than the 2 s database ping, so a slow database gives `503` and not a probe timeout. The HTTP server of each role starts before the migrations of the controller. Thus `/livez` answers during the migrations, and `/readyz` fails until they end. (Design decision.)
 
@@ -376,7 +378,7 @@ The leader exports the job and dispatch metrics. A standby exports only the metr
 | `plumbline_leader_changes_total` | counter | `lease` | Lease takes by this replica | U-18 |
 | `plumbline_scheduler_fires_total` | counter | `scheduler`, `result` | Cron fires. `result`: `fired`, `duplicate`, `replayed`, `skipped`. | EE-031, EE-032 |
 | `plumbline_scheduler_next_fire_timestamp_seconds` | gauge | `scheduler` | Next due time of each cron | EE-031 |
-| `plumbline_app_sync_last_success_timestamp_seconds` | gauge | — | End of the last App Sync without errors | EE-014 |
+| `plumbline_app_sync_last_success_timestamp_seconds` | gauge | — | End of the last App Sync without errors. At each lease take, the leader sets it from the newest `app-sync` row with result `success` in `task_history`. The start-up App Sync also writes such a row ([Section 4.2.7](04-discovery-scheduling.md)). | EE-014 |
 | `plumbline_app_sync_duration_seconds` | histogram | `mode` | App Sync time (`bulk`, `batch`) | EE-017 |
 | `plumbline_appsync_unassigned_installations` | gauge | — | Installations of the last App Sync whose account is in no `tenants[].orgs` list. App Sync makes no `org` row for them (ADR-026, [Section 4.2](04-discovery-scheduling.md)). | EE-014 |
 | `plumbline_job_wait_time` | summary | — | Seconds from enqueue to the claim. Quantiles 0.5, 0.9, 0.99. | EE-205 |
@@ -423,7 +425,7 @@ The leader exports the job and dispatch metrics. A standby exports only the metr
 | `plumbline_events_dropped_total` | counter | `stream`, `sink` | Lost events of the typed stream: `event_outbox` rows that the history cleanup deleted while they still named the sink in `pending_sinks` (`stream="typed"`, [Section 3.6](03-data-model.md)) | ADR-015 |
 | `plumbline_db_table_bytes` | gauge | `table` | `pg_total_relation_size` of each table of the schema `plumbline`, read each 10 min (initial) with the query of [Section 3.9.2](03-data-model.md) | EE-092 |
 
-The controller reads Valkey `INFO` itself with its admin connection (I-03). Plumbline thus needs no separate Valkey exporter image. (Design decision of this section.)
+The controller reads Valkey `INFO` itself with its admin connection (I-03). Plumbline thus needs no separate Valkey exporter image. (Design decision of this section.) The `plumbline_depot_kv_*` gauges have no series before the first `INFO` read. (Design decision.)
 
 ### 10.4.6 Metrics of `depot-http`
 
@@ -1125,6 +1127,7 @@ Values of the release:
 | `prometheusRules.enabled` | `bool` | `false` | The PrometheusRules `plumbline` and `plumbline-ee-metric-names` (Section 10.5.2, Section 10.4.8) |
 | `prometheusRules.namespace` | `string` | The release namespace | Namespace of the two objects |
 | `prometheusRules.labels` | `map<string,string>` | `{}` | More labels of the two objects, for the rule selector of a Prometheus |
+| `prometheusRules.depotAlerts` | `bool` | `true` | `false` leaves out the group `plumbline-depot` and the `PlumblineDepot*` alerts of `plumbline.rules`, for a deployment without the depot (M1, [Section 13.4.3](13-testing-milestones.md)). (Design decision.) |
 | `grafanaDashboard.enabled` | `bool` | `false` | The ConfigMap `plumbline-dashboard` of Section 10.9.5 |
 | `grafanaDashboard.namespace` | `string` | The release namespace | Namespace of the ConfigMap |
 | `grafanaDashboard.folder` | `string` | `Plumbline` | Value of the annotation `grafana_folder` |
@@ -1148,6 +1151,7 @@ Values of each component:
 | `<component>.secretMounts.<key>` | `string` | `""` | Name of a Secret that exists. The next table gives the keys. The chart renders no Secret (EE-242). |
 | `<component>.extraSecretMounts` | `list<object>` | `[]` | Entries `{secret, mountPath}` for files that the next table does not name, for example the Kafka files and the M7 platform tokens. |
 | `controller.dispatchEnabled` | `bool` | `true` | `PLUMBLINE_DISPATCH_ENABLED` (Section 9.3, Section 10.8.2) |
+| `api.logStoreClaim` | `string` | `""` | A PersistentVolumeClaim that exists. The chart mounts it at `logStore.filesystem.dir`. Required with `logStore.type: filesystem`. The api render also fails for this type with more than one replica and no `logStore.sharedVolume: true` ([Section 3.5](03-data-model.md)). (Design decision.) |
 | `controller.strategy` | `object` | `{}` (the Kubernetes default rolling update) | The Deployment `strategy` of the controller. A deployment with a required anti-affinity and only as many controller nodes as replicas must set `rollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1` (Section 10.7.1). |
 | `depotKv.image.repository` | `string` | `docker.io/valkey/valkey` | Valkey image |
 | `depotKv.image.tag` | `string` | Required with `depotKv.enabled` | `<tag>@sha256:<index digest>` |

@@ -79,6 +79,43 @@ func TestChunkWriterRedacts(t *testing.T) {
 	}
 }
 
+// TestRedactOverlap checks Spec 11.3.2 rule 10 and Spec 5.11.1: each value
+// of the redact list is replaced with **redacted**, also when one value is
+// a part of another value or two values overlap. The order of the list
+// (jobconfig.redactList: tokens, then the secrets in key order) must not
+// leave a part of a longer value in clear text.
+func TestRedactOverlap(t *testing.T) {
+	short, long := "tok-12345678", "tok-12345678-second-part-secret"
+	cases := []struct {
+		name    string
+		secrets []string
+		in      string
+		want    string
+	}{
+		{"short first", []string{short, long}, "a " + long + " b " + short, "a **redacted** b **redacted**"},
+		{"long first", []string{long, short}, "a " + long + " b " + short, "a **redacted** b **redacted**"},
+		{"overlap", []string{"abcdefgh12", "12ijklmnop"}, "x abcdefgh12ijklmnop y", "x **redacted** y"},
+		{"adjacent", []string{"abcdefgh", "ijklmnop"}, "abcdefghijklmnop", "**redacted****redacted**"},
+		{"repeat", []string{"secret08", ""}, "secret08secret08 secret08", "**redacted****redacted** **redacted**"},
+		{"none", []string{"secret08"}, "nothing here", "nothing here"},
+	}
+	for _, c := range cases {
+		var secrets [][]byte
+		for _, v := range c.secrets {
+			secrets = append(secrets, []byte(v))
+		}
+		if got := string(Redact([]byte(c.in), secrets)); got != c.want {
+			t.Errorf("%s: Redact = %q, want %q", c.name, got, c.want)
+		}
+		w, _ := NewChunkWriter(ChunkWriterConfig{JobID: uuid.New(), Attempt: 1, Secrets: secrets})
+		w.WriteLine(time.Now(), []byte(c.in))
+		ch, _ := w.Flush()
+		if got := decodeRows(t, ch.Rows[0].Data); got != c.want+"\n" {
+			t.Errorf("%s: chunk %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
 // TestChunkWriterLongLineAndResume checks the cut of a line above the line
 // limit (Spec 5.11.1) and the drop of the lines that a new leader already
 // stored (lines not later than After).

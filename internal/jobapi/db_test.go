@@ -25,9 +25,11 @@ import (
 	"github.com/coderpunch/plumbline/internal/apierr"
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/dbtest"
+	"github.com/coderpunch/plumbline/internal/leader"
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/logstore/logstoretest"
 	"github.com/coderpunch/plumbline/internal/metrics"
+	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/queue"
 )
 
@@ -618,6 +620,109 @@ func TestCancelDuringUpload(t *testing.T) {
 	}
 }
 
+// TestCancelDuringCacheWrite checks Spec 7.5 "Cancel and the job API"
+// step 2 ("From that commit, PUT /job/v1/repo-cache of the job gets 409
+// job-cancelled. A cancelled run must not replace the stored copy.") for a
+// cancel that commits while the upload is in its write transaction, after
+// the second check of checks 1 and 2: the user cancel (Spec 5.10.1) and
+// the system cancel of App Sync (Spec 3.3.9). The cancel waits until the
+// upload commits, so no upload passes its check before a cancel commit and
+// commits after it.
+func TestCancelDuringCacheWrite(t *testing.T) {
+	cases := []struct {
+		name   string
+		cancel func(e *tenv, job logstoretest.Job) error
+	}{
+		{"user", func(e *tenv, job logstoretest.Job) error {
+			return queue.New(e.API, nil).RequestCancel(context.Background(), job.ID, "user:tester")
+		}},
+		{"system", func(e *tenv, job logstoretest.Job) error {
+			h, err := leader.NewHolder("test-pod")
+			if err != nil {
+				return err
+			}
+			tk, err := leader.NewStore(e.Controller).Take(context.Background(), leader.LeaseController, h, time.Minute)
+			if err != nil || tk == nil {
+				return fmt.Errorf("lease take: %v %v", tk, err)
+			}
+			q := queue.New(e.Controller, leader.PoolFencer{Pool: e.Controller})
+			n, err := q.RequestSystemCancel(context.Background(), tk.Fence, queue.SystemCancelRepo, job.RepoID,
+				string(model.CancelRequestRemoved))
+			if err == nil && n != 1 {
+				err = fmt.Errorf("system cancel inserted %d requests, want 1", n)
+			}
+			return err
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t, Limits{})
+			ctx := context.Background()
+			job := e.ActiveJob(t, "coderpunch/cancelwrite")
+
+			// The lock of repo_cache holds the upload at its insert, after its checks.
+			hold, err := dbtest.Conn(t, e.URL).Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = hold.Rollback(ctx) }()
+			if _, err := hold.Exec(ctx, `LOCK TABLE plumbline.repo_cache IN EXCLUSIVE MODE`); err != nil {
+				t.Fatal(err)
+			}
+			body := cacheFile(job.FullName, 1, "p")
+			uploaded := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				hr := httptest.NewRequest(http.MethodPut, PathRepoCache, bytes.NewReader(body))
+				hr.Header.Set("Authorization", "Bearer "+job.Token)
+				hr.Header.Set(HeaderContentSHA256, sha(body))
+				w := httptest.NewRecorder()
+				e.h.ServeHTTP(w, hr)
+				uploaded <- w
+			}()
+			for deadline := time.Now().Add(10 * time.Second); e.Int(t, `SELECT count(*) FROM pg_stat_activity
+ WHERE wait_event_type = 'Lock' AND wait_event = 'relation' AND query LIKE '%INSERT INTO plumbline.repo_cache%'`) == 0; {
+				if time.Now().After(deadline) {
+					t.Fatal("timeout: the upload does not wait at its insert")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			cancelled := make(chan error, 1)
+			go func() { cancelled <- c.cancel(e, job) }()
+			select {
+			case err := <-cancelled:
+				t.Fatalf("the cancel committed while the upload was in its write transaction (err %v)", err)
+			case <-time.After(300 * time.Millisecond):
+			}
+			if n := e.Int(t, `SELECT count(*) FROM plumbline.job_cancel WHERE job_id = $1`, job.ID); n != 0 {
+				t.Fatal("the cancel row is visible before the upload commits")
+			}
+
+			if err := hold.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			w := <-uploaded
+			if err := <-cancelled; err != nil {
+				t.Fatal(err)
+			}
+			// The upload committed before the cancel: its copy is the newest one.
+			if w.Code != http.StatusNoContent {
+				t.Fatalf("upload status %d: %s", w.Code, w.Body.String())
+			}
+			if n := e.Int(t, `SELECT count(*) FROM plumbline.repo_cache WHERE repo_id = $1`, job.RepoID); n != 1 {
+				t.Errorf("repo_cache rows %d, want 1", n)
+			}
+			// From the cancel commit, the upload gets 409 job-cancelled.
+			body2 := cacheFile(job.FullName, 2, "q")
+			expect(t, e.do(req{method: http.MethodPut, path: PathRepoCache, token: job.Token, body: body2,
+				hdr: map[string]string{HeaderContentSHA256: sha(body2)}}), 409, apierr.CodeJobCancelled)
+			if n := e.Int(t, `SELECT count(*) FROM plumbline.repo_cache WHERE repo_id = $1`, job.RepoID); n != 1 {
+				t.Errorf("a cancelled run replaced the stored copy: %d rows", n)
+			}
+		})
+	}
+}
+
 // TestUploadReadDeadline checks the read deadline of the upload routes
 // (Spec 7.1): the PUT handler moves the read deadline of the connection
 // past the ReadTimeout of the server, and a body that takes longer than the
@@ -776,5 +881,101 @@ func TestUploadReadHoldsNoConnection(t *testing.T) {
 				t.Fatalf("upload after the first: %v", err)
 			}
 		})
+	}
+}
+
+// TestAuthFailureLog checks the runbook of PlumblineJobApiAuthFailures
+// (Spec 10.10.14 step 1: "Find the source Pods in the API log (field job_id
+// and the client address)"): each refused job API token writes one warn
+// line with the result, the client address, the method and the path; a
+// denied token (known, expired or revoked) adds job_id and attempt. The line
+// never has the token or its hash (Spec 10.6 rule 5). A flood writes at most
+// AuthLogMax lines in each AuthLogWindow; the next line gives the count of
+// the lines left out.
+func TestAuthFailureLog(t *testing.T) {
+	e := newEnv(t, Limits{})
+	job := e.ActiveJob(t, "coderpunch/authlog")
+	revoked, revokedHash := e.AddToken(t, job, time.Hour)
+	e.Exec(t, `UPDATE plumbline.job_token SET revoked_at = now() WHERE token_hash = $1`, revokedHash[:])
+	unknown, _, _ := NewToken()
+
+	buf := &syncBuf{}
+	h := NewHandler(e.svc, "1.2.3", e.m, slog.New(slog.NewJSONHandler(buf, nil)))
+	clock := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	h.now = func() time.Time { return clock }
+	send := func(method, path, authz, addr string) {
+		t.Helper()
+		r := httptest.NewRequest(method, "https://plumbline-api.plumbline.svc:8444"+path+"?q=query-value", bytes.NewReader([]byte("{}")))
+		r.RemoteAddr = addr
+		if authz != "" {
+			r.Header.Set("Authorization", authz)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: %d", authz, w.Code)
+		}
+	}
+	lines := func() []map[string]any {
+		t.Helper()
+		var out []map[string]any
+		for l := range strings.SplitSeq(strings.TrimSpace(buf.String()), "\n") {
+			if l == "" {
+				continue
+			}
+			var m map[string]any
+			if err := json.Unmarshal([]byte(l), &m); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, m)
+		}
+		return out
+	}
+
+	send(http.MethodPut, PathLog, "Bearer "+unknown, "10.244.1.7:40100")
+	send(http.MethodGet, PathRepoCache, "Bearer "+revoked, "10.244.2.9:40200")
+	send(http.MethodPut, PathStats, "", "10.244.3.1:40300")
+	got := lines()
+	want := []map[string]any{
+		{"level": "WARN", "result": "invalid", "client_addr": "10.244.1.7:40100", "method": "PUT", "path": PathLog},
+		{"level": "WARN", "result": "denied", "client_addr": "10.244.2.9:40200", "method": "GET", "path": PathRepoCache,
+			"job_id": job.ID.String(), "attempt": float64(job.Attempt)},
+		{"level": "WARN", "result": "invalid", "client_addr": "10.244.3.1:40300", "method": "PUT", "path": PathStats},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%d lines, want %d: %s", len(got), len(want), buf.String())
+	}
+	for i, w := range want {
+		for k, v := range w {
+			if got[i][k] != v {
+				t.Errorf("line %d: %s = %v, want %v", i, k, got[i][k], v)
+			}
+		}
+		if _, ok := got[i]["job_id"]; ok != (w["job_id"] != nil) {
+			t.Errorf("line %d: job_id %v", i, got[i]["job_id"])
+		}
+	}
+	hashHex := hex.EncodeToString(revokedHash[:])
+	for _, leak := range []string{unknown, revoked, hashHex, "Bearer", "query-value"} {
+		if strings.Contains(buf.String(), leak) {
+			t.Errorf("the log has %q: %s", leak, buf.String())
+		}
+	}
+
+	// A flood: at most AuthLogMax lines in the window, then one line with
+	// the count of the lines left out.
+	clock = clock.Add(AuthLogWindow)
+	buf.b.Reset()
+	for range AuthLogMax + 50 {
+		send(http.MethodPut, PathLog, "Bearer not-a-token", "10.244.1.7:40100")
+	}
+	if n := len(lines()); n != AuthLogMax {
+		t.Fatalf("%d lines in one window, want %d", n, AuthLogMax)
+	}
+	clock = clock.Add(AuthLogWindow)
+	buf.b.Reset()
+	send(http.MethodPut, PathLog, "Bearer not-a-token", "10.244.1.7:40100")
+	if got := lines(); len(got) != 1 || got[0]["suppressed"] != float64(50) {
+		t.Fatalf("after the window: %s", buf.String())
 	}
 }

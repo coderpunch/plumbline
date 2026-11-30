@@ -69,11 +69,18 @@ func (f *fakeMapper) Map(e platform.Event, v platform.RepoView, b platform.Bot, 
 type fakeJobs struct {
 	reqs []queue.EnqueueRequest
 	err  error
+	// hook, if set, runs first in each call; its error fails the call.
+	hook func(context.Context) error
 }
 
-func (f *fakeJobs) Enqueue(_ context.Context, tx pgx.Tx, r queue.EnqueueRequest) (queue.EnqueueResult, error) {
+func (f *fakeJobs) Enqueue(ctx context.Context, tx pgx.Tx, r queue.EnqueueRequest) (queue.EnqueueResult, error) {
 	if tx == nil {
 		return queue.EnqueueResult{}, errors.New("no transaction")
+	}
+	if f.hook != nil {
+		if err := f.hook(ctx); err != nil {
+			return queue.EnqueueResult{}, err
+		}
 	}
 	if f.err != nil {
 		return queue.EnqueueResult{}, f.err
@@ -475,6 +482,53 @@ func TestAttempts(t *testing.T) {
 			// The rollback left no last_valid_webhook_at.
 			if n := e.Int(`SELECT count(*) FROM plumbline.platform WHERE last_valid_webhook_at IS NOT NULL`); n != 0 {
 				t.Errorf("a failed row set last_valid_webhook_at")
+			}
+		})
+	}
+}
+
+// TestStopLeavesRowClaimable: Spec 4.5.2 ("A worker that stops in the
+// middle leaves the row claimable. The next worker repeats it."). A cancel
+// of the worker context while the row maps rolls back and keeps attempts,
+// error and processed_at; the next worker maps the row. The RowTimeout is
+// not a stop of the worker: it counts as an attempt (Spec 3.3.11).
+func TestStopLeavesRowClaimable(t *testing.T) {
+	cases := []struct {
+		name         string
+		stop         bool // cancel the worker context, else the RowTimeout ends the map
+		wantAttempts int
+	}{
+		{name: "worker stops", stop: true, wantAttempts: 0},
+		{name: "row timeout", stop: false, wantAttempts: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTEnv(t, func(o *Options) { o.Timing.RowTimeout = 500 * time.Millisecond })
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			e.jobs.hook = func(ctx context.Context) error {
+				if tc.stop {
+					cancel()
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			e.deliver("d", "push", pushBody(t, repoPID, "main", "abc", human, "renovate.json"), time.Second)
+			if ok, err := e.w.ProcessOne(parent); !ok || err == nil {
+				t.Fatalf("ProcessOne: %v %v, want the row and an error", ok, err)
+			}
+			s := e.state("d")
+			if s.attempts != tc.wantAttempts || s.processed || s.result != nil {
+				t.Fatalf("row after the cancel: attempts %d (want %d), processed %v, result %s",
+					s.attempts, tc.wantAttempts, s.processed, str(s.result))
+			}
+			if tc.stop && s.errText != nil {
+				t.Errorf("a stop stored the error %s", str(s.errText))
+			}
+			e.jobs.hook = nil
+			e.process()
+			if s := e.state("d"); str(s.result) != "mapped" || s.attempts != tc.wantAttempts {
+				t.Errorf("next worker: result %s, attempts %d", str(s.result), s.attempts)
 			}
 		})
 	}

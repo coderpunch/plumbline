@@ -38,13 +38,18 @@ func TestCatalogue(t *testing.T) {
 			return string(n.Type), string(n.Executor), n.DedupKey, n.Priority, n.Reason
 		}, [5]any{"external", "controller", "app-sync:77", 80, "webhook"}},
 		{"app-sync batch group", func() (string, string, string, int, string) {
-			n := AppSyncBatchChild([]int64{1, 2}, nil)
+			n := AppSyncBatchChild([]int64{1, 2}, nil, time.Date(2026, 11, 30, 4, 0, 0, 1500, time.UTC))
+			// Spec 4.2.5, Spec 10.4.5: the child names its parent fire, at
+			// the microsecond precision of timestamptz.
+			if want := `{"installations":[1,2],"parentFireAt":"2026-11-30T04:00:00.000001Z"}`; string(n.Payload) != want {
+				t.Errorf("batch child payload %s, want %s", n.Payload, want)
+			}
 			return string(n.Type), string(n.Executor), n.DedupKey, n.Priority, n.Reason
 		}, [5]any{"internal", "controller", "app-sync:batch:1,2", 80, "parent-task"}},
 		// Spec 4.10.2: a periodic sync never absorbs a webhook sync, so a
 		// batch child of one installation has a key of its own.
 		{"app-sync batch group of one", func() (string, string, string, int, string) {
-			n := AppSyncBatchChild([]int64{77}, &org)
+			n := AppSyncBatchChild([]int64{77}, &org, time.Now())
 			if n.OrgID == nil || *n.OrgID != 5 || n.DedupKey == WebhookAppSync(77, &org).DedupKey {
 				t.Errorf("batch child of one %+v", n)
 			}

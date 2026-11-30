@@ -168,13 +168,35 @@ const (
 // the row is valid if revoked_at is empty and expires_at is in the future.
 // The stored hash and the computed hash are compared in constant time.
 // Each failure gives ErrUnauthorized. The token value is never logged.
+//
+// A refusal is an *AuthError that wraps ErrUnauthorized: its result and,
+// for a denied token, the identity of the known row, for the log line of
+// Spec 10.10.14 step 1.
 func (s *Service) Authenticate(ctx context.Context, authorization string) (JobIdentity, error) {
 	id, result, err := s.authenticate(ctx, authorization)
 	if s.metrics != nil && (err == nil || errors.Is(err, ErrUnauthorized)) {
 		s.metrics.AuthRequests.WithLabelValues("job-token", result).Inc()
 	}
+	if errors.Is(err, ErrUnauthorized) {
+		ae := &AuthError{Result: result}
+		if result == authDenied {
+			ae.Job = &id
+		}
+		return JobIdentity{}, ae
+	}
 	return id, err
 }
+
+// AuthError is a refused job API token (Spec 7.5 "Credential"). It wraps
+// ErrUnauthorized. It never holds the token or its hash.
+type AuthError struct {
+	Result string       // invalid or denied (Spec 10.4.4)
+	Job    *JobIdentity // the known row of a denied token; nil for invalid
+}
+
+func (e *AuthError) Error() string { return ErrUnauthorized.Error() + " (" + e.Result + ")" }
+
+func (e *AuthError) Unwrap() error { return ErrUnauthorized }
 
 func (s *Service) authenticate(ctx context.Context, authorization string) (JobIdentity, string, error) {
 	token, ok := strings.CutPrefix(authorization, "Bearer ")
@@ -202,7 +224,7 @@ func (s *Service) authenticate(ctx context.Context, authorization string) (JobId
 		return JobIdentity{}, authInvalid, ErrUnauthorized
 	}
 	if !valid {
-		return JobIdentity{}, authDenied, ErrUnauthorized
+		return id, authDenied, ErrUnauthorized
 	}
 	return id, authOK, nil
 }
@@ -402,7 +424,7 @@ func (s *Service) putStats(ctx context.Context, conn *pgxpool.Conn, job JobIdent
 	if st.ExitCode >= 0 && st.ExitCode <= 255 {
 		exit = &st.ExitCode
 	} else {
-		s.log.Warn("job stats: exitCode is not 0 to 255; stored as NULL", "job", job.JobID, "attempt", job.Attempt)
+		s.log.Warn("job stats: exitCode is not 0 to 255; stored as NULL", "job_id", job.JobID, "attempt", job.Attempt)
 	}
 	disks := st.Disks
 	if disks == nil {
@@ -434,7 +456,7 @@ func (s *Service) putStats(ctx context.Context, conn *pgxpool.Conn, job JobIdent
 		return err
 	}
 	if st.Sigterm {
-		s.log.Info("job stats: the wrapper got SIGTERM; the debug log is partial", "job", job.JobID, "attempt", job.Attempt)
+		s.log.Info("job stats: the wrapper got SIGTERM; the debug log is partial", "job_id", job.JobID, "attempt", job.Attempt)
 	}
 	s.diskRule(job, st, used, class)
 	return nil
@@ -448,7 +470,7 @@ func (s *Service) diskRule(job JobIdentity, st JobStats, used *int64, class *str
 		if s.limits.DiskWarnThreshold <= 0 || d.UsedPercent <= s.limits.DiskWarnThreshold || !matchDisk(s.filters, d.Source) {
 			continue
 		}
-		s.log.Warn("job disk use is above the threshold", "job", job.JobID, "attempt", job.Attempt,
+		s.log.Warn("job disk use is above the threshold", "job_id", job.JobID, "attempt", job.Attempt,
 			"target", d.Target, "usedPercent", d.UsedPercent, "threshold", s.limits.DiskWarnThreshold)
 		if s.metrics != nil && class != nil {
 			s.metrics.JobDiskWarnings.WithLabelValues(*class).Inc()
@@ -465,53 +487,19 @@ type diskFilter struct {
 }
 
 // compileFilters compiles the filters of Spec 5.3.5: an entry that starts
-// with ^ is a regular expression; another entry is a glob.
-//
-// Design choice: a glob has the meaning of the bash pattern of the wrapper
-// ([[ "$src" == $f ]]): * and ** match any text, also /, ? matches one
-// character, and [...] is a class.
+// with ^ is a regular expression; another entry is a glob. The load checks
+// each entry, and config.DiskFilterExpr is the one translation that the
+// load and this package share (Spec 9.2 limits.diskUsage.filter).
 func compileFilters(entries []string) ([]diskFilter, error) {
 	out := make([]diskFilter, 0, len(entries))
 	for _, e := range entries {
-		expr := e
-		if !strings.HasPrefix(e, "^") {
-			expr = globRegexp(e)
-		}
-		re, err := regexp.Compile(expr)
+		re, err := regexp.Compile(config.DiskFilterExpr(e))
 		if err != nil {
 			return nil, fmt.Errorf("jobapi: disk usage filter %q: %w", e, err)
 		}
 		out = append(out, diskFilter{re: re})
 	}
 	return out, nil
-}
-
-func globRegexp(g string) string {
-	var b strings.Builder
-	b.WriteString("^")
-	for i := 0; i < len(g); i++ {
-		switch c := g[i]; c {
-		case '*':
-			b.WriteString(".*")
-		case '?':
-			b.WriteString(".")
-		case '[':
-			if j := strings.IndexByte(g[i+1:], ']'); j >= 0 {
-				class := g[i+1 : i+1+j]
-				if strings.HasPrefix(class, "!") {
-					class = "^" + class[1:]
-				}
-				b.WriteString("[" + class + "]")
-				i += j + 1
-				continue
-			}
-			b.WriteString(`\[`)
-		default:
-			b.WriteString(regexp.QuoteMeta(string(c)))
-		}
-	}
-	b.WriteString("$")
-	return b.String()
 }
 
 func matchDisk(filters []diskFilter, source string) bool {
@@ -599,10 +587,10 @@ func (s *Service) putArtifact(ctx context.Context, conn *pgxpool.Conn, job JobId
 	switch {
 	case stored.Truncated:
 		s.log.Warn("job upload above the limit: the store kept the first part; the content hash is not checked",
-			"kind", kind, "job", job.JobID, "attempt", job.Attempt, "limit", max)
+			"kind", kind, "job_id", job.JobID, "attempt", job.Attempt, "limit", max)
 	case !hashMatches(contentSHA256, stored.SHA256[:]):
 		s.log.Warn("job upload: Plumbline-Content-SHA256 does not match the body; stored with its own SHA-256",
-			"kind", kind, "job", job.JobID, "attempt", job.Attempt)
+			"kind", kind, "job_id", job.JobID, "attempt", job.Attempt)
 	}
 	return nil
 }
@@ -689,6 +677,11 @@ func (s *Service) putRepoCache(ctx context.Context, job JobIdentity, body io.Rea
 		return s.inTx(ctx, conn, func(tx pgx.Tx) error {
 			// Checks 1 and 2 again: a retry or a cancel can commit during the body read
 			// (Spec 7.5 "Cancel and the job API": from that commit the upload gets 409).
+			// The job lock makes a cancel that comes after this check wait for the
+			// commit of the upload.
+			if err := queue.LockJob(ctx, tx, jobID); err != nil {
+				return err
+			}
 			if err := s.checkActive(ctx, tx, jobID, job.Attempt); err != nil {
 				return err
 			}

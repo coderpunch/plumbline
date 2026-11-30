@@ -486,6 +486,8 @@ The API sends the stored lines without change. The CLI writes `LOG_FILE` as JSON
 
 **`LogsNotFound`.** The body has `message`, `jobId` and `logLocation` (OA:L2846-L2856). `message` is `log not found` if no log exists. It is `log expired` if the retention deleted the log (U-27). `logLocation` is the key `<org>/<repo>/<YYYYMMDD_HHmmss UTC>_<jobId>.log` of [Section 3.5](03-data-model.md).
 
+For `latest`, a repository without a finished job gets `LogsNotFound` with the nil UUID `00000000-0000-0000-0000-000000000000` as `jobId`. An unknown repository gets the same body with `plumblineCode` `repo-not-installed`. The reason: `jobId` has the format `uuid` (OA:L2846-L2856). (Design decision.)
+
 ```json
 {
   "message": "log expired",
@@ -930,7 +932,7 @@ The wrapper of [Section 5.3](05-execution.md) sends the uploads in the order of 
 
 The limits of this table are the job API limits of Plumbline ([Section 9.2](09-configuration.md) uses the same values). The controller writes the same values into the job `env` file as `PLUMBLINE_LOG_MAX_BYTES=134217728`, `PLUMBLINE_REPORT_MAX_BYTES=16777216` and `PLUMBLINE_CACHE_MAX_BYTES=33554432` ([Section 5.2](05-execution.md)). Thus the wrapper and the API apply the same caps. The three values are initial. No source gives the sizes (not measured). Test T10 (r3 §7) measures the sizes of logs and reports in M0. The pilot runs record the repository cache sizes (Section 6.2). The owner sets the final limits from these measurements ([Section 13.3](13-testing-milestones.md)).
 
-The job API uses the `ErrorResponse` body of Section 7.2. A second upload of the same kind replaces the first one. A second concurrent upload of the same kind and attempt gets `409` `upload-in-progress`. The counter `plumbline_ingest_total` counts each upload by `kind` and `result`. A `409` refusal, for example `attempt-not-active`, has the result `conflict` ([Section 10.4](10-operations.md)).
+The job API uses the `ErrorResponse` body of Section 7.2. A second upload of the same kind replaces the first one. A second concurrent upload of the same kind and attempt gets `409` `upload-in-progress`. The API reads the body before it opens a database connection for the write. A replica sees a concurrent upload of another replica only during that write; a later write replaces an earlier one. (Design decision.) The counter `plumbline_ingest_total` counts each upload by `kind` and `result`. A `409` refusal, for example `attempt-not-active`, has the result `conflict` ([Section 10.4](10-operations.md)).
 
 ### Content hash
 
@@ -1770,6 +1772,7 @@ In `ee` mode, each response must match OA except the differences that this table
 | Operation | Difference | Mode |
 | --- | --- | --- |
 | `getPullRequests` | `404` for an unknown repository; OA documents no `404` | `strict` |
+| `getStatus` | `500` with `ErrorResponse` when the PostgreSQL read fails; OA documents no `500` for this operation. (Design decision.) | Both |
 | `systemPackagesGraphql`, `orgPackagesGraphql`, `repoPackagesGraphql` | `400` for a parse or validation error with `application/json` | `strict` |
 | `updateWorkerQueue`, `assignOrgQueue`, `clearOrgQueue`, `assignRepoQueue`, `clearRepoQueue` | `409` with `declared-in-config` | Both; only with a declared object |
 | `assignOrgQueue`, `assignRepoQueue` | `409` with `exec-pool-queue` (TM-23) | Both; only for a queue of a pool that allows commands |

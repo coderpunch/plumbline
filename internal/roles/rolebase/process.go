@@ -225,10 +225,13 @@ func (p *Process) WatchCert(endpoint string, src *server.CertSource) {
 // OpenPool opens the database pool (Spec 3.1.1: the first connection is
 // retried for 45 s, then the process exits) and starts the pool and schema
 // gauges.
+//
+// The pool counts its database errors in plumbline_db_errors_total (Spec
+// 10.4.2) through the tracer of store.WithTracer, also each failed connect
+// of the start retry.
 func (p *Process) OpenPool(ctx context.Context) (*pgxpool.Pool, error) {
-	pool, err := p.Deps.OpenPool(ctx)
+	pool, err := p.Deps.OpenPool(store.WithTracer(ctx, newDBErrorTracer(p.Common.DBErrors)))
 	if err != nil {
-		p.Common.DBErrors.WithLabelValues("connect").Inc()
 		return nil, fmt.Errorf("opening the database: %w", err)
 	}
 	p.pool = pool
@@ -277,7 +280,7 @@ func (p *Process) ReadSchemaVersion(ctx context.Context, q store.Querier) store.
 	s, err := store.ReadSchemaState(qctx, q)
 	if err != nil {
 		if ctx.Err() == nil {
-			p.Common.DBErrors.WithLabelValues("query").Inc()
+			// The pool tracer counts the error (Spec 10.4.2).
 			p.Deps.Log.Warn("reading the schema version failed", "error", err.Error())
 		}
 		return store.SchemaState{}

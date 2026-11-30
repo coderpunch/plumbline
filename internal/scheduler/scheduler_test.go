@@ -2,15 +2,19 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/leader"
+	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/queue"
 )
@@ -102,8 +106,13 @@ func newTestScheduler(t *testing.T, cfg *config.Config, fires leader.FireStore, 
 			}
 		}
 	}
-	s, err := New(Options{Config: cfg, Entries: entries, Fires: fires, Fencer: noFence{}, Queue: noQueue{},
+	return newTestSchedulerOpts(t, Options{Config: cfg, Entries: entries, Fires: fires, Fencer: noFence{}, Queue: noQueue{},
 		Log: quiet(), Now: c.Now, Jitter: func(time.Duration) time.Duration { return 0 }})
+}
+
+func newTestSchedulerOpts(t *testing.T, o Options) *Scheduler {
+	t.Helper()
+	s, err := New(o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,6 +244,103 @@ func TestFireRecordRule(t *testing.T) {
 			}
 			if ff.states[model.SchedulerHot].Cron != v {
 				t.Errorf("scheduler_state.cron = %q, want %q (Spec 4.4.8)", ff.states[model.SchedulerHot].Cron, v)
+			}
+		})
+	}
+}
+
+// failingFires fails RecordFire fail times with an error that is not a
+// fence error (a database timeout), then records as fakeFires does.
+type failingFires struct {
+	*fakeFires
+	fail int
+}
+
+func (f *failingFires) RecordFire(ctx context.Context, fe leader.Fence, r leader.FireRequest) (leader.FireResult, error) {
+	if f.fail > 0 {
+		f.fail--
+		return leader.FireResult{}, errors.New("timeout")
+	}
+	return f.fakeFires.RecordFire(ctx, fe, r)
+}
+
+// counterValue reads one counter series.
+func counterValue(t *testing.T, c prometheus.Counter) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := c.Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetCounter().GetValue()
+}
+
+// TestMissedFiresCountedOnce: Spec 3.4.5 and Spec 4.4.6: the leader logs
+// older missed fires and skips them; plumbline_scheduler_fires_total
+// counts each missed fire as one skip, also when RecordFire fails and the
+// next checks repeat the fire (CONC-R1-03). A fire that is never recorded
+// before the next cron match is counted as missed one time.
+func TestMissedFiresCountedOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		fail           int
+		moveOn         bool // the clock reaches the next match before RecordFire succeeds
+		skipped, fired float64
+		wantFireAt     string
+	}{
+		{name: "same p", fail: 5, skipped: 2, fired: 1, wantFireAt: "2026-11-29 12:00"},
+		{name: "p moves on", fail: 5, moveOn: true, skipped: 3, fired: 1, wantFireAt: "2026-11-29 13:00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ff := &failingFires{fakeFires: newFakeFires(), fail: tc.fail}
+			last := utc("2026-11-29 09:00")
+			ff.states[model.SchedulerHot] = leader.SchedulerState{Cron: "0 * * * *", TimeZone: "UTC",
+				ConfiguredAt: utc("2026-11-01 00:00"), LastScheduling: &last}
+			c := &clock{now: utc("2026-11-29 12:00").Add(2 * time.Second)}
+			m, err := metrics.NewController(prometheus.NewRegistry())
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := hotOnly("0 * * * *")
+			all, err := Entries(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var entries []Entry
+			for _, e := range all {
+				if e.Name == model.SchedulerHot {
+					entries = append(entries, e)
+				}
+			}
+			s := newTestSchedulerOpts(t, Options{Config: cfg, Entries: entries, Fires: ff, Fencer: noFence{}, Queue: noQueue{},
+				Metrics: m, Log: quiet(), Now: c.Now, Jitter: func(time.Duration) time.Duration { return 0 }})
+			term, err := s.Start(context.Background(), fence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range tc.fail {
+				if tc.moveOn && i == tc.fail-1 {
+					c.Set(utc("2026-11-29 13:00").Add(time.Second))
+				}
+				if err := term.Check(context.Background()); err == nil {
+					t.Fatalf("check %d: RecordFire error expected", i)
+				}
+			}
+			if err := term.Check(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if err := term.Check(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			hot := string(model.SchedulerHot)
+			if got := counterValue(t, m.SchedulerFires.WithLabelValues(hot, ResultSkipped)); got != tc.skipped {
+				t.Errorf("skipped = %v, want %v", got, tc.skipped)
+			}
+			if got := counterValue(t, m.SchedulerFires.WithLabelValues(hot, ResultFired)) +
+				counterValue(t, m.SchedulerFires.WithLabelValues(hot, ResultReplayed)); got != tc.fired {
+				t.Errorf("fired+replayed = %v, want %v", got, tc.fired)
+			}
+			if len(ff.requests) != 1 || !ff.requests[0].FireAt.Equal(utc(tc.wantFireAt)) {
+				t.Errorf("recorded fires %+v, want one at %s", ff.requests, tc.wantFireAt)
 			}
 		})
 	}

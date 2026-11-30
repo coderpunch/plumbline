@@ -50,7 +50,7 @@ func (q *PG) AddJobToken(ctx context.Context, f Fence, t JobTokenRow) error {
 	if t.TTL <= 0 || t.Attempt < 1 || t.TenantID == "" {
 		return fmt.Errorf("%w: job token without a TTL, an attempt or a tenant", ErrInvalid)
 	}
-	return q.fenced(ctx, WriteTimeout, f, func(tx pgx.Tx) error {
+	return q.fenced(ctx, WriteTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, addTokenSQL, t.TokenHash[:], t.JobID, t.Attempt, t.RepoID, t.TenantID, seconds(t.TTL))
 		return err
 	})
@@ -62,7 +62,7 @@ func (q *PG) MarkStarting(ctx context.Context, f Fence, s Starting) error {
 	if !s.SizeClass.Valid() || s.PodName == "" {
 		return fmt.Errorf("%w: starting write without a pod name or a valid size class", ErrInvalid)
 	}
-	return q.fenced(ctx, WriteTimeout, f, func(tx pgx.Tx) error {
+	return q.fenced(ctx, WriteTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
 		ct, err := tx.Exec(ctx, startingSQL, s.JobID, s.PodName, nullText(s.ImageDigest), nullText(s.RenovateVersion),
 			nullText(s.ValkeyUser), nullTime(s.TokenExpiresAt), string(s.SizeClass))
 		if err != nil {
@@ -78,7 +78,7 @@ func (q *PG) MarkStarting(ctx context.Context, f Fence, s Starting) error {
 
 // MarkRunning implements Queue: "Container started" (Spec 3.3.6).
 func (q *PG) MarkRunning(ctx context.Context, f Fence, id uuid.UUID, attempt int, at time.Time, node string) error {
-	return q.fenced(ctx, WriteTimeout, f, func(tx pgx.Tx) error {
+	return q.fenced(ctx, WriteTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
 		ct, err := tx.Exec(ctx, runningSQL, id, at, nullText(node))
 		if err != nil {
 			return err
@@ -102,7 +102,7 @@ func (q *PG) StoreChunk(ctx context.Context, f Fence, c Chunk) error {
 	if len(c.Rows) == 0 {
 		return fmt.Errorf("%w: chunk flush without rows", ErrInvalid)
 	}
-	return q.fenced(ctx, WriteTimeout, f, func(tx pgx.Tx) error {
+	return q.fenced(ctx, WriteTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
 		b := &pgx.Batch{}
 		newest := c.Rows[0].LastTime
 		for _, r := range c.Rows {
@@ -122,7 +122,7 @@ func (q *PG) MarkFinishing(ctx context.Context, f Fence, id uuid.UUID, exit *int
 	if grace < 0 {
 		return fmt.Errorf("%w: negative token grace", ErrInvalid)
 	}
-	return q.fenced(ctx, WriteTimeout, f, func(tx pgx.Tx) error {
+	return q.fenced(ctx, WriteTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
 		ct, err := tx.Exec(ctx, finishingSQL, id, exit, nullText(reason))
 		if err != nil {
 			return err

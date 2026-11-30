@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -107,5 +108,51 @@ func TestRedactHook(t *testing.T) {
 		if !slices.Contains(rec.all(), want) {
 			t.Errorf("start: Redact did not get %q", want)
 		}
+	}
+}
+
+// TestRedactHookRotatedTenantSecret (Spec 10.6 rule 5: "Known secrets are
+// the secret files of the role and the job secrets that the controller
+// made"; Spec 9.3: the controller reads the tenant files again at each
+// dispatch). Options.Redact gets each value of the job's redact key at each
+// start, so a host-rule token that the operator rotated after the process
+// start reaches the component-log redaction with the next job.
+func TestRedactHookRotatedTenantSecret(t *testing.T) {
+	const rulesFile = "/etc/plumbline/secrets/tenants/coderpunch/host-rules.json"
+	rule := func(token string) string {
+		return `[{"matchHost": "ghcr.io", "username": "owner", "password": "` + token + `"}]`
+	}
+	var mu sync.Mutex
+	files := map[string]string{rulesFile: rule("ghp_rotated_token_old_0001")}
+	rec := &redactRecorder{}
+	h := newHarness(t, func(o *Options) {
+		o.Redact = rec.add
+		o.Config.Tenants[0].HostRulesFile = rulesFile
+		next := o.ReadFile
+		o.ReadFile = func(p string) ([]byte, error) {
+			mu.Lock()
+			s, ok := files[p]
+			mu.Unlock()
+			if ok {
+				return []byte(s), nil
+			}
+			return next(p)
+		}
+	})
+	h.run()
+	h.start(h.claim("first", 1))
+	if !slices.Contains(rec.all(), "ghp_rotated_token_old_0001") {
+		t.Errorf("first start: Redact did not get the tenant host-rule password; got %q", rec.all())
+	}
+	mu.Lock()
+	files[rulesFile] = rule("ghp_rotated_token_new_0002")
+	mu.Unlock()
+	cl := h.claim("second", 1)
+	h.start(cl)
+	if !strings.Contains(string(h.secret(cl.JobID).Data[jobconfig.KeyRedact]), "ghp_rotated_token_new_0002") {
+		t.Fatal("the second job does not carry the rotated token")
+	}
+	if !slices.Contains(rec.all(), "ghp_rotated_token_new_0002") {
+		t.Errorf("second start: Redact did not get the rotated host-rule password; got %q", rec.all())
 	}
 }

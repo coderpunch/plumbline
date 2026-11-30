@@ -117,7 +117,8 @@ func (s *Syncer) redeliver(ctx context.Context, f leader.Fence) (int, error) {
 		return list[i].id < list[j].id
 	})
 	n := 0
-	var last time.Time
+	var last, failedMin time.Time
+	window := s.o.Now().Add(-RedeliveryWindow)
 	for _, g := range list {
 		if n >= MaxRedeliveries {
 			break // step 5
@@ -127,16 +128,34 @@ func (s *Syncer) redeliver(ctx context.Context, f leader.Fence) (int, error) {
 			continue
 		}
 		if err := s.o.Redeliverer.Redeliver(ctx, g.newestID); err != nil {
-			// Design choice: one failed call does not stop the others; the
-			// next sync lists the GUID again.
-			s.o.Log.Warn("appsync: redelivery failed", "guid", g.id, "err", err)
+			// Design choice: one failed call does not stop the others. A
+			// failed call creates no new delivery at GitHub, so step 5
+			// keeps the pointer before the oldest delivery of the GUID,
+			// and the next sync lists it again. A GUID whose newest
+			// delivery is older than the 3-day window of GitHub cannot be
+			// redelivered any more: it does not hold the pointer back.
+			s.o.Log.Warn("appsync: redelivery failed", "guid", g.id, "error", err)
+			if !g.newestAt.Before(window) && (failedMin.IsZero() || g.oldest.Before(failedMin)) {
+				failedMin = g.oldest
+			}
 			continue
 		}
 		n++
 	}
-	// Step 5: the delivered_at of the last examined GUID.
+	// Step 5: the delivered_at of the last examined GUID, or, after a
+	// failed call, a time just before the oldest delivery of the oldest
+	// failed GUID: one microsecond, the precision of timestamptz. That time
+	// is later than the old pointer, because step 1 listed only deliveries
+	// after it. The GUIDs after it that are complete now are listed again
+	// and skipped by step 3.
+	pointer := last
+	if !failedMin.IsZero() {
+		if p := failedMin.Add(-time.Microsecond); p.Before(pointer) {
+			pointer = p
+		}
+	}
 	err = fenced(func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, setRedeliverySQL, last)
+		_, err := tx.Exec(ctx, setRedeliverySQL, pointer)
 		return err
 	})
 	if n > 0 {

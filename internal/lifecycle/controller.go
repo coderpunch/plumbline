@@ -31,6 +31,13 @@ type Controller struct {
 	wake     Waker
 	bot      *platform.Bot
 	adopted  map[int64]chan struct{} // by fence epoch; see Adopted
+	// seq counts the changes of the in-memory state of the jobs: each start
+	// and end of a Start or Launch and each untrack. While an adoption runs
+	// (adopting > 0), touched holds the seq of the last change of each job;
+	// see adoptSeq.
+	seq      uint64
+	adopting int
+	touched  map[uuid.UUID]uint64
 }
 
 // Adopted returns a channel that is closed when Run of the term with this
@@ -81,6 +88,11 @@ type term struct {
 	cancel context.CancelCauseFunc
 	f      queue.Fence
 	wg     sync.WaitGroup
+	// closed is set under Controller.mu when Run starts to end the term,
+	// before t.wg.Wait. Each t.wg.Go from outside the goroutines of the term
+	// (the dispatcher's Start, the adoption) runs under Controller.mu after a
+	// check of closed, so no Add comes concurrently with or after the Wait.
+	closed bool
 }
 
 // fail ends the term after a failed fence (Spec 3.4.3: the caller stops all
@@ -131,11 +143,11 @@ type jobState struct {
 	startedAt       time.Time
 	stop            CancelReason // a stop that the supervisor must do
 	nodeLost        bool         // checkNodes found the node of the Pod lost (Spec 5.10.4)
+	conflict        bool         // a create got 409: an old object of the job existed (Spec 5.10.2)
 	cancelReq       model.CancelRequestReason
 	firstLine       time.Time
 	capture         *capture
-	ending          bool  // one step ends the job; the others stay out
-	term            *term // the term whose supervisor drives the job
+	ending          bool // one step ends the job; the others stay out
 	done            chan struct{}
 
 	kick chan struct{}
@@ -194,12 +206,8 @@ func (c *Controller) tracked(id uuid.UUID) *jobState {
 	return c.jobs[id]
 }
 
-func (c *Controller) busy(id uuid.UUID) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.inflight[id] || c.jobs[id] != nil
-}
-
+// setInflight marks a job inside Start or Launch; the adoption leaves it
+// alone. Each change counts as a change of the job for adoptSeq.
 func (c *Controller) setInflight(id uuid.UUID, on bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -208,34 +216,132 @@ func (c *Controller) setInflight(id uuid.UUID, on bool) {
 	} else {
 		delete(c.inflight, id)
 	}
+	c.touchLocked(id)
 }
 
-// track adds the job and starts its supervisor if a term runs. A job that
-// Start adds before Run starts its term gets its supervisor at the start of
-// the term.
-func (c *Controller) track(js *jobState) {
+// touchLocked records a change of the in-memory state of the job. c.mu is held.
+func (c *Controller) touchLocked(id uuid.UUID) {
+	c.seq++
+	if c.adopting > 0 {
+		if c.touched == nil {
+			c.touched = map[uuid.UUID]uint64{}
+		}
+		c.touched[id] = c.seq
+	}
+}
+
+// adoptSeq starts one adoption and returns the seq before its snapshot of
+// the active rows. The rows of the snapshot can be stale when the adoption
+// acts on them: a Start can release a claim and the dispatcher claim the
+// row again with the same attempt, or a conclude can retry the row and the
+// dispatcher claim the next attempt (Spec 5.10.6: "Only the jobs of this
+// term are tracked"; a claimed row inside Start is left alone). A job with
+// a change after the snapshot (skipLocked) is left to the next resync. The
+// caller calls adoptDone at the end.
+func (c *Controller) adoptSeq() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.jobs[js.id] = js
-	if c.term != nil {
-		c.superviseLocked(c.term, js)
+	c.adopting++
+	return c.seq
+}
+
+// adoptDone ends one adoption. touched is needed only while an adoption
+// runs, so it stays bounded.
+func (c *Controller) adoptDone() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.adopting--; c.adopting == 0 {
+		clear(c.touched)
 	}
+}
+
+// skipLocked reports whether the adoption with the snapshot at seq0 must
+// leave the job alone: it is inside Start, tracked, or changed after the
+// snapshot. c.mu is held.
+func (c *Controller) skipLocked(id uuid.UUID, seq0 uint64) bool {
+	return c.inflight[id] || c.jobs[id] != nil || c.touched[id] > seq0
+}
+
+func (c *Controller) skip(id uuid.UUID, seq0 uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.skipLocked(id, seq0)
+}
+
+// liveTermLocked returns the running term of the epoch, or nil when no term
+// runs, it has another epoch (Spec 5.10.5) or it is closing. c.mu is held.
+func (c *Controller) liveTermLocked(epoch int64) *term {
+	t := c.term
+	if t == nil || t.closed || t.f.Epoch != epoch {
+		return nil
+	}
+	return t
+}
+
+// addLocked adds the job to the tracked jobs. c.mu is held.
+func (c *Controller) addLocked(js *jobState) {
+	c.jobs[js.id] = js
 	c.o.Metrics.JobInfo.WithLabelValues(js.podName, js.job.ID, js.job.SizeClass).Set(1)
 }
 
-// superviseLocked starts the supervisor of the job in the term t. c.mu is held.
-func (c *Controller) superviseLocked(t *term, js *jobState) {
-	js.mu.Lock()
-	js.term = t
-	js.mu.Unlock()
-	t.wg.Go(func() { c.supervise(t, js) })
+// track adds the job and starts its supervisor in the running term. It
+// returns that term, or nil and adds nothing when no term runs or the term
+// has another epoch than the job (Spec 5.10.5): a Start whose term ended
+// during the creates must not leave a state without a supervisor, which
+// would hide the row from the adoption of a later term (Spec 5.10.6).
+func (c *Controller) track(js *jobState) *term {
+	return c.trackWith(js, func(t *term) { c.supervise(t, js) })
 }
 
-// supervisedIn reports whether the job has its supervisor in the term t.
-func (js *jobState) supervisedIn(t *term) bool {
-	js.mu.Lock()
-	defer js.mu.Unlock()
-	return js.term == t
+// trackWith is track with run in place of the supervisor: the check of the
+// term, the add and the t.wg.Go are one section under c.mu.
+func (c *Controller) trackWith(js *jobState, run func(t *term)) *term {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := c.liveTermLocked(js.job.Epoch)
+	if t == nil {
+		return nil
+	}
+	c.addLocked(js)
+	t.wg.Go(func() { run(t) })
+	return t
+}
+
+// reserve adds a job of the adoption with the snapshot at seq0 to the
+// tracked jobs of t, without a goroutine yet, unless skipLocked or the
+// term is not t or is closing. The check and the add are one section under
+// c.mu, so a Start that begins later sees the job tracked. runIn then starts
+// the work of the job.
+func (c *Controller) reserve(t *term, js *jobState, seq0 uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.liveTermLocked(js.job.Epoch) != t || c.skipLocked(js.id, seq0) {
+		return false
+	}
+	c.addLocked(js)
+	return true
+}
+
+// runIn starts run for a reserved job in t. When t is closing, it drops the
+// job and reports false.
+func (c *Controller) runIn(t *term, js *jobState, run func()) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.jobs[js.id] != js {
+		return false
+	}
+	if c.term != t || t.closed {
+		c.dropLocked(js.id, js)
+		return false
+	}
+	t.wg.Go(run)
+	return true
+}
+
+// dropLocked removes a tracked job without an end: its term ended. c.mu is held.
+func (c *Controller) dropLocked(id uuid.UUID, js *jobState) {
+	delete(c.jobs, id)
+	c.o.Metrics.JobInfo.DeleteLabelValues(js.podName, js.job.ID, js.job.SizeClass)
 }
 
 // untrack removes the job at its end and ends its series of plumbline_job_info.
@@ -244,6 +350,7 @@ func (c *Controller) untrack(js *jobState) {
 	if c.jobs[js.id] == js {
 		delete(c.jobs, js.id)
 	}
+	c.touchLocked(js.id)
 	c.mu.Unlock()
 	c.o.Metrics.JobInfo.DeleteLabelValues(js.podName, js.job.ID, js.job.SizeClass)
 	select {

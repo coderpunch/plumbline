@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -143,6 +145,40 @@ func TestCaptureResume(t *testing.T) {
 	}
 }
 
+// TestCaptureResumeRetried (Spec 5.11.1: "The controller follows pods/log
+// of the container renovate ... from the Pod start" and stores each chunk
+// within about 1 s; the chunks are the fallback log of Spec 5.11.2). A read
+// of the stored chunks that fails once at the container start is tried
+// again: the capture still stores the lines, and the failure counts in
+// plumbline_log_capture_errors_total{kind="store"}.
+func TestCaptureResumeRetried(t *testing.T) {
+	var calls atomic.Int32
+	h := newHarness(t, func(o *Options) {
+		o.Resume = func(context.Context, uuid.UUID, int) (int, time.Time, error) {
+			if calls.Add(1) == 1 {
+				return 0, time.Time{}, errBoom
+			}
+			return 0, time.Time{}, nil
+		}
+	})
+	h.run()
+	cl := h.claim("app", 1)
+	w := h.logs.pipe(podName(cl.JobID))
+	h.start(cl)
+	h.setStatus(cl.JobID, running)
+	go func() { _, _ = w.Write([]byte(stamp(time.Now(), "a line after the database blip"))) }()
+	h.eventually("a chunk after the failed read", func() bool { return len(h.q.snapshot().chunks) > 0 })
+	if text := decodeChunks(t, h.q.snapshot().chunks); text != "a line after the database blip\n" {
+		t.Fatalf("stored %q", text)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("Resume calls = %d, want 2", n)
+	}
+	if v := h.counter("plumbline_log_capture_errors_total", map[string]string{"kind": "store"}); v != 1 {
+		t.Fatalf("plumbline_log_capture_errors_total{kind=store} = %v, want 1", v)
+	}
+}
+
 // TestLongLineCut (Spec 5.11.1): the controller cuts a line longer than
 // 1 MiB.
 func TestLongLineCut(t *testing.T) {
@@ -274,4 +310,85 @@ func TestLongLineRedaction(t *testing.T) {
 			_ = w.Close()
 		})
 	}
+}
+
+// TestCaptureStreamCutInLine (Spec 5.11.1: "Before it stores a chunk, it
+// replaces the exact bytes of the secrets that it knows with **redacted**"
+// and "the new leader follows the log again with sinceTime. It drops the
+// lines whose timestamp is not later than the last stored line"; Spec
+// 11.3.2 rule 10): a pods/log stream that breaks in the middle of a line
+// cuts a secret, so the exact replace cannot match the part that came. The
+// part is not stored and does not move sinceTime: after the reconnect the
+// full line comes again and is stored once, redacted. At the end of the
+// log, a last line without its end is stored only without the bytes where a
+// part of a secret can be, unless the stream ended normally (io.EOF).
+func TestCaptureStreamCutInLine(t *testing.T) {
+	const secretLine = `{"msg":"token ghs_jobtoken0001 end"}`
+	cutLine := secretLine[:strings.Index(secretLine, "ghs_jobtoken0001")+8] // `... ghs_jobt`
+	t0 := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+	cases := []struct {
+		name string
+		// do writes the log of the job; w is the first stream.
+		do func(h *harness, id uuid.UUID, w *io.PipeWriter)
+		// want is the stored text; it never holds a part of the token.
+		want string
+	}{
+		{"reconnect after a cut in a line", func(h *harness, id uuid.UUID, w *io.PipeWriter) {
+			_, _ = w.Write([]byte(stamp(t0, "before") + strings.TrimSuffix(stamp(t0.Add(time.Second), cutLine), "\n")))
+			h.eventually("the line before the cut", func() bool {
+				return strings.Contains(decodeChunks(h.t, h.q.snapshot().chunks), "before\n")
+			})
+			w2 := h.logs.pipe(podName(id)) // the stream of the reconnect
+			_ = w.CloseWithError(io.ErrUnexpectedEOF)
+			_, _ = w2.Write([]byte(stamp(t0.Add(time.Second), secretLine) + stamp(t0.Add(2*time.Second), "after")))
+			h.eventually("the line after the reconnect", func() bool {
+				return strings.Contains(decodeChunks(h.t, h.q.snapshot().chunks), "after\n")
+			})
+		}, "before\n" + `{"msg":"token ` + logstore.Redacted + ` end"}` + "\nafter\n"},
+		{"cut in the last line", func(h *harness, id uuid.UUID, w *io.PipeWriter) {
+			_, _ = w.Write([]byte(stamp(t0, "before") + strings.TrimSuffix(stamp(t0.Add(time.Second), cutLine), "\n")))
+			h.endContainer(id)
+			_ = w.CloseWithError(io.ErrUnexpectedEOF)
+		}, "before\n"},
+		{"last line without its end at io.EOF", func(h *harness, id uuid.UUID, w *io.PipeWriter) {
+			_, _ = w.Write([]byte(stamp(t0, "before") + strings.TrimSuffix(stamp(t0.Add(time.Second), "the last line"), "\n")))
+			h.endContainer(id)
+			_ = w.Close()
+		}, "before\nthe last line\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, func(o *Options) { o.Timings.CaptureDrain = 3 * time.Second })
+			h.run()
+			cl := h.claim("app", 1)
+			w := h.logs.pipe(podName(cl.JobID))
+			h.start(cl)
+			h.setStatus(cl.JobID, running)
+			h.eventually("the capture follows", func() bool {
+				h.logs.mu.Lock()
+				defer h.logs.mu.Unlock()
+				return h.logs.follow > 0
+			})
+			tc.do(h, cl.JobID, w)
+			if strings.Contains(tc.name, "last line") {
+				h.waitEnd(cl.JobID)
+			}
+			got := decodeChunks(t, h.q.snapshot().chunks)
+			if strings.Contains(got, "ghs_jobt") {
+				t.Fatalf("a stored chunk holds a part of the token: %q", got)
+			}
+			if got != tc.want {
+				t.Fatalf("stored %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// endContainer ends the container of a running job and waits until the
+// controller sees the end, while the log stream is still open.
+func (h *harness) endContainer(id uuid.UUID) {
+	h.t.Helper()
+	js := h.c.tracked(id)
+	h.setStatus(id, ended(corev1.PodSucceeded, 0, "Completed"))
+	h.eventually("the controller sees the end", func() bool { return h.c.containerEnded(js) })
 }

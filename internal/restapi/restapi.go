@@ -409,11 +409,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if rt != nil {
 		label = rt.template
 	}
+	c := &call{w: sw, r: r, rt: rt, params: params, mode: mode}
 	defer func() {
 		h.observe(listenerOf(r), label, r.Method, sw.code(), start)
 		if h.cfg.Server.RequestLogger {
-			h.log.Info("request", "requestId", reqID, "method", r.Method, "route", label,
-				"status", sw.code(), "durationMs", h.now().Sub(start).Milliseconds())
+			// Spec 10.6 rule 3: the one debug line of the request. The
+			// listener middleware writes no line for these paths
+			// (server.RouteSkip), so the line has the route template and
+			// the principal kind that only this handler knows.
+			h.log.Debug("http request", "request_id", reqID, "method", r.Method, "route", label,
+				"status", sw.code(), "duration_ms", h.now().Sub(start).Milliseconds(), "caller", callerKind(c.p))
 		}
 	}()
 
@@ -427,7 +432,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	c := &call{w: sw, r: r, rt: rt, params: params, mode: mode}
 	if !h.open(rt.gate) {
 		if rt.gate == gateMetrics {
 			writeHTML404(sw)
@@ -461,6 +465,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := rt.serve(h, c); err != nil {
 		h.fail(c, err)
 	}
+}
+
+// CallerNone is the kind of caller of a request without a valid credential
+// in the request log line (Spec 10.6 rule 3).
+const CallerNone = "none"
+
+// callerKind is the kind of caller of the request log line: the
+// Principal.Kind (Spec 8.1), or CallerNone.
+func callerKind(p *auth.Principal) string {
+	if p == nil {
+		return CallerNone
+	}
+	return p.Kind
 }
 
 // isRESTPath reports the paths with Cache-Control: no-store (Spec 7.2).

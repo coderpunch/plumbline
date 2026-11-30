@@ -3,7 +3,7 @@
 # Sections 5.3.3, 5.3.4 and 5.16.5; KT-03 runs the same checks in kind). It
 # runs the real wrapper with a fake renovate CLI, a fake validator, a fake
 # curl and a temporary job directory, and checks the CA bundle, the exported
-# names, the uploads, the mode validate and the exit codes.
+# names, the DAD wait, the uploads, the mode validate and the exit codes.
 #
 # It changes /usr/local/sbin, /plumbline and /tmp. Thus it runs only in the
 # disposable container of run.sh.
@@ -37,14 +37,15 @@ mkdir -p /fakebin
 cat > /fakebin/curl <<'FAKE'
 #!/bin/bash
 # fake curl: records each call in /work/calls/NNN and answers from /work.
-out="" upload="" maxtime="" url="" headers=()
+out="" upload="" maxtime="" retry="" url="" headers=()
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
     -w) shift 2 ;;
     -T) upload="$2"; shift 2 ;;
     --max-time) maxtime="$2"; shift 2 ;;
-    --proto|--retry) shift 2 ;;
+    --retry) retry="$2"; shift 2 ;;
+    --proto) shift 2 ;;
     -H) if [[ "$2" == @* ]]; then
           while IFS= read -r h || [ -n "$h" ]; do headers+=("$h"); done < "${2#@}"
         else headers+=("$2"); fi
@@ -64,6 +65,7 @@ echo $((n + 1)) > /work/calls.n
   echo "method=$method"
   echo "url=$url"
   echo "maxtime=$maxtime"
+  echo "retry=$retry"
   echo "SSL_CERT_FILE=${SSL_CERT_FILE:-}"
   echo "CURL_CA_BUNDLE=${CURL_CA_BUNDLE:-}"
   for h in "${headers[@]}"; do echo "header=$h"; done
@@ -87,11 +89,13 @@ cat > /usr/local/sbin/renovate <<'FAKE'
 FAKE_EXIT=0 FAKE_SLEEP=0 FAKE_FINISHED=1 FAKE_CACHE=keep FAKE_LOG_BYTES=0 FAKE_REPORT_BYTES=0 FAKE_KILL=0
 . /work/behavior
 env | sort > /work/renovate.env
-touch /work/renovate.started
+date +%s%3N > /work/renovate.started # the start time in ms (the DAD tests)
 mkdir -p "$(dirname "$LOG_FILE")" /tmp/plumbline
 echo "{\"level\":20,\"msg\":\"token ghs_testjobtoken0123456789 and short7x\"}" >> "$LOG_FILE"
 if [ "$FAKE_LOG_BYTES" -gt 0 ]; then head -c "$FAKE_LOG_BYTES" /dev/zero | tr '\0' 'x' >> "$LOG_FILE"; echo >> "$LOG_FILE"; fi
+[ -f /work/log.extra ] && cat /work/log.extra >> "$LOG_FILE"
 echo '{"problems":[],"note":"jobapitoken-0123456789abcdef"}' > /tmp/plumbline/report.json
+[ -f /work/report.extra ] && cat /work/report.extra >> /tmp/plumbline/report.json
 if [ "$FAKE_REPORT_BYTES" -gt 0 ]; then head -c "$FAKE_REPORT_BYTES" /dev/zero | tr '\0' 'y' >> /tmp/plumbline/report.json; fi
 if [ "$FAKE_CACHE" = change ]; then
   mkdir -p "$(dirname "$CACHE_FILE")"
@@ -141,6 +145,8 @@ PLUMBLINE_REPORT_FILE=/tmp/plumbline/report.json
 PLUMBLINE_LOG_MAX_BYTES=134217728
 PLUMBLINE_REPORT_MAX_BYTES=16777216
 PLUMBLINE_CACHE_MAX_BYTES=33554432
+PLUMBLINE_CACHE_RESTORE_TIMEOUT=45
+PLUMBLINE_CACHE_UPLOAD_ATTEMPTS=5
 PLUMBLINE_DISK_WARN_THRESHOLD=70
 PLUMBLINE_DISK_FILTERS=/dev/** ^overlay$
 EOF
@@ -209,13 +215,19 @@ first="$(call 0)"
 check "the first connection is the repository cache GET" grep -q '^method=GET' <<< "$first"
 check "the first connection has SSL_CERT_FILE" grep -q '^SSL_CERT_FILE=/tmp/plumbline-ca-bundle.crt$' <<< "$first"
 check "the first connection has CURL_CA_BUNDLE" grep -q '^CURL_CA_BUNDLE=/tmp/plumbline-ca-bundle.crt$' <<< "$first"
-check "the GET has --max-time 30" grep -q '^maxtime=30$' <<< "$first"
+# Section 6.2 step 1: the timeout is depot.state.restoreTimeout (45 s in this env file).
+check "the GET has --max-time of PLUMBLINE_CACHE_RESTORE_TIMEOUT" grep -q '^maxtime=45$' <<< "$first"
 check "the GET has the job API token" grep -q "^header=Authorization: Bearer $API_TOKEN\$" <<< "$first"
 order="$(put_order)"
 [ "$order" = "/job/v1/repo-cache /job/v1/stats /job/v1/log /job/v1/report /job/v1/repo-cache" ] || fail "call order: $order"
 for ((i = 1; i < $(ncalls); i++)); do
   c="$(call "$i")"
   grep -q '^maxtime=300$' <<< "$c" || fail "upload $i has no --max-time 300"
+  # Section 6.2 step 6: the repository cache upload tries depot.state.uploadAttempts
+  # times at most (5 here); the other uploads 3 times (Section 5.3.4 step 7).
+  want_retry=2
+  grep -q '^url=.*/job/v1/repo-cache$' <<< "$c" && want_retry=4
+  grep -q "^retry=$want_retry\$" <<< "$c" || fail "upload $i has not --retry $want_retry"
   grep -q '^header=Content-Encoding: gzip$' <<< "$c" || fail "upload $i has no gzip encoding"
   grep -q "^header=Authorization: Bearer $API_TOKEN\$" <<< "$c" || fail "upload $i has no token"
 done
@@ -272,10 +284,71 @@ sed -i 's/^PLUMBLINE_LOG_MAX_BYTES=.*/PLUMBLINE_LOG_MAX_BYTES=1000/; s/^PLUMBLIN
 printf 'FAKE_LOG_BYTES=5000\nFAKE_REPORT_BYTES=5000\n' > "$WORK/behavior"
 run_wrapper
 expect_rc 0
-check "a large log keeps its end" test "$(upload_text log | wc -c)" -eq 1000
+# The last 1000 bytes start inside the line of 5000 x; the kept end starts after its line feed.
+check "a large log keeps its end from the first whole line" \
+  test "$(upload_text log)" = '{"level":30,"msg":"Repository finished","result":"done"}'
 check "a cut log has Plumbline-Truncated" grep -q '^header=Plumbline-Truncated: true$' <<< "$(call 2)"
 uploaded report && fail "a report over the cap went up"
 check "the skipped report is logged" grep -q 'upload /job/v1/report skipped: over the size cap' "$WORK/stdout"
+
+reset "job mode: a cut inside a secret value uploads no part of it (Section 5.3.3 step 7, Section 5.11.3)"
+sed -i 's/^PLUMBLINE_LOG_MAX_BYTES=.*/PLUMBLINE_LOG_MAX_BYTES=1000/' "$JOB/env"
+printf 'FAKE_FINISHED=0\n' > "$WORK/behavior"
+# The token has 26 bytes. The last 1000 bytes of the log start 10 bytes into it:
+# 16 bytes of the token, '"}', a line feed, 980 bytes of z and a line feed.
+filler="$(head -c 980 /dev/zero | tr '\0' 'z')"
+printf '{"msg":"a tool printed %s"}\n%s\n' "$JOB_TOKEN" "$filler" > "$WORK/log.extra"
+run_wrapper
+expect_rc 0
+log="$(upload_text log)"
+check "the cut log is the whole lines after the cut" test "$log" = "$filler"
+grep -q 'token0123456789' <<< "$log" && fail "a part of the job token is in the uploaded log"
+check "a cut log has Plumbline-Truncated" grep -q '^header=Plumbline-Truncated: true$' <<< "$(call 2)"
+
+reset "job mode: the redaction of 8-byte values keeps a cut log at or under the cap"
+sed -i 's/^PLUMBLINE_LOG_MAX_BYTES=.*/PLUMBLINE_LOG_MAX_BYTES=1000/' "$JOB/env"
+printf 'FAKE_FINISHED=0\n' > "$WORK/behavior"
+printf 'secret08\n' >> "$JOB/redact"
+line="$(printf 'secret08%.0s' $(seq 10))"
+redacted_line="$(printf '**redacted**%.0s' $(seq 10))"
+for _ in $(seq 40); do echo "$line"; done > "$WORK/log.extra"
+run_wrapper
+expect_rc 0
+upload_text log > "$WORK/log.up"
+check "the redacted log is at or under the cap" test "$(wc -c < "$WORK/log.up")" -le 1000
+check "the redacted log keeps whole lines to the end" test "$(sort -u "$WORK/log.up")" = "$redacted_line"
+check "the redacted log is not empty" test "$(wc -l < "$WORK/log.up")" -ge 1
+grep -q 'secret08' "$WORK/log.up" && fail "an 8-byte value is in the uploaded log"
+check "a cut log has Plumbline-Truncated" grep -q '^header=Plumbline-Truncated: true$' <<< "$(call 2)"
+
+reset "job mode: a redact value that is a part of a longer value leaves no part of the longer one"
+# Spec 11.3.2 rule 10: the redact list has the secrets in key order, so the shorter value can come first.
+printf 'tok-12345678\ntok-12345678-second-part-secret\n' >> "$JOB/redact"
+echo '{"msg":"a tool printed tok-12345678-second-part-secret and tok-12345678"}' > "$WORK/log.extra"
+run_wrapper
+expect_rc 0
+log="$(upload_text log)"
+check "both values are redacted" grep -q 'printed \*\*redacted\*\* and \*\*redacted\*\*"' <<< "$log"
+grep -q 'second-part-secret' <<< "$log" && fail "a part of the longer value is in the uploaded log"
+
+reset "job mode: a report that the redaction makes larger than the cap does not go up"
+sed -i 's/^PLUMBLINE_REPORT_MAX_BYTES=.*/PLUMBLINE_REPORT_MAX_BYTES=1000/' "$JOB/env"
+printf 'secret08\n' >> "$JOB/redact"
+printf 'secret08%.0s' $(seq 100) > "$WORK/report.extra"
+run_wrapper
+expect_rc 0
+check "the report is at or under the cap before the redaction" test "$(wc -c < /tmp/plumbline/report.json)" -le 1000
+uploaded report && fail "a report over the cap after the redaction went up"
+check "the skipped report is logged" grep -q 'upload /job/v1/report skipped: over the size cap' "$WORK/stdout"
+
+reset "job mode: a cut log without a whole line does not go up"
+sed -i 's/^PLUMBLINE_LOG_MAX_BYTES=.*/PLUMBLINE_LOG_MAX_BYTES=1000/' "$JOB/env"
+printf 'FAKE_FINISHED=0\n' > "$WORK/behavior"
+head -c 5000 /dev/zero | tr '\0' 'q' > "$WORK/log.extra"
+run_wrapper
+expect_rc 0
+uploaded log && fail "a cut log without a whole line went up"
+check "the skipped log is logged" grep -q 'upload /job/v1/log skipped: no whole line in the kept end' "$WORK/stdout"
 
 reset "job mode: depot-kv reachable keeps RENOVATE_REDIS_URL"
 /usr/local/renovate/node -e 'require("net").createServer((s) => s.end()).listen(6390, "127.0.0.1")' &
@@ -324,6 +397,59 @@ expect_rc 143
 [ "$(ncalls)" -eq 1 ] || fail "$(ncalls) calls, want only the cache GET"
 check "the wrapper logs the early SIGTERM" grep -q 'SIGTERM before the CLI start' "$WORK/stdout"
 
+# IPv6 DAD (Section 5.3.3 step 2, KT-03): the wrapper waits until no address
+# of /proc/net/if_inet6 has the flag IFA_F_TENTATIVE (0x40), at most 10 s,
+# then warns and goes on. The wrapper keeps its fixed path (Section 5.3.4).
+# Design choice: the test does not make a tentative address in the kernel
+# (a kernel with ipv6.disable=1 has no /proc/net/if_inet6, and the base image
+# has no ip tool). It writes the file in the kernel format instead: the
+# wrapper reads it with a redirection of its own shell, so it runs as PID 1
+# of a new PID and mount namespace, where /proc/1/net is /work/procnet.
+write_inet6() { # $1 flags of the two addresses of eth0 (2 hex digits); lo is permanent (0x80)
+  { printf '00000000000000000000000000000001 01 80 10 80       lo\n'
+    printf 'fe80000000000000a8bbccfffedd0001 02 40 20 %s     eth0\n' "$1"
+    printf '20010db8000000000000000000000001 02 40 00 %s     eth0\n' "$1"; } > /work/procnet/.new
+  mv /work/procnet/.new /work/procnet/if_inet6
+}
+run_wrapper_dad() { # sets rc, t0 (ms) and started (ms, the CLI start)
+  t0="$(date +%s%3N)"
+  unshare --pid --fork --mount --mount-proc bash -c \
+    'mount --bind /work/procnet /proc/1/net && exec env -i PATH=/fakebin:/usr/local/sbin:/usr/bin:/bin PLUMBLINE_JOB_DIR="$1" bash "$2"' \
+    _ "$JOB" "$WRAPPER" > "$WORK/stdout" 2> "$WORK/stderr"
+  rc=$?
+  started="$(cat "$WORK/renovate.started" 2>/dev/null || echo 0)"
+}
+dad_warning='"level":40,"msg":"an IPv6 address is still tentative after 10 s"'
+
+reset "DAD: no tentative address, no wait"
+mkdir -p /work/procnet
+write_inet6 80
+run_wrapper_dad
+expect_rc 0
+check "the CLI starts within 3 s" test "$((started - t0))" -lt 3000
+grep -qF "$dad_warning" "$WORK/stdout" && fail "a DAD warning without a tentative address"
+
+reset "DAD: the wrapper waits until the tentative addresses are ready"
+mkdir -p /work/procnet
+write_inet6 40
+( sleep 1; date +%s%3N > /work/dad.ready; write_inet6 80 ) &
+run_wrapper_dad
+wait
+expect_rc 0
+check "the CLI starts after DAD ends" test "$started" -ge "$(cat /work/dad.ready)"
+check "the CLI starts within 5 s" test "$((started - t0))" -lt 5000
+grep -qF "$dad_warning" "$WORK/stdout" && fail "a DAD warning, although DAD ended after 1 s"
+
+reset "DAD: still tentative after 10 s gives a warning and the CLI runs"
+mkdir -p /work/procnet
+write_inet6 40
+run_wrapper_dad
+expect_rc 0
+check "the wrapper warns after 10 s" grep -qF "$dad_warning" "$WORK/stdout"
+check "the wait is at least 10 s" test "$((started - t0))" -ge 10000
+check "the wait is not much more than 10 s" test "$((started - t0))" -lt 13000
+check "the CLI ran" uploaded log
+
 # Exit code 80: the job input is not usable (Section 5.3.3).
 bad_input() { # $1 name, $2 command that breaks the input, rest: env of the wrapper
   local name="$1" breaker="$2"; shift 2
@@ -345,6 +471,8 @@ bad_input "job-token is absent" 'rm "$JOB/job-token"'
 bad_input "PLUMBLINE_JOB_ID is absent" 'sed -i "/^PLUMBLINE_JOB_ID=/d" "$JOB/env"'
 bad_input "LOG_FILE is absent" 'sed -i "/^LOG_FILE=/d" "$JOB/env"'
 bad_input "PLUMBLINE_MODE is not job or validate" ':' PLUMBLINE_MODE=bogus
+bad_input "PLUMBLINE_CACHE_RESTORE_TIMEOUT is absent" 'sed -i "/^PLUMBLINE_CACHE_RESTORE_TIMEOUT=/d" "$JOB/env"'
+bad_input "PLUMBLINE_CACHE_UPLOAD_ATTEMPTS is 0" 'sed -i "s/^PLUMBLINE_CACHE_UPLOAD_ATTEMPTS=.*/PLUMBLINE_CACHE_UPLOAD_ATTEMPTS=0/" "$JOB/env"'
 
 reset "mode job by name"
 run_wrapper PLUMBLINE_MODE=job

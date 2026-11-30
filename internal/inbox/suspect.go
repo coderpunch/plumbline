@@ -152,14 +152,14 @@ func (w *Worker) suspectCheck(ctx context.Context, c pushCandidate) {
 	switch {
 	case err != nil:
 		if !errors.Is(err, context.Canceled) {
-			w.log.Warn("inbox: suspect push check failed", "repository", c.repoName, "delivery", c.deliveryID, "error", err.Error())
+			w.log.Warn("inbox: suspect push check failed", "repo", c.repoName, "delivery_id", c.deliveryID, "error", err.Error())
 		}
 	case !ok:
 		if w.o.SuspectPush != nil {
 			w.o.SuspectPush.Inc()
 		}
 		w.log.Warn("suspect push: the bot pushed to the default branch without a merged bot pull request",
-			"repository", c.repoName, "commit", c.after, "delivery", c.deliveryID)
+			"repo", c.repoName, "commit", c.after, "delivery_id", c.deliveryID)
 	}
 }
 

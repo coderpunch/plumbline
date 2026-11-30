@@ -37,6 +37,8 @@ func (c *Controller) adopt(ctx context.Context, f queue.Fence) error {
 	if t == nil {
 		return queue.ErrNotLeader
 	}
+	seq0 := c.adoptSeq()
+	defer c.adoptDone()
 	rows, err := c.o.Queue.ListActive(ctx)
 	if err != nil {
 		return err
@@ -71,24 +73,24 @@ func (c *Controller) adopt(ctx context.Context, f queue.Fence) error {
 		pod, sec := pods[key], secrets[key]
 		delete(pods, key)
 		delete(secrets, key)
-		if c.busy(a.JobID) {
+		if c.skip(a.JobID, seq0) {
 			continue
 		}
-		if err := c.adoptRow(ctx, t, a, pod, sec); err != nil {
+		if err := c.adoptRow(ctx, t, seq0, a, pod, sec); err != nil {
 			if errors.Is(err, queue.ErrNotLeader) {
 				return err
 			}
-			c.o.Log.Warn("lifecycle: adoption of a job failed", "job", key, "error", err.Error())
+			c.o.Log.Warn("lifecycle: adoption of a job failed", "job_id", key, "error", err.Error())
 		}
 	}
 	for key, pod := range pods {
 		id, err := model.ParseJobID(key)
-		if err != nil || c.busy(id.UUID()) {
+		if err != nil || c.skip(id.UUID(), seq0) {
 			continue
 		}
 		// Pod without an active row: revoke the tokens from the Secret and
 		// delete the Pod and the Secret.
-		c.o.Log.Warn("lifecycle: Pod without an active job row", "event", "orphan-pod", "job", key, "pod", pod.Name)
+		c.o.Log.Warn("lifecycle: Pod without an active job row", "event", "orphan-pod", "job_id", key, "pod", pod.Name)
 		js := newJobState(ClaimedJob{ID: key, Repository: pod.Annotations[jobpod.AnnotRepo]}, id.UUID())
 		if sec := secrets[key]; sec != nil {
 			js.tokens, _ = secretTokens(sec, nil, nil)
@@ -96,12 +98,12 @@ func (c *Controller) adopt(ctx context.Context, f queue.Fence) error {
 		delete(secrets, key)
 		c.revokeTokens(ctx, js)
 		if err := c.deleteObjects(ctx, js, nil); err != nil {
-			c.o.Log.Warn("lifecycle: delete of an orphan Pod failed", "job", key, "error", err.Error())
+			c.o.Log.Warn("lifecycle: delete of an orphan Pod failed", "job_id", key, "error", err.Error())
 		}
 	}
 	for key, sec := range secrets {
 		id, err := model.ParseJobID(key)
-		if err != nil || c.busy(id.UUID()) || len(sec.OwnerReferences) > 0 {
+		if err != nil || c.skip(id.UUID(), seq0) || len(sec.OwnerReferences) > 0 {
 			continue // a Secret with an owner goes with its Pod (garbage collector)
 		}
 		// Secret without an owner and without a Pod: revoke, then delete.
@@ -109,18 +111,24 @@ func (c *Controller) adopt(ctx context.Context, f queue.Fence) error {
 		js.tokens, _ = secretTokens(sec, nil, nil)
 		c.revokeTokens(ctx, js)
 		if err := c.deleteSecret(ctx, sec.Name); err != nil {
-			c.o.Log.Warn("lifecycle: delete of an orphan Secret failed", "job", key, "error", err.Error())
+			c.o.Log.Warn("lifecycle: delete of an orphan Secret failed", "job_id", key, "error", err.Error())
 		}
 	}
 	return nil
 }
 
-// adoptRow handles one active row with its Pod and Secret (each may be nil).
-func (c *Controller) adoptRow(ctx context.Context, t *term, a queue.ActiveJob, pod *corev1.Pod, sec *corev1.Secret) error {
+// adoptRow handles one active row of the snapshot at seq0 with its Pod and
+// Secret (each may be nil). It first reserves the job (reserve), so it acts
+// only on a row that no Start or end changed after the snapshot, and a
+// Start that comes later finds the job tracked.
+func (c *Controller) adoptRow(ctx context.Context, t *term, seq0 uint64, a queue.ActiveJob, pod *corev1.Pod, sec *corev1.Secret) error {
 	f := t.f
 	job := c.rowJob(a, pod, f.Epoch)
 	js := newJobState(job, a.JobID)
 	js.state, js.cancelReq = a.State, a.Cancel
+	if !c.reserve(t, js, seq0) {
+		return nil
+	}
 	if sec != nil {
 		var presets []string
 		if tn, _ := c.tenantOf(a.TenantID); tn != nil {
@@ -134,6 +142,11 @@ func (c *Controller) adoptRow(ctx context.Context, t *term, a queue.ActiveJob, p
 		if v := sec.Data[jobconfig.KeyJobToken]; len(v) > 0 {
 			c.o.Redact(v)
 		}
+		// Spec 10.6 rule 5: the redact key of the adopted job (its tenant
+		// secrets as another replica read them).
+		for _, v := range js.secrets {
+			c.o.Redact(v)
+		}
 	}
 	if a.StartedAt != nil {
 		js.startedAt = *a.StartedAt
@@ -145,16 +158,15 @@ func (c *Controller) adoptRow(ctx context.Context, t *term, a queue.ActiveJob, p
 			js.stop = CancelSystem
 		}
 	}
-	log := c.o.Log.With("job", job.ID, "repository", job.Repository, "state", string(a.State))
+	log := c.o.Log.With("job_id", job.ID, "repo", job.Repository, "state", string(a.State))
 
 	if pod == nil {
 		// Row without a Pod: revoke the tokens if the Secret exists, delete
 		// the Secret, map infra-failure (rule 5; rule 4 for a claimed row)
 		// and run the retry of Spec 5.10.2.
 		log.Warn("lifecycle: adoption found an active row without a Pod")
-		js.ending = true // before track: the supervisor stays out
-		c.track(js)
-		t.wg.Go(func() {
+		js.ending = true
+		c.runIn(t, js, func() {
 			_, err := c.conclude(t.ctx, f, js, ending{
 				pod: jobpod.PodFacts{ReachedRunning: a.State != model.JobClaimed, DeletedByOther: true},
 			})
@@ -179,12 +191,13 @@ func (c *Controller) adoptRow(ctx context.Context, t *term, a queue.ActiveJob, p
 			TokenExpiresAt: time.Now().Add(time.Hour), SizeClass: model.SizeClass(job.SizeClass),
 		})
 		if err != nil && !errors.Is(err, queue.ErrStateChanged) {
+			c.untrack(js)
 			return err
 		}
 		js.state = model.JobStarting
 	}
 	log.Info("lifecycle: adopted a job Pod")
-	c.track(js)
+	c.runIn(t, js, func() { c.supervise(t, js) })
 	return nil
 }
 

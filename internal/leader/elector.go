@@ -121,7 +121,7 @@ func (e *LeaseElector) lead(ctx context.Context, h Handler, term Term, sent time
 	e.mu.Lock()
 	e.leading, e.fence, e.lastOK = true, f, sent
 	e.mu.Unlock()
-	e.log.Info("lease taken", "epoch", f.Epoch, "startup", term.Startup)
+	e.log.Info("lease taken", "lease_epoch", f.Epoch, "startup", term.Startup)
 	if e.cfg.OnTake != nil {
 		e.cfg.OnTake(term)
 	}
@@ -137,7 +137,11 @@ func (e *LeaseElector) lead(ctx context.Context, h Handler, term Term, sent time
 	lastOK := sent
 	stepDown := time.NewTimer(time.Until(lastOK.Add(t.StepDown())))
 	defer stepDown.Stop()
-	renew := time.NewTicker(t.RenewEvery)
+	// Spec 3.4.1, Spec 3.4.2: the renewals are counted from the send time
+	// of the last take or renewal, not from the end of a slow take or of
+	// OnTake. So each renewal gets one full interval before the step-down.
+	// A zero or negative duration fires at once.
+	renew := time.NewTimer(time.Until(lastOK.Add(t.RenewEvery)))
 	defer renew.Stop()
 	lost := false
 	reason := ""
@@ -162,9 +166,12 @@ loop:
 			rctx, rcancel := context.WithDeadline(termCtx, lastOK.Add(t.StepDown()))
 			_, ok, err := e.cfg.Store.Renew(rctx, f, t.TTL)
 			rcancel()
+			// The next renewal goes one interval after the send time of
+			// this one, also after a failure.
+			renew.Reset(time.Until(s.Add(t.RenewEvery)))
 			if err != nil {
 				if ctx.Err() == nil {
-					e.log.Warn("lease renewal failed", "epoch", f.Epoch, "error", err.Error())
+					e.log.Warn("lease renewal failed", "lease_epoch", f.Epoch, "error", err.Error())
 				}
 				continue
 			}
@@ -188,14 +195,14 @@ loop:
 	e.mu.Unlock()
 	cancel()
 	<-done
-	e.log.Info("lease term ended", "epoch", f.Epoch, "reason", reason)
+	e.log.Info("lease term ended", "lease_epoch", f.Epoch, "reason", reason)
 	if !lost {
 		// Spec 3.4.2: release after the handler stopped, so that the standby
 		// can take the lease at once. A release that fails or finds no row
 		// is harmless: the lease then expires after its TTL.
 		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), t.RenewEvery)
 		if err := e.cfg.Store.Release(rctx, f); err != nil {
-			e.log.Warn("lease release failed", "epoch", f.Epoch, "error", err.Error())
+			e.log.Warn("lease release failed", "lease_epoch", f.Epoch, "error", err.Error())
 		}
 		rcancel()
 	}

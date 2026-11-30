@@ -184,6 +184,8 @@ func TestGoldenJobSecret(t *testing.T) {
 		"OSV_OFFLINE_DATABASE_URL=https://depot-http.plumbline.svc:8443/m/github.com/renovatebot/osv-offline/releases/latest/download/osv-offline.zip",
 		"PLUMBLINE_JOB_ID=" + testJobID,
 		"PLUMBLINE_REPO_CACHE_FILE=/tmp/renovate/cache/renovate/repository/github/coderpunch/h3xinfra-apps.json",
+		"PLUMBLINE_CACHE_RESTORE_TIMEOUT=" + strconv.FormatFloat(d.Depot.State.RestoreTimeout.Seconds(), 'f', -1, 64),
+		"PLUMBLINE_CACHE_UPLOAD_ATTEMPTS=" + strconv.Itoa(d.Depot.State.UploadAttempts),
 		"PLUMBLINE_REPORT_FILE=/tmp/plumbline/report.json",
 		"PLUMBLINE_LOG_MAX_BYTES=" + strconv.FormatInt(d.Limits.Uploads.LogMaxBytes.Bytes(), 10),
 		"PLUMBLINE_REPORT_MAX_BYTES=" + strconv.FormatInt(d.Limits.Uploads.ReportMaxBytes.Bytes(), 10),

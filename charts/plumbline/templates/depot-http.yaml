@@ -60,6 +60,7 @@ spec:
       annotations:
         {{- include "plumbline.podAnnotations" (list $ $comp) | nindent 8 }}
     spec:
+      serviceAccountName: {{ include "plumbline.fullname" (list $ $comp) }}
       automountServiceAccountToken: false
       {{- include "plumbline.podCommon" (list $ $comp) | nindent 6 }}
       {{- include "plumbline.spread" (list $ $comp) | nindent 6 }}
@@ -73,7 +74,7 @@ spec:
           ports:
             - {name: mirror, containerPort: 8443, protocol: TCP}
             - {name: admin, containerPort: 8445, protocol: TCP}
-            - {name: metrics, containerPort: 9090, protocol: TCP}
+            - {name: metrics, containerPort: {{ include "plumbline.port" (list $ "metricsPort") }}, protocol: TCP}
           {{- include "plumbline.probes" "metrics" | nindent 10 }}
           resources:
             {{- toYaml $vals.resources | nindent 12 }}

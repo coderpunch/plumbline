@@ -3,6 +3,7 @@ package restapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -103,6 +104,16 @@ func TestEnqueueRepoJob(t *testing.T) {
 		{"removed", `{"repository":"gone/repo"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
 		{"suspended", `{"repository":"susp/repo"}`, 404, "installation-suspended", MessageRepoNotInstalled},
 		{"too large", `{"repository":"` + strings.Repeat("a", BodyLimit) + `"}`, 400, "body-too-large", ""},
+		// Spec 7.3.2, Spec 11.5.5 TM-22: each checkedBranches item is checked
+		// before the enqueue; a bad item is a client error, not 500.
+		{"branch NUL", `{"repository":"coderpunch/h3xinfra","checkedBranches":["a\u0000b"]}`, 400, "invalid-body", ""},
+		{"branch control", `{"repository":"coderpunch/h3xinfra","checkedBranches":["a\nb"]}`, 400, "invalid-body", ""},
+		{"branch DEL", `{"repository":"coderpunch/h3xinfra","checkedBranches":["a\u007fb"]}`, 400, "invalid-body", ""},
+		{"branch empty", `{"repository":"coderpunch/h3xinfra","checkedBranches":["main",""]}`, 400, "invalid-body", ""},
+		{"branch long", `{"repository":"coderpunch/h3xinfra","checkedBranches":["` + strings.Repeat("b", MaxBranchBytes+1) + `"]}`,
+			400, "invalid-body", ""},
+		{"branches many", `{"repository":"coderpunch/h3xinfra","checkedBranches":` + branchList(MaxCheckedBranches+1) + `}`,
+			400, "invalid-body", ""},
 	}
 	for mode, h := range e.handlers() {
 		for _, tc := range bad {
@@ -127,6 +138,11 @@ func TestEnqueueRepoJob(t *testing.T) {
 		{`{"repository":"coderpunch/h3xinfra"}`, 201, "inserted", MessageJobInserted},
 		{`{"repository":"CODERPUNCH/h3xinfra"}`, 200, "unchanged", MessageJobUnchanged},
 		{`{"repository":"coderpunch/h3xinfra","checkedBranches":["renovate/lodash-4.x"]}`, 200, "updated", MessageJobUpdated},
+		// The bounds themselves pass.
+		{`{"repository":"coderpunch/h3xinfra","checkedBranches":["renovate/lodash-4.x","` +
+			strings.Repeat("b", MaxBranchBytes) + `"]}`, 200, "updated", MessageJobUpdated},
+		{`{"repository":"coderpunch/h3xinfra","checkedBranches":` + branchList(MaxCheckedBranches) + `}`, 200, "updated",
+			MessageJobUpdated},
 	}
 	var jobID string
 	for i, s := range steps {
@@ -158,7 +174,7 @@ func TestEnqueueRepoJob(t *testing.T) {
   FROM plumbline.job WHERE id = $1 AND repo_id = $2 AND state = 'pending'`, jobID, repoID).Scan(&prio, &reason, &by, &branches); err != nil {
 		t.Fatal(err)
 	}
-	if prio != 130 || reason != "api-request" || by != "server-secret" || len(branches) != 1 {
+	if prio != 130 || reason != "api-request" || by != "server-secret" || len(branches) != 2+MaxCheckedBranches {
 		t.Fatalf("job row: %d %s %s %v", prio, reason, by, branches)
 	}
 
@@ -187,7 +203,7 @@ func TestEnqueueRepoJob(t *testing.T) {
 			}
 		}
 	}
-	if okRows != 4 || failed != 2*len(bad) {
+	if okRows != 4+2 || failed != 2*len(bad) {
 		t.Fatalf("audit rows: %d ok, %d failed", okRows, failed)
 	}
 	if w := do(e.strict, "POST", path, `{"repository":"coderpunch/h3xinfra"}`, authBad); w.Code != 401 {
@@ -209,6 +225,13 @@ func TestEnqueueRepoJobPublic(t *testing.T) {
 		wantError(t, do(h, "POST", path, `{"CheckedBranches":["main"]}`, authBearer), 400, "invalid-body")
 		wantError(t, do(h, "POST", path, `null`, authBearer), 400, "invalid-body")
 		wantError(t, do(h, "POST", path, `[]`, authBearer), 400, "invalid-body")
+		// Spec 11.5.5 TM-22: the checkedBranches items are checked as in enqueueRepoJob.
+		wantError(t, do(h, "POST", path, `{"checkedBranches":["a\u0000b"]}`, authBearer), 400, "invalid-body")
+		wantError(t, do(h, "POST", path, `{"checkedBranches":[""]}`, authBearer), 400, "invalid-body")
+		wantError(t, do(h, "POST", path, `{"checkedBranches":["`+strings.Repeat("b", MaxBranchBytes+1)+`"]}`, authBearer),
+			400, "invalid-body")
+		wantError(t, do(h, "POST", path, `{"checkedBranches":`+branchList(MaxCheckedBranches+1)+`}`, authBearer),
+			400, "invalid-body")
 		wantError(t, do(h, "POST", "/api/v1/repos/coderpunch/-/jobs/run", "", authBearer), 400, "invalid-org-repo")
 		wantError(t, do(h, "POST", "/api/v1/repos/coderpunch/none/-/jobs/run", "", authBearer), 404, "repo-not-installed")
 		if w := do(h, "POST", path, "", authBad); w.Code != 401 {
@@ -230,6 +253,15 @@ func TestEnqueueRepoJobPublic(t *testing.T) {
 	if n := e.Int(t, `SELECT count(*) FROM plumbline.audit_log`); n != 0 {
 		t.Fatalf("%d audit rows", n)
 	}
+}
+
+// branchList is a JSON list of n distinct branch names.
+func branchList(n int) string {
+	items := make([]string, n)
+	for i := range items {
+		items[i] = fmt.Sprintf(`"renovate/b-%03d"`, i)
+	}
+	return "[" + strings.Join(items, ",") + "]"
 }
 
 // fixture jobs of the queue, status and detail tests.

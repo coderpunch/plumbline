@@ -100,7 +100,7 @@ const deleteCancelSQL = `DELETE FROM plumbline.job_cancel WHERE job_id = $1`
 // ResolvePendingCancels implements PendingCancelResolver.
 func (q *PG) ResolvePendingCancels(ctx context.Context, f Fence) (int, error) {
 	var n int
-	err := q.fenced(ctx, WriteTimeout, f, func(tx pgx.Tx) error {
+	err := q.fenced(ctx, WriteTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
 		n = 0
 		rows, err := tx.Query(ctx, pendingCancelsSQL)
 		if err != nil {
@@ -151,7 +151,7 @@ func (q *PG) CancelPending(ctx context.Context, id uuid.UUID, actor string) (boo
 		return false, fmt.Errorf("%w: cancel without an actor", ErrInvalid)
 	}
 	var n int64
-	err := inTx(ctx, q.pool, WriteTimeout, func(tx pgx.Tx) error {
+	err := inTx(ctx, q.pool, WriteTimeout, func(ctx context.Context, tx pgx.Tx) error {
 		ct, err := tx.Exec(ctx, cancelPendingSQL, id, actor)
 		n = ct.RowsAffected()
 		return err
@@ -165,7 +165,11 @@ func (q *PG) RequestCancel(ctx context.Context, id uuid.UUID, actor string) erro
 	if actor == "" {
 		return fmt.Errorf("%w: cancel request without an actor", ErrInvalid)
 	}
-	return inTx(ctx, q.pool, WriteTimeout, func(tx pgx.Tx) error {
+	return inTx(ctx, q.pool, WriteTimeout, func(ctx context.Context, tx pgx.Tx) error {
+		// The job lock waits for a repository cache upload in its write (Spec 7.5).
+		if err := LockJob(ctx, tx, id); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, requestCancelSQL, id, actor); err != nil {
 			return err
 		}
@@ -185,7 +189,11 @@ func (q *PG) RequestSystemCancel(ctx context.Context, f Fence, scope string, id 
 		return 0, fmt.Errorf("%w: system cancel with scope %q and reason %q", ErrInvalid, scope, reason)
 	}
 	var n int64
-	err := q.fenced(ctx, WriteTimeout, f, func(tx pgx.Tx) error {
+	err := q.fenced(ctx, WriteTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
+		// The job locks wait for the repository cache uploads in their write (Spec 7.5).
+		if _, err := tx.Exec(ctx, systemJobLockSQL, id, scope); err != nil {
+			return err
+		}
 		ct, err := tx.Exec(ctx, systemCancelSQL, id, reason, scope)
 		if err != nil {
 			return err
@@ -210,7 +218,7 @@ func (q *PG) PurgePending(ctx context.Context, actor string) (int, error) {
 		return 0, fmt.Errorf("%w: purge without an actor", ErrInvalid)
 	}
 	var n int64
-	err := inTx(ctx, q.pool, WriteTimeout, func(tx pgx.Tx) error {
+	err := inTx(ctx, q.pool, WriteTimeout, func(ctx context.Context, tx pgx.Tx) error {
 		ct, err := tx.Exec(ctx, purgeSQL, actor)
 		n = ct.RowsAffected()
 		return err
@@ -250,7 +258,7 @@ func (q *PG) PurgeOrg(ctx context.Context, f Fence, tx pgx.Tx, orgID int64, acto
 		return 0, fmt.Errorf("%w: purge of organization %d with actor %q", ErrInvalid, orgID, actor)
 	}
 	var n int64
-	run := func(tx pgx.Tx) error {
+	run := func(ctx context.Context, tx pgx.Tx) error {
 		ct, err := tx.Exec(ctx, purgeOrgSQL, actor, orgID)
 		n = ct.RowsAffected()
 		return err
@@ -259,7 +267,7 @@ func (q *PG) PurgeOrg(ctx context.Context, f Fence, tx pgx.Tx, orgID int64, acto
 	if tx == nil {
 		err = q.fenced(ctx, WriteTimeout, f, run)
 	} else {
-		err = run(tx)
+		err = run(ctx, tx)
 	}
 	if err != nil {
 		return 0, err

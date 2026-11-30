@@ -139,7 +139,8 @@ func repo(id int64, name string) platform.Repository {
 type fakeRedeliverer struct {
 	mu          sync.Mutex
 	deliveries  []github.HookDelivery
-	redelivered []int64
+	redelivered []int64        // each call, also a failed one
+	fail        map[int64]bool // ids whose call fails (HTTP 502)
 }
 
 func (f *fakeRedeliverer) ListDeliveries(_ context.Context, visit func([]github.HookDelivery) (bool, error)) error {
@@ -159,6 +160,9 @@ func (f *fakeRedeliverer) Redeliver(_ context.Context, id int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.redelivered = append(f.redelivered, id)
+	if f.fail[id] {
+		return errors.New("github: HTTP 502")
+	}
 	return nil
 }
 

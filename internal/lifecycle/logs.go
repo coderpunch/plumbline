@@ -69,7 +69,7 @@ func (c *Controller) drainCapture(js *jobState, wait bool) {
 		select {
 		case <-cp.done:
 		case <-t.C:
-			c.o.Log.Warn("lifecycle: the log stream did not end after the container end", "job", js.job.ID)
+			c.o.Log.Warn("lifecycle: the log stream did not end after the container end", "job_id", js.job.ID)
 		}
 		t.Stop()
 	}
@@ -87,11 +87,9 @@ const storeTries = 3
 // KT-04). Each line is redacted with the exact secret bytes of the job
 // before it is stored.
 func (c *Controller) runCapture(ctx context.Context, t *term, js *jobState, cp *capture) {
-	log := c.o.Log.With("job", js.job.ID, "attempt", js.job.Attempt)
-	next, last, err := c.o.Resume(ctx, js.id, js.job.Attempt)
-	if err != nil {
-		c.o.Metrics.LogCaptureErrors.WithLabelValues("store").Inc()
-		log.Warn("lifecycle: read of the stored chunks failed; no live capture", "error", err.Error())
+	log := c.o.Log.With("job_id", js.job.ID, "attempt", js.job.Attempt)
+	next, last, ok := c.resume(ctx, js, log)
+	if !ok {
 		return
 	}
 	js.mu.Lock()
@@ -184,6 +182,35 @@ func (c *Controller) runCapture(ctx context.Context, t *term, js *jobState, cp *
 	}
 }
 
+// resume reads the seq of the next chunk and the time of the last stored
+// line (Spec 5.11.1, Spec 5.10.6). A failed read is tried again each
+// LogFlush until it works or the capture ends (ctx), so one short database
+// error at the container start does not turn off the live capture and the
+// fallback log of Spec 5.11.2 for the whole attempt. Each failure counts in
+// plumbline_log_capture_errors_total{kind="store"}; the warning comes once.
+// A read that works after the container end still follows the log while
+// the Pod exists. ok is false when ctx ended.
+func (c *Controller) resume(ctx context.Context, js *jobState, log logger) (next int, last time.Time, ok bool) {
+	warned := false
+	for {
+		next, last, err := c.o.Resume(ctx, js.id, js.job.Attempt)
+		if err == nil {
+			return next, last, true
+		}
+		if ctx.Err() != nil {
+			return 0, time.Time{}, false
+		}
+		c.o.Metrics.LogCaptureErrors.WithLabelValues("store").Inc()
+		if !warned {
+			warned = true
+			log.Warn("lifecycle: read of the stored chunks failed; the capture tries again", "error", err.Error())
+		}
+		if !sleep(ctx, c.t.LogFlush) {
+			return 0, time.Time{}, false
+		}
+	}
+}
+
 // observeStartup observes plumbline_job_startup_seconds: Pod create to the
 // first CLI log line (Spec 10.4.5).
 func (c *Controller) observeStartup(js *jobState, at time.Time) {
@@ -202,8 +229,23 @@ func (c *Controller) observeStartup(js *jobState, at time.Time) {
 // cut of the stream while the container runs, with sinceTime at the last
 // line; it drops the lines of the new stream that are not later than that
 // line (Spec 5.11.1). It closes out at the end.
+//
+// A stream can end in the middle of a line (an API server restart, a reset
+// connection). The part of the line can end inside a secret, and the exact
+// replace of Spec 5.11.1 cannot match a secret whose end is missing. So the
+// part is neither sent nor the new sinceTime: after a reconnect the stream
+// sends the full line again (sinceTime is inclusive). Only at the end of the
+// log is the part sent, see lastPart.
 func (c *Controller) follow(ctx context.Context, js *jobState, cp *capture, since time.Time, cut lineCut, out chan<- logLine) {
 	defer close(out)
+	send := func(l logLine) bool {
+		select {
+		case out <- l:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
 	for ctx.Err() == nil {
 		rc, err := c.o.Logs.Follow(ctx, c.o.Namespace, js.podName, since)
 		if err != nil {
@@ -215,30 +257,24 @@ func (c *Controller) follow(ctx context.Context, js *jobState, cp *capture, sinc
 		}
 		r := bufio.NewReaderSize(rc, 64<<10)
 		filter := !since.IsZero()
+		var part []byte // the last line of the stream without its end
+		partCut := false
 		for {
 			line, truncated, rerr := readLine(r, cut.limit())
-			if len(line) > 0 || rerr == nil {
-				ts, body := splitTimestamp(line)
-				body = cut.body(body, truncated)
-				if filter && !ts.After(since) {
-					if rerr != nil {
-						err = rerr
-						break
-					}
-					continue
-				}
-				filter = false
-				since = ts
-				select {
-				case out <- logLine{t: ts, body: body}:
-				case <-ctx.Done():
-					_ = rc.Close()
-					return
-				}
-			}
 			if rerr != nil {
-				err = rerr
+				// ReadSlice gives an error only before a '\n'.
+				part, partCut, err = line, truncated, rerr
 				break
+			}
+			ts, body := splitTimestamp(line)
+			if filter && !ts.After(since) {
+				continue
+			}
+			filter = false
+			since = ts
+			if !send(logLine{t: ts, body: cut.body(body, truncated)}) {
+				_ = rc.Close()
+				return
 			}
 		}
 		_ = rc.Close()
@@ -246,12 +282,35 @@ func (c *Controller) follow(ctx context.Context, js *jobState, cp *capture, sinc
 			c.o.Metrics.LogCaptureErrors.WithLabelValues("follow").Inc()
 		}
 		if cp.ended.Load() || c.containerEnded(js) {
+			if l, ok := lastPart(part, partCut, err, filter, since, cut); ok {
+				send(l)
+			}
 			return
 		}
 		if !sleep(ctx, c.t.LogFlush) {
 			return
 		}
 	}
+}
+
+// lastPart is the last line of the log when it has no end: unchanged when
+// the stream ended with io.EOF (a last CLI line without a newline is
+// complete), else without its last tail bytes, where a part of a secret can
+// be (lineCut.body). A part that the filter of sinceTime drops, or that is
+// empty after the cut, is not sent.
+func lastPart(part []byte, cut bool, err error, filter bool, since time.Time, lc lineCut) (logLine, bool) {
+	if len(part) == 0 {
+		return logLine{}, false
+	}
+	ts, body := splitTimestamp(part)
+	if filter && !ts.After(since) {
+		return logLine{}, false
+	}
+	body = lc.body(body, cut || !errors.Is(err, io.EOF))
+	if len(body) == 0 {
+		return logLine{}, false
+	}
+	return logLine{t: ts, body: body}, true
 }
 
 func (c *Controller) containerEnded(js *jobState) bool {

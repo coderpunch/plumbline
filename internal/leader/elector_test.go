@@ -19,9 +19,17 @@ type fakeStore struct {
 	renews    int
 	releases  []Fence
 	takeDelay time.Duration
+	// renewDelay is how long each Renew takes; a deadline before that
+	// ends it with the context error.
+	renewDelay time.Duration
+	takeSent   []time.Time // send time of each Take
+	renewSent  []time.Time // send time of each Renew
 }
 
 func (s *fakeStore) Take(_ context.Context, name, holder string, _ time.Duration) (*Take, error) {
+	s.mu.Lock()
+	s.takeSent = append(s.takeSent, time.Now())
+	s.mu.Unlock()
 	time.Sleep(s.takeDelay)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -36,8 +44,16 @@ func (s *fakeStore) Take(_ context.Context, name, holder string, _ time.Duration
 func (s *fakeStore) Renew(ctx context.Context, f Fence, _ time.Duration) (time.Time, bool, error) {
 	s.mu.Lock()
 	s.renews++
-	err, lost := s.renewErr, s.renewLost
+	s.renewSent = append(s.renewSent, time.Now())
+	err, lost, delay := s.renewErr, s.renewLost, s.renewDelay
 	s.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-ctx.Done():
+			return time.Time{}, false, ctx.Err()
+		case <-time.After(delay):
+		}
+	}
 	if err != nil {
 		<-ctx.Done() // a renewal that hangs until its deadline
 		return time.Time{}, false, err
@@ -228,6 +244,50 @@ func TestElectorStepDown(t *testing.T) {
 	}
 	if e.ValidFor(0) {
 		t.Error("ValidFor after the step-down is true")
+	}
+}
+
+// TestElectorFirstRenewalAfterSlowTake: the renewals are counted from the
+// send time of the take, not from the end of a slow take. The first renewal
+// is sent one renewal interval after the take was sent, so it gets the full
+// interval before the step-down, and a term survives renewals that take
+// almost one interval (Spec 3.4.1, Spec 3.4.2, Spec 3.4.3).
+func TestElectorFirstRenewalAfterSlowTake(t *testing.T) {
+	tm := Timings{TTL: 600 * time.Millisecond, RenewEvery: 200 * time.Millisecond, TakeEvery: 200 * time.Millisecond, LockTimeout: time.Second}
+	// The take waits behind the locks of the old leader for most of its
+	// timeout; each renewal takes most of one interval.
+	st := &fakeStore{takeDelay: 170 * time.Millisecond, renewDelay: 150 * time.Millisecond}
+	h := newRecorder()
+	e, err := NewElector(ElectorConfig{Store: st, Lease: LeaseController, Holder: "pod/0123456789abcdef", Timings: tm})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- e.Run(ctx, h) }()
+	defer func() { cancel(); <-done }()
+	term := waitTerm(t, h.started)
+	select {
+	case f := <-h.ended:
+		t.Fatalf("term %+v ended; a slow take and slow renewals must not end it", f)
+	case <-time.After(1500 * time.Millisecond): // several renewals
+	}
+	if f, ok := e.Current(); !ok || f != term.Fence {
+		t.Fatalf("Current = %+v, %v; want the term", f, ok)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.takeSent) != 1 || len(st.renewSent) < 3 {
+		t.Fatalf("takes %d, renewals %d; want 1 take and several renewals", len(st.takeSent), len(st.renewSent))
+	}
+	const tolerance = 40 * time.Millisecond
+	if d := st.renewSent[0].Sub(st.takeSent[0]); d > tm.RenewEvery+tolerance {
+		t.Errorf("first renewal sent %s after the take, want at most %s", d, tm.RenewEvery)
+	}
+	for i := 1; i < len(st.renewSent); i++ {
+		if d := st.renewSent[i].Sub(st.renewSent[i-1]); d > tm.RenewEvery+tolerance {
+			t.Errorf("renewal %d sent %s after the one before, want at most %s", i, d, tm.RenewEvery)
+		}
 	}
 }
 

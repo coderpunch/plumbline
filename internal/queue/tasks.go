@@ -26,6 +26,12 @@ ON CONFLICT (dedup_key) WHERE state = 'pending' AND dedup_key IS NOT NULL DO NOT
 RETURNING id`
 	taskPendingIDSQL = `SELECT id FROM plumbline.task WHERE dedup_key = $1 AND state = 'pending'`
 
+	// taskClaimSQL is the claim of Spec 3.3.10.
+	// Design choice: RETURNING names the columns of taskRow instead of
+	// the t.* of the spec SQL. pgx.RowToStructByName refuses a row column
+	// that has no struct field, so with t.* a nullable column that a later
+	// expand migration adds to plumbline.task would break every claim of
+	// the binary of the release before (Spec 3.7.4, Spec 3.7.5).
 	taskClaimSQL = `UPDATE plumbline.task t
    SET state = 'running', claimed_by = $2, attempts = t.attempts + 1,
        lease_until = now() + make_interval(secs => $3)
@@ -36,7 +42,8 @@ RETURNING id`
         ORDER BY priority DESC, added_at, id
         LIMIT 1
           FOR UPDATE SKIP LOCKED)
-RETURNING t.*`
+RETURNING t.id, t.executor, t.type, t.action, t.reason, t.priority, t.org_id, t.repositories, t.payload,
+          t.dedup_key, t.state, t.added_at, t.not_before, t.attempts, t.claimed_by, t.lease_until, t.last_error`
 
 	taskRenewSQL = `UPDATE plumbline.task SET lease_until = now() + make_interval(secs => $3)
  WHERE id = $1 AND claimed_by = $2 AND state = 'running'`
@@ -85,17 +92,16 @@ func (t *PGTasks) Fenced(f Fence) Tasks {
 	return &PGTasks{pool: t.pool, fencer: t.fencer, fence: &f}
 }
 
-// run runs fn in one transaction: behind the fence for a fenced queue.
-func (t *PGTasks) run(ctx context.Context, d time.Duration, fn func(pgx.Tx) error) error {
+// run runs fn in one transaction with the call timeout d: behind the fence
+// for a fenced queue. fn gets the context of the call (Spec 3.3.12).
+func (t *PGTasks) run(ctx context.Context, d time.Duration, fn func(context.Context, pgx.Tx) error) error {
 	if t.fence == nil {
 		return inTx(ctx, t.pool, d, fn)
 	}
 	if t.fencer == nil {
 		return ErrNotLeader
 	}
-	ctx, cancel := context.WithTimeout(ctx, d)
-	defer cancel()
-	return t.fencer.WithFence(ctx, *t.fence, fn)
+	return fencedCall(ctx, t.fencer, d, *t.fence, fn)
 }
 
 // Add implements Tasks. It runs in tx (a nil tx runs in its own transaction).
@@ -113,7 +119,7 @@ func (t *PGTasks) Add(ctx context.Context, tx pgx.Tx, n NewTask) (string, bool, 
 			id    string
 			added bool
 		)
-		err := inTx(ctx, t.pool, WriteTimeout, func(tx pgx.Tx) error {
+		err := inTx(ctx, t.pool, WriteTimeout, func(ctx context.Context, tx pgx.Tx) error {
 			var err error
 			id, added, err = addTask(ctx, tx, n)
 			return err
@@ -162,7 +168,8 @@ func addTask(ctx context.Context, tx pgx.Tx, n NewTask) (string, bool, error) {
 	return id, true, nil
 }
 
-// taskRow is the row of RETURNING t.* (Spec 3.2.7).
+// taskRow is the row of the claim: the columns of Spec 3.2.7 that
+// taskClaimSQL returns by name.
 type taskRow struct {
 	ID           string     `db:"id"`
 	Executor     string     `db:"executor"`
@@ -203,7 +210,7 @@ func (t *PGTasks) Claim(ctx context.Context, executor, holder string, lease time
 		return nil, fmt.Errorf("%w: task claim of executor %q", ErrInvalid, executor)
 	}
 	var out *Task
-	err := t.run(ctx, ClaimTimeout, func(tx pgx.Tx) error {
+	err := t.run(ctx, ClaimTimeout, func(ctx context.Context, tx pgx.Tx) error {
 		out = nil
 		rows, err := tx.Query(ctx, taskClaimSQL, executor, holder, seconds(lease))
 		if err != nil {
@@ -231,7 +238,7 @@ func (t *PGTasks) Renew(ctx context.Context, id, holder string, lease time.Durat
 		return false, fmt.Errorf("%w: task lease %s", ErrInvalid, lease)
 	}
 	var n int64
-	err := t.run(ctx, WriteTimeout, func(tx pgx.Tx) error {
+	err := t.run(ctx, WriteTimeout, func(ctx context.Context, tx pgx.Tx) error {
 		ct, err := tx.Exec(ctx, taskRenewSQL, id, holder, seconds(lease))
 		n = ct.RowsAffected()
 		return err
@@ -248,7 +255,7 @@ func (t *PGTasks) Fail(ctx context.Context, id, holder, errText string, maxAttem
 		return false, fmt.Errorf("%w: maxAttempts %d", ErrInvalid, maxAttempts)
 	}
 	final := false
-	err := t.run(ctx, WriteTimeout, func(tx pgx.Tx) error {
+	err := t.run(ctx, WriteTimeout, func(ctx context.Context, tx pgx.Tx) error {
 		final = false
 		var attempts int
 		err := tx.QueryRow(ctx, taskAttemptsSQL, id, holder).Scan(&attempts)
@@ -281,7 +288,7 @@ func (t *PGTasks) Complete(ctx context.Context, id, holder, result, errText stri
 	if !model.TaskResult(result).Valid() {
 		return fmt.Errorf("%w: task result %q", ErrInvalid, result)
 	}
-	return t.run(ctx, WriteTimeout, func(tx pgx.Tx) error {
+	return t.run(ctx, WriteTimeout, func(ctx context.Context, tx pgx.Tx) error {
 		return completeTask(ctx, tx, id, holder, result, errText)
 	})
 }

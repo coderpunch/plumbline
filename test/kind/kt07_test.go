@@ -20,67 +20,106 @@ import (
 	"github.com/coderpunch/plumbline/internal/jobpod"
 )
 
-// validateCapture records the first configuration check Pod and Secret that
-// the controller creates while it runs (KT-01: the Pod must have the name,
-// the labels and the Secret of Spec 5.16.4, and no token).
+// validateCapture records the first configuration check Pod and the Secret
+// of the same name that the controller creates while it runs (KT-01: the
+// Pod must have the name, the labels and the Secret of Spec 5.16.4, and no
+// token). It reads two watches (kubectl get --watch), not a poll, so it also
+// sees a check Pod that starts and ends between two reads, such as the check
+// Pod of the pool errcheck, whose stub exits at once.
 type validateCapture struct {
-	mu     sync.Mutex
-	pod    *corev1.Pod
-	secret *corev1.Secret
-	stop   chan struct{}
-	done   chan struct{}
+	mu      sync.Mutex
+	pods    map[string]*corev1.Pod
+	secrets map[string]*corev1.Secret
+	skip    map[string]bool
+	name    string // the first name with a Pod and a Secret
+	cmds    []*exec.Cmd
+	wg      sync.WaitGroup
+	errs    []string
 }
 
-func startValidateCapture(skip map[string]bool) *validateCapture {
-	c := &validateCapture{stop: make(chan struct{}), done: make(chan struct{})}
-	get := func(kind string, v any) bool {
-		out, err := exec.Command("kubectl", "--context", kt.context, "-n", jobNS, "get", kind,
-			"-l", "plumbline.h3x.cat/kind=validate", "-o", "json").Output()
+func startValidateCapture(t *testing.T, skip map[string]bool) *validateCapture {
+	t.Helper()
+	c := &validateCapture{pods: map[string]*corev1.Pod{}, secrets: map[string]*corev1.Secret{}, skip: skip}
+	for _, kind := range []string{"pods", "secrets"} {
+		cmd := exec.Command("kubectl", "--context", kt.context, "-n", jobNS, "get", kind,
+			"-l", "plumbline.h3x.cat/kind=validate", "--watch", "--output-watch-events", "-o", "json")
+		out, err := cmd.StdoutPipe()
 		if err != nil {
-			return false
+			t.Fatal(err)
 		}
-		return json.Unmarshal(out, v) == nil
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("watch of the check %s: %v", kind, err)
+		}
+		c.cmds = append(c.cmds, cmd)
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			dec := json.NewDecoder(out)
+			for {
+				var ev struct {
+					Type   string          `json:"type"`
+					Object json.RawMessage `json:"object"`
+				}
+				if err := dec.Decode(&ev); err != nil {
+					return // the watch ended (finish kills it)
+				}
+				if ev.Type != "ADDED" && ev.Type != "MODIFIED" {
+					continue
+				}
+				c.add(kind, ev.Object)
+			}
+		}()
 	}
-	go func() {
-		defer close(c.done)
-		for {
-			select {
-			case <-c.stop:
-				return
-			case <-time.After(250 * time.Millisecond):
-			}
-			var pods corev1.PodList
-			var secrets corev1.SecretList
-			if !get("pods", &pods) || !get("secrets", &secrets) {
-				continue
-			}
-			c.mu.Lock()
-			for i := range pods.Items {
-				if c.pod == nil && !skip[pods.Items[i].Name] {
-					c.pod = &pods.Items[i]
-				}
-			}
-			for i := range secrets.Items {
-				if c.secret == nil && !skip[secrets.Items[i].Name] {
-					c.secret = &secrets.Items[i]
-				}
-			}
-			full := c.pod != nil && c.secret != nil
-			c.mu.Unlock()
-			if full {
-				return
-			}
-		}
-	}()
 	return c
 }
 
-func (c *validateCapture) finish() (*corev1.Pod, *corev1.Secret) {
-	close(c.stop)
-	<-c.done
+func (c *validateCapture) add(kind string, raw json.RawMessage) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.pod, c.secret
+	var name string
+	switch kind {
+	case "pods":
+		var p corev1.Pod
+		if err := json.Unmarshal(raw, &p); err != nil {
+			c.errs = append(c.errs, err.Error())
+			return
+		}
+		name = p.Name
+		if _, seen := c.pods[name]; !seen && !c.skip[name] {
+			c.pods[name] = &p
+		}
+	default:
+		var s corev1.Secret
+		if err := json.Unmarshal(raw, &s); err != nil {
+			c.errs = append(c.errs, err.Error())
+			return
+		}
+		name = s.Name
+		if _, seen := c.secrets[name]; !seen && !c.skip[name] {
+			c.secrets[name] = &s
+		}
+	}
+	if c.name == "" && c.pods[name] != nil && c.secrets[name] != nil {
+		c.name = name
+	}
+}
+
+// finish stops the watches and returns the first check Pod and its Secret,
+// or nil and nil.
+func (c *validateCapture) finish() (*corev1.Pod, *corev1.Secret, []string) {
+	for _, cmd := range c.cmds {
+		_ = cmd.Process.Kill()
+	}
+	c.wg.Wait()
+	for _, cmd := range c.cmds {
+		_ = cmd.Wait()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.name == "" {
+		return nil, nil, c.errs
+	}
+	return c.pods[c.name], c.secrets[c.name], c.errs
 }
 
 // TestKT07Failover deletes the leader Pod while stub jobs run, restarts both
@@ -147,10 +186,11 @@ func TestKT07Failover(t *testing.T) {
 	checkPods("after the leader delete")
 	waitGone(t, orphan.Name, 90*time.Second)
 
-	// 2. Restart both controllers. The new processes start the check of
-	// the pools whose row is error; the capture reads that check Pod.
-	skip := map[string]bool{}
-	capture := startValidateCapture(skip)
+	// 2. Restart both controllers. The first lease take of the new
+	// processes resets the error row of the pool errcheck to pending and
+	// starts its check (Spec 5.16.3, Spec 5.16.6); if that check runs at the
+	// restart, the watch lists its Pod. The capture reads that check Pod.
+	capture := startValidateCapture(t, map[string]bool{orphan.Name: true})
 	mustKubectl(t, "-n", controllerNS, "rollout", "restart", "deployment/plumbline-controller")
 	mustKubectl(t, "-n", controllerNS, "rollout", "status", "deployment/plumbline-controller", "--timeout=180s")
 	if err := waitFor(2*time.Minute, func() (bool, error) {
@@ -195,9 +235,9 @@ func TestKT07Failover(t *testing.T) {
 	}
 
 	// KT-01 / Spec 5.16.4: the check Pod and Secret that the controller made.
-	pod, secret := capture.finish()
+	pod, secret, errs := capture.finish()
 	if pod == nil || secret == nil {
-		t.Logf("KT-01 check Pod shape: no check Pod was seen after the restart (pod %v, secret %v)", pod != nil, secret != nil)
+		t.Errorf("KT-01 check Pod shape: the watches saw no check Pod with its Secret after the restart (decode errors %v)", errs)
 		return
 	}
 	checkValidateShape(t, pod, secret)

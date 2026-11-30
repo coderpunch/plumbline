@@ -26,8 +26,9 @@ const (
 // RouteOther is the route label of a request that no route matched.
 const RouteOther = "other"
 
-// RouteSkip is the route of a request that the handler counts itself, for
-// example the REST API of plumbline-api: Instrument then counts nothing.
+// RouteSkip is the route of a request that the handler counts and logs
+// itself, for example the REST API of plumbline-api: Instrument then counts
+// nothing and writes no request line.
 const RouteSkip = ""
 
 // RouteFunc gives the route template of a request after the handler ran
@@ -71,7 +72,9 @@ func Instrument(listener string, m *metrics.Common, log *slog.Logger, requestLog
 			m.HTTPRequests.WithLabelValues(listener, rt, r.Method, strconv.Itoa(code)).Inc()
 			m.HTTPRequestDuration.WithLabelValues(listener, rt, r.Method).Observe(d.Seconds())
 		}
-		if requestLog && log != nil {
+		// A RouteSkip handler writes its own request line (Spec 10.6 rule 3:
+		// one line for each request).
+		if requestLog && log != nil && rt != RouteSkip {
 			log.Debug("http request", "method", r.Method, "route", rt, "status", code,
 				"duration_ms", d.Milliseconds(), "caller", listener)
 		}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"regexp"
 	"sort"
 	"strings"
@@ -346,26 +347,53 @@ func chk05(in *checkInput) []Problem {
 	return nil
 }
 
-const timeoutMessage = "must be from 1 to 50 minutes, got %d: the job token lives 1 hour, and 3600 s - 300 s maxPending - 300 s margin = 3000 s (ADR-008, Q9, Spec 5.6.3)"
+const timeoutMessage = "must be from 1 to 50 minutes, got %d: the job token lives 1 hour, and 3600 s - %d s maxPending - 300 s margin bounds the timeout (ADR-008, Q9, Spec 5.6.3)"
+
+// Token life arithmetic of Spec 5.6.3 (ADR-008).
+const (
+	jobTokenLifeSeconds   = 3600
+	jobTokenMarginSeconds = 300
+)
 
 // CHK-06: limits.jobTimeoutMinutes, pools[].jobTimeoutMinutes and
 // repositoryRules[].jobTimeoutMinutes from 1 to 50.
+//
+// Design choice: CHK-06 also refuses a limits.maxPending for which
+// maxPending + 60 x the largest jobTimeoutMinutes + the 300 s margin is more
+// than the token life of 3600 s. With such a value, check 4 of Spec 5.5.2
+// refuses every minted token (the GitHub client requires a token life of
+// activeDeadlineSeconds + maxPending), and no job can start. Spec 5.6.3
+// gives the bound for the default maxPending only.
 func chk06(in *checkInput) []Problem {
 	var out []Problem
 	ok := func(n int) bool { return n >= 1 && n <= 50 }
 	c := in.cfg
-	if !ok(c.Limits.JobTimeoutMinutes) {
-		out = append(out, problem("limits.jobTimeoutMinutes", timeoutMessage, c.Limits.JobTimeoutMinutes))
+	pending := int64(math.Ceil(c.Limits.MaxPending.Seconds()))
+	longest, longestPath := 0, ""
+	check := func(path string, n int) {
+		if !ok(n) {
+			out = append(out, problem(path, timeoutMessage, n, pending))
+			return
+		}
+		if n > longest {
+			longest, longestPath = n, path
+		}
 	}
+	check("limits.jobTimeoutMinutes", c.Limits.JobTimeoutMinutes)
 	for i, p := range c.Pools {
-		if c.IsSet(fmt.Sprintf("pools[%d].jobTimeoutMinutes", i)) && !ok(p.JobTimeoutMinutes) {
-			out = append(out, problem(fmt.Sprintf("pools[%d].jobTimeoutMinutes", i), timeoutMessage, p.JobTimeoutMinutes))
+		if c.IsSet(fmt.Sprintf("pools[%d].jobTimeoutMinutes", i)) {
+			check(fmt.Sprintf("pools[%d].jobTimeoutMinutes", i), p.JobTimeoutMinutes)
 		}
 	}
 	for i, r := range c.RepositoryRules {
-		if r.JobTimeoutMinutes != nil && !ok(*r.JobTimeoutMinutes) {
-			out = append(out, problem(fmt.Sprintf("repositoryRules[%d].jobTimeoutMinutes", i), timeoutMessage, *r.JobTimeoutMinutes))
+		if r.JobTimeoutMinutes != nil {
+			check(fmt.Sprintf("repositoryRules[%d].jobTimeoutMinutes", i), *r.JobTimeoutMinutes)
 		}
+	}
+	if total := pending + int64(longest)*60 + jobTokenMarginSeconds; longest > 0 && total > jobTokenLifeSeconds {
+		out = append(out, problem("limits.maxPending",
+			"%d s maxPending + %d s job timeout (%s) + %d s margin = %d s is more than the token life of %d s; check 4 of Spec 5.5.2 would refuse every job token (ADR-008, Spec 5.6.3)",
+			pending, longest*60, longestPath, jobTokenMarginSeconds, total, jobTokenLifeSeconds))
 	}
 	return out
 }
@@ -459,11 +487,29 @@ func chk08(in *checkInput) []Problem {
 		for _, name := range sortedKeys(p.Env) {
 			if err := CheckJobEnvName(name, true); err != nil {
 				out = append(out, problem(fmt.Sprintf("pools[%d].env.%s", i, name), "%v", err))
+			} else if hasLineBreak(p.Env[name]) {
+				out = append(out, problem(fmt.Sprintf("pools[%d].env.%s", i, name), lineBreakMessage))
+			}
+		}
+		if op := p.OutboundProxy; op != nil {
+			for _, v := range []struct{ key, value string }{
+				{"httpProxy", op.HTTPProxy}, {"httpsProxy", op.HTTPSProxy}, {"noProxy", op.NoProxy},
+			} {
+				if hasLineBreak(v.value) {
+					out = append(out, problem(fmt.Sprintf("pools[%d].outboundProxy.%s", i, v.key), lineBreakMessage))
+				}
 			}
 		}
 	}
 	return out
 }
+
+// Design choice: CHK-08 also refuses a line break in a value that goes to
+// the env key of the job Secret (pools[].env, pools[].outboundProxy), as
+// the job configuration builder refuses it at each dispatch (Spec 5.2.5).
+const lineBreakMessage = "the value contains a line break; a line of the env key of the job Secret cannot hold one (Spec 5.2.5)"
+
+func hasLineBreak(s string) bool { return strings.ContainsAny(s, "\r\n") }
 
 // CHK-09: each renovateConfig and each preset passes the checks of
 // Spec 9.5: the structure check (when the schema is given) and the policy.
@@ -543,11 +589,12 @@ func chk11(in *checkInput) []Problem {
 		need("ui.gateway.audience", u.Gateway.Audience)
 		need("ui.gateway.idTokenHeader", u.Gateway.IDTokenHeader)
 	}
-	switch {
-	case u.PublicURL == "":
+	// The rule "ui.publicUrl with https://" is the url check of Spec 9.2
+	// (http:// only with PLUMBLINE_DEV_MODE=true), which runs for each key
+	// before the CHK rules; a second line here would repeat it (UT-01: one
+	// problem line).
+	if u.PublicURL == "" {
 		out = append(out, problem("ui.publicUrl", "is required with a sign-in mode"))
-	case !strings.HasPrefix(string(u.PublicURL), "https://") && !in.devMode():
-		out = append(out, problem("ui.publicUrl", "must start with https:// (Spec 8.7)"))
 	}
 	if in.role != RoleAPI || in.skipFiles {
 		return out
@@ -689,10 +736,10 @@ func chk15(in *checkInput) []Problem {
 		}
 	}
 	if seen["http"] {
+		// The url type check of Spec 9.2 refuses a URL without https://
+		// (with the same dev-mode exception); no second line here (UT-01).
 		if e.HTTP.URL == "" {
 			out = append(out, problem("events.http.url", "the sink http needs a URL"))
-		} else if !strings.HasPrefix(string(e.HTTP.URL), "https://") && !in.devMode() {
-			out = append(out, problem("events.http.url", "must use https://"))
 		}
 		if e.HTTP.HMACSecretFile == "" {
 			out = append(out, problem("events.http.hmacSecretFile", "the sink http needs the key file"))
@@ -809,14 +856,16 @@ func chk19(in *checkInput) []Problem {
 	return out
 }
 
-var ruleNameRe = regexp.MustCompile(`^[a-z][a-z-]{0,30}$`)
-
 // CHK-20: a repository rule with schedule has a name that matches
 // ^[a-z][a-z-]{0,30}$ (Spec 4.4.7).
+//
+// Design choice: the pattern tag of repositoryRules[].name (Spec 9.2)
+// already refuses a set name that does not match, so CHK-20 reports only a
+// rule with schedule and no name; one bad value gives one line (UT-01).
 func chk20(in *checkInput) []Problem {
 	var out []Problem
 	for i, r := range in.cfg.RepositoryRules {
-		if r.Schedule != nil && !ruleNameRe.MatchString(r.Name) {
+		if r.Schedule != nil && r.Name == "" {
 			out = append(out, problem(fmt.Sprintf("repositoryRules[%d].name", i), "a rule with schedule needs a name that matches ^[a-z][a-z-]{0,30}$, got %q", r.Name))
 		}
 	}
@@ -826,23 +875,40 @@ func chk20(in *checkInput) []Problem {
 const minRedactLength = 8
 
 // CHK-21: controller only. Each tenant secret value for the job Secret key
-// redact has 8 characters or more: each host-rule token and password
-// (tenants[].hostRulesFile, repositoryRules[].hostRulesFiles) and each value
-// of renovateSecretsFile and jobEnvFile (Spec 5.3.4, Spec 11.7). The
-// messages never hold a value.
+// redact has 8 characters or more: each host-rule token, password and
+// httpsPrivateKey (tenants[].hostRulesFile, repositoryRules[].hostRulesFiles)
+// and each value of renovateSecretsFile and jobEnvFile (Spec 5.3.4,
+// Spec 11.7). A value of more than one line is checked line by line, as the
+// redact key holds each line on its own. The messages never hold a value.
 func chk21(in *checkInput) []Problem {
 	if in.skipFiles {
 		return nil
 	}
 	var out []Problem
-	short := func(v string) bool { return v != "" && len([]rune(v)) < minRedactLength }
+	// Spec 5.3.4: the redact key has one line for each line of a value (a
+	// trailing CR is removed, an empty line is skipped), and the wrapper
+	// skips a line shorter than 8, so each line is checked (Spec 9.8
+	// CHK-21). A value of one line keeps the short message.
+	checkValue := func(path, prefix, what, value string) {
+		lines := strings.Split(value, "\n")
+		for n, line := range lines {
+			line = strings.TrimSuffix(line, "\r")
+			if line == "" || len([]rune(line)) >= minRedactLength {
+				continue
+			}
+			if len(lines) == 1 {
+				out = append(out, problem(path, "%s%s has fewer than 8 characters; the wrapper does not redact a shorter value", prefix, what))
+			} else {
+				out = append(out, problem(path, "%sline %d of %s has fewer than 8 characters; the wrapper does not redact a shorter value", prefix, n+1, what))
+			}
+		}
+	}
 	checkRules := func(path string, rules []HostRule) {
 		for j, r := range rules {
-			if short(r.Token) {
-				out = append(out, problem(path, "host rule %d: token has fewer than 8 characters; the wrapper does not redact a shorter value", j))
-			}
-			if short(r.Password) {
-				out = append(out, problem(path, "host rule %d: password has fewer than 8 characters; the wrapper does not redact a shorter value", j))
+			for _, c := range []struct{ key, value string }{
+				{"token", r.Token}, {"password", r.Password}, {"httpsPrivateKey", r.HTTPSPrivateKey},
+			} {
+				checkValue(path, fmt.Sprintf("host rule %d: ", j), c.key, c.value)
 			}
 		}
 	}
@@ -854,12 +920,16 @@ func chk21(in *checkInput) []Problem {
 		base := fmt.Sprintf("tenants[%d]", i)
 		checkRules(base+".hostRulesFile", ts.HostRules)
 		for _, k := range sortedKeys(ts.Secrets) {
-			if v := ts.Secrets[k]; v == "" || short(v) {
+			if v := ts.Secrets[k]; v == "" {
 				out = append(out, problem(base+".renovateSecretsFile", "the value of %q has fewer than 8 characters", k))
+			} else {
+				checkValue(base+".renovateSecretsFile", "", fmt.Sprintf("the value of %q", k), v)
 			}
 		}
+		// A jobEnvFile value has no line break (the file has one line for
+		// each variable).
 		for _, e := range ts.JobEnv {
-			if v := e.Value.Value(); v == "" || short(v) {
+			if v := e.Value.Value(); len([]rune(v)) < minRedactLength {
 				out = append(out, problem(base+".jobEnvFile", "the value of %s has fewer than 8 characters", e.Name))
 			}
 		}

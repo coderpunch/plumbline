@@ -172,7 +172,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// platform.ErrBadSignature and each other verify error are a bad or
 		// absent signature (fail closed).
 		h.log.Warn("webhook rejected: invalid signature",
-			"delivery", truncate(peek.ID, maxDeliveryID), "event", event)
+			"delivery_id", truncate(peek.ID, maxDeliveryID), "event", event)
 		h.answer(w, http.StatusUnauthorized, event, ResultBadSignature, "invalid signature")
 		return
 	}
@@ -187,7 +187,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// if the insert fails. No database error text in the answer (Spec 2.8.3).
 	inserted, err := h.insert(r.Context(), d, body)
 	if err != nil {
-		h.log.Error("webhook inbox insert failed", "delivery", d.ID, "event", d.Event, "error", err.Error())
+		h.log.Error("webhook inbox insert failed", "delivery_id", d.ID, "event", d.Event, "error", err.Error())
 		h.answer(w, http.StatusServiceUnavailable, event, ResultUnavailable, "inbox unavailable")
 		return
 	}
@@ -195,7 +195,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !inserted {
 		result = ResultDuplicate
 	}
-	h.log.Debug("webhook accepted", "delivery", d.ID, "event", d.Event, "duplicate", !inserted)
+	h.log.Debug("webhook accepted", "delivery_id", d.ID, "event", d.Event, "duplicate", !inserted)
 	h.count(event, result)
 	writeJSON(w, http.StatusAccepted, struct{}{})
 }

@@ -209,11 +209,14 @@ func TestTenantFairness(t *testing.T) {
 	}
 }
 
-// TestStartRate: the token bucket of limits.tenantStartsPerMinute (Spec
-// 4.9.3, ADR-009), with a fake clock. A new term starts with a full bucket.
+// TestStartRate: the gate start-rate of limits.tenantStartsPerMinute is a
+// sliding window of one minute (Spec 4.9.2 gate table, row Start rate:
+// "Starts of the tenant in the last minute below
+// limits.tenantStartsPerMinute"; Spec 4.9.3, ADR-009), with a fake clock.
+// No minute holds more than 2 starts of the tenant.
 func TestStartRate(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) { c.Tenants[0].MaxConcurrentJobs = 10 })
-	for range 6 {
+	for range 8 {
 		h.q.add("t1", 1, "main")
 	}
 	h.pass()
@@ -223,28 +226,44 @@ func TestStartRate(t *testing.T) {
 	if !h.held(GateStartRate) {
 		t.Error("start-rate not held after 2 starts")
 	}
-	h.clock.Advance(29 * time.Second)
+	h.clock.Advance(30 * time.Second) // 2 starts in the last minute: a third is held
 	h.pass()
 	if got := h.q.activeCount(); got != 2 {
-		t.Fatalf("after 29 s: active = %d, want 2", got)
+		t.Fatalf("after 30 s: active = %d, want 2 (a third start in one minute)", got)
 	}
-	h.clock.Advance(time.Second) // 30 s: one token back
+	if !h.held(GateStartRate) {
+		t.Error("start-rate not held at 30 s")
+	}
+	h.clock.Advance(29 * time.Second) // 59 s: the starts of 0 s are in the window
 	h.pass()
-	if got := h.q.activeCount(); got != 3 {
-		t.Fatalf("after 30 s: active = %d, want 3", got)
+	if got := h.q.activeCount(); got != 2 {
+		t.Fatalf("after 59 s: active = %d, want 2", got)
 	}
-	h.clock.Advance(10 * time.Minute) // the bucket holds at most 2 tokens
+	h.clock.Advance(time.Second) // 60 s: the starts of 0 s leave the window
 	h.pass()
-	if got := h.q.activeCount(); got != 5 {
-		t.Fatalf("after 10 min: active = %d, want 5", got)
+	if got := h.q.activeCount(); got != 4 {
+		t.Fatalf("after 60 s: active = %d, want 4", got)
 	}
-	// A released claim gives its start back.
+	h.clock.Advance(10 * time.Minute) // no credit builds up while idle
+	h.pass()
+	if got := h.q.activeCount(); got != 6 {
+		t.Fatalf("after 10 min: active = %d, want 6", got)
+	}
+	// A released claim gives its start back: its time leaves the window.
 	r := newStartRate(h.clock, 2)
 	r.take("x")
 	r.take("x")
+	if r.allow("x") {
+		t.Error("allow after 2 starts in one minute")
+	}
 	r.refund("x")
 	if !r.allow("x") {
 		t.Error("refund did not give the start back")
+	}
+	r.refund("x")
+	r.refund("x") // a refund on an empty window is a no-op
+	if !r.allow("x") {
+		t.Error("allow after the refunds of all starts")
 	}
 }
 

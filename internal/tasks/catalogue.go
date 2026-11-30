@@ -100,6 +100,13 @@ type AppSyncPayload struct {
 	Startup        bool       `json:"startup,omitempty"`
 	Scheduler      string     `json:"scheduler,omitempty"`
 	FireAt         *time.Time `json:"fireAt,omitempty"`
+	// ParentFireAt is the fire time of the periodic parent task of a
+	// child of the mode batch (Spec 4.2.5). It groups the children of one
+	// fire for plumbline_app_sync_last_success_timestamp_seconds (Spec
+	// 10.4.5).
+	//
+	// Design choice: Spec 4.2.5 gives no payload for a child.
+	ParentFireAt *time.Time `json:"parentFireAt,omitempty"`
 }
 
 // FirePayload is the payload of the task of a fire (Spec 3.4.4):
@@ -173,16 +180,18 @@ func WebhookAppSync(installationID int64, orgID *int64) queue.NewTask {
 }
 
 // AppSyncBatchChild is a child app-sync task of the mode batch (Spec
-// 4.2.5): reason parent-task; type external for a group of one
-// installation, else internal.
-func AppSyncBatchChild(ids []int64, orgID *int64) queue.NewTask {
+// 4.2.5) of the parent fire fireAt: reason parent-task; type external for
+// a group of one installation, else internal. The payload carries fireAt
+// as parentFireAt, at the microsecond precision of timestamptz.
+func AppSyncBatchChild(ids []int64, orgID *int64, fireAt time.Time) queue.NewTask {
+	fire := fireAt.UTC().Truncate(time.Microsecond)
 	if len(ids) == 1 {
-		n := AppSync(model.TaskReasonParentTask, AppSyncPayload{InstallationID: ids[0]}, orgID)
+		n := AppSync(model.TaskReasonParentTask, AppSyncPayload{InstallationID: ids[0], ParentFireAt: &fire}, orgID)
 		n.DedupKey = AppSyncBatchKey(ids)
 		return n
 	}
 	return newTask(model.TaskAppSync, model.TaskInternal, model.TaskReasonParentTask, AppSyncBatchKey(ids),
-		AppSyncPayload{Installations: ids})
+		AppSyncPayload{Installations: ids, ParentFireAt: &fire})
 }
 
 // Purge is the purge task of POST /system/v1/jobs/purge (Spec 4.7.6, EE-115).

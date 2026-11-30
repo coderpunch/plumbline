@@ -1,0 +1,7 @@
+# The pin of the full upstream image for the opt-in job image
+# ghcr.io/coderpunch/plumbline-job:<version>-full (Plumbline spec Section 5.3.1,
+# EE-071). This file is no build file: the release builds images/job/Dockerfile
+# with this image as its base (.github/scripts/build-job-image.sh, docker buildx
+# --build-context). Renovate updates this digest with the digest of
+# images/job/Dockerfile; .github/scripts/job-bases.sh refuses two CLI versions.
+FROM ghcr.io/renovatebot/renovate:45.3.2-full@sha256:6fde98271ba942ed3fae592267f3affd7fcab4b132fdc84511b4cdf3027011cf

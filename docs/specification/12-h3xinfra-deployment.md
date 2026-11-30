@@ -386,7 +386,7 @@ depotKv: {enabled: false}
 depotHttp: {enabled: false}
 podDisruptionBudget: {enabled: false}
 serviceMonitors: {enabled: true, namespaces: [plumbline-system, plumbline]}
-prometheusRules: {enabled: true, namespace: monitoring, labels: {app.kubernetes.io/part-of: kube-prometheus-stack, release: h3xinfra-monitoring-main}}
+prometheusRules: {enabled: true, namespace: monitoring, depotAlerts: false, labels: {app.kubernetes.io/part-of: kube-prometheus-stack, release: h3xinfra-monitoring-main}}   # depotAlerts: no depot in M1
 grafanaDashboard: {enabled: true, namespace: monitoring, folder: Plumbline}
 ```
 
@@ -397,6 +397,7 @@ grafanaDashboard: {enabled: true, namespace: monitoring, folder: Plumbline}
 - The chart value `controller.strategy` is the Deployment `strategy` of the controller. Its default is the Kubernetes default rolling update ([Section 10.9](10-operations.md), ADR-027). This release sets it to `RollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1`. A deployment with a required anti-affinity and only as many controller nodes as replicas must set these values, or the update cannot finish. With the required anti-affinity and two nodes, a surge Pod has no node. Thus, an update stops one replica, starts its new Pod on the same node, and then does the same for the second replica.
 - The PriorityClass `h3xinfra-app-background` (value 10000) is above the job Pods (`plumbline-job`, value 1000, Section 12.6) (h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61). Under node pressure, the kubelet first evicts Pods whose use is above their requests. Then it uses the priority (Kubernetes documentation "Node-pressure Eviction"). Thus, between two Pods above their requests, the kubelet evicts the job Pod first.
 - The release has the chart parts for monitoring (Section 12.7). The AppProject of `plumbline` does not allow these kinds.
+- M1 has no depot ([Section 13.4.3](13-testing-milestones.md)). Thus, the release sets `prometheusRules.depotAlerts: false`. Without this value, the `PlumblineDepot*` alerts fire all the time, because no depot exists. The chart file `ci/h3xinfra-controller-values.yaml` has the same value. Set it to `true` when the depot starts (M2). (Design decision.)
 
 Sources: ADR-003, ADR-005, ADR-007, ADR-008, ADR-013, ADR-016, ADR-020, ADR-026, ADR-027, ADR-034; Q8, Q14; U-39; r3 §6; J §4.2; Section 4.9; Section 5.3, Section 10.9, Section 11.3.3, Section 11.10, Section 13.4.2; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/ (README.md, backend.tf, versions.tf, chart-digests.tf, controller-values.yaml:L41-L44); h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L99-L107; terraform/layers/20-openwebui/main.tf:L62-L125, variables.tf:L26-L42, versions.auto.tfvars:L4-L7; inventory/production/hosts.yml:L12-L56; inventory/production/group_vars/k3s_cluster/main.yml:L26-L27; h3xinfra@d70d0fb:inventory/production/host_vars/k8s/certmanager.yml:L3; h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61; CNPG `docs/src/certificates.md` and `api/v1/cluster_types.go` (`main`, accessed 2026-11-28); valkey-io/valkey `valkey.conf` at tags 9.0.8 and 9.1.0; Kubernetes documentation "Node-pressure Eviction"; GitHub documentation "Configuring a package's access control and visibility" (accessed 2026-11-28); Section 3.1, Section 3.2.2, Section 5.8.3, Section 6.2, Section 9.1, Section 9.8, Section 10.1, Section 11.8.5, Section 13.1.
 
@@ -672,8 +673,8 @@ The namespace gets a default-deny NetworkPolicy, as `apps/reports` has (h3xinfra
 
 | Component | Ingress (port: peers) | Egress (port: peers) |
 | --- | --- | --- |
-| `plumbline-webhook` | 8080: Envoy Gateway Pods of `h3xinfra-gateway-pre-shared`; host (probes). 9090: Prometheus. | 53: kube-dns. 5432: `plumbline-pg` instances in `plumbline-system`. |
-| `plumbline-api` | 8080: Envoy Gateway Pods; host (probes). 8444: `plumbline-job` Pods in `plumbline-jobs`. 9090: Prometheus. | 53: kube-dns with the DNS rule. 5432: `plumbline-pg`. 8443 and 8445: `depot-http`. 10443: Envoy Gateway Pods (Keycloak JWKS through the Gateway, as `apps/reports`). 443: `api.github.com` and `github.com` by `toFQDNs` (RBAC calls, GitHub sign-in). |
+| `plumbline-webhook` | 8080: Envoy Gateway Pods of `h3xinfra-gateway-pre-shared`; host (probes). With an HTTPS configuration also the port `https` ([Section 10.1.4](10-operations.md)). 9090: Prometheus. | 53: kube-dns. 5432: `plumbline-pg` instances in `plumbline-system`. |
+| `plumbline-api` | 8080: Envoy Gateway Pods; host (probes). With an HTTPS configuration also the port `https` (Section 10.1.4). 8444: `plumbline-job` Pods in `plumbline-jobs`. 9090: Prometheus. | 53: kube-dns with the DNS rule. 5432: `plumbline-pg`. 8443 and 8445: `depot-http`. 10443: Envoy Gateway Pods (Keycloak JWKS through the Gateway, as `apps/reports`). 443: `api.github.com` and `github.com` by `toFQDNs` (RBAC calls, GitHub sign-in). |
 | `depot-kv` | 6379: `plumbline-job` Pods in `plumbline-jobs`; `plumbline-controller` in `plumbline-system`. | None |
 | `depot-http` | 8443: `plumbline-job` Pods; `plumbline-controller` (`/readyz`); `plumbline-api` (OSV, [Section 4.11](04-discovery-scheduling.md)). 8445: `plumbline-api`. 9090: Prometheus. Host (probes). | 53: kube-dns with the DNS rule. 443 by `toFQDNs` `matchName`, only to the names of `depotHttp.egressHosts`. These are each `host` and each `redirectTargets` entry of `depot.http.hosts` ([Section 6.6](06-depot.md)). The list also has `osv-vulnerabilities.storage.googleapis.com` for the OSV export and `developer.mend.io` for the Merge Confidence pass-through (ADR-024). |
 
@@ -721,7 +722,7 @@ spec:
 Layer 35 owns the related policies of the other two namespaces:
 
 - `plumbline-jobs`: the base policy and the profiles of [Section 5.7](05-execution.md).
-- `plumbline-system`, controller: ingress 9090 from Prometheus and the host. Egress 53 to kube-dns, the `kube-apiserver` entity, 5432 to `plumbline-pg`, 6379 to `depot-kv`, 8443 to `depot-http`, and 443 to `api.github.com` by `toFQDNs`.
+- `plumbline-system`, controller: ingress 9090 from Prometheus and the host. Egress 53 to kube-dns, the `kube-apiserver` entity, 5432 to `plumbline-pg`, 6379 to `depot-kv`, 8443 to `depot-http`, and 443 to `api.github.com`, `ghcr.io` and `pkg-containers.githubusercontent.com` by `toFQDNs` (the pool image reads of [Section 5.3.2](05-execution.md)).
 - `plumbline-system`, `plumbline-pg`: the policy of layer 20 (terraform/layers/20-openwebui/network-policies.yaml:L84-L142). It has these ingress rules:
   - 5432 from the three roles.
   - All ports from the instances of the cluster.

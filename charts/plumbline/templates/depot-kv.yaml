@@ -69,6 +69,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      serviceAccountName: {{ include "plumbline.fullname" (list $ $comp) }}
       automountServiceAccountToken: false
       {{- include "plumbline.podCommon" (list $ $comp) | nindent 6 }}
       # depot-kv runs as the user valkey (UID 999) with a read-only root

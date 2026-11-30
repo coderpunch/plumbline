@@ -280,6 +280,9 @@ Call: include "plumbline.env" (list $ "api" "plumbline_api")
 {{- if or (eq $k "PLUMBLINE_ROLE") (eq $k "PLUMBLINE_CONFIG_FILE") (eq $k "PLUMBLINE_DISPATCH_ENABLED") (eq $k "PLUMBLINE_DEV_MODE") (eq $k "PGPASSWORD") (hasPrefix "PG" $k) }}
 {{- fail (printf "%s.env must not set %s: the chart sets it, or it is not allowed (Spec 9.3)" $comp $k) }}
 {{- end }}
+{{- if has $k (list "PLUMBLINE_SERVER_PORT" "PLUMBLINE_SERVER_HTTPS_PORT" "PLUMBLINE_SERVER_METRICS_PORT" "PLUMBLINE_SERVER_JOB_API_PORT" "PLUMBLINE_HTTP_SERVER_DISABLED") }}
+{{- fail (printf "%s.env must not set %s: the chart takes the ports, the probes and the network policy from config.server; set the key there (Spec 9.2, Spec 10.1.4)" $comp $k) }}
+{{- end }}
 - name: {{ $k }}
   value: {{ $v | toString | quote }}
 {{- end }}
@@ -461,12 +464,34 @@ include "plumbline.httpsOn" (list $ "api")
 {{- $root := index . 0 -}}
 {{- $vals := index $root.Values (index . 1) -}}
 {{- $server := (($root.Values.config).server) | default dict -}}
-{{- if or $server.httpsConfigFile (($vals.env).PLUMBLINE_SERVER_HTTPS_CONFIG) }}true{{ end -}}
+{{- if or $server.httpsConfigFile (($vals.env).PLUMBLINE_SERVER_HTTPS_CONFIG) (($vals.env).PLUMBLINE_SERVER_HTTPS_CONFIG_PATH) }}true{{ end -}}
+{{- end -}}
+
+{{/*
+A listen port of config.server (Spec 9.2): httpPort (default 8080),
+metricsPort (default 9090) or jobApiPort (default 8444). The container
+ports and the network policy ports use it; the Service ports stay the
+numbers of Spec 10.1.4 and map to the container port by name.
+Design choice: the job Pods reach the job API on 8444, the port that the
+network policy of the chart plumbline-job-namespace names (Spec 10.9.6), so
+the chart refuses another jobApiPort. Call:
+include "plumbline.port" (list $ "httpPort")
+*/}}
+{{- define "plumbline.port" -}}
+{{- $root := index . 0 -}}
+{{- $key := index . 1 -}}
+{{- $server := (($root.Values.config).server) | default dict -}}
+{{- $default := get (dict "httpPort" 8080 "metricsPort" 9090 "jobApiPort" 8444) $key -}}
+{{- $port := index $server $key | default $default | int -}}
+{{- if and (eq $key "jobApiPort") (ne $port 8444) }}
+{{- fail (printf "config.server.jobApiPort %d is not supported by the chart: the network policy of the chart plumbline-job-namespace lets the job Pods reach port 8444 only (Spec 10.9.6)" $port) }}
+{{- end }}
+{{- $port -}}
 {{- end -}}
 
 {{/*
 The public ports of plumbline-webhook and plumbline-api (Spec 10.9.1, Spec
-11.8.1): http (8080) unless config.server.httpDisabled, and https
+11.8.1): http (config.server.httpPort, default 8080) unless config.server.httpDisabled, and https
 (config.server.httpsPort, default 8443) with an HTTPS configuration. CHK-14
 makes sure that httpDisabled has an HTTPS configuration; the chart refuses
 the render without one.
@@ -478,7 +503,7 @@ verify the certificate. Call: include "plumbline.publicPorts" (list $ "api")
 {{- $root := index . 0 -}}
 {{- $server := (($root.Values.config).server) | default dict -}}
 {{- if not $server.httpDisabled }}
-- {name: http, containerPort: 8080, protocol: TCP}
+- {name: http, containerPort: {{ include "plumbline.port" (list $root "httpPort") }}, protocol: TCP}
 {{- end }}
 {{- if include "plumbline.httpsOn" . }}
 - {name: https, containerPort: {{ $server.httpsPort | default 8443 }}, protocol: TCP}
@@ -505,7 +530,7 @@ the ports of plumbline.publicPorts. */}}
 {{- $root := index . 0 -}}
 {{- $server := (($root.Values.config).server) | default dict -}}
 {{- $ports := list -}}
-{{- if not $server.httpDisabled }}{{ $ports = append $ports `{port: "8080", protocol: TCP}` }}{{ end -}}
+{{- if not $server.httpDisabled }}{{ $ports = append $ports (printf `{port: "%s", protocol: TCP}` (include "plumbline.port" (list $root "httpPort"))) }}{{ end -}}
 {{- if include "plumbline.httpsOn" . }}{{ $ports = append $ports (printf `{port: "%v", protocol: TCP}` ($server.httpsPort | default 8443)) }}{{ end -}}
 {{- join ", " $ports -}}
 {{- end -}}

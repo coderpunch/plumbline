@@ -3,15 +3,21 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/dbtest"
 	"github.com/coderpunch/plumbline/internal/leader"
+	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/queue"
 	"github.com/coderpunch/plumbline/internal/queue/queuetest"
@@ -67,12 +73,16 @@ func (d *dbEnv) jobs(t *testing.T, reason model.Reason) []string {
 	return out
 }
 
-func (d *dbEnv) scheduler(t *testing.T, cfg *config.Config, now func() time.Time) *Scheduler {
+func (d *dbEnv) scheduler(t *testing.T, cfg *config.Config, now func() time.Time, opts ...func(*Options)) *Scheduler {
 	t.Helper()
 	if now == nil {
 		now = time.Now
 	}
-	s, err := New(Options{Config: cfg, Fires: d.fires, Fencer: d.fencer, Queue: d.q, Log: quiet(), Now: now})
+	o := Options{Config: cfg, Fires: d.fires, Fencer: d.fencer, Queue: d.q, Log: quiet(), Now: now}
+	for _, f := range opts {
+		f(&o)
+	}
+	s, err := New(o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,5 +352,93 @@ func TestAlways(t *testing.T) {
 	}
 	if n := d.e.Int(`SELECT count(*) FROM plumbline.job WHERE repo_id = $1`, newRepo); n != 1 {
 		t.Errorf("entries of acme/new: %d", n)
+	}
+}
+
+// failQueue fails the enqueue of the repository failID after the enqueues
+// before it in the same transaction ran.
+type failQueue struct {
+	*queue.PG
+	failID int64
+}
+
+func (q failQueue) Enqueue(ctx context.Context, tx pgx.Tx, r queue.EnqueueRequest) (queue.EnqueueResult, error) {
+	if r.RepoID == q.failID {
+		return queue.EnqueueResult{}, errors.New("enqueue refused")
+	}
+	return q.PG.Enqueue(ctx, tx, r)
+}
+
+// TestJobsEnqueuedMetric: Spec 10.4.2: plumbline_jobs_enqueued_total{role,
+// reason, result} counts the enqueue results of the controller role too
+// (EE-045): a HOT fire and the rule of always move the series of the
+// controller by result; a batch that rolls back adds nothing (R1-01).
+func TestJobsEnqueuedMetric(t *testing.T) {
+	ctx := context.Background()
+	d := newDBEnv(t)
+	acme := d.e.Org("t1", "acme")
+	a := d.repo(acme, "acme/a", model.RepoStatusNew)
+	d.repo(acme, "acme/b", model.RepoStatusActivated)
+	common, err := metrics.NewCommon(prometheus.NewRegistry(), metrics.Info{Role: "controller"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Defaults()
+	cfg.Schedulers.Spread = 0
+	s := d.scheduler(t, cfg, nil, func(o *Options) { o.JobsEnqueued = common.JobsEnqueued })
+	if _, err := s.Start(ctx, d.fence); err != nil {
+		t.Fatal(err)
+	}
+	get := func(reason model.Reason, result string) float64 {
+		t.Helper()
+		var m dto.Metric
+		if err := common.JobsEnqueued.WithLabelValues(string(reason), result).Write(&m); err != nil {
+			t.Fatal(err)
+		}
+		return m.GetCounter().GetValue()
+	}
+	at := time.Now().UTC().Truncate(time.Minute)
+	if err := s.Handle(ctx, tasks.Run{Task: fireTask(model.SchedulerHot, at), Fence: &d.fence}); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(model.ReasonScheduleHot, queue.ChangeInserted); got != 2 {
+		t.Errorf("schedule-hot inserted = %v, want 2", got)
+	}
+	// The same fire again: the upsert changes no row it inserted.
+	if err := s.Handle(ctx, tasks.Run{Task: fireTask(model.SchedulerHot, at), Fence: &d.fence}); err != nil {
+		t.Fatal(err)
+	}
+	if ins, other := get(model.ReasonScheduleHot, queue.ChangeInserted),
+		get(model.ReasonScheduleHot, queue.ChangeUpdated)+get(model.ReasonScheduleHot, queue.ChangeUnchanged); ins != 2 || other != 2 {
+		t.Errorf("second fire: inserted %v (want 2), updated+unchanged %v (want 2)", ins, other)
+	}
+
+	// A batch that fails rolls back and adds nothing.
+	d.e.Exec(`DELETE FROM plumbline.job`)
+	fs := d.scheduler(t, cfg, nil, func(o *Options) {
+		o.JobsEnqueued = common.JobsEnqueued
+		o.Queue = failQueue{PG: d.q, failID: d.repos["acme/b"]}
+		o.Shuffle = func(int, func(i, j int)) {} // acme/a first, then acme/b fails
+	})
+	if err := fs.Handle(ctx, tasks.Run{Task: fireTask(model.SchedulerHot, at), Fence: &d.fence}); err == nil {
+		t.Fatal("the failed batch must fail the fire")
+	}
+	if n := d.e.Int(`SELECT count(*) FROM plumbline.job`); n != 0 {
+		t.Fatalf("the failed batch committed %d entries", n)
+	}
+	if got := get(model.ReasonScheduleHot, queue.ChangeInserted); got != 2 {
+		t.Errorf("a rolled-back batch was counted: inserted = %v, want 2", got)
+	}
+
+	// The rule of always after a job end (Spec 4.4.2).
+	cfg2 := config.Defaults()
+	cfg2.Schedulers.Hot = "always"
+	cfg2.Schedulers.Spread = 0
+	as := d.scheduler(t, cfg2, nil, func(o *Options) { o.JobsEnqueued = common.JobsEnqueued })
+	if r, err := as.AfterJobEnd(ctx, d.fence, a, time.Now()); err != nil || r != model.ReasonScheduleHot {
+		t.Fatalf("AfterJobEnd = %q, %v", r, err)
+	}
+	if got := get(model.ReasonScheduleHot, queue.ChangeInserted); got != 3 {
+		t.Errorf("rule of always: inserted = %v, want 3", got)
 	}
 }

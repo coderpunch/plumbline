@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -382,5 +383,63 @@ func TestServerLimits(t *testing.T) {
 	}
 	if ResponseWriteDeadline != 30*time.Second || LogWriteDeadline != 30*time.Second || BodyLimit != 1<<20 {
 		t.Fatal("handler limits")
+	}
+}
+
+// Spec 10.6 rule 3, Spec 9.2 server.requestLogger (EE-101): with the request
+// logger on, each request gives exactly one debug line with the method, the
+// route template, the status, the duration and the kind of caller; no line
+// at level info; no header value, query value or body.
+func TestRequestLogger(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, target, body, authz string
+		route, caller                     string
+		status                            int
+	}{
+		{"public", "GET", "/plumbline/v1/openapi.yaml?token=query-secret", "", "", "/plumbline/v1/openapi.yaml", "none", 200},
+		{"bad credential", "GET", "/system/v1/status", "", authBad, "/system/v1/status", "none", 401},
+		{"server secret", "POST", "/system/v1/jobs/add", "", authBearer, "/system/v1/jobs/add", "server-secret", 400},
+		{"no route", "GET", "/system/v1/nothing", "", authBearer, "other", "none", 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, level := range []slog.Level{slog.LevelDebug, slog.LevelInfo} {
+				cfg := testConfig("ee")
+				cfg.Server.RequestLogger = true
+				o := testOptions(nil, cfg)
+				var buf strings.Builder
+				o.Log = slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: level}))
+				w := do(New(o), tc.method, tc.target, tc.body, tc.authz)
+				if w.Code != tc.status {
+					t.Fatalf("status %d, want %d", w.Code, tc.status)
+				}
+				out := strings.TrimSpace(buf.String())
+				if level == slog.LevelInfo {
+					if out != "" {
+						t.Fatalf("lines at level info: %s", out)
+					}
+					continue
+				}
+				lines := strings.Split(out, "\n")
+				if len(lines) != 1 {
+					t.Fatalf("%d lines, want 1: %s", len(lines), out)
+				}
+				var got map[string]any
+				if err := json.Unmarshal([]byte(lines[0]), &got); err != nil {
+					t.Fatal(err)
+				}
+				if got["level"] != "DEBUG" || got["method"] != tc.method || got["route"] != tc.route ||
+					got["status"] != float64(tc.status) || got["caller"] != tc.caller {
+					t.Fatalf("line %v", got)
+				}
+				if _, ok := got["duration_ms"].(float64); !ok {
+					t.Fatalf("no duration_ms: %v", got)
+				}
+				for _, leak := range []string{testSecret, "query-secret", "nothing"} {
+					if strings.Contains(lines[0], leak) {
+						t.Fatalf("the line has %q: %s", leak, lines[0])
+					}
+				}
+			}
+		})
 	}
 }

@@ -370,6 +370,16 @@ func counter(t *testing.T, m *metrics.Controller, pool, result string) float64 {
 	return d.GetCounter().GetValue()
 }
 
+// kubeRequests reads plumbline_kube_requests_total{verb,resource,code}.
+func kubeRequests(t *testing.T, m *metrics.Controller, verb, resource, code string) float64 {
+	t.Helper()
+	var d dto.Metric
+	if err := m.KubeRequests.WithLabelValues(verb, resource, code).Write(&d); err != nil {
+		t.Fatal(err)
+	}
+	return d.GetCounter().GetValue()
+}
+
 func newMetrics(t *testing.T) *metrics.Controller {
 	t.Helper()
 	m, err := metrics.NewController(prometheus.NewRegistry())

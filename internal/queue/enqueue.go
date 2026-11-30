@@ -51,7 +51,7 @@ func (q *PG) Enqueue(ctx context.Context, tx pgx.Tx, r EnqueueRequest) (EnqueueR
 	}
 	if tx == nil {
 		var res EnqueueResult
-		err := inTx(ctx, q.pool, EnqueueTimeout, func(tx pgx.Tx) error {
+		err := inTx(ctx, q.pool, EnqueueTimeout, func(ctx context.Context, tx pgx.Tx) error {
 			var err error
 			res, err = enqueue(ctx, tx, r)
 			return err
