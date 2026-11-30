@@ -2,7 +2,7 @@ package inbox
 
 import (
 	"context"
-	"errors"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"time"
@@ -85,28 +85,40 @@ const mergeCandidatesSQL = `SELECT delivery_id, event, body
    AND received_at BETWEEN $1::timestamptz - make_interval(secs => $2)
                        AND $1::timestamptz + make_interval(secs => $2)`
 
+// suspectChecks bounds the checks that read and parse the pull_request rows
+// of the window at the same time. Each check reads all such rows of the
+// window, so a burst of bot pushes (automerge of many pull requests, or the
+// repeat at a start) would otherwise hold many connections of the api pool
+// and the bodies of many windows in memory together.
+// Design choice: the spec gives no limit; 2 keeps the load of a burst low,
+// and the other checks wait in their goroutines (a check is never dropped,
+// so no suspect push is lost).
+const suspectChecks = 2
+
 // explained reports whether the inbox has a pull_request closed delivery of
 // the same repository with merged true, a bot pull request and a
-// merge_commit_sha equal to the after commit of the push.
+// merge_commit_sha equal to the after commit of the push. It holds one slot
+// of w.checks, and it reads and parses one row at a time, so that only one
+// body of the window is in memory at a time.
 func (w *Worker) explained(ctx context.Context, c pushCandidate) (bool, error) {
-	rows, err := w.o.Pool.Query(ctx, mergeCandidatesSQL, c.receivedAt, w.t.SuspectWindow.Seconds())
+	select {
+	case w.checks <- struct{}{}:
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	defer func() { <-w.checks }()
+	rows, err := w.mergeQuery(ctx, mergeCandidatesSQL, c.receivedAt, w.t.SuspectWindow.Seconds())
 	if err != nil {
 		return false, err
 	}
-	type cand struct {
-		id, event string
-		body      []byte
-	}
-	cands, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (cand, error) {
-		var c cand
-		err := r.Scan(&c.id, &c.event, &c.body)
-		return c, err
-	})
-	if err != nil {
-		return false, err
-	}
-	for _, k := range cands {
-		ev, err := w.o.Mapper.Parse(platform.Delivery{ID: k.id, Event: k.event}, k.body)
+	defer rows.Close()
+	var id, event string
+	var body []byte
+	for rows.Next() {
+		if err := rows.Scan(&id, &event, &body); err != nil {
+			return false, err
+		}
+		ev, err := w.o.Mapper.Parse(platform.Delivery{ID: id, Event: event}, body)
 		if err != nil {
 			continue // a row that does not parse explains nothing
 		}
@@ -118,48 +130,72 @@ func (w *Worker) explained(ctx context.Context, c pushCandidate) (bool, error) {
 			return true, nil
 		}
 	}
-	return false, nil
+	return false, rows.Err()
 }
 
-// startSuspectCheck runs the check of a bot push in the background: at once,
-// and one more time after 60 s if the first check found no merge. Only a
-// miss of the second check counts (Spec 4.5.2). The timer lives in the
-// memory of the worker and stops when ctx ends; Run waits for it at its end.
-func (w *Worker) startSuspectCheck(ctx context.Context, c pushCandidate) {
+// startSuspectCheck runs the check of a bot push in the background: after
+// delay, at once if delay is 0, and one more time after 60 s if the first
+// check found no merge. Only a miss of the second check counts (Spec 4.5.2).
+// The timers live in the memory of the worker and stop when ctx ends; Run
+// waits for them at its end.
+func (w *Worker) startSuspectCheck(ctx context.Context, c pushCandidate, delay time.Duration) {
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
+		if delay > 0 && !sleep(ctx, delay) {
+			return
+		}
 		w.suspectCheck(ctx, c)
 	}()
+}
+
+// sleep waits d; it returns false if ctx ended first.
+func sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 // Wait waits until the suspect push checks that run in the background end.
 func (w *Worker) Wait() { w.wg.Wait() }
 
+// suspectCheck runs the check and the second check of a bot push (Spec
+// 4.5.2). An error of explained decides nothing: it is neither a merge nor
+// a miss. The second check is repeated after SuspectRecheck until it gives
+// an answer or ctx ends ("The worker does not drop a check"); the repeat at
+// the next start covers a check that ctx ended. Design choice: an error is
+// never counted, because only a miss of the second check counts, and a
+// count on an error would give a false PlumblineSuspectPush during each
+// database outage.
 func (w *Worker) suspectCheck(ctx context.Context, c pushCandidate) {
-	ok, err := w.explained(ctx, c)
-	if err == nil && ok {
+	if ok, err := w.explained(ctx, c); err == nil && ok {
 		return
 	}
-	t := time.NewTimer(w.t.SuspectRecheck)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return
-	case <-t.C:
-	}
-	ok, err = w.explained(ctx, c)
-	switch {
-	case err != nil:
-		if !errors.Is(err, context.Canceled) {
-			w.log.Warn("inbox: suspect push check failed", "repo", c.repoName, "delivery_id", c.deliveryID, "error", err.Error())
+	for {
+		if !sleep(ctx, w.t.SuspectRecheck) {
+			return
 		}
-	case !ok:
-		if w.o.SuspectPush != nil {
-			w.o.SuspectPush.Inc()
+		ok, err := w.explained(ctx, c)
+		switch {
+		case err == nil && ok:
+			return
+		case err == nil:
+			if w.o.SuspectPush != nil {
+				w.o.SuspectPush.Inc()
+			}
+			w.log.Warn("suspect push: the bot pushed to the default branch without a merged bot pull request",
+				"repo", c.repoName, "commit", c.after, "delivery_id", c.deliveryID)
+			return
+		case ctx.Err() != nil:
+			return
 		}
-		w.log.Warn("suspect push: the bot pushed to the default branch without a merged bot pull request",
-			"repo", c.repoName, "commit", c.after, "delivery_id", c.deliveryID)
+		w.log.Warn("inbox: suspect push check failed, retry", "repo", c.repoName, "delivery_id", c.deliveryID,
+			"retry_in", w.t.SuspectRecheck, "error", err.Error())
 	}
 }
 
@@ -173,6 +209,9 @@ const recentPushesSQL = `SELECT delivery_id, event, body, received_at
 // recheckRecentPushes starts the check for each bot push to the default
 // branch that was mapped in the last 5 minutes. A restart can thus count one
 // push two times; the alert needs only the first count (Spec 4.5.2).
+// Design choice: each check starts after a random delay of less than the
+// recheck time (60 s), so that the checks of a burst, and their second
+// checks, do not all fall due at the same time.
 func (w *Worker) recheckRecentPushes(ctx context.Context) {
 	cands, err := w.recentCandidates(ctx)
 	if err != nil {
@@ -182,8 +221,16 @@ func (w *Worker) recheckRecentPushes(ctx context.Context) {
 		return
 	}
 	for _, c := range cands {
-		w.startSuspectCheck(ctx, c)
+		w.startSuspectCheck(ctx, c, recheckJitter(w.t.SuspectRecheck))
 	}
+}
+
+// recheckJitter returns a random delay in [0, d).
+func recheckJitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	return rand.N(d)
 }
 
 func (w *Worker) recentCandidates(ctx context.Context) ([]pushCandidate, error) {

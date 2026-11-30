@@ -37,6 +37,11 @@ mkdir -p /fakebin
 cat > /fakebin/curl <<'FAKE'
 #!/bin/bash
 # fake curl: records each call in /work/calls/NNN and answers from /work.
+# With /work/curl.real, a GET is the real curl (a test server on 127.0.0.1). The test ca.crt
+# is no valid PEM, so the real curl gets the system bundle.
+if [ -f /work/curl.real ] && ! printf '%s\n' "$@" | grep -qx -- -T; then
+  exec /usr/bin/curl --cacert /etc/ssl/certs/ca-certificates.crt "$@"
+fi
 out="" upload="" maxtime="" retry="" url="" headers=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -71,6 +76,8 @@ echo $((n + 1)) > /work/calls.n
   for h in "${headers[@]}"; do echo "header=$h"; done
 } > "/work/calls/$(printf %03d "$n")"
 [ -f /work/curl.sleep ] && sleep 30
+# /work/sleep<key>: a PUT to that path hangs, so that a test can send SIGTERM during it.
+if [ "$method" = PUT ] && [ -f "/work/sleep$key" ]; then touch /work/curl.hanging; sleep 30; fi
 if [ "$method" = PUT ]; then
   cp "$upload" "/work/uploads/$key.gz"
   code=204
@@ -86,6 +93,31 @@ if [ "$method" = PUT ] && [ -f "/work/codes$key" ]; then
 fi
 printf '%s' "$code"
 FAKE
+
+cat > /fakebin/gzip <<'FAKE'
+#!/bin/bash
+# fake gzip: each run for a file over 1 MB adds a line to /work/gzip.runs. With /work/gzip.slow,
+# each of these runs waits 2 s, so that a test can send SIGTERM to the process group during it
+# (Section 5.3.3 step 7). The count shows a run that the signal stopped and the wrapper made again.
+for a; do f="$a"; done
+if [ "$(stat -c %s "$f" 2>/dev/null || echo 0)" -gt 1000000 ]; then
+  echo "$*" >> /work/gzip.runs
+  if [ -f /work/gzip.slow ]; then touch /work/gzip.started; sleep 2; fi
+fi
+exec /bin/gzip "$@"
+FAKE
+
+cat > /fakebin/sha256sum <<'FAKE'
+#!/bin/bash
+# fake sha256sum: with /work/sha.slow, a hash of the repository cache file after the CLI start
+# waits 2 s, so that a test can send SIGTERM to the process group during it (Section 5.3.3 step 7).
+for a; do f="$a"; done
+if [ -f /work/sha.slow ] && [ -f /work/renovate.started ] && [ "$f" = "$CACHE_FILE" ]; then
+  touch /work/sha.started; sleep 2
+fi
+exec /usr/bin/sha256sum "$@"
+FAKE
+sed -i "s|\$CACHE_FILE|$CACHE_FILE|g" /fakebin/sha256sum
 
 cat > /usr/local/sbin/renovate <<'FAKE'
 #!/bin/bash
@@ -105,6 +137,9 @@ if [ "$FAKE_REPORT_BYTES" -gt 0 ]; then head -c "$FAKE_REPORT_BYTES" /dev/zero |
 if [ "$FAKE_CACHE" = change ]; then
   mkdir -p "$(dirname "$CACHE_FILE")"
   echo '{"revision":13,"repository":"coderpunch/h3xinfra-apps","payload":"new"}' > "$CACHE_FILE"
+elif [ "$FAKE_CACHE" = big ]; then # over 1 MB: the fake gzip can be slow for it
+  mkdir -p "$(dirname "$CACHE_FILE")"
+  { printf '{"revision":13,"payload":"'; head -c 2000000 /dev/zero | tr '\0' 'c'; printf '"}\n'; } > "$CACHE_FILE"
 fi
 [ "$FAKE_KILL" = 1 ] && kill -KILL $$
 if [ "$FAKE_SLEEP" -gt 0 ]; then sleep "$FAKE_SLEEP"; fi
@@ -121,7 +156,7 @@ env | sort > /work/validator.env
 cat /work/validator.msg
 exit "$(cat /work/validator.code)"
 FAKE
-chmod 0755 /fakebin/curl /fakebin/renovate-config-validator /usr/local/sbin/renovate
+chmod 0755 /fakebin/curl /fakebin/gzip /fakebin/sha256sum /fakebin/renovate-config-validator /usr/local/sbin/renovate
 
 # ---------------------------------------------------------------- job input
 CA_PEM='-----BEGIN CERTIFICATE-----
@@ -407,6 +442,145 @@ expect_rc 143
 check "stats has sigterm true" grep -q '"sigterm":true' <<< "$(upload_text stats)"
 check "the partial log goes up" uploaded log
 uploaded repo-cache && fail "the cache went up after SIGTERM"
+
+# dumb-init sends SIGTERM to the whole process group (Section 5.3.3), so also to the helpers
+# of step 7. They must not stop: a cut gzip stream gets 400 and no new try, and a stopped
+# redaction skips the log. The uploads go on until 20 s after the signal.
+start_group() { # starts the wrapper as the leader of its own process group; sets wpid
+  setsid env -i PATH=/fakebin:/usr/local/sbin:/usr/bin:/bin PLUMBLINE_JOB_DIR="$JOB" \
+    bash "$WRAPPER" > "$WORK/stdout" 2>&1 &
+  wpid=$!
+}
+
+reset "job mode: SIGTERM of the group during the gzip of the log keeps a whole log (Section 5.3.3 step 7)"
+printf 'FAKE_LOG_BYTES=2000000\n' > "$WORK/behavior"
+touch "$WORK/gzip.slow"
+start_group
+for _ in $(seq 400); do [ -f "$WORK/gzip.started" ] && break; sleep 0.05; done
+check "the gzip of the log started" test -f "$WORK/gzip.started"
+kill -TERM -- "-$wpid"
+wait "$wpid"
+rc=$?
+expect_rc 143
+check "the log goes up" uploaded log
+check "the log is a whole gzip stream" gzip -t "$WORK/uploads/_job_v1_log.gz"
+check "the log is whole" test "$(upload_text log | wc -c)" -gt 2000000
+check "the report goes up after the signal" uploaded report
+grep -q 'upload /job/v1/log' "$WORK/stdout" && fail "a warning for the log upload: $(grep 'upload /job/v1/log' "$WORK/stdout")"
+# The signal must not stop the gzip: a stopped gzip that the wrapper made again would pass the
+# checks above, so the count of the compressions of the log must be 1.
+check "the signal did not stop the gzip of the log (1 compression, not a second one)" \
+  test "$(grep -c -- '-c' "$WORK/gzip.runs" 2>/dev/null)" -eq 1
+
+reset "job mode: SIGTERM of the group during the redaction of the log keeps the redacted log (Section 5.3.3 step 7)"
+printf 'FAKE_LOG_BYTES=60000000\n' > "$WORK/behavior"
+start_group
+node_seen=0
+for _ in $(seq 1200); do
+  for p in /proc/[0-9]*; do
+    # argv[0] of the redaction; a read with a builtin, so the search does not find itself
+    if { IFS= read -r -d '' a0 < "$p/cmdline"; } 2>/dev/null && [ "$a0" = /usr/local/renovate/node ]; then node_seen=1; break; fi
+  done
+  [ "$node_seen" -eq 1 ] && break
+  sleep 0.05
+done
+check "the redaction of the log started" test "$node_seen" -eq 1
+kill -TERM -- "-$wpid"
+wait "$wpid"
+rc=$?
+expect_rc 143
+check "the log goes up" uploaded log
+check "the log is a whole gzip stream" gzip -t "$WORK/uploads/_job_v1_log.gz"
+check "the uploaded log is redacted" grep -q 'token \*\*redacted\*\* and short7x' <<< "$(upload_text log | head -c 300)"
+grep -q 'the redaction failed' "$WORK/stdout" && fail "the redaction stopped at the SIGTERM of the group"
+
+# The cache goes up never after SIGTERM (Section 5.3.3 step 7, Section 6.2 step 4, Section 7.5).
+# A SIGTERM that comes during the cache step stops it: no new try and no try after the signal.
+cache_puts() { grep -l '^method=PUT' "$WORK"/calls/* 2>/dev/null | xargs -r grep -l '^url=.*/job/v1/repo-cache$' | wc -l; }
+
+reset "job mode: SIGTERM during the preparation of the repository cache sends no cache PUT (Section 5.3.3 step 7)"
+printf 'FAKE_CACHE=big\n' > "$WORK/behavior"
+touch "$WORK/gzip.slow"
+start_group
+for _ in $(seq 400); do [ -f "$WORK/gzip.started" ] && break; sleep 0.05; done
+check "the gzip of the cache started" test -f "$WORK/gzip.started"
+kill -TERM -- "-$wpid"
+wait "$wpid"
+rc=$?
+expect_rc 143
+[ "$(cache_puts)" -eq 0 ] || fail "$(cache_puts) cache PUTs after SIGTERM: $(put_order)"
+check "the wrapper logs the stopped cache upload" grep -q 'upload /job/v1/repo-cache stopped: SIGTERM after 0 tries' "$WORK/stdout"
+
+reset "job mode: SIGTERM during the hash of the repository cache sends no cache PUT (Section 5.3.3 step 7)"
+echo '{"revision":12,"repository":"coderpunch/h3xinfra-apps","payload":"old"}' > "$WORK/cache.response"
+printf 'FAKE_CACHE=change\n' > "$WORK/behavior"
+touch "$WORK/sha.slow"
+start_group
+for _ in $(seq 400); do [ -f "$WORK/sha.started" ] && break; sleep 0.05; done
+check "the hash of the cache started" test -f "$WORK/sha.started"
+kill -TERM -- "-$wpid"
+wait "$wpid"
+rc=$?
+expect_rc 143
+[ "$(cache_puts)" -eq 0 ] || fail "$(cache_puts) cache PUTs after SIGTERM: $(put_order)"
+check "the wrapper logs the stopped cache upload" grep -q 'upload /job/v1/repo-cache stopped: SIGTERM' "$WORK/stdout"
+
+reset "job mode: SIGTERM during a cache PUT gives no new try (Section 5.3.3 step 7)"
+printf 'FAKE_CACHE=change\n' > "$WORK/behavior"
+touch "$WORK/sleep_job_v1_repo-cache"
+start_group
+for _ in $(seq 400); do [ -f "$WORK/curl.hanging" ] && break; sleep 0.05; done
+check "the cache PUT started" test -f "$WORK/curl.hanging"
+kill -TERM -- "-$wpid"
+wait "$wpid"
+rc=$?
+expect_rc 143
+[ "$(cache_puts)" -eq 1 ] || fail "$(cache_puts) cache PUTs, want only the one that the signal stopped: $(put_order)"
+check "the wrapper logs the stopped cache upload" grep -q 'upload /job/v1/repo-cache stopped: SIGTERM after 1 tries' "$WORK/stdout"
+
+reset "job mode: a SIGTERM between the check of step 5 and the CLI start stops the CLI (Section 5.3.3 step 5)"
+# dumb-init sends the SIGTERM of the group once. If it comes after the check of step 5 and before
+# the fork, the CLI does not get it. The window is a few builtins wide, so the test runs the
+# commands of step 5 after the check with term=1: the state after such a SIGTERM. The CLI and its
+# child (the launcher starts Node.js as a child; here sleep 37) must stop at once, not at the
+# SIGKILL at the end of the grace period.
+printf 'FAKE_SLEEP=37\n' > "$WORK/behavior"
+step5="$(sed -n '/^# 5\. Run the CLI/,/^# 6\. Measure/p' "$WRAPPER" | sed '1,/SIGTERM before the CLI start/d; $d')"
+trapline="$(grep -m1 "^trap '" "$WRAPPER")"
+check "the test found the commands of step 5" grep -q '/usr/local/sbin/renovate &' <<< "$step5"
+t0="$(date +%s%3N)"
+setsid env -i PATH=/fakebin:/usr/local/sbin:/usr/bin:/bin LOG_FILE=/tmp/plumbline/log.ndjson bash -c \
+  "$trapline"$'\nterm=1 term_at=$SECONDS\n'"$step5"$'\necho "$rc" > /work/step5.rc' > "$WORK/stdout" 2>&1 &
+wpid=$!
+wait "$wpid"
+t1="$(date +%s%3N)"
+check "the CLI stops at once" test "$((t1 - t0))" -lt 10000
+check "the CLI ends with 143" test "$(cat "$WORK/step5.rc" 2>/dev/null)" = 143
+orphan=0
+for p in /proc/[0-9]*; do
+  if { { IFS= read -r -d '' a0 && IFS= read -r -d '' a1; } < "$p/cmdline"; } 2>/dev/null && [ "$a0" = sleep ] && [ "$a1" = 37 ]; then
+    orphan=1; kill "${p#/proc/}" 2>/dev/null
+  fi
+done
+[ "$orphan" -eq 0 ] || fail "the child of the CLI runs on after the CLI stopped"
+
+reset "job mode: the repository cache GET ends at PLUMBLINE_CACHE_RESTORE_TIMEOUT with its new tries (Section 5.3.3 step 4, Section 6.2)"
+# A server that takes the connection and never answers. curl applies --max-time to each of
+# its tries; the GET with all its tries must end at the restore timeout, and the run starts cold.
+sed -i 's/^PLUMBLINE_CACHE_RESTORE_TIMEOUT=.*/PLUMBLINE_CACHE_RESTORE_TIMEOUT=2/' "$JOB/env"
+/usr/local/renovate/node -e 'require("net").createServer(() => {}).listen(6391, "127.0.0.1")' &
+listener=$!
+for _ in $(seq 50); do (: > /dev/tcp/127.0.0.1/6391) 2>/dev/null && break; sleep 0.1; done
+printf '%s' 'https://127.0.0.1:6391' > "$JOB/job-api"
+touch "$WORK/curl.real"
+t0="$(date +%s%3N)"
+run_wrapper
+kill "$listener" 2>/dev/null; wait "$listener" 2>/dev/null
+expect_rc 0
+started="$(cat "$WORK/renovate.started" 2>/dev/null || echo 0)"
+check "the CLI starts within the restore timeout of 2 s" test "$((started - t0))" -lt 4000
+check "the wrapper warns that the run starts cold" \
+  grep -q 'repository cache GET failed with HTTP 000; the run starts cold' "$WORK/stdout"
 
 reset "job mode: SIGTERM before the CLI start gives 143 and no upload"
 touch "$WORK/curl.sleep"

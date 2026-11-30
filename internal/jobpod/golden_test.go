@@ -161,6 +161,7 @@ func TestGoldenJobSecret(t *testing.T) {
 		"<Valkey password>", valkey,
 		"<job API token>", apiToken,
 		"<each secret value of the tenant, one for each line>", tenantSV,
+		"<preset token; only if the tenant has presetRepositories (Section 5.5.8)>", preset,
 	)
 	var want corev1.Secret
 	if err := yaml.UnmarshalStrict(specYAML(t, "### 5.2.4 Secret template", 0, r), &want); err != nil {
@@ -200,6 +201,8 @@ func TestGoldenJobSecret(t *testing.T) {
 		KeyJobAPI:   []byte(d.Server.JobAPIURL),
 		KeyCA:       []byte("-----BEGIN CERTIFICATE-----\n" + caBody + "\n-----END CERTIFICATE-----\n"),
 		KeyRedact:   []byte(strings.Join([]string{ghToken, preset, valkey, apiToken, tenantSV}, "\n") + "\n"),
+		// Spec 5.2.5: the example tenant has presetRepositories.
+		KeyPresetToken: []byte(preset),
 	})
 	if err != nil {
 		t.Fatalf("BuildJobSecretData: %v", err)

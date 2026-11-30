@@ -254,6 +254,11 @@ func lockActive(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
 	return err
 }
 
+// repoLockSQL locks the repository row of case B before the merge. FOR NO
+// KEY UPDATE is the lock that finalizeRepoSQL takes; it does not block the
+// FOR KEY SHARE lock of the foreign key check of the history insert.
+const repoLockSQL = `SELECT 1 FROM plumbline.repo WHERE id = $1 FOR NO KEY UPDATE`
+
 // errNoFollowUp: case B found no follow-up entry to merge into.
 var errNoFollowUp = errors.New("queue: no follow-up entry")
 
@@ -273,6 +278,14 @@ func (q *PG) retryCaseB(ctx context.Context, f Fence, r RetryRequest) (*uuid.UUI
 			return err
 		}
 		if err := cancelRequested(ctx, tx, r.Final.JobID); err != nil {
+			return err
+		}
+		// Design choice (Spec 3.4.3 lock order): the repository row is
+		// locked before the merge locks the follow-up entry. Case B then
+		// locks the job row, the repository row and the pending row in the
+		// order of Finalize, and App Sync (Spec 4.3), which locks the
+		// repository row before the pending rows, does not deadlock with it.
+		if _, err := tx.Exec(ctx, repoLockSQL, r.RepoID); err != nil {
 			return err
 		}
 		err := tx.QueryRow(ctx, mergeSQL, r.RepoID, r.Priority, r.Reason, textArray(r.CheckedBranches)).Scan(&follow)

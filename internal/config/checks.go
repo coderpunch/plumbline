@@ -53,7 +53,7 @@ var Checks = []Check{
 	{ID: "CHK-11", Run: chk11},
 	{ID: "CHK-12", Run: chk12},
 	{ID: "CHK-13", Run: chk13},
-	{ID: "CHK-14", Run: chk14},
+	{ID: "CHK-14", Roles: []Role{RoleWebhook, RoleAPI, RoleCheck}, Run: chk14},
 	{ID: "CHK-15", Run: chk15},
 	{ID: "CHK-16", Run: chk16},
 	{ID: "CHK-17", Roles: Roles, Run: chk17},
@@ -674,13 +674,25 @@ func chk13(in *checkInput) []Problem {
 	return out
 }
 
-// CHK-14: server.httpDisabled: true needs an HTTPS configuration.
+// CHK-14: server.httpDisabled: true needs an HTTPS configuration. The check
+// runs in the roles with the public listener, webhook and api (Spec 9.2
+// server.httpDisabled), because Spec 9.3 gives PLUMBLINE_SERVER_HTTPS_CONFIG
+// to these roles only; the controller and depot-http do not get it.
+//
+// Design choice: the check mode has no process environment of the roles
+// (Spec 9.8), so it cannot see PLUMBLINE_SERVER_HTTPS_CONFIG. Without
+// server.httpsConfigFile it gives a warning, not an error, so a correct file
+// that uses the environment form passes `plumbline config check`.
 func chk14(in *checkInput) []Problem {
-	if !in.cfg.Server.HTTPDisabled {
+	if !in.cfg.Server.HTTPDisabled || in.cfg.Server.HTTPSConfigFile != "" {
 		return nil
 	}
-	_, inEnv := in.env.lookup(EnvServerHTTPSConfig)
-	if inEnv || in.cfg.Server.HTTPSConfigFile != "" {
+	if in.role == RoleCheck {
+		p := problem("server.httpDisabled", "true needs an HTTPS configuration in the webhook and api roles: server.httpsConfigFile is not set, so %s must be set for both roles (EE-207)", EnvServerHTTPSConfig)
+		p.Warning = true
+		return []Problem{p}
+	}
+	if _, inEnv := in.env.lookup(EnvServerHTTPSConfig); inEnv {
 		return nil
 	}
 	return []Problem{problem("server.httpDisabled", "true needs an HTTPS configuration: server.httpsConfigFile or %s (EE-207)", EnvServerHTTPSConfig)}
@@ -831,12 +843,30 @@ var jobReasons = []string{
 	"repositories-added-sync", "remediate", "api-request", "web-ui", "package-api-request",
 }
 
-// CHK-18: limits.jobPriorities keys are job reasons of ADR-021.
+// maxJobPriority is the largest value of limits.jobPriorities.
+//
+// Design choice: Spec 9.2 gives map<string,int> and no range. job.priority
+// is a PostgreSQL integer (Spec 3.2), and the effective priority of Spec 4.6
+// adds up to 50 (priorityOffset) and 5 (the remediate boost) to the base, so
+// a larger value fails each enqueue for its reason. The range 0 to 1000000
+// keeps the sum far inside the integer. A negative value is refused, because
+// Spec 4.6 clamps the effective priority to 0 and the table has no
+// negative base.
+const maxJobPriority = 1000000
+
+// CHK-18: limits.jobPriorities keys are job reasons of ADR-021. Each value is
+// from 0 to maxJobPriority (the tag rangecheck of the field gives the range
+// to the schema files).
 func chk18(in *checkInput) []Problem {
 	var out []Problem
 	for _, k := range sortedKeys(in.cfg.Limits.JobPriorities) {
 		if !contains(jobReasons, k) {
 			out = append(out, problem("limits.jobPriorities."+k, "unknown job reason (ADR-021, Spec 4.6)"))
+		}
+		if v := in.cfg.Limits.JobPriorities[k]; v < 0 || v > maxJobPriority {
+			out = append(out, problem("limits.jobPriorities."+k,
+				"must be from 0 to %d, got %d: job.priority is a PostgreSQL integer, and the priority offset and the remediate boost add to the value (Spec 4.6)",
+				maxJobPriority, v))
 		}
 	}
 	return out

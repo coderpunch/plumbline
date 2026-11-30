@@ -368,7 +368,7 @@ func placeholder(p *rolebase.Process) http.Handler {
 func publicRoute(r *http.Request) string {
 	switch r.Pattern {
 	case "GET /livez", "GET /readyz", "GET /health":
-		return r.Pattern
+		return server.PatternRoute(r) // Spec 10.4.2: the template, "/livez"
 	}
 	return server.RouteSkip
 }

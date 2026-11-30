@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -85,6 +86,8 @@ func loadConfig(t *testing.T, yaml string) (*config.Config, memFS) {
 
 // fakeQueue is the job queue in memory. A write with another epoch than
 // epoch fails with ErrNotLeader and changes nothing (the fence of Spec 3.4.3).
+// A fenced write with an ended context fails with the context error and
+// changes nothing, as queue.PG does (its transaction does not begin).
 type fakeQueue struct {
 	mu       sync.Mutex
 	epoch    int64
@@ -115,6 +118,9 @@ type fakeQueue struct {
 	// after the write when commit is true (the commit succeeded, the answer
 	// was lost).
 	startingFaults []startingFault
+	// chunkFaults are the answers of the next StoreChunk calls, as
+	// startingFaults.
+	chunkFaults []startingFault
 	// finishingErrs are the answers of the next MarkFinishing calls, before
 	// any change (a database error that is no fence failure).
 	finishingErrs []error
@@ -137,6 +143,7 @@ type storedChunk struct {
 type finishing struct {
 	exit   *int
 	reason string
+	grace  time.Duration // the job API token grace of the write
 }
 
 func newFakeQueue(epoch int64) *fakeQueue {
@@ -146,7 +153,10 @@ func newFakeQueue(epoch int64) *fakeQueue {
 	}
 }
 
-func (q *fakeQueue) fence(f queue.Fence, op string) error {
+func (q *fakeQueue) fence(ctx context.Context, f queue.Fence, op string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if f.Epoch != q.epoch {
 		return queue.ErrNotLeader
 	}
@@ -154,10 +164,10 @@ func (q *fakeQueue) fence(f queue.Fence, op string) error {
 	return nil
 }
 
-func (q *fakeQueue) Release(_ context.Context, f queue.Fence, id uuid.UUID, quota bool) (*uuid.UUID, error) {
+func (q *fakeQueue) Release(ctx context.Context, f queue.Fence, id uuid.UUID, quota bool) (*uuid.UUID, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if err := q.fence(f, "release"); err != nil {
+	if err := q.fence(ctx, f, "release"); err != nil {
 		return nil, err
 	}
 	r := q.rows[id]
@@ -193,20 +203,20 @@ func (q *fakeQueue) cancelRequested(r *queue.ActiveJob) error {
 	return nil
 }
 
-func (q *fakeQueue) AddJobToken(_ context.Context, f queue.Fence, t queue.JobTokenRow) error {
+func (q *fakeQueue) AddJobToken(ctx context.Context, f queue.Fence, t queue.JobTokenRow) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if err := q.fence(f, "token"); err != nil {
+	if err := q.fence(ctx, f, "token"); err != nil {
 		return err
 	}
 	q.tokens = append(q.tokens, t)
 	return nil
 }
 
-func (q *fakeQueue) MarkStarting(_ context.Context, f queue.Fence, s queue.Starting) error {
+func (q *fakeQueue) MarkStarting(ctx context.Context, f queue.Fence, s queue.Starting) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if err := q.fence(f, "starting"); err != nil {
+	if err := q.fence(ctx, f, "starting"); err != nil {
 		return err
 	}
 	var fault *startingFault
@@ -228,10 +238,10 @@ func (q *fakeQueue) MarkStarting(_ context.Context, f queue.Fence, s queue.Start
 	return nil
 }
 
-func (q *fakeQueue) MarkRunning(_ context.Context, f queue.Fence, id uuid.UUID, _ int, at time.Time, node string) error {
+func (q *fakeQueue) MarkRunning(ctx context.Context, f queue.Fence, id uuid.UUID, _ int, at time.Time, node string) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if err := q.fence(f, "running"); err != nil {
+	if err := q.fence(ctx, f, "running"); err != nil {
 		return err
 	}
 	r := q.rows[id]
@@ -244,20 +254,58 @@ func (q *fakeQueue) MarkRunning(_ context.Context, f queue.Fence, id uuid.UUID, 
 	return nil
 }
 
-func (q *fakeQueue) StoreChunk(_ context.Context, f queue.Fence, c queue.Chunk) error {
+func (q *fakeQueue) StoreChunk(ctx context.Context, f queue.Fence, c queue.Chunk) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if err := q.fence(f, "chunk"); err != nil {
+	if err := q.fence(ctx, f, "chunk"); err != nil {
 		return err
 	}
+	var fault *startingFault
+	if len(q.chunkFaults) > 0 {
+		fault, q.chunkFaults = &q.chunkFaults[0], q.chunkFaults[1:]
+		if !fault.commit {
+			return fault.err
+		}
+	}
+	// UNIQUE (job_id, attempt, seq) of Spec 3.2.9: one transaction, so a
+	// row that exists stores none of the rows.
+	for _, r := range c.Rows {
+		for _, s := range q.chunks {
+			if s.c.JobID == c.JobID && s.c.Attempt == c.Attempt && slices.ContainsFunc(s.c.Rows, func(o queue.ChunkRow) bool { return o.Seq == r.Seq }) {
+				return fmt.Errorf("duplicate key value violates unique constraint (seq %d)", r.Seq)
+			}
+		}
+	}
 	q.chunks = append(q.chunks, storedChunk{at: time.Now(), c: c})
+	if fault != nil {
+		return fault.err
+	}
 	return nil
 }
 
-func (q *fakeQueue) MarkFinishing(_ context.Context, f queue.Fence, id uuid.UUID, exit *int, reason string, _ time.Duration) error {
+// resume is the ChunkResume of the stored chunks (logstore.Resume): the seq
+// after the highest stored seq and the last time of that row.
+func (q *fakeQueue) resume(_ context.Context, id uuid.UUID, attempt int) (int, time.Time, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if err := q.fence(f, "finishing"); err != nil {
+	next, last := 0, time.Time{}
+	for _, s := range q.chunks {
+		if s.c.JobID != id || s.c.Attempt != attempt {
+			continue
+		}
+		for _, r := range s.c.Rows {
+			if r.Seq >= next {
+				next, last = r.Seq+1, r.LastTime
+			}
+		}
+	}
+	return next, last, nil
+}
+
+func (q *fakeQueue) MarkFinishing(ctx context.Context, f queue.Fence, id uuid.UUID, exit *int, reason string, grace time.Duration) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if err := q.fence(ctx, f, "finishing"); err != nil {
 		return err
 	}
 	if len(q.finishingErrs) > 0 {
@@ -270,14 +318,14 @@ func (q *fakeQueue) MarkFinishing(_ context.Context, f queue.Fence, id uuid.UUID
 		return queue.ErrStateChanged
 	}
 	r.State = model.JobFinishing
-	q.finished = append(q.finished, finishing{exit, reason})
+	q.finished = append(q.finished, finishing{exit, reason, grace})
 	return nil
 }
 
-func (q *fakeQueue) Finalize(_ context.Context, f queue.Fence, r queue.Final) error {
+func (q *fakeQueue) Finalize(ctx context.Context, f queue.Fence, r queue.Final) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if err := q.fence(f, "finalize"); err != nil {
+	if err := q.fence(ctx, f, "finalize"); err != nil {
 		return err
 	}
 	if q.rows[r.JobID] == nil {
@@ -288,10 +336,10 @@ func (q *fakeQueue) Finalize(_ context.Context, f queue.Fence, r queue.Final) er
 	return nil
 }
 
-func (q *fakeQueue) Retry(_ context.Context, f queue.Fence, r queue.RetryRequest) (*uuid.UUID, error) {
+func (q *fakeQueue) Retry(ctx context.Context, f queue.Fence, r queue.RetryRequest) (*uuid.UUID, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if err := q.fence(f, "retry"); err != nil {
+	if err := q.fence(ctx, f, "retry"); err != nil {
 		return nil, err
 	}
 	row := q.rows[r.Final.JobID]
@@ -395,11 +443,19 @@ type fakeIssuer struct {
 	presets    [][]string
 	onMint     func()       // runs at each mint, without the lock
 	onRevoke   func(string) // runs at each revoke, without the lock
+	// hangTry is the number of the revoke try (1 for the first) that waits
+	// until its context ends, as a request to a GitHub that does not answer.
+	hangTry int
+	tries   int
 }
 
-func (i *fakeIssuer) MintJobToken(_ context.Context, _ platform.InstallationRef, _ platform.Repository, _ string) (platform.JobToken, error) {
+func (i *fakeIssuer) MintJobToken(ctx context.Context, _ platform.InstallationRef, _ platform.Repository, _ string) (platform.JobToken, error) {
 	if i.onMint != nil {
 		i.onMint()
+	}
+	// As the HTTP client: a request with an ended context fails.
+	if err := ctx.Err(); err != nil {
+		return platform.JobToken{}, &url.Error{Op: "Post", URL: "https://api.github.com/app/installations/1/access_tokens", Err: err}
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -424,6 +480,13 @@ func (i *fakeIssuer) MintPresetToken(_ context.Context, _ platform.InstallationR
 func (i *fakeIssuer) RevokeJobToken(ctx context.Context, _ platform.Repository, _ string, t platform.JobToken) error {
 	if i.onRevoke != nil {
 		i.onRevoke(t.Value)
+	}
+	i.mu.Lock()
+	i.tries++
+	hang := i.tries == i.hangTry
+	i.mu.Unlock()
+	if hang {
+		<-ctx.Done()
 	}
 	// As the HTTP client: a request with an ended context does not reach
 	// GitHub.

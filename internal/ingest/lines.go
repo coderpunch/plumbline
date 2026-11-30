@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/coderpunch/plumbline/internal/model"
 )
 
 // The messages of the CLI log lines that the ingest reads (Spec 7.6
@@ -27,7 +29,7 @@ const (
 const (
 	MaxHosts         = 200
 	MaxCount         = 10_000_000
-	MaxDurationMS    = 86_400_000
+	MaxDurationMS    = model.MaxDurationMS // shared with the controller check (TM-22)
 	MaxHostLen       = 253
 	maxLineBytes     = 16 << 20 // a longer debug line is skipped
 	maxErrorBranches = 1000     // branches of artifact_errors

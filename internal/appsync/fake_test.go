@@ -34,6 +34,9 @@ type fakeDiscoverer struct {
 	bot       platform.Bot
 	botCalls  int
 	pageSize  int // repositories of one page; 0 means 2
+	// hook, if set, runs at the start of ListInstallations (installation
+	// 0) and of ListRepositories (the installation ID), outside the lock.
+	hook func(installation int64)
 }
 
 func newDiscoverer() *fakeDiscoverer {
@@ -49,6 +52,7 @@ func (f *fakeDiscoverer) Bot(context.Context) (platform.Bot, error) {
 }
 
 func (f *fakeDiscoverer) ListInstallations(context.Context) ([]platform.Installation, error) {
+	f.runHook(0)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failList != nil {
@@ -57,7 +61,17 @@ func (f *fakeDiscoverer) ListInstallations(context.Context) ([]platform.Installa
 	return append([]platform.Installation(nil), f.insts...), nil
 }
 
+func (f *fakeDiscoverer) runHook(installation int64) {
+	f.mu.Lock()
+	hook := f.hook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(installation)
+	}
+}
+
 func (f *fakeDiscoverer) ListRepositories(_ context.Context, inst platform.InstallationRef, visit func([]platform.Repository) error) error {
+	f.runHook(inst.ID)
 	f.mu.Lock()
 	f.listCalls[inst.ID]++
 	repos := append([]platform.Repository(nil), f.repos[inst.ID]...)

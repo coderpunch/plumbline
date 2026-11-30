@@ -88,6 +88,167 @@ func TestStartCreateFailures(t *testing.T) {
 	}
 }
 
+// TestClassifyCreate: the cases of a failed create of Spec 5.1.5 (ADR-026).
+// A create whose context ended is createAPI: client-go then returns a plain
+// context.Canceled, which is no answer of the API server and thus no
+// refusal (Spec 10.4.5 create-failed counts only refusals).
+func TestClassifyCreate(t *testing.T) {
+	live := context.Background()
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	cases := []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want createKind
+	}{
+		{"quota refusal", live, apierrors.NewForbidden(podsGR, "x", errors.New("exceeded quota: plumbline-jobs")), createQuota},
+		{"503", live, apierrors.NewServiceUnavailable("etcd"), createAPI},
+		{"409", live, apierrors.NewAlreadyExists(secretsGR, "x"), createConflict},
+		{"admission denial", live, apierrors.NewForbidden(podsGR, "x", errors.New("denied")), createDenied},
+		{"plain context.Canceled with a live context", live, context.Canceled, createDenied},
+		{"context ended, plain context.Canceled", ended, context.Canceled, createAPI},
+		{"context ended, 409", ended, apierrors.NewAlreadyExists(secretsGR, "x"), createAPI},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyCreate(tc.ctx, tc.err, dispatch.IsQuotaRefusal, dispatch.IsAPIUnavailable); got != tc.want {
+				t.Fatalf("classifyCreate = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestStartContextEndsDuringCreate (Spec 3.4.2, Spec 5.1.5, Spec 5.10.6):
+// the context of the start ends during a create (the term ended and the
+// grace of the dispatcher ran out). The create is no answer of the API
+// server: no outcome create-refused, no StartFailed (create-failed of Spec
+// 10.4.5) and no StartReleasedAPI (gate kube-api). The start ends as at the
+// lease end: both tokens are revoked before the delete of the Secret
+// (Spec 5.2), and the release runs on a context of its own, as the fenced
+// write of queue.PG fails on the ended context. The row is pending again
+// with its attempts unchanged; no adoption ends it with infra-failure.
+func TestStartContextEndsDuringCreate(t *testing.T) {
+	for _, resource := range []string{"secrets", "pods"} {
+		t.Run(resource, func(t *testing.T) {
+			h := newHarness(t, nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			h.kube.PrependReactor("create", resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+				cancel()
+				return true, nil, context.Canceled
+			})
+			cl := h.claim("app", 1)
+			secretAtRevoke := true
+			h.iss.onRevoke = func(string) { secretAtRevoke = secretAtRevoke && (resource == "secrets" || h.secret(cl.JobID) != nil) }
+			res, err := h.c.Start(ctx, h.f, cl, "default")
+			if res != dispatch.StartEnded || !errors.Is(err, queue.ErrNotLeader) {
+				t.Fatalf("Start = %v, %v; want %v, ErrNotLeader", res, err, dispatch.StartEnded)
+			}
+			s := h.q.snapshot()
+			if len(s.retries)+len(s.finals) != 0 || !slices.Equal(s.releases, []bool{false}) {
+				t.Fatalf("retries %+v, finals %+v, releases %v; want one release and no outcome", s.retries, s.finals, s.releases)
+			}
+			if got := h.iss.revokedTokens(); len(got) != 2 || !secretAtRevoke {
+				t.Fatalf("revoked %v (Secret there at each revoke: %v), want both tokens before the Secret delete", got, secretAtRevoke)
+			}
+			if h.secret(cl.JobID) != nil {
+				t.Fatal("the Secret of the job remains")
+			}
+		})
+	}
+}
+
+// TestStartContextEndsReleaseFails (Spec 5.1.5, Spec 5.10.6): the context of
+// the start ends during the Secret create, and the release then fails (here
+// the fence: another replica holds the lease). Nothing ends the row: no
+// retry, no final outcome. The row stays claimed for the adoption of the
+// next term (Spec 5.10.6: "claimed without a Pod"). The tokens are still
+// revoked: the revoke does not end with the start context.
+func TestStartContextEndsReleaseFails(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.kube.PrependReactor("create", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		cancel()
+		h.q.mu.Lock()
+		h.q.epoch++ // the next leader took the lease
+		h.q.mu.Unlock()
+		return true, nil, context.Canceled
+	})
+	cl := h.claim("app", 1)
+	res, err := h.c.Start(ctx, h.f, cl, "default")
+	if res != dispatch.StartEnded || !errors.Is(err, queue.ErrNotLeader) {
+		t.Fatalf("Start = %v, %v; want %v, ErrNotLeader", res, err, dispatch.StartEnded)
+	}
+	s := h.q.snapshot()
+	if len(s.retries)+len(s.finals)+len(s.releases) != 0 {
+		t.Fatalf("retries %+v, finals %+v, releases %v; want none", s.retries, s.finals, s.releases)
+	}
+	if a, _ := h.q.GetActive(context.Background(), cl.JobID); a == nil || a.State != model.JobClaimed {
+		t.Fatalf("row %+v, want it claimed for the adoption", a)
+	}
+	if got := h.iss.revokedTokens(); len(got) != 2 {
+		t.Fatalf("revoked %v, want both tokens", got)
+	}
+}
+
+// TestStartContextEndsDuringMint (Spec 3.4.2, Spec 5.9.3 rule 3): the
+// context of the start ends during the mint. That is no mint failure of
+// GitHub: no plumbline_token_operations_total{op="mint",result="error"}, no
+// outcome access-token-error. The claim is released and the start reports
+// ErrNotLeader.
+func TestStartContextEndsDuringMint(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.iss.onMint = cancel
+	cl := h.claim("app", 1)
+	res, err := h.c.Start(ctx, h.f, cl, "default")
+	if res != dispatch.StartEnded || !errors.Is(err, queue.ErrNotLeader) {
+		t.Fatalf("Start = %v, %v; want %v, ErrNotLeader", res, err, dispatch.StartEnded)
+	}
+	s := h.q.snapshot()
+	if len(s.retries)+len(s.finals) != 0 || !slices.Equal(s.releases, []bool{false}) {
+		t.Fatalf("retries %+v, finals %+v, releases %v; want one release and no outcome", s.retries, s.finals, s.releases)
+	}
+	if n := h.counter("plumbline_token_operations_total", map[string]string{"op": "mint", "result": "error"}); n != 0 {
+		t.Fatalf("mint errors = %v, want 0", n)
+	}
+	if h.secret(cl.JobID) != nil || h.pod(cl.JobID) != nil {
+		t.Fatal("an object of the job exists")
+	}
+}
+
+// TestStartTermEndsDuringMint (Spec 3.4.2, Spec 5.10.5): a graceful stop
+// during the mint. The start context stays live (the dispatcher keeps it for
+// the start in flight), the lease is no longer valid by the local clock. The
+// mint completes, and the check before the Secret create releases the
+// claim: no object, both tokens revoked, the row pending again, no outcome.
+func TestStartTermEndsDuringMint(t *testing.T) {
+	var leading atomic.Bool
+	leading.Store(true)
+	h := newHarness(t, func(o *Options) { o.LeaseValid = func(time.Duration) bool { return leading.Load() } })
+	h.iss.onMint = func() { leading.Store(false) }
+	cl := h.claim("app", 1)
+	res, err := h.c.Start(context.Background(), h.f, cl, "default")
+	if res != dispatch.StartEnded || !errors.Is(err, queue.ErrNotLeader) {
+		t.Fatalf("Start = %v, %v; want %v, ErrNotLeader", res, err, dispatch.StartEnded)
+	}
+	for _, a := range h.kube.Actions() {
+		if a.GetVerb() == "create" {
+			t.Fatalf("a create after the term end: %s", a.GetResource().Resource)
+		}
+	}
+	s := h.q.snapshot()
+	if len(s.retries)+len(s.finals) != 0 || !slices.Equal(s.releases, []bool{false}) {
+		t.Fatalf("retries %+v, finals %+v, releases %v; want one release and no outcome", s.retries, s.finals, s.releases)
+	}
+	if got := h.iss.revokedTokens(); len(got) != 2 {
+		t.Fatalf("revoked %v, want both tokens", got)
+	}
+}
+
 // TestStartConflict (Spec 5.1.5): an answer 409 for the Secret means an old
 // object of the job exists; the controller deletes it, waits and creates
 // again.
@@ -102,7 +263,8 @@ func TestStartConflict(t *testing.T) {
 	if res := h.start(cl); res != dispatch.StartOK {
 		t.Fatalf("Start = %v", res)
 	}
-	if s := h.secret(cl.JobID); s == nil || len(s.Data) != 6 {
+	// Six keys and preset-token: the tenant has presetRepositories (Spec 5.2.5).
+	if s := h.secret(cl.JobID); s == nil || len(s.Data) != 7 || len(s.Data[jobconfig.KeyPresetToken]) == 0 {
 		t.Fatal("the new Secret was not created")
 	}
 }
@@ -377,7 +539,7 @@ func TestCancelDuringStart(t *testing.T) {
 func TestLeaseMarginBeforePodCreate(t *testing.T) {
 	var calls atomic.Int32
 	h := newHarness(t, func(o *Options) {
-		o.LeaseValid = func(time.Duration) bool { return calls.Add(1) == 1 }
+		o.LeaseValid = func(time.Duration) bool { return calls.Add(1) <= 2 } // valid at the start and before the Secret
 	})
 	cl := h.claim("app", 1)
 	_, err := h.c.Start(context.Background(), h.f, cl, "default")
@@ -506,9 +668,9 @@ func TestCATwoCertificatesInSecret(t *testing.T) {
 func TestLeaseMarginAfterConflictWait(t *testing.T) {
 	var calls atomic.Int32
 	h := newHarness(t, func(o *Options) {
-		// Valid at the check of the start and at the check before the Pod
-		// create; gone after the wait of the 409.
-		o.LeaseValid = func(time.Duration) bool { return calls.Add(1) <= 2 }
+		// Valid at the check of the start, before the Secret and before the
+		// Pod create; gone after the wait of the 409.
+		o.LeaseValid = func(time.Duration) bool { return calls.Add(1) <= 3 }
 	})
 	cl := h.claim("app", 1)
 	h.create(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podName(cl.JobID), Namespace: jobpod.Namespace}})

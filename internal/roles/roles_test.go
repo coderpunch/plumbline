@@ -286,7 +286,7 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 		for _, want := range []string{
 			`plumbline_build_info{go_version=`, `role="webhook",version="1.0.0-test"`,
 			`plumbline_config_info{config_sha256="abc",role="webhook"} 1`,
-			`plumbline_http_requests_total{code="202",listener="api",method="POST",role="webhook",route="POST /webhook"} 1`,
+			`plumbline_http_requests_total{code="202",listener="api",method="POST",role="webhook",route="/webhook"} 1`,
 			`plumbline_schema_version{role="webhook"} 1`, "go_goroutines", "process_cpu_seconds_total",
 		} {
 			if !strings.Contains(m, want) {

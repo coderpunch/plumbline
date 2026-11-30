@@ -11,10 +11,10 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -22,6 +22,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/queue"
@@ -30,6 +31,30 @@ import (
 // MaxBodyBytes is the body cap of Spec 4.5.1 step 1: GitHub caps payloads at
 // 25 MB (prototype:internal/httpserver/httpserver.go:L32).
 const MaxBodyBytes = 25 << 20
+
+// DefaultBodyBudget is the number of request body bytes that one process
+// holds in memory at the same time (Spec 11.5.1 TM-03).
+//
+// Design choice: the body read comes before the signature check (Spec
+// 4.5.1), so a client without the secret can make the role hold bodies.
+// The cap of 25 MiB limits one body, the budget limits all bodies together.
+// Spec 12 gives plumbline-webhook a memory limit of 256Mi. A held body can
+// have one more copy in the buffer of the database driver during the
+// insert, and the garbage collector can let the heap grow to about twice
+// the live bytes before it frees the bodies of ended requests. A quarter
+// of the limit keeps these inside it, and two bodies at the cap fit at
+// the same time. GitHub deliveries are mostly much smaller.
+const DefaultBodyBudget = 64 << 20
+
+// DefaultBudgetWait is the longest wait of a request for its part of the
+// body budget.
+//
+// Design choice: 2 s leaves most of the 10 s of GitHub (Spec 4.5.1) for the
+// read and the insert. A request that waits longer gets 503 with the
+// result unavailable. GitHub does not send a failed delivery again by
+// itself: the redelivery of App Sync (Spec 4.2.6) and the schedules find
+// the change later.
+const DefaultBudgetWait = 2 * time.Second
 
 // maxDeliveryID is the CHECK of webhook_inbox.delivery_id (Spec 3.2.8).
 const maxDeliveryID = 128
@@ -106,6 +131,13 @@ type Options struct {
 	Health *Health
 	// Log receives the rejections and the insert errors; nil discards them.
 	Log *slog.Logger
+	// BodyBudget is the number of body bytes that the handler holds at the
+	// same time; 0 gives DefaultBodyBudget. It must be at least
+	// MaxBodyBytes.
+	BodyBudget int64
+	// BudgetWait is the longest wait for the body budget; 0 gives
+	// DefaultBudgetWait.
+	BudgetWait time.Duration
 }
 
 // Handler is the intake handler of plumbline-webhook on port 8080.
@@ -116,6 +148,8 @@ type Handler struct {
 	platform   string
 	deliveries *prometheus.CounterVec
 	log        *slog.Logger
+	budget     *semaphore.Weighted // the body budget (reserve)
+	budgetWait time.Duration
 }
 
 // New returns the handler of POST /webhook.
@@ -127,8 +161,18 @@ func New(o Options) (*Handler, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	if o.BodyBudget == 0 {
+		o.BodyBudget = DefaultBodyBudget
+	}
+	if o.BodyBudget < MaxBodyBytes {
+		return nil, errors.New("webhook: the body budget is smaller than the body cap")
+	}
+	if o.BudgetWait <= 0 {
+		o.BudgetWait = DefaultBudgetWait
+	}
 	peeker, _ := o.Verifier.(platform.DeliveryPeeker)
-	return &Handler{verifier: o.Verifier, peeker: peeker, db: o.DB, platform: o.Platform, deliveries: o.Deliveries, log: log}, nil
+	return &Handler{verifier: o.Verifier, peeker: peeker, db: o.DB, platform: o.Platform, deliveries: o.Deliveries, log: log,
+		budget: semaphore.NewWeighted(o.BodyBudget), budgetWait: o.BudgetWait}, nil
 }
 
 // Mux returns the routes of port 8080 of plumbline-webhook (Spec 7.1):
@@ -147,8 +191,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	peek := h.peek(r.Header)
 	event := eventLabel(peek.Event)
 
-	// Step 1: the body up to 25 MiB; a larger body gets 413.
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
+	// Step 1: the body up to 25 MiB; a larger body gets 413. A declared
+	// length above the cap gets 413 before the read (Spec 11.5.1 TM-03).
+	if r.ContentLength > MaxBodyBytes {
+		h.answer(w, http.StatusRequestEntityTooLarge, event, ResultTooLarge, "payload too large")
+		return
+	}
+	release, ok := h.reserve(r.Context(), r.ContentLength)
+	if !ok {
+		h.log.Warn("webhook refused: the body memory budget is in use",
+			"delivery_id", truncate(peek.ID, maxDeliveryID), "event", event, "content_length", r.ContentLength)
+		h.answer(w, http.StatusServiceUnavailable, event, ResultUnavailable, "intake busy")
+		return
+	}
+	defer release()
+	body, err := readBody(w, r)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -198,6 +255,34 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.log.Debug("webhook accepted", "delivery_id", d.ID, "event", d.Event, "duplicate", !inserted)
 	h.count(event, result)
 	writeJSON(w, http.StatusAccepted, struct{}{})
+}
+
+// reserve takes the part of the body budget for a body of the declared
+// length n (Spec 11.5.1 TM-03): n bytes, or MaxBodyBytes for a body without
+// a Content-Length. It waits at most budgetWait. ok is false if the budget
+// stays in use; release gives the part back after the request.
+func (h *Handler) reserve(ctx context.Context, n int64) (release func(), ok bool) {
+	if n < 0 {
+		n = MaxBodyBytes
+	}
+	ctx, cancel := context.WithTimeout(ctx, h.budgetWait)
+	defer cancel()
+	if err := h.budget.Acquire(ctx, n); err != nil {
+		return nil, false
+	}
+	return func() { h.budget.Release(n) }, true
+}
+
+// readBody reads the body up to MaxBodyBytes. A body with a Content-Length
+// gets one buffer of that size, so the read makes no larger copies than
+// the part of the budget that reserve took.
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	var buf bytes.Buffer
+	if r.ContentLength >= 0 {
+		buf.Grow(int(r.ContentLength) + bytes.MinRead)
+	}
+	_, err := buf.ReadFrom(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
+	return buf.Bytes(), err
 }
 
 // insert runs the statement of Spec 3.3.11 in one transaction. inserted is

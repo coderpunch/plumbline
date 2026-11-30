@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -77,10 +78,15 @@ func (c *Controller) drainCapture(js *jobState, wait bool) {
 	<-cp.done
 }
 
-// storeTries is the number of failed stores of the same rows before the
-// capture drops them. Design choice: a store whose commit answer was lost
-// would else fail forever on the primary key.
-const storeTries = 3
+// pendingChunkBytes bounds the stored bytes (zstd) of the chunk rows of one
+// job that wait for a store that failed. Past it, the capture drops the
+// oldest rows.
+//
+// Design choice: 4 MiB. Spec 5.11.1 keeps each line and gives no bound. A
+// short outage of the database (a CNPG switchover, a restart, Spec 10.1.2)
+// keeps all lines; only a long one with a large output loses the oldest
+// ones, so the memory of the controller stays bounded for each job.
+const pendingChunkBytes = 4 << 20
 
 // runCapture follows the Pod log and stores the chunks: whole lines, at most
 // one flush each LogFlush, so a line is stored within about 1 s (Spec 5.11.1,
@@ -107,7 +113,8 @@ func (c *Controller) runCapture(ctx context.Context, t *term, js *jobState, cp *
 
 	var (
 		pending   []queue.ChunkRow
-		failures  int
+		failed    bool // the last store of pending failed
+		warned    bool // the warning of this outage was logged
 		lastFlush time.Time
 		armed     bool
 		// Only a capture from the first line observes the start time; a
@@ -125,14 +132,35 @@ func (c *Controller) runCapture(ctx context.Context, t *term, js *jobState, cp *
 		if len(pending) == 0 {
 			return
 		}
+		if failed {
+			// A store that failed can have committed with its answer lost.
+			// The stored rows have a seq below the next seq; a retry with
+			// them would fail on UNIQUE (job_id, attempt, seq) forever.
+			next, _, err := c.o.Resume(ctx, js.id, js.job.Attempt)
+			if err != nil {
+				c.o.Metrics.LogCaptureErrors.WithLabelValues("store").Inc()
+				pending = c.capPending(pending, log)
+				return
+			}
+			pending = slices.DeleteFunc(pending, func(r queue.ChunkRow) bool { return r.Seq < next })
+			failed = false
+			if len(pending) == 0 {
+				return
+			}
+		}
 		err := c.o.Queue.StoreChunk(ctx, t.f, queue.Chunk{JobID: js.id, Attempt: js.job.Attempt, Rows: pending})
 		if err != nil {
 			c.o.Metrics.LogCaptureErrors.WithLabelValues("store").Inc()
 			t.fail(err)
-			if failures++; failures >= storeTries {
-				log.Warn("lifecycle: store of log chunks failed; the chunks are dropped", "error", err.Error())
-				pending, failures = nil, 0
+			// Spec 5.11.1, Spec 10.1.2: the rows wait for the next flush, so a
+			// short outage of the database loses no line. Each row keeps its
+			// seq and its bytes.
+			if !warned {
+				warned = true
+				log.Warn("lifecycle: store of log chunks failed; the chunks wait for the next flush", "error", err.Error())
 			}
+			failed = true
+			pending = c.capPending(pending, log)
 			return
 		}
 		raw := 0
@@ -140,7 +168,7 @@ func (c *Controller) runCapture(ctx context.Context, t *term, js *jobState, cp *
 			raw += r.RawBytes
 		}
 		c.o.Metrics.LogCaptureBytes.Add(float64(raw))
-		pending, failures = nil, 0
+		pending, warned = nil, false
 	}
 	arm := func() {
 		if armed {
@@ -155,10 +183,11 @@ func (c *Controller) runCapture(ctx context.Context, t *term, js *jobState, cp *
 			return
 		case l, ok := <-lines:
 			if !ok {
-				for range storeTries {
-					flush()
-					if len(pending) == 0 || ctx.Err() != nil {
-						break
+				// The end of the log: store the rest until it is stored or the
+				// capture ends (the drain of drainCapture, the term end).
+				for flush(); len(pending) > 0; flush() {
+					if !sleep(ctx, c.t.LogFlush) {
+						return
 					}
 				}
 				return
@@ -180,6 +209,28 @@ func (c *Controller) runCapture(ctx context.Context, t *term, js *jobState, cp *
 			}
 		}
 	}
+}
+
+// capPending drops the oldest rows while the waiting rows hold more than
+// chunkCap stored bytes; a drop logs a warning and counts in
+// plumbline_log_capture_errors_total{kind="store"}. The newest row stays.
+func (c *Controller) capPending(pending []queue.ChunkRow, log logger) []queue.ChunkRow {
+	size := 0
+	for _, r := range pending {
+		size += len(r.Data)
+	}
+	drop := 0
+	for drop < len(pending)-1 && size > c.chunkCap {
+		size -= len(pending[drop].Data)
+		drop++
+	}
+	if drop == 0 {
+		return pending
+	}
+	c.o.Metrics.LogCaptureErrors.WithLabelValues("store").Inc()
+	log.Warn("lifecycle: the log chunks that wait for a store are over the cap; the oldest are dropped",
+		"dropped", drop, "cap_bytes", c.chunkCap)
+	return slices.Delete(pending, 0, drop)
 }
 
 // resume reads the seq of the next chunk and the time of the last stored

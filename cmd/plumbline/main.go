@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/klog/v2"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/roles"
@@ -187,14 +189,8 @@ func serve(ctx context.Context, e env, stdout, stderr io.Writer) int {
 		return exitFail
 	}
 
-	// The component log (Spec 10.6): JSON lines on stdout; the values of the
-	// secret files of the role never reach it (rule 5).
-	out := rolebase.NewRedactWriter(stdout, rolebase.SecretValues(cfg.Secrets)...)
 	replica, _ := os.Hostname()
-	log := rolebase.NewLogger(out, rolebase.LogOptions{
-		Role: role, Version: buildVersion(), Replica: replica,
-		Level: cfg.Process.LogLevel, Format: cfg.Process.LogFormat,
-	})
+	out, log := componentLog(stdout, role, cfg, replica)
 	for _, p := range config.Warnings(problems) {
 		log.Warn("configuration warning", "problem", p.String())
 	}
@@ -226,6 +222,23 @@ func serve(ctx context.Context, e env, stdout, stderr io.Writer) int {
 	}
 	log.Info("stopped", "uptime_s", int(time.Since(start).Seconds()))
 	return exitOK
+}
+
+// componentLog builds the component log of the role (Spec 10.6): JSON lines
+// on stdout through log/slog (rule 1) with role, version and replica (rule
+// 2); the values of the secret files of the role never reach it (rule 5).
+// The client-go informers and reflectors of the controller log through klog,
+// whose default output is text on stderr. klog thus goes through the same
+// logger, with no output of its own. A klog warning has the slog level INFO,
+// because klog gives a logr logger only info and error lines.
+func componentLog(stdout io.Writer, role config.Role, cfg *config.Config, replica string) (*rolebase.RedactWriter, *slog.Logger) {
+	out := rolebase.NewRedactWriter(stdout, rolebase.SecretValues(cfg.Secrets)...)
+	log := rolebase.NewLogger(out, rolebase.LogOptions{
+		Role: role, Version: buildVersion(), Replica: replica,
+		Level: cfg.Process.LogLevel, Format: cfg.Process.LogFormat,
+	})
+	klog.SetSlogLogger(log)
+	return out, log
 }
 
 // fileSHA256 is the SHA-256 of the configuration file (Spec 10.4.2

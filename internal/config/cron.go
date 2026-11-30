@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/coderpunch/plumbline/internal/cronexpr"
 )
 
 // Cron is the Spec 9.2 type `cron`: a cron expression with five fields
@@ -107,6 +109,19 @@ func (c Cron) check() error {
 		if err := checkCronField(f, cronFields[i]); err != nil {
 			return fmt.Errorf("cron %q: %s field: %v", s, cronFields[i].name, err)
 		}
+		// The parser of the schedulers (scheduler.ParseCron) must accept
+		// each field too, so a cron that the load accepts also starts its
+		// scheduler (Spec 4.4.3, Spec 9.8). It refuses, for example, a step
+		// that is not less than the size of its range (*/60, 0-23/24). The
+		// field alone, with * in the other fields, names the field.
+		probe := []string{"*", "*", "*", "*", "*"}
+		probe[i] = f
+		if _, err := cronexpr.Parse(strings.Join(probe, " ")); err != nil {
+			return fmt.Errorf("cron %q: %s field: %v", s, cronFields[i].name, err)
+		}
+	}
+	if _, err := cronexpr.Parse(strings.Join(fields, " ")); err != nil {
+		return fmt.Errorf("cron %q: %v", s, err)
 	}
 	return nil
 }

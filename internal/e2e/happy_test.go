@@ -155,11 +155,15 @@ func TestHappyPath(t *testing.T) {
 	if run.Secret.GitHubToken == "" || !slices.Contains(f.gh.Revoked(), run.Secret.GitHubToken) || f.gh.TokenValid(run.Secret.GitHubToken) {
 		t.Errorf("the job token %q is not revoked (revoked: %v)", run.Secret.GitHubToken, f.gh.Revoked())
 	}
-	// The job API token ends with limits.jobTokenGrace after the Pod end
-	// (Spec 3.3.6, Spec 7.5): revoked, or expires_at at most 60 s on.
-	if n := f.count(`SELECT count(*) FROM plumbline.job_token WHERE job_id = $1
-  AND (revoked_at IS NOT NULL OR expires_at <= now() + interval '61 seconds')`, jobID); n != 1 {
-		t.Errorf("the job API token of the job does not end with the grace")
+	// The job API token ends limits.jobTokenGrace (60 s) after the Pod end
+	// (Spec 3.3.6, Spec 7.5, IT-09): the finishing write sets expires_at =
+	// now() + grace after the claim and before the finalize, and the revoke
+	// of the finalize sets only revoked_at. So expires_at is between the
+	// claim + grace and the attempt end + grace, whatever the revoke did.
+	if n := f.count(`SELECT count(*) FROM plumbline.job_token t JOIN plumbline.job_attempt a USING (job_id, attempt)
+ WHERE t.job_id = $1 AND t.revoked_at IS NOT NULL
+   AND t.expires_at BETWEEN a.claimed_at + interval '60 seconds' AND a.ended_at + interval '60 seconds'`, jobID); n != 1 {
+		t.Errorf("the job API token of the job does not end limits.jobTokenGrace after the Pod end")
 	}
 	mints := f.gh.Mints()
 	if len(mints) == 0 || mints[len(mints)-1].Token != run.Secret.GitHubToken || !slices.Equal(mints[len(mints)-1].Repositories, []string{"app"}) {

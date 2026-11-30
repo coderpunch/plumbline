@@ -382,7 +382,7 @@ The leader exports the job and dispatch metrics. A standby exports only the metr
 | `plumbline_scheduler_next_fire_timestamp_seconds` | gauge | `scheduler` | Next due time of each cron | EE-031 |
 | `plumbline_app_sync_last_success_timestamp_seconds` | gauge | — | End of the last App Sync without errors. At each lease take, the leader sets it from the newest `app-sync` row with result `success` in `task_history`. The start-up App Sync also writes such a row ([Section 4.2.7](04-discovery-scheduling.md)). | EE-014 |
 | `plumbline_app_sync_duration_seconds` | histogram | `mode` | App Sync time (`bulk`, `batch`) | EE-017 |
-| `plumbline_appsync_unassigned_installations` | gauge | — | Installations of the last App Sync whose account is in no `tenants[].orgs` list. App Sync makes no `org` row for them (ADR-026, [Section 4.2](04-discovery-scheduling.md)). | EE-014 |
+| `plumbline_appsync_unassigned_installations` | gauge | — | Installations of the last App Sync of the current lease term whose account is in no `tenants[].orgs` list. App Sync makes no `org` row for them (ADR-026, [Section 4.2](04-discovery-scheduling.md)). The gauge has no series until the first App Sync of the term. | EE-014 |
 | `plumbline_job_wait_time` | summary | — | Seconds from enqueue to the claim. Quantiles 0.5, 0.9, 0.99. | EE-205 |
 | `plumbline_job_wait_seconds` | histogram | `pool`, `queue_type` | Same value as a histogram | EE-205 |
 | `plumbline_dispatch_total` | counter | `pool`, `result` | Dispatch steps: `claimed`, `pod-created`, `released` (a quota refusal or an API server that is not available) and `create-failed` (an admission denial or an object that is not valid). Section 10.1.2 gives the three create cases (ADR-026). | EE-059 |
@@ -1134,7 +1134,7 @@ Values of the release:
 | `grafanaDashboard.enabled` | `bool` | `false` | The ConfigMap `plumbline-dashboard` of Section 10.9.5 |
 | `grafanaDashboard.namespace` | `string` | The release namespace | Namespace of the ConfigMap |
 | `grafanaDashboard.folder` | `string` | `Plumbline` | Value of the annotation `grafana_folder` |
-| `webhookRoute.enabled` | `bool` | `false` | `true` renders the HTTPRoute `plumbline-webhook` for `POST /webhook` |
+| `webhookRoute.enabled` | `bool` | `false` | `true` renders the HTTPRoute `plumbline-webhook` for `POST /webhook`. With `config.server.httpDisabled: true`, the render fails: the route needs the port `http` of the Service `plumbline-webhook` (Section 10.1.4). (Design decision.) |
 | `webhookRoute.parentRefs` | `list<object>` | `[]` | Gateway references of the route. Required with `webhookRoute.enabled`. |
 | `webhookRoute.hostnames` | `list<string>` | `[]` | Host names of the route. Required with `webhookRoute.enabled`. |
 
@@ -1336,7 +1336,7 @@ Actions:
 1. If no leader exists, use Section 10.10.1.
 2. For App Sync, read the controller log for `app sync` errors. A GitHub `401` means a wrong App key or App ID. Section 11.3 gives the key change.
 3. The new leader does not replay a missed fire older than one interval (ADR-005). The next fire covers it.
-4. If `plumbline_appsync_unassigned_installations` is above 0, an installation has no tenant. Add its account to a `tenants[].orgs` list ([Section 9.2](09-configuration.md)). Until then, Plumbline runs no job for it (ADR-026).
+4. If `plumbline_appsync_unassigned_installations` is above 0, an installation has no tenant. Add its account to a `tenants[].orgs` list ([Section 9.2](09-configuration.md)). Until then, Plumbline runs no job for it (ADR-026). If the gauge has no series, no App Sync has run in the current lease term. Then find the accounts in the last App Sync warning log `appsync: installations whose account is in no tenants[].orgs list`.
 
 ### 10.10.5 Infrastructure failures and stuck jobs (`PlumblineJobInfraFailuresRepeated`, `PlumblineJobStuck`)
 
@@ -1379,7 +1379,7 @@ Actions:
 
 ### 10.10.7 Token revoke failed (`PlumblineTokenRevokeFailed`)
 
-The token is valid until it expires, at most 1 h after the mint (ADR-008). The controller retries the revoke until then.
+The token is valid until it expires, at most 1 h after the mint (ADR-008). The controller retries the revoke until then, or until the controller process stops. A stop (for example a rollout) ends the retries. The log line `token revoke abandoned at process stop` then gives the job ID and `expires_at` (Section 5.5.3).
 
 Actions:
 

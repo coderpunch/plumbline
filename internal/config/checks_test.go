@@ -2,7 +2,10 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -189,6 +192,30 @@ func TestCHK06(t *testing.T) {
 	})
 	// The range message names the configured maxPending (Spec 5.6.3).
 	newFixture(RoleController, minimalYAML+"limits: {jobTimeoutMinutes: 60, maxPending: 120s}\n").wantOneProblem(t, "limits.jobTimeoutMinutes", "120 s maxPending")
+}
+
+// TestJobTimeoutSchemaBounds: Spec 9.2 gives the three jobTimeoutMinutes
+// keys the type int (1 to 50), and Spec 9.8 Schema says that helm template
+// in CI refuses a wrong value. The schema files come from the tags min and
+// max, so the three fields carry them; CHK-06 owns the problem line
+// (rangecheck), so a bad value gives one line (UT-01).
+func TestJobTimeoutSchemaBounds(t *testing.T) {
+	for _, f := range []struct {
+		t     reflect.Type
+		field string
+	}{
+		{reflect.TypeOf(Limits{}), "JobTimeoutMinutes"},
+		{reflect.TypeOf(Pool{}), "JobTimeoutMinutes"},
+		{reflect.TypeOf(RepositoryRule{}), "JobTimeoutMinutes"},
+	} {
+		sf, ok := f.t.FieldByName(f.field)
+		if !ok {
+			t.Fatalf("%s has no field %s", f.t, f.field)
+		}
+		if sf.Tag.Get("min") != "1" || sf.Tag.Get("max") != "50" || sf.Tag.Get("rangecheck") != "CHK-06" {
+			t.Errorf("%s.%s tags = %q, want min 1, max 50 and rangecheck CHK-06", f.t, f.field, sf.Tag)
+		}
+	}
 }
 
 // TestCHK07: organizations in one tenant only; unique names; preset
@@ -410,6 +437,34 @@ func TestCHK14(t *testing.T) {
 	})
 	runChk(t, "CHK-14", []chkCase{
 		{"no https", pass, newFixture(RoleAPI, minimalYAML+"server: {httpDisabled: true}\n"), "server.httpDisabled", "needs an HTTPS configuration"},
+		{"no https webhook", nil, newFixture(RoleWebhook, minimalYAML+"server: {httpDisabled: true}\n"), "server.httpDisabled", "needs an HTTPS configuration"},
+	})
+	// Spec 9.3: PLUMBLINE_SERVER_HTTPS_CONFIG is a variable of the webhook
+	// and api roles only, and only they have the public listener (Spec
+	// 9.2 server.httpDisabled). The controller and depot-http do not get the
+	// variable, so CHK-14 does not stop them.
+	for _, role := range []Role{RoleController, RoleDepotHTTP} {
+		t.Run("no check in "+string(role), func(t *testing.T) {
+			newFixture(role, minimalYAML+"server: {httpDisabled: true}\n").mustLoad(t)
+		})
+	}
+	// Spec 9.8: `plumbline config check` runs without the process
+	// environment of the roles, so it cannot see the variable. It gives a
+	// warning and does not fail a correct file.
+	t.Run("check mode", func(t *testing.T) {
+		cfg, problems := newFixture(RoleCheck, minimalYAML+"server: {httpDisabled: true}\n").load()
+		if cfg == nil || Err(problems) != nil {
+			t.Fatalf("check mode failed: %v", problems)
+		}
+		w := Warnings(problems)
+		if len(w) != 1 || w[0].Path != "server.httpDisabled" || !strings.Contains(w[0].Message, "CHK-14: ") ||
+			!strings.Contains(w[0].Message, "PLUMBLINE_SERVER_HTTPS_CONFIG") {
+			t.Errorf("warnings = %v, want one CHK-14 warning at server.httpDisabled", w)
+		}
+		cfg, problems = newFixture(RoleCheck, minimalYAML+"server: {httpDisabled: true, httpsConfigFile: /tls/https.json}\n").load()
+		if cfg == nil || len(problems) != 0 {
+			t.Errorf("httpsConfigFile set: problems = %v", problems)
+		}
 	})
 	if cfg := pass.mustLoad(t); cfg.Process.ServerHTTPS == nil || cfg.Process.ServerHTTPS.BaseConfig.Key != "file:///tls/tls.key" {
 		t.Error("server HTTPS configuration not parsed")
@@ -484,7 +539,26 @@ func TestCHK18(t *testing.T) {
 		{"reason", newFixture(RoleController, minimalYAML+"limits: {jobPriorities: {remediate: 125, schedule-hot: 5}}\n"),
 			newFixture(RoleController, minimalYAML+"limits: {jobPriorities: {nightly: 5}}\n"), "limits.jobPriorities.nightly", "unknown job reason"},
 		{"env", nil, with(newFixture(RoleController, minimalYAML), func(f *fixture) { f.env["PLUMBLINE_JOB_PRIORITY_OVERRIDES"] = `{"push": 1}` }), "limits.jobPriorities.push", "unknown job reason"},
+		// job.priority is a PostgreSQL integer (Spec 3.2, 0001_init.sql): a
+		// value that the load accepts must fit after the offset and the
+		// boost of Spec 4.6. Design choice: 0 to 1000000.
+		{"value above the range", newFixture(RoleController, minimalYAML+"limits: {jobPriorities: {automerge: 1000000, hourly: 0}}\n"),
+			newFixture(RoleController, minimalYAML+"limits: {jobPriorities: {automerge: 3000000000}}\n"), "limits.jobPriorities.automerge", "from 0 to 1000000"},
+		{"negative value", nil, newFixture(RoleController, minimalYAML+"limits: {jobPriorities: {automerge: -5}}\n"), "limits.jobPriorities.automerge", "from 0 to 1000000"},
+		{"env value above the range", nil, with(newFixture(RoleController, minimalYAML), func(f *fixture) {
+			f.env["PLUMBLINE_JOB_PRIORITY_OVERRIDES"] = `{"automerge": 3000000000}`
+		}), "limits.jobPriorities.automerge", "from 0 to 1000000"},
 	})
+	// The largest value keeps the effective priority of Spec 4.6 (base + 50
+	// priorityOffset + 5 remediate boost) inside the PostgreSQL integer.
+	if maxJobPriority+50+5 > math.MaxInt32 {
+		t.Errorf("maxJobPriority %d does not fit job.priority", maxJobPriority)
+	}
+	// The schema files take the range from the tags of the field.
+	sf, _ := reflect.TypeOf(Limits{}).FieldByName("JobPriorities")
+	if sf.Tag.Get("min") != "0" || sf.Tag.Get("max") != fmt.Sprint(maxJobPriority) || sf.Tag.Get("rangecheck") != "CHK-18" {
+		t.Errorf("Limits.JobPriorities tags = %q, want min 0, max %d and rangecheck CHK-18", sf.Tag, maxJobPriority)
+	}
 	if len(jobReasons) != 23 {
 		t.Errorf("jobReasons has %d values, want 23 (EE-033)", len(jobReasons))
 	}
@@ -797,8 +871,8 @@ func TestClientHTTPSKeyFromEnv(t *testing.T) {
 
 // TestChecksWarnings is UT-01 (Spec 13.2.5): each warning of Section 9.8
 // gives a warning and no stop: rateLimits.github.holdEnabled: true with
-// monitoringEnabled: false, and a pool queue that is not main, all or a
-// declared queue. main, all and a declared queue give no warning.
+// monitoringEnabled: false, remediate.enabled: true before M5, and a pool
+// queue that is not main, all or a declared queue. main, all and a declared queue give no warning.
 func TestChecksWarnings(t *testing.T) {
 	one := func(t *testing.T, f *fixture, path, text string) {
 		t.Helper()
@@ -814,6 +888,27 @@ func TestChecksWarnings(t *testing.T) {
 	t.Run("hold without monitoring", func(t *testing.T) {
 		one(t, newFixture(RoleController, minimalYAML+"rateLimits: {github: {holdEnabled: true, monitoringEnabled: false}}\n"),
 			"rateLimits.github.holdEnabled", "monitoringEnabled: false")
+	})
+	// Spec 9.8, Spec 4.11: the remediate scheduler comes in M5. Spec 5.16.2
+	// layer 5: the remediate presets still enter the configuration check and
+	// the checksum of each pool, so the warning must not say "no effect".
+	t.Run("remediate enabled before M5", func(t *testing.T) {
+		f := newFixture(RoleController, minimalYAML+"schedulers: {remediate: {enabled: true}}\n")
+		one(t, f, "schedulers.remediate.enabled", "milestone M5")
+		_, problems := f.load()
+		msg := Warnings(problems)[0].Message
+		for _, want := range []string{"no OSV scan and no remediate job", "configuration check", "checksum", "stops the dispatch"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("warning %q does not contain %q (Spec 9.8, Spec 5.16.2)", msg, want)
+			}
+		}
+		if strings.Contains(msg, "no effect") {
+			t.Errorf("warning %q says the key has no effect, but the presets enter the check (Spec 5.16.2)", msg)
+		}
+	})
+	t.Run("tenant remediate enabled before M5", func(t *testing.T) {
+		one(t, newFixture(RoleController, minimalYAML+"tenants:\n  - id: t1\n    orgs: [o1]\n    remediate: {enabled: true}\n"),
+			"tenants[0].remediate.enabled", "milestone M5")
 	})
 	t.Run("undeclared pool queue", func(t *testing.T) {
 		one(t, newFixture(RoleController, minimalYAML+poolYAML("    queues: [later]\n")),

@@ -120,9 +120,11 @@ The prototype has 90 test functions in 10 packages (prototype:internal/*/*_test.
 
 Go build tags select the levels: no tag for `go`, `integration` for `pg`, `kind` for `kind`, and `cluster` for `h3x`. The `h3x` tests read the sandbox repository names and the API key from their environment. They never run in the CI of a pull request. The CI only compiles them (`go vet -tags cluster ./test/cluster/`). The directory `test/cluster` holds the `h3x` tests. `test/cluster/README.md` gives the environment variables and the owner procedures for the checks that are not Go tests: ET-02, ET-03, ET-06, the step of ET-01 with a configuration that is not valid, and the change steps of ET-11.
 
+Each job of the CI of `coderpunch/plumbline` runs on the runner of the repository variable `CI_RUNNER`, else on the GitHub-hosted runner `ubuntu-24.04` ([Section 12.8.4](12-h3xinfra-deployment.md)). The `kind` job uses the same rule.
+
 Each CLI update runs CT-07 in CI and ET-12 on h3xinfra before the default pool changes ([Section 10.7.3](10-operations.md)).
 
-Sources: OD-1; ADR-025, ADR-027, ADR-031, ADR-035; design.md Part D.0; ctx (Kata hardening `vmx` off); P1 §8.3; r3 §5.8; prototype:internal/app/e2e_test.go:L1-L20, L73-L120, L271-L286; prototype:internal/dbtest/dbtest.go:L1-L83; prototype:internal/*/*_test.go (90 test functions at 9a1b608); Section 1.3, Section 1.4, Section 2.8.4, Section 3.3.8, Section 3.7, Section 7.11, Section 10.7.3, Section 10.9.
+Sources: OD-1; ADR-025, ADR-027, ADR-031, ADR-035; design.md Part D.0; ctx (Kata hardening `vmx` off); P1 §8.3; r3 §5.8; prototype:internal/app/e2e_test.go:L1-L20, L73-L120, L271-L286; prototype:internal/dbtest/dbtest.go:L1-L83; prototype:internal/*/*_test.go (90 test functions at 9a1b608); Section 1.3, Section 1.4, Section 2.8.4, Section 3.3.8, Section 3.7, Section 7.11, Section 10.7.3, Section 10.9; Section 12.8.4.
 
 ## 13.2 Test catalogue
 

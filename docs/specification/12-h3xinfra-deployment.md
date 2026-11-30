@@ -1111,11 +1111,21 @@ CI builds and attests the job image on the ARC Kata runners (ADR-007). The runne
 2. Update the README of layer 34 with the new repository.
 3. The runner group does not allow public repositories. If the owner makes the repository public later (Q12), its CI must move to GitHub-hosted runners.
 
-Without the repository variable `CI_RUNNER`, the release workflow stops before the build. A check job on a GitHub-hosted runner reads the variable and builds nothing. (Design decision.)
+The workflows select their runners with one rule. (Design decision.)
+
+| Workflow | Runner with the repository variable `CI_RUNNER` | Runner without the variable |
+| --- | --- | --- |
+| CI (`ci.yml`), each job | The runner that `CI_RUNNER` names: the ARC Kata runners | The GitHub-hosted runner `ubuntu-24.04`. CI pushes no image and no chart, so this runner makes no release artifact. |
+| Release (`release.yaml`), job `release` | The runner that `CI_RUNNER` names | None. The release stops before the build. |
+| Release, job `runner-check` | The GitHub-hosted runner `ubuntu-24.04` | The GitHub-hosted runner `ubuntu-24.04`. The job only reads the variable, builds nothing and fails without the variable. |
+
+- No job uses a runner label that moves to a new image, for example `ubuntu-latest`.
+- The `kind` job of CI uses the same rule. Section 13.1.2 expects kind to start on the ARC Kata runners, and test SP-18 checks it. If SP-18 fails, the `kind` job runs only on `ubuntu-24.04`, and this section then says so (RISK-21, [Section 13.6](13-testing-milestones.md)).
+- If the owner makes the repository public (item 3), the owner removes `CI_RUNNER`. CI then runs on `ubuntu-24.04`, and the release stops until a new decision gives it a runner.
 
 The nodes pull the private image `ghcr.io/coderpunch/plumbline` with the credentials of the k3s `registries.yaml` (h3xinfra@d70d0fb:playbooks/01-k3s/registries.yml:L1-L31). No Pod has a pull Secret (check-apps.py rule 6). The job image `ghcr.io/coderpunch/plumbline-job` must be public, because the image check of the controller reads it without credentials ([Section 5.3](05-execution.md), ADR-035).
 
-Sources: ADR-007, ADR-008, ADR-019, ADR-034, ADR-035; EE-003, EE-004; Q12, Q13; Section 11.5, Section 13.5; GitHub documentation of rulesets and of code owners (not accessed for this text); r3 §6; P1 §13.1; Renovate spec Section 5.3, Section 10.2, Section 10.4; renovate/lib/modules/platform/github/readme.md:L74-L95; renovate-ce-ee/docs/setup-for-github.md:L10-L34; GitHub documentation "Webhook events and payloads" (accessed 2026-11-28); coderpunch/decapcms-gateway:.github/workflows/auto-release.yml:L25, ci.yml:L75, release.yml:L43; coderpunch/qb-natpmp:.github/workflows/auto-release.yml:L24, docker-publish.yml:L40; coderpunch/h3xinfra-runner:.github/workflows/auto-release.yml:L26, publish.yml:L108; coderpunch/h3xinfra-apps:renovate.json:L21, L59; coderpunch/reports:renovate.json:L14 (all accessed 2026-11-28); h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L11-L16; h3xinfra@d70d0fb:playbooks/01-k3s/registries.yml:L1-L31; Section 5.5.
+Sources: ADR-007, ADR-008, ADR-019, ADR-034, ADR-035; EE-003, EE-004; Q12, Q13; Section 11.5, Section 13.5; GitHub documentation of rulesets and of code owners (not accessed for this text); r3 §6; P1 §13.1; Renovate spec Section 5.3, Section 10.2, Section 10.4; renovate/lib/modules/platform/github/readme.md:L74-L95; renovate-ce-ee/docs/setup-for-github.md:L10-L34; GitHub documentation "Webhook events and payloads" (accessed 2026-11-28); coderpunch/decapcms-gateway:.github/workflows/auto-release.yml:L25, ci.yml:L75, release.yml:L43; coderpunch/qb-natpmp:.github/workflows/auto-release.yml:L24, docker-publish.yml:L40; coderpunch/h3xinfra-runner:.github/workflows/auto-release.yml:L26, publish.yml:L108; coderpunch/h3xinfra-apps:renovate.json:L21, L59; coderpunch/reports:renovate.json:L14 (all accessed 2026-11-28); h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L11-L16; h3xinfra@d70d0fb:playbooks/01-k3s/registries.yml:L1-L31; Section 5.5; Section 13.1.2, Section 13.6.
 
 ## 12.9 Cut-over from Mend Renovate Cloud
 

@@ -212,15 +212,16 @@ func TestJobAPI(t *testing.T) {
 		}
 	})
 
-	t.Run("expired token", func(t *testing.T) {
-		// The Pod of A ends; finalize; after limits.jobTokenGrace (2 s)
-		// each call gets 401 (Spec 7.5 "Credential").
+	t.Run("token after the finalize", func(t *testing.T) {
+		// The Pod of A ends and the finalize revokes its token (Spec
+		// 3.3.7): each call gets 401 (Spec 7.5 "Credential"). The 401 here
+		// can come from the revoke; TestJobTokenGrace checks the grace
+		// without the revoke.
 		close(holdA)
 		f.historyOf(idA, 60*time.Second)
-		time.Sleep(3 * time.Second)
 		for _, p := range paths {
 			if u, _ := wA.call(ctx, p.method, p.path, p.body, true, true); u.Code != http.StatusUnauthorized {
-				t.Errorf("%s %s after the grace: %d %s, want 401", p.method, p.path, u.Code, u.Body)
+				t.Errorf("%s %s after the finalize: %d %s, want 401", p.method, p.path, u.Code, u.Body)
 			}
 		}
 		// The token of B still works.
@@ -229,4 +230,51 @@ func TestJobAPI(t *testing.T) {
 		}
 	})
 	_ = idB
+}
+
+// TestJobTokenGrace is the pass condition of IT-09 "a call after the Pod end
+// + limits.jobTokenGrace gets 401" (Spec 3.3.6, Spec 7.5 "Credential"), with
+// a grace of 4 s, without the revoke of the finalize: the job makes no
+// upload, so the controller waits limits.ingestTimeout (20 s) for its
+// job_result before the finalize, and job_token.revoked_at stays NULL. The
+// finishing write sets expires_at = finishing_at + the grace; a call within
+// the grace works, a call after it gets 401.
+func TestJobTokenGrace(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, fleetOptions{Limits: "jobTokenGrace: 4s\n"})
+	_, api, hook := f.startAll()
+	f.waitPoolCheck()
+	ctx := context.Background()
+	hold := make(chan struct{})
+	id, run := f.pushJob(hook, repoAppID, repoApp, "grace", script{NoUploads: true, Hold: hold})
+	w, err := newWrapper(run.Secret, api.addr("job-api"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := w.call(ctx, http.MethodGet, "/job/v1/repo-cache", nil, false, false); u.Code != http.StatusNotFound {
+		t.Fatalf("GET repo-cache while the Pod runs: %d %s, want 404", u.Code, u.Body)
+	}
+
+	close(hold)
+	f.waitState(id, "finishing", 30*time.Second)
+	if n := f.count(`SELECT count(*) FROM plumbline.job_token t JOIN plumbline.job j ON j.id = t.job_id
+ WHERE t.job_id = $1 AND t.revoked_at IS NULL AND t.expires_at = j.finishing_at + interval '4 seconds'`, id); n != 1 {
+		t.Fatalf("job_token.expires_at is not finishing_at + limits.jobTokenGrace (4 s)")
+	}
+	if u, _ := w.call(ctx, http.MethodGet, "/job/v1/repo-cache", nil, false, false); u.Code != http.StatusNotFound {
+		t.Errorf("GET repo-cache within the grace: %d %s, want 404", u.Code, u.Body)
+	}
+	eventually(t, 15*time.Second, "the end of the grace", func() bool {
+		return f.count(`SELECT count(*) FROM plumbline.job_token WHERE job_id = $1 AND expires_at < now() - interval '500 milliseconds'`, id) == 1
+	})
+	if u, _ := w.call(ctx, http.MethodGet, "/job/v1/repo-cache", nil, false, false); u.Code != http.StatusUnauthorized || u.Body != "" {
+		t.Errorf("GET repo-cache after the grace: %d %q, want 401 without a body", u.Code, u.Body)
+	}
+	// The 401 came from the grace: the token is not revoked and the job is
+	// not finalized yet.
+	if n := f.count(`SELECT count(*) FROM plumbline.job_token t JOIN plumbline.job j ON j.id = t.job_id
+ WHERE t.job_id = $1 AND t.revoked_at IS NULL AND j.state = 'finishing'`, id); n != 1 {
+		t.Errorf("the token was revoked or the job finalized before the call; the test does not check the grace")
+	}
+	f.historyOf(id, 60*time.Second)
 }

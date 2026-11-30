@@ -1,7 +1,10 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"strconv"
@@ -47,9 +50,17 @@ var (
 )
 
 // decodeFile decodes the document into cfg, which holds the defaults.
+//
+// The file holds one YAML document (Spec 9.8 File format: an unknown key
+// stops the start at every level). yaml.Unmarshal reads only the first
+// document and drops the others without a check, so the decoder reads the
+// stream and refuses a second document. Design choice: an empty second
+// document (a trailing "---") is refused too; the end marker "..." is
+// allowed.
 func (d *decoder) decodeFile(data []byte, cfg *Config) {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
 	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
+	if err := dec.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
 		d.problems = append(d.problems, Problem{Message: "the file is not valid YAML: " + err.Error()})
 		return
 	}
@@ -57,11 +68,26 @@ func (d *decoder) decodeFile(data []byte, cfg *Config) {
 		d.problems = append(d.problems, Problem{Message: "the file is empty"})
 		return
 	}
-	if len(doc.Content) != 1 {
-		d.problems = append(d.problems, Problem{Message: "the file must hold one YAML document"})
-		return
+	// The first document is still checked, so the report has all its
+	// problems too (Spec 9.8 Report).
+	var next yaml.Node
+	switch err := dec.Decode(&next); {
+	case errors.Is(err, io.EOF):
+	case err != nil:
+		d.problems = append(d.problems, Problem{Message: "the file must hold one YAML document; the text after the first document is not valid YAML: " + err.Error()})
+	default:
+		d.problems = append(d.problems, Problem{Message: fmt.Sprintf("the file must hold one YAML document; a second document starts after line %d", lastLine(&doc))})
 	}
 	d.decode(doc.Content[0], reflect.ValueOf(cfg).Elem(), "")
+}
+
+// lastLine returns the largest line number in the node tree.
+func lastLine(n *yaml.Node) int {
+	line := n.Line
+	for _, c := range n.Content {
+		line = max(line, lastLine(c))
+	}
+	return line
 }
 
 func joinPath(base, key string) string {

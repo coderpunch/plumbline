@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
@@ -92,7 +91,7 @@ func (c *Controller) adopt(ctx context.Context, f queue.Fence) error {
 		c.o.Log.Warn("lifecycle: Pod without an active job row", "event", "orphan-pod", "job_id", key, "pod", pod.Name)
 		js := newJobState(ClaimedJob{ID: key, Repository: pod.Annotations[jobpod.AnnotRepo]}, id.UUID())
 		if sec := secrets[key]; sec != nil {
-			js.tokens, _ = c.jobSecretTokens(sec, nil, "", pod.Annotations[jobpod.AnnotRepo])
+			js.tokens, _ = secretTokens(sec, nil)
 		}
 		delete(secrets, key)
 		c.revokeTokens(ctx, js)
@@ -107,7 +106,7 @@ func (c *Controller) adopt(ctx context.Context, f queue.Fence) error {
 		}
 		// Secret without an owner and without a Pod: revoke, then delete.
 		js := newJobState(ClaimedJob{ID: key}, id.UUID())
-		js.tokens, _ = c.jobSecretTokens(sec, nil, "", "")
+		js.tokens, _ = secretTokens(sec, nil)
 		c.revokeTokens(ctx, js)
 		if err := c.deleteSecret(ctx, sec.Name); err != nil {
 			c.o.Log.Warn("lifecycle: delete of an orphan Secret failed", "job_id", key, "error", err.Error())
@@ -129,7 +128,7 @@ func (c *Controller) adoptRow(ctx context.Context, t *term, seq0 uint64, a queue
 	// each write is under js.mu.
 	js.state, js.cancelReq = a.State, a.Cancel
 	if sec != nil {
-		js.tokens, js.secrets = c.jobSecretTokens(sec, a.TokenExpiresAt, a.TenantID, a.RepoFullName)
+		js.tokens, js.secrets = secretTokens(sec, a.TokenExpiresAt)
 	}
 	if a.StartedAt != nil {
 		js.startedAt = *a.StartedAt
@@ -241,94 +240,26 @@ func containerImage(pod *corev1.Pod) string {
 	return ""
 }
 
-// jobSecretTokens reads the tokens of a job Secret (secretTokens) for the
-// tenant and the repository of the job. An orphan Pod or Secret has no row:
-// tenant and repo are then empty, and the Secret gives them (the tenant
-// label, Spec 5.2.1, and the key repositories of config.json, Spec 5.4).
-func (c *Controller) jobSecretTokens(s *corev1.Secret, expires *time.Time, tenant, repo string) ([]platform.JobToken, [][]byte) {
+// secretTokens reads the tokens of a job Secret (Spec 5.5.8, Spec 5.10.6)
+// and the redact lines. The job token is the key token of config.json. The
+// preset token is the Secret key preset-token, which only a job with a
+// preset token has. Adoption thus needs no configuration: a change of
+// tenants[].presetRepositories after the start does not hide the preset
+// token, and a tenant host rule is never taken for it.
+func secretTokens(s *corev1.Secret, expires *time.Time) ([]platform.JobToken, [][]byte) {
 	var cfg struct {
-		Endpoint     string   `json:"endpoint"`
-		Repositories []string `json:"repositories"`
-	}
-	_ = json.Unmarshal(s.Data[jobconfig.KeyConfig], &cfg) // secretTokens reports nothing for a bad key either
-	if tenant == "" {
-		tenant = s.Labels[jobpod.LabelTenant]
-	}
-	if repo == "" && len(cfg.Repositories) == 1 {
-		repo = cfg.Repositories[0]
-	}
-	endpoint := cfg.Endpoint
-	if endpoint == "" {
-		endpoint = string(c.o.Config.Platform.Endpoint)
-	}
-	var presets []string
-	if tn, _ := c.tenantOf(tenant); tn != nil && repo != "" {
-		presets = jobconfig.PresetRepositories(*tn, repo)
-	}
-	return secretTokens(s, expires, endpoint, presets)
-}
-
-// secretTokens reads the job token and the preset token from the key
-// config.json of a job Secret (Spec 5.5.8, Spec 5.10.6), and the redact
-// lines. The job token is the key token. The preset token is the token of a
-// github host rule whose matchHost is the endpoint of the job, then
-// repos/<owner>/<repo>/ for one of presets, the preset repositories of the
-// tenant for the job repository (Spec 5.5.8). The match ignores the case, as
-// the names of GitHub do.
-//
-// Design choice: a tenant host rule can have the same form (Spec 9.2 puts no
-// limit on matchHost), so only the names of presets count, and without
-// presets no rule is taken: a tenant credential never goes to the revoke of
-// the job endpoint (Spec 5.5.3 revokes the job token and the preset token
-// only). One preset token covers all names of the job, so one name that is
-// still configured finds it after a configuration change. If the change
-// removed all names of the job, the preset token is not found; it expires
-// within 1 hour (Spec 5.5.8), the accepted risk of a lost revoke (Spec
-// 5.5.2).
-func secretTokens(s *corev1.Secret, expires *time.Time, endpoint string, presets []string) ([]platform.JobToken, [][]byte) {
-	var cfg struct {
-		Token     string `json:"token"`
-		HostRules []struct {
-			HostType  string `json:"hostType"`
-			MatchHost string `json:"matchHost"`
-			Token     string `json:"token"`
-		} `json:"hostRules"`
+		Token string `json:"token"`
 	}
 	var exp time.Time
 	if expires != nil {
 		exp = *expires
 	}
-	if endpoint != "" && !strings.HasSuffix(endpoint, "/") {
-		endpoint += "/" // as jobconfig presetRule
-	}
-	hosts := make([]string, 0, len(presets))
-	for _, p := range presets {
-		hosts = append(hosts, endpoint+"repos/"+p+"/")
-	}
 	var out []platform.JobToken
-	if err := json.Unmarshal(s.Data[jobconfig.KeyConfig], &cfg); err == nil {
-		if cfg.Token != "" {
-			out = append(out, platform.JobToken{Value: cfg.Token, ExpiresAt: exp})
-		}
-		var preset []string
-		for _, r := range cfg.HostRules {
-			if r.HostType != "github" || r.Token == "" || r.Token == cfg.Token || endpoint == "" {
-				continue
-			}
-			if slices.ContainsFunc(hosts, func(h string) bool { return strings.EqualFold(h, r.MatchHost) }) {
-				preset = appendNew(preset, r.Token)
-			}
-		}
-		for _, v := range preset {
-			out = append(out, platform.JobToken{Value: v, ExpiresAt: exp})
-		}
+	if err := json.Unmarshal(s.Data[jobconfig.KeyConfig], &cfg); err == nil && cfg.Token != "" {
+		out = append(out, platform.JobToken{Value: cfg.Token, ExpiresAt: exp})
+	}
+	if p := strings.TrimSpace(string(s.Data[jobconfig.KeyPresetToken])); p != "" && p != cfg.Token {
+		out = append(out, platform.JobToken{Value: p, ExpiresAt: exp})
 	}
 	return out, redactLines(s.Data[jobconfig.KeyRedact])
-}
-
-func appendNew(list []string, v string) []string {
-	if slices.Contains(list, v) {
-		return list
-	}
-	return append(list, v)
 }

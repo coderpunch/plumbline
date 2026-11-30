@@ -13,6 +13,8 @@ import (
 //	enum:"a|b"         the allowed values; for a list, each item
 //	pattern:"re"       a regular expression that the value must match
 //	min:"v" max:"v"    a range for an int, a number or a duration
+//	rangecheck:"CHK-n" the schema files carry min and max, but the check
+//	                   CHK-n reports a value out of range (one problem line)
 //	optional:"true"    the zero value means "not set" and skips the checks
 //	required:"true"    the key must be in the YAML mapping (Spec 9.2 "required")
 //
@@ -267,7 +269,7 @@ type Pool struct {
 	ImageVariant      string            `yaml:"imageVariant" enum:"slim|full"`
 	MaxConcurrentJobs int               `yaml:"maxConcurrentJobs" min:"1"`
 	PackageIndex      bool              `yaml:"packageIndex"`
-	JobTimeoutMinutes int               `yaml:"jobTimeoutMinutes"`
+	JobTimeoutMinutes int               `yaml:"jobTimeoutMinutes" min:"1" max:"50" rangecheck:"CHK-06"`
 	RenovateConfig    RenovateConfig    `yaml:"renovateConfig"`
 	Env               map[string]string `yaml:"env"`
 	Depot             PoolDepot         `yaml:"depot"`
@@ -329,7 +331,7 @@ type RepositoryRule struct {
 	Precedence        int            `yaml:"precedence"`
 	Enabled           *bool          `yaml:"enabled"`
 	Class             string         `yaml:"class" enum:"s|m|l" optional:"true"`
-	JobTimeoutMinutes *int           `yaml:"jobTimeoutMinutes"`
+	JobTimeoutMinutes *int           `yaml:"jobTimeoutMinutes" min:"1" max:"50" rangecheck:"CHK-06"`
 	Trust             string         `yaml:"trust" enum:"untrusted" optional:"true"`
 	Schedule          *RuleSchedule  `yaml:"schedule"`
 	PriorityOffset    *int           `yaml:"priorityOffset" min:"-50" max:"50"`
@@ -496,9 +498,9 @@ type Limits struct {
 	ClusterMaxJobs        int                  `yaml:"clusterMaxJobs" env:"PLUMBLINE_LIMITS_CLUSTER_MAX_JOBS" min:"1"`
 	PerNodeMaxJobs        int                  `yaml:"perNodeMaxJobs" env:"PLUMBLINE_LIMITS_PER_NODE_MAX_JOBS" min:"1"`
 	TenantStartsPerMinute int                  `yaml:"tenantStartsPerMinute" env:"PLUMBLINE_LIMITS_TENANT_STARTS_PER_MINUTE" min:"1"`
-	JobPriorities         map[string]int       `yaml:"jobPriorities" env:"PLUMBLINE_JOB_PRIORITY_OVERRIDES" envjson:"true"`
+	JobPriorities         map[string]int       `yaml:"jobPriorities" env:"PLUMBLINE_JOB_PRIORITY_OVERRIDES" envjson:"true" min:"0" max:"1000000" rangecheck:"CHK-18"`
 	MaxPending            time.Duration        `yaml:"maxPending" env:"PLUMBLINE_LIMITS_MAX_PENDING" min:"1s"`
-	JobTimeoutMinutes     int                  `yaml:"jobTimeoutMinutes" env:"PLUMBLINE_JOB_EXECUTION_TIMEOUT"`
+	JobTimeoutMinutes     int                  `yaml:"jobTimeoutMinutes" env:"PLUMBLINE_JOB_EXECUTION_TIMEOUT" min:"1" max:"50" rangecheck:"CHK-06"`
 	JobTerminationGrace   time.Duration        `yaml:"jobTerminationGrace" env:"PLUMBLINE_LIMITS_JOB_TERMINATION_GRACE" min:"0s" max:"60s"`
 	JobTokenGrace         time.Duration        `yaml:"jobTokenGrace" env:"PLUMBLINE_LIMITS_JOB_TOKEN_GRACE" min:"0s"`
 	IngestTimeout         time.Duration        `yaml:"ingestTimeout" env:"PLUMBLINE_LIMITS_INGEST_TIMEOUT" min:"1s"`

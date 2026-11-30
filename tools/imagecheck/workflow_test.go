@@ -375,3 +375,34 @@ func TestCISpecJobRunsCoverage(t *testing.T) {
 		}
 	}
 }
+
+// TestRunnerRule: Spec 12.8.4: each job of a workflow runs on the runner of
+// the repository variable CI_RUNNER. Without the variable, a job of ci.yml
+// runs on the GitHub-hosted runner ubuntu-24.04, and the release workflow
+// has no fallback: only its job runner-check runs on ubuntu-24.04
+// (TestReleaseRunnerFailsClosed). No job uses another runner label, so no
+// job falls back silently to a moving label such as ubuntu-latest.
+func TestRunnerRule(t *testing.T) {
+	const ciRule = "${{ vars.CI_RUNNER || 'ubuntu-24.04' }}"
+	entries, err := os.ReadDir(workflowDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !(strings.HasSuffix(e.Name(), ".yml") || strings.HasSuffix(e.Name(), ".yaml")) {
+			continue
+		}
+		for name, job := range readWorkflow(t, e.Name()).Jobs {
+			want := ciRule
+			switch {
+			case e.Name() == "release.yaml" && name == "runner-check":
+				want = "ubuntu-24.04"
+			case e.Name() == "release.yaml":
+				want = "${{ vars.CI_RUNNER }}"
+			}
+			if job.RunsOn != want {
+				t.Errorf("%s job %s: runs-on %v, want %s (Spec 12.8.4)", e.Name(), name, job.RunsOn, want)
+			}
+		}
+	}
+}

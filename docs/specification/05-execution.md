@@ -446,6 +446,7 @@ stringData:
     <Valkey password>
     <job API token>
     <each secret value of the tenant, one for each line>
+  preset-token: <preset token; only if the tenant has presetRepositories (Section 5.5.8)>
 ```
 
 The `URL_REPLACE_*` and `OSV_OFFLINE_*` lines are examples. [Section 6.8](06-depot.md) gives the real list. The three size caps are the initial limits of the job API ([Section 7.5](07-api-reporting-events.md)). Their settings are `limits.uploads.logMaxBytes` (128 MiB), `limits.uploads.reportMaxBytes` (16 MiB) and `depot.state.maxBytes` (32 MiB, 33554432 bytes). Test T10 measures the log size.
@@ -464,6 +465,7 @@ This is the job Secret contract I-01 (design Part C.1, U-13):
 | `job-api` | The wrapper | The base URL of the job API. |
 | `ca.crt` | The wrapper; Node.js through `NODE_EXTRA_CA_CERTS` | The PEM text of the internal CA file of the controller (`server.internalCaFile`, [Section 9.2](09-configuration.md)). The controller copies the file as it is at each dispatch. The file can hold more than one certificate: the old and the new CA during a change. It is public data. (ADR-027) |
 | `redact` | The wrapper | The exact secret values of this job, one for each line. The controller uses the same list for the stdout chunks (Section 5.11). The wrapper replaces these values in the debug log and the report before the upload (Section 5.3). |
+| `preset-token` | The controller, at adoption (Section 5.10) | The preset token, one line. Only a job with a preset token has this key (Section 5.5.8). The wrapper does not read it. (Design decision.) |
 
 This table is the list of the job-internal `PLUMBLINE_*` names. The controller writes them into the `env` key, except three names that the table marks. They exist only in the job VM. They are not settings of the Plumbline roles. [Section 9.3](09-configuration.md) links to this table.
 
@@ -486,9 +488,10 @@ This table is the list of the job-internal `PLUMBLINE_*` names. The controller w
 Rules for the Secret:
 
 - `immutable: true`. The kubelet then does not watch it. (Inference: the patch of `metadata.ownerReferences` still works on an immutable Secret, because the rule covers only the data. The M1 integration test checks it.)
-- The controller reads `config.json` again to revoke the job token and the preset token after a restart (Section 5.10). Thus it must revoke before it deletes the Pod and the Secret.
+- The controller reads the job token from the key `token` of `config.json` and the preset token from the Secret key `preset-token` again, to revoke them after a restart (Section 5.10). Thus it must revoke before it deletes the Pod and the Secret.
 - No other object holds the job token or the preset token. PostgreSQL does not hold them (ADR-008).
 - The `redact` key adds no new secret to the VM. All its values are also in `config.json`, `env` or `job-token`.
+- The `preset-token` key adds no new secret to the VM. Its value is also in `config.json` and in `redact`.
 
 ### 5.2.6 Create order
 
@@ -563,10 +566,10 @@ The wrapper is a bash script of approximately 200 lines. It has two modes. The P
 1. It reads `/plumbline/job/env`. It exports the allowlisted names. It keeps the `PLUMBLINE_*` names as its own settings. Any other name stops the job with exit code 80. Then it makes the CA bundle and exports the five CA names (rules below, ADR-027).
 2. It waits until no IPv6 address is tentative, at most 10 s. It reads the flag `0x40` (`IFA_F_TENTATIVE`) in `/proc/net/if_inet6`.
 3. It opens a TCP connection to `depot-kv` with a timeout of 2 s. If the connection fails, it removes `RENOVATE_REDIS_URL` and logs one line. The job then runs with the file cache of the CLI ([Section 6.8](06-depot.md)).
-4. It gets the repository cache from `GET /job/v1/repo-cache` with a timeout of 30 s. It writes the file to the `local` path of the CLI (Renovate spec Section 5.7). A `404` means that no cache exists. Another error gives a warning, and the run starts cold. Without `PLUMBLINE_REPO_CACHE_FILE`, the wrapper skips this step and the cache upload ([Section 6.2](06-depot.md)).
-5. It runs `/usr/local/sbin/renovate` and keeps its exit code. If `RENOVATE_NODE_OPTIONS` has a value, the CLI process gets it as `NODE_OPTIONS`. This is the EE meaning of the name (EE-070; renovate-ce-ee/docs/tls.md:L293-L298). The OSS image does not read `RENOVATE_NODE_OPTIONS` (renovate/tools/docker/bin/renovate:L13). A SIGTERM before this step ends the wrapper with 143 and no upload.
+4. It gets the repository cache from `GET /job/v1/repo-cache` with a timeout of 30 s (`PLUMBLINE_CACHE_RESTORE_TIMEOUT`). The timeout applies to the GET with all its new tries, so a job API that does not answer delays the CLI start by at most this time. It writes the file to the `local` path of the CLI (Renovate spec Section 5.7). A `404` means that no cache exists. Another error gives a warning, and the run starts cold. Without `PLUMBLINE_REPO_CACHE_FILE`, the wrapper skips this step and the cache upload ([Section 6.2](06-depot.md)).
+5. It runs `/usr/local/sbin/renovate` and keeps its exit code. If `RENOVATE_NODE_OPTIONS` has a value, the CLI process gets it as `NODE_OPTIONS`. This is the EE meaning of the name (EE-070; renovate-ce-ee/docs/tls.md:L293-L298). The OSS image does not read `RENOVATE_NODE_OPTIONS` (renovate/tools/docker/bin/renovate:L13). A SIGTERM before this step ends the wrapper with 143 and no upload. If the SIGTERM comes after this check and before the start of the CLI, the wrapper sends SIGTERM again to its process group, so that the CLI and its child processes stop.
 6. It measures the two work disks with `df`. It logs a warning for each disk above the threshold (EE-068).
-7. It uploads, in this order, each with a size cap: the disk data, the debug log, the report, and the repository cache. Before the upload of the debug log and the report, it replaces each value of the Secret key `redact` with `**redacted**`. If this step fails, that file does not go up. A report that is larger than its cap after this step does not go up. The cache goes up only after exit code 0 or a `Repository finished` line, and never after SIGTERM (P3 §5.5). An unchanged cache does not go up.
+7. It uploads, in this order, each with a size cap: the disk data, the debug log, the report, and the repository cache. Before the upload of the debug log and the report, it replaces each value of the Secret key `redact` with `**redacted**`. If this step fails, that file does not go up. A report that is larger than its cap after this step does not go up. A SIGTERM does not stop the helpers that make a body (`stat`, `tail`, `cp`, the redaction, `sha256sum`, `gzip`). They run in a subshell that ignores SIGTERM, and Node.js runs in its own session. The wrapper checks the compressed body before the upload. If the body is not ready, the wrapper makes it again once, then skips the upload with a warning. The cache goes up only after exit code 0 or a `Repository finished` line, and never after SIGTERM (P3 §5.5). A SIGTERM during the cache step stops the upload of the cache: after the signal, the wrapper starts no try and no new try. The hash that finds an unchanged cache runs in the subshell that ignores SIGTERM. If this hash fails, the cache does not go up. An unchanged cache does not go up.
 8. It exits with the exit code of the CLI, or with 143 after SIGTERM.
 
 Each upload has the header `Plumbline-Content-SHA256` with the SHA-256 of the decoded body. The job API checks it for the repository cache (Section 6.2). The four uploads share one deadline: 300 s after the start of step 7. After SIGTERM, the deadline is 20 s after the wrapper got the signal, if that is earlier. Each try of an upload ends at the deadline. After a timeout, a connection error, `408`, `429` or a `5xx` answer, the wrapper tries the upload again after 2 s, 4 s, 8 s, then each 15 s, until the deadline. The repository cache has at most `PLUMBLINE_CACHE_UPLOAD_ATTEMPTS` tries in this time. Other answers get no new try. The job API answers `400` with the code `invalid-body` for a report or a repository cache whose format it cannot read. It answers `422` only for a `Plumbline-Content-SHA256` value that does not match ([Section 7.5](07-api-reporting-events.md)). The wrapper logs each answer that is not `2xx` and continues.
@@ -714,7 +717,9 @@ if [ -n "${PLUMBLINE_REPO_CACHE_FILE:-}" ]; then
   [[ "${PLUMBLINE_CACHE_RESTORE_TIMEOUT:-}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && \
     [[ "${PLUMBLINE_CACHE_UPLOAD_ATTEMPTS:-}" =~ ^[1-9][0-9]*$ ]] || \
     { say 50 "job settings of the repository cache are absent or not valid"; exit 80; }
-  code="$(curl -sS --proto '=https' --max-time "$PLUMBLINE_CACHE_RESTORE_TIMEOUT" --retry 2 --retry-connrefused --compressed \
+  # The time limit is for the GET with its new tries: curl applies --max-time to each try.
+  code="$(timeout --foreground "$PLUMBLINE_CACHE_RESTORE_TIMEOUT" \
+    curl -sS --proto '=https' --max-time "$PLUMBLINE_CACHE_RESTORE_TIMEOUT" --retry 2 --retry-connrefused --compressed \
     -H @<(auth) -o "$WORK/cache.in" -w '%{http_code}' "$JOB_API/job/v1/repo-cache")" || code=000
   case "$code" in
     200) mkdir -p "$(dirname "$PLUMBLINE_REPO_CACHE_FILE")" && mv "$WORK/cache.in" "$PLUMBLINE_REPO_CACHE_FILE"
@@ -733,6 +738,9 @@ else
   /usr/local/sbin/renovate &
 fi
 pid=$!
+# A SIGTERM after the check above and before the fork reached the group before the CLI existed.
+# Send it again to the whole group: the launcher runs Node.js as its child. The trap records it again.
+if [ "$term" -eq 1 ]; then kill -TERM 0 2>/dev/null; fi
 rc=0
 wait "$pid" || rc=$?
 while [ "$rc" -gt 128 ] && kill -0 "$pid" 2>/dev/null; do
@@ -761,16 +769,31 @@ printf '{"exitCode":%d,"sigterm":%s,"disks":[%s]}\n' "$rc" "$sig" "$disks" > "$W
 # 7. Upload the results with size caps. The job API applies the same caps. The uploads share one
 #    deadline: 300 s after the start of this step, or 20 s after SIGTERM if that is earlier.
 readonly UPLOAD_END=$((SECONDS + 300))
-upload_left() { # the seconds until the shared deadline of the uploads
+upload_left() { # sets left to the seconds until the shared deadline of the uploads (no subshell)
   local end="$UPLOAD_END"
   if [ "$term" -eq 1 ] && [ $((term_at + 20)) -lt "$end" ]; then end=$((term_at + 20)); fi
-  echo $((end - SECONDS))
+  left=$((end - SECONDS))
+}
+# dumb-init sends SIGTERM to the whole process group, and a helper that it stops leaves a cut
+# file (a cut gzip stream gets HTTP 400 and no new try). So the helpers that make the body run
+# in a subshell that ignores SIGTERM, and Node.js, which resets that at its start, in its own
+# session. wait returns at the signal, so the trap records its time at once.
+shielded() { # $@ a function or a command; returns its exit code
+  local pid rc=0
+  ( trap '' TERM; "$@" ) &
+  pid=$!
+  wait "$pid" || rc=$?
+  while [ "$rc" -gt 128 ] && kill -0 "$pid" 2>/dev/null; do
+    rc=0
+    wait "$pid" || rc=$?
+  done
+  return "$rc"
 }
 # redact replaces each line of the Secret key redact with **redacted**, the text of the CLI.
 # Node.js is the runtime of the CLI in the image (renovate/tools/docker/Dockerfile:L99-L102).
 redact() { # $1 file, changed in place
   [ -s "$JOB_DIR/redact" ] || return 0
-  /usr/local/renovate/node -e '
+  setsid -w /usr/local/renovate/node -e '
     const fs = require("fs");
     // Longest first: a value that is a part of a longer value must not cut the longer one.
     const values = fs.readFileSync(process.argv[1], "utf8").split("\n").filter((v) => v.length >= 8)
@@ -779,59 +802,88 @@ redact() { # $1 file, changed in place
     for (const v of values) text = text.split(v).join("**redacted**");
     fs.writeFileSync(process.argv[2], text);' "$JOB_DIR/redact" "$1"
 }
-put() { # $1 API path, $2 file, $3 cap in bytes, $4 options: "tail" keeps the end of a large file, "redact",
-         # $5 tries (default 0: no limit but the deadline). Only a timeout, a connection error
-         # and 408/429/5xx get a new try, after 2 s, 4 s, 8 s, then each 15 s.
-  local path="$1" file="$2" cap="$3" opts=" ${4:-} " tries="${5:-0}" size sha left try=0 pause=2 code=000 extra=()
-  [ -s "$file" ] || return 0
-  size="$(stat -c %s "$file")"
+prepare() { # $1 API path, $2 file, $3 cap in bytes, $4 options. It writes put.gz and put.sha.
+             # Exit 0: ready; 3: ready and cut (Plumbline-Truncated); 4: skipped, with a warning;
+             # 5: a helper failed.
+  local path="$1" file="$2" cap="$3" opts="$4" size trunc=0
+  size="$(stat -c %s "$file")" || return 5
   # A cut can fall inside a line and inside a redact value. No value holds a line feed,
   # so the kept end starts after the first line feed: it holds no part of a cut value.
   if [ "$size" -gt "$cap" ]; then
-    if [[ "$opts" != *" tail "* ]]; then say 40 "upload $path skipped: over the size cap"; return 0; fi
+    if [[ "$opts" != *" tail "* ]]; then say 40 "upload $path skipped: over the size cap"; return 4; fi
     tail -c "$cap" "$file" | tail -n +2 > "$WORK/put.raw"
-    extra=(-H 'Plumbline-Truncated: true')
+    [ "${PIPESTATUS[*]}" = "0 0" ] || return 5
+    trunc=1
   else
-    cp "$file" "$WORK/put.raw"
+    cp "$file" "$WORK/put.raw" || return 5
   fi
   if [[ "$opts" == *" redact "* ]] && ! redact "$WORK/put.raw"; then
-    rm -f "$WORK/put.raw"; say 40 "upload $path skipped: the redaction failed"; return 0
+    say 40 "upload $path skipped: the redaction failed"; return 4
   fi
   # **redacted** is longer than a value of 8 to 11 bytes: the redacted text can pass the cap.
-  if [ "$(stat -c %s "$WORK/put.raw")" -gt "$cap" ]; then
-    if [[ "$opts" != *" tail "* ]]; then rm -f "$WORK/put.raw"; say 40 "upload $path skipped: over the size cap"; return 0; fi
-    tail -c "$cap" "$WORK/put.raw" | tail -n +2 > "$WORK/put.cut"; mv "$WORK/put.cut" "$WORK/put.raw"
-    extra=(-H 'Plumbline-Truncated: true')
+  size="$(stat -c %s "$WORK/put.raw")" || return 5
+  if [ "$size" -gt "$cap" ]; then
+    if [[ "$opts" != *" tail "* ]]; then say 40 "upload $path skipped: over the size cap"; return 4; fi
+    tail -c "$cap" "$WORK/put.raw" | tail -n +2 > "$WORK/put.cut"
+    [ "${PIPESTATUS[*]}" = "0 0" ] && mv "$WORK/put.cut" "$WORK/put.raw" || return 5
+    trunc=1
   fi
-  if [ ! -s "$WORK/put.raw" ]; then
-    rm -f "$WORK/put.raw"; say 40 "upload $path skipped: no whole line in the kept end"; return 0
-  fi
-  sha="$(sha256sum "$WORK/put.raw" | cut -d' ' -f1)"
-  gzip -c "$WORK/put.raw" > "$WORK/put.gz"
-  while left="$(upload_left)"; [ "$left" -gt 0 ]; do
+  if [ ! -s "$WORK/put.raw" ]; then say 40 "upload $path skipped: no whole line in the kept end"; return 4; fi
+  sha256sum "$WORK/put.raw" | cut -d' ' -f1 > "$WORK/put.sha"
+  [ "${PIPESTATUS[*]}" = "0 0" ] || return 5
+  gzip -c "$WORK/put.raw" > "$WORK/put.gz" && gzip -t "$WORK/put.gz" || return 5
+  return $((trunc * 3))
+}
+put() { # $1 API path, $2 file, $3 cap in bytes, $4 options: "tail" keeps the end of a large file, "redact",
+         # "noterm" makes no try after SIGTERM; $5 tries (default 0: no limit but the deadline). Only
+         # a timeout, a connection error and 408/429/5xx get a new try, after 2 s, 4 s, 8 s, then each 15 s.
+  local path="$1" file="$2" cap="$3" opts=" ${4:-} " tries="${5:-0}" sha left try=0 pause=2 code=000 prep made=0 extra=()
+  [ -s "$file" ] || return 0
+  # A failed preparation (a helper that failed or was stopped) runs again once.
+  while prep=0; shielded prepare "$path" "$file" "$cap" "$opts" || prep=$?; [ "$prep" -ne 0 ] && [ "$prep" -ne 3 ]; do
+    made=$((made + 1))
+    upload_left
+    if [ "$prep" -eq 4 ] || [ "$made" -ge 2 ] || [ "$left" -le 0 ]; then
+      rm -f "$WORK/put.raw" "$WORK/put.cut" "$WORK/put.sha" "$WORK/put.gz"
+      [ "$prep" -eq 4 ] || say 40 "upload $path skipped: the preparation of the file failed"
+      return 0
+    fi
+  done
+  [ "$prep" -eq 3 ] && extra=(-H 'Plumbline-Truncated: true')
+  read -r sha < "$WORK/put.sha"
+  while upload_left; [ "$left" -gt 0 ]; do
+    if [[ "$opts" == *" noterm "* ]] && [ "$term" -eq 1 ]; then code=sigterm; break; fi
     try=$((try + 1))
     code="$(curl -sS --proto '=https' --max-time "$left" \
       -H @<(auth) -H 'Content-Type: application/octet-stream' -H 'Content-Encoding: gzip' \
       -H "Plumbline-Content-SHA256: $sha" "${extra[@]}" \
       -T "$WORK/put.gz" -o /dev/null -w '%{http_code}' "$JOB_API$path")" || code=000
     case "$code" in 2??) break ;; 000|408|429|5??) ;; *) break ;; esac
-    { [ "$tries" -eq 0 ] || [ "$try" -lt "$tries" ]; } && [ "$(upload_left)" -gt "$pause" ] || break
+    { [ "$tries" -eq 0 ] || [ "$try" -lt "$tries" ]; } && upload_left && [ "$left" -gt "$pause" ] || break
     sleep "$pause"
     pause=$((pause < 8 ? pause * 2 : 15))
   done
-  rm -f "$WORK/put.raw" "$WORK/put.gz"
-  case "$code" in 2??) ;; *) say 40 "upload $path failed with HTTP $code after $try tries" ;; esac
+  rm -f "$WORK/put.raw" "$WORK/put.sha" "$WORK/put.gz"
+  case "$code" in
+    2??) ;;
+    sigterm) say 40 "upload $path stopped: SIGTERM after $try tries" ;;
+    *) say 40 "upload $path failed with HTTP $code after $try tries" ;;
+  esac
 }
 put /job/v1/stats "$WORK/stats.json" 65536
 put /job/v1/log "$LOG_FILE" "$PLUMBLINE_LOG_MAX_BYTES" "tail redact"
 put /job/v1/report "$PLUMBLINE_REPORT_FILE" "$PLUMBLINE_REPORT_MAX_BYTES" redact
-if [ -n "${PLUMBLINE_REPO_CACHE_FILE:-}" ] && [ "$term" -eq 0 ] && \
+# The cache never goes up after SIGTERM: the hash runs shielded (a stopped hash would look like a
+# change), and put with noterm makes no try after the signal, also no new try after a stopped curl.
+cache_sha() { sha256sum "$PLUMBLINE_REPO_CACHE_FILE" | cut -d' ' -f1 > "$WORK/cache.sha"; [ "${PIPESTATUS[*]}" = "0 0" ]; }
+if [ -n "${PLUMBLINE_REPO_CACHE_FILE:-}" ] && [ -s "$PLUMBLINE_REPO_CACHE_FILE" ] && [ "$term" -eq 0 ] && \
    { [ "$rc" -eq 0 ] || grep -q '"msg":"Repository finished"' "$LOG_FILE" 2>/dev/null; }; then
-  if [ -s "$PLUMBLINE_REPO_CACHE_FILE" ] && \
-     [ "$(sha256sum "$PLUMBLINE_REPO_CACHE_FILE" | cut -d' ' -f1)" = "$restored_sha" ]; then
+  if ! shielded cache_sha || ! read -r now < "$WORK/cache.sha"; then
+    say 40 "upload /job/v1/repo-cache skipped: the hash of the file failed"
+  elif [ "$now" = "$restored_sha" ]; then
     say 30 "repository cache did not change; no upload"
   else
-    put /job/v1/repo-cache "$PLUMBLINE_REPO_CACHE_FILE" "$PLUMBLINE_CACHE_MAX_BYTES" "" "$PLUMBLINE_CACHE_UPLOAD_ATTEMPTS"
+    put /job/v1/repo-cache "$PLUMBLINE_REPO_CACHE_FILE" "$PLUMBLINE_CACHE_MAX_BYTES" noterm "$PLUMBLINE_CACHE_UPLOAD_ATTEMPTS"
   fi
 fi
 
@@ -846,8 +898,9 @@ Notes on the script:
 - The `Repository finished` line has `result`, `status`, `exitCode` and `durationMs` (renovate/lib/workers/repository/index.ts:L229-L240).
 - The `depot-kv` check makes the job fail open. Without it, the CLI can wait for ever in its Redis connect (Section 6.8; test V2).
 - The host parse of step 3 needs a URL of the form `rediss://<user>:<password>@<host>:<port>`. The controller always writes `RENOVATE_REDIS_URL` in this form (Section 5.2.4). A URL without `@` gives a wrong host, and the job then uses the file cache. (Design decision.)
-- The CLI has no SIGTERM handler. The containerbase entrypoint ends with `exec dumb-init -- "$@"` (r3 §2.3). (Inference: `dumb-init` sends SIGTERM to the process group of its child, so the CLI gets it too.)
-- The image build stage uses `curl` on the same base image (r3 §5.3). (Inference: `curl`, `gzip` and GNU `df` are in the final image. M0 checks the pinned image.)
+- The CLI has no SIGTERM handler. The containerbase entrypoint ends with `exec dumb-init -- "$@"` (r3 §2.3). `dumb-init` sends SIGTERM to the process group of its child, so the CLI gets it too. Each helper of the wrapper in that group gets it as well. A helper that stops leaves a cut file, and a cut `gzip` stream gets `400` with no new try. Thus `shielded` runs the helpers of step 7 in a subshell that ignores SIGTERM. Node.js resets the signal dispositions at its start, so the redaction runs in its own session (`setsid -w`). `wait` returns at the signal, so the trap records the time of the signal at once. (M1 test: `images/job/test/wrapper_test.sh`.)
+- curl applies `--max-time` to each try of `--retry`. Thus `timeout --foreground` limits the GET of step 4 with all its tries to `PLUMBLINE_CACHE_RESTORE_TIMEOUT`. With `--foreground`, the SIGTERM of the group still reaches `curl`.
+- The image build stage uses `curl` on the same base image (r3 §5.3). (Inference: `curl`, `gzip`, `setsid`, `timeout` and GNU `df` are in the final image. M0 checks the pinned image.)
 - The job API token reaches `curl` through a file descriptor, not through the argument list. Job code can read the Secret file anyway (Section 5.13).
 - The redaction is the exact-value layer of [Section 7.6](07-api-reporting-events.md). `plumbline-api` holds no tenant secret values, so it redacts only by pattern. The CLI already redacts the secrets that it knows (Renovate spec Section 5.10). The wrapper skips values shorter than 8 characters, because they can match normal text. (Design decision.) The start check CHK-21 refuses a tenant secret value shorter than 8 characters ([Section 9.8](09-configuration.md)). [Section 11.7](11-security.md) gives the residual risk.
 - A value with a character that JSON escapes, for example `"`, can stay in the debug log as its escaped form. (Inference: the job token, the Valkey password and the job API token have no such character.)
@@ -873,6 +926,7 @@ The wrapper measures the disks after the CLI ends. At the end of a run, the CLI 
 - One image build for each Renovate version, through a normal Renovate pull request in the Plumbline repository (ADR-007).
 - Renovate never automerges the job image digest. A canary pool with one repository gets a new digest first ([Section 10.7](10-operations.md); P1 §13.1 R-7).
 - The Renovate rule that updates the base digest also updates the label `plumbline.h3x.cat/renovate-version` and the tag.
+- The file `renovate.json5` of the repository holds this rule. One pull request updates the FROM lines of `images/job/Dockerfile`, `images/job/Dockerfile.full` and `images/job-stub/Dockerfile`, the label `plumbline.h3x.cat/renovate-version` of both Dockerfiles, and the Dockerfile of Section 5.3.1. The test `images/test/renovate_config_test.sh` checks the rule with the pinned CLI. (Design decision.)
 - The server image `ghcr.io/coderpunch/plumbline` is a different image. The job image contains no Plumbline server code.
 - The server embeds only a derived extract of `renovate-global-schema.json` of the pinned CLI, not the full file. The script `tools/renovate-schema` reads the file from the pinned base image and writes `internal/config/renovate/global-schema-extract.json`. It also writes `internal/config/renovate/cli-names-extract.json`, which holds the datasource names (the keys of `dist/modules/datasource/api.js`) and the converted `RENOVATE_X_*` names (`dist/workers/global/config/parse/env.js`) of the pinned CLI. CI makes the two files again from the pinned image and fails on a difference. The same pull request that updates the base digest thus also updates the extracts ([Section 9.5](09-configuration.md), ADR-018). (Design decision.)
 - The release workflow refuses to push an image with the label `plumbline.h3x.cat/stub="true"`. Only the stub job image of the tests has this label. CI and `kind` load the stub into the nodes. No workflow pushes it to a registry ([Section 13.1](13-testing-milestones.md), ADR-035).
@@ -1138,6 +1192,7 @@ Rules (ADR-008, ADR-022):
 - On GitLab and Bitbucket Data Center (M7) with `platform.jobCredential: project-token`, the same revoke points apply. The revoke is the delete call of [Section 4.1](04-discovery-scheduling.md) with the bot user token. It finds the token by the name `plumbline-job-<jobId>`. An answer `404`, or no token with that name, means that the revoke is done. The platform expiry of one day is the backstop (ADR-032).
 - A `401` answer means that the token is already invalid or expired. The revoke is then done.
 - On a network error or a `5xx` answer, retry with a back-off from 5 s to 60 s until `expires_at`. The job does not wait for this. The counter `plumbline_token_operations_total{op="revoke",result="error"}` counts the failed revokes, and the alert `PlumblineTokenRevokeFailed` reports them ([Section 10.4](10-operations.md), [Section 10.5](10-operations.md)).
+- A stop of the controller process ends these retries. At the stop, each revoke that waits for a retry makes one last try at once, within min(5 s, `server.shutdownGrace`/4). The controller logs each revoke that did not pass at level `error`, with `job_id` and `expires_at` and without the token. The Pod and the Secret of the job are gone, so no later leader can revoke the token. The token stays valid until `expires_at`. (Design decision.)
 
 ### 5.5.4 Port of the prototype package `internal/ghapp`
 
@@ -1236,8 +1291,8 @@ Rules:
 
 - `matchHost` is the `endpoint` of the job, then `repos/<owner>/<repo>/`. The `/` at the end stops a match of a repository whose name starts with the same text.
 - The CLI reads a `github>` preset and a `local>` preset through the contents API below this prefix. (Inference: the rule has a longer `matchHost` than the platform rule, so it wins for these paths, Renovate spec Section 5.4. Test T13 checks it.)
-- The preset token is in the job Secret only, in `config.json`. It is a line of the Secret key `redact` and a value of the stdout redaction (Section 5.11).
-- The controller revokes it at each point where it revokes the job token (Section 5.5.3). Adoption reads both tokens from `config.json` (Section 5.10). The job token is the key `token`. The preset token is the `token` of a `github` host rule whose `matchHost` is the endpoint of the job, then `repos/<owner>/<repo>/`, for a name of the preset list of the job (the row "Scope"). The match ignores the case. A tenant host rule can have the same form, so adoption never takes a rule for another name. For a Pod or a Secret without a job row, the label `plumbline.h3x.cat/tenant` gives the tenant, and the key `repositories` of `config.json` gives the repository. If a configuration change removed all names of the list, adoption finds no preset token. The token then expires within 1 hour, as after a lost revoke (Section 5.5.2). (Design decision.)
+- The preset token is in the job Secret only: in `config.json`, in the key `preset-token` and as a line of the key `redact` (Section 5.2.5). It is also a value of the stdout redaction (Section 5.11).
+- The controller revokes it at each point where it revokes the job token (Section 5.5.3). Adoption reads the job token from the key `token` of `config.json` and the preset token from the Secret key `preset-token` (Section 5.10). Adoption does not read the host rules and does not use the configuration. Thus, a configuration change of `presetRepositories` after the start does not stop the revoke, and adoption never takes a tenant host rule of the same form. (Design decision.)
 - A network error after the mint has the same accepted risk as for the job token (Section 5.5.2).
 - The preset token gives read access to the full content of the listed repositories. Job code can read it, as it can read the job token. Thus, the list must hold only repositories that each repository of the tenant can read.
 - If test T13 fails, the configuration load refuses the key at start, and a new ADR decides ([Section 13.2](13-testing-milestones.md)).
@@ -2251,7 +2306,7 @@ The controller builds the check configuration of a pool from the layers of Secti
 1. The release defaults (layer 1) and `pools[].renovateConfig` of the pool (layer 2).
 2. Each `tenants[].renovateConfig` in the order of the file (layer 3).
 3. Each `repositoryRules[].renovateConfig` in the rule order of Section 5.4.2 (layer 4).
-4. The `remediate` overlays, if the `remediate` scheduler is on (layer 5).
+4. The `remediate` overlays, if the `remediate` scheduler is on (layer 5): `schedulers.remediate.preset`, each `tenants[].remediate.preset` in the order of the file (also of a tenant with `remediate.enabled: false`), and each `schedulers.remediate.orgs.<org>.preset` in byte order of the org name. (Design decision.)
 5. The computed keys with the numbers of one active job (layer 6).
 6. The fixed keys of Section 5.4.1 (layer 7), with `repositories: ["plumbline/config-check"]`.
 

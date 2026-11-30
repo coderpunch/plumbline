@@ -45,6 +45,9 @@ const (
 	KeyJobAPI   = "job-api"
 	KeyCA       = "ca.crt"
 	KeyRedact   = "redact"
+	// KeyPresetToken holds the preset token of the job, only when the job
+	// has one (Spec 5.5.8). Adoption reads it (Spec 5.10.6).
+	KeyPresetToken = "preset-token"
 )
 
 // Builder builds the job configuration of Spec 5.4 and the check
@@ -181,14 +184,22 @@ type Files struct {
 	JobAPI     []byte // job-api
 	CA         []byte // ca.crt
 	Redact     []byte // redact
+	// PresetToken is the key preset-token: empty when the job has no
+	// preset token (Spec 5.5.8).
+	PresetToken []byte
 }
 
-// SecretData returns the six keys of the job Secret.
+// SecretData returns the keys of the job Secret: the six keys of each job,
+// and the key preset-token when the job has a preset token (Spec 5.2.5).
 func (f *Files) SecretData() map[string][]byte {
-	return map[string][]byte{
+	out := map[string][]byte{
 		KeyConfig: f.ConfigJSON, KeyEnv: f.Env, KeyJobToken: f.JobToken,
 		KeyJobAPI: f.JobAPI, KeyCA: f.CA, KeyRedact: f.Redact,
 	}
+	if len(f.PresetToken) > 0 {
+		out[KeyPresetToken] = f.PresetToken
+	}
+	return out
 }
 
 func (b *Builder) pool(name string) (*config.Pool, error) {
@@ -334,6 +345,11 @@ func hostOf(raw string) (string, error) {
 	}
 	return u.Hostname(), nil
 }
+
+// jobAPIBase is the value of the key job-api: server.jobApiUrl without a
+// trailing slash (Spec 5.2.5). The wrapper appends the paths /job/v1/...
+// to it (Spec 5.3.4), and the job API matches them exactly (Spec 7.5).
+func jobAPIBase(u config.URL) string { return strings.TrimSuffix(string(u), "/") }
 
 // mergeConfidenceEndpoint is the /mc/ path of depot-http (Spec 5.4.1,
 // Spec 7.8): https://depot-http.plumbline.svc:8443/mc/ with the defaults.
@@ -597,9 +613,12 @@ func (b *Builder) Build(j Job) (*Files, error) {
 		ConfigJSON: configJSON,
 		Env:        env,
 		JobToken:   []byte(j.JobAPIToken),
-		JobAPI:     []byte(b.cfg.Server.JobAPIURL),
+		JobAPI:     []byte(jobAPIBase(b.cfg.Server.JobAPIURL)),
 		CA:         append([]byte(nil), j.CA...),
 		Redact:     redactList(j),
+		// Spec 5.5.8: adoption finds the preset token in its own key, also
+		// after a configuration change of presetRepositories.
+		PresetToken: []byte(j.PresetToken),
 	}, nil
 }
 

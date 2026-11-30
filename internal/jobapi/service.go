@@ -166,8 +166,10 @@ func NewService(o Options) (*Service, error) {
 // body read of an upload. n is the worst case of the kind: logMaxBytes for
 // the debug log (the spool, Spec 7.5), reportMaxBytes for the report, and
 // two times the cache limit for the repository cache (the body and its
-// compressed copy). The call waits while the budget is used, in the order
-// of the calls, until ctx ends (the upload deadline of Spec 7.1). A
+// compressed copy). A restore of the repository cache (GetRepoCache)
+// reserves its stored and decoded size from the same budget. The call
+// waits while the budget is used, in the order of the calls, until ctx
+// ends (the upload deadline of Spec 7.1). A
 // reservation above the budget is cut to the budget: that upload then
 // runs alone. release ends the reservation.
 //
@@ -272,36 +274,98 @@ func (s *Service) authenticate(ctx context.Context, authorization string) (JobId
 // ---------------------------------------------------------------------------
 // GET /job/v1/repo-cache (Spec 7.5, Spec 6.2)
 
-const restoreSQL = `
-SELECT data, sha256
+const (
+	restoreSizeSQL = `
+SELECT generation, raw_size_bytes, size_bytes
   FROM plumbline.repo_cache
  WHERE repo_id = $1
  ORDER BY generation DESC
  LIMIT 1`
+	restoreSQL = `
+SELECT data, sha256
+  FROM plumbline.repo_cache
+ WHERE repo_id = $1 AND generation = $2`
+)
+
+// restoreTries bounds the restarts of a restore whose generation an upload
+// trims between the size read and the data read.
+const restoreTries = 3
 
 // GetRepoCache implements JobAPI: the newest generation of the repository
 // of the token, decoded from zstd, without other change (Spec 6.2). The
 // restore checks the stored SHA-256; a stored copy that does not match is
 // an internal error, never a body.
+//
+// The restore holds the stored and the decoded copy in memory, so it uses
+// the memory budget of the uploads (Spec 7.5, Spec 11.5.4 TM-20): it
+// reads the sizes of the newest generation first, reserves them, and only
+// then reads the stored copy. The reservation ends when the caller closes
+// the returned body, after the response. Like an upload, a restore waits
+// while the budget is used, until ctx ends.
+//
+// Design choice: the reservation is the decoded size plus two times the
+// stored size: pgx reads the bytea into its message buffer and copies it
+// into the scanned slice.
 func (s *Service) GetRepoCache(ctx context.Context, job JobIdentity) (io.ReadCloser, error) {
-	var data, sum []byte
-	err := s.pool.QueryRow(ctx, restoreSQL, job.RepoID).Scan(&data, &sum)
-	if errors.Is(err, pgx.ErrNoRows) {
-		s.countCache("miss")
-		return nil, ErrNoCache
+	for range restoreTries {
+		var gen, rawSize, size int64
+		err := s.pool.QueryRow(ctx, restoreSizeSQL, job.RepoID).Scan(&gen, &rawSize, &size)
+		if errors.Is(err, pgx.ErrNoRows) {
+			s.countCache("miss")
+			return nil, ErrNoCache
+		}
+		if err != nil {
+			return nil, err
+		}
+		free, err := s.reserveMemory(ctx, rawSize+2*size)
+		if err != nil {
+			return nil, err
+		}
+		body, err := s.restore(ctx, job, gen, rawSize)
+		if errors.Is(err, pgx.ErrNoRows) {
+			free() // an upload trimmed the generation: read the newest again
+			continue
+		}
+		if err != nil {
+			free()
+			return nil, err
+		}
+		s.countCache("hit")
+		return &restoreBody{Reader: body, free: free}, nil
 	}
-	if err != nil {
+	return nil, fmt.Errorf("jobapi: repository cache of repository %d changed during %d restores", job.RepoID, restoreTries)
+}
+
+// restore reads and decodes generation gen of the repository cache.
+func (s *Service) restore(ctx context.Context, job JobIdentity, gen, rawSize int64) (*bytes.Reader, error) {
+	var data, sum []byte
+	if err := s.pool.QueryRow(ctx, restoreSQL, job.RepoID, gen).Scan(&data, &sum); err != nil {
 		return nil, err
 	}
-	raw, err := s.zdec.DecodeAll(data, nil)
+	raw, err := s.zdec.DecodeAll(data, make([]byte, 0, min(rawSize, maxStoredCacheBytes)))
 	if err != nil {
 		return nil, fmt.Errorf("jobapi: stored repository cache of repository %d does not decode: %w", job.RepoID, err)
 	}
 	if got := sha256.Sum256(raw); !bytes.Equal(got[:], sum) {
 		return nil, fmt.Errorf("jobapi: stored repository cache of repository %d does not match its SHA-256", job.RepoID)
 	}
-	s.countCache("hit")
-	return io.NopCloser(bytes.NewReader(raw)), nil
+	return bytes.NewReader(raw), nil
+}
+
+// restoreBody is the body of a restore. Close ends the reservation of the
+// memory budget once.
+type restoreBody struct {
+	*bytes.Reader
+	once sync.Once
+	free func()
+}
+
+func (b *restoreBody) Close() error {
+	b.once.Do(func() {
+		b.Reader = nil // the decoded copy is garbage from here
+		b.free()
+	})
+	return nil
 }
 
 func (s *Service) countCache(result string) {
@@ -558,7 +622,9 @@ func matchDisk(filters []diskFilter, source string) bool {
 // key of the attempt (ADR-023). A body above the limit is not refused: the
 // store keeps the first part up to the limit and records the cut. A hash
 // mismatch is a warning; the store keeps its own SHA-256 (Spec 7.5
-// "Content hash").
+// "Content hash"). truncated is the header Plumbline-Truncated: the wrapper
+// cut the log before it computed the hash, so the hash is still checked;
+// only a cut of the API itself skips the check.
 func (s *Service) PutLog(ctx context.Context, job JobIdentity, body io.Reader, contentSHA256 string, truncated bool) error {
 	release, err := s.startUpload(ctx, KindLog, job)
 	if err != nil {
@@ -580,8 +646,10 @@ func (s *Service) PutLog(ctx context.Context, job JobIdentity, body io.Reader, c
 			return err
 		}
 		defer r.Close()
+		// The spool cuts at LogMaxBytes, the Max of the store, so the store
+		// cuts nothing more: sp.truncated is the only cut of the API.
 		return s.putArtifact(ctx, conn, job, logstore.KindDebugLog, r, s.limits.LogMaxBytes, contentSHA256,
-			truncated || sp.truncated)
+			truncated || sp.truncated, sp.truncated)
 	})
 }
 
@@ -611,12 +679,17 @@ func (s *Service) PutReport(ctx context.Context, job JobIdentity, body io.Reader
 		return invalidBody{msg: "the report is not JSON"}
 	}
 	return s.withLock(ctx, KindReport, job, func(conn *pgxpool.Conn) error {
-		return s.putArtifact(ctx, conn, job, logstore.KindReport, bytes.NewReader(data), int64(len(data)), contentSHA256, false)
+		return s.putArtifact(ctx, conn, job, logstore.KindReport, bytes.NewReader(data), int64(len(data)), contentSHA256, false, false)
 	})
 }
 
+// putArtifact stores an upload. truncated goes to job_artifact.truncated
+// (a cut of the wrapper or of the API); serverCut is true only when the API
+// cut the body: then the body differs from the one the wrapper hashed, and
+// the hash is not checked. In all other cases a hash mismatch is a warning
+// (Spec 7.5 "Content hash").
 func (s *Service) putArtifact(ctx context.Context, conn *pgxpool.Conn, job JobIdentity, kind string, body io.Reader,
-	max int64, contentSHA256 string, truncated bool) error {
+	max int64, contentSHA256 string, truncated, serverCut bool) error {
 	jobID, err := uuid.Parse(job.JobID)
 	if err != nil {
 		return err
@@ -635,7 +708,7 @@ func (s *Service) putArtifact(ctx context.Context, conn *pgxpool.Conn, job JobId
 		return err
 	}
 	switch {
-	case stored.Truncated:
+	case serverCut:
 		s.log.Warn("job upload above the limit: the store kept the first part; the content hash is not checked",
 			"kind", kind, "job_id", job.JobID, "attempt", job.Attempt, "limit", max)
 	case !hashMatches(contentSHA256, stored.SHA256[:]):

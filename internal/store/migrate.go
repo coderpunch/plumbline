@@ -144,6 +144,14 @@ func parseMigration(version int, name string, data []byte) (Migration, error) {
 	}, nil
 }
 
+// migrateConnectTimeout bounds the connect of Migrate when the connection
+// settings give no connect_timeout (Spec 3.1.1, Spec 3.7.2 step 1). The tests
+// set a shorter bound.
+//
+// Design choice: the bound is the start window of Spec 3.1.1. A connect that
+// takes longer fails the start, and Kubernetes restarts the process.
+var migrateConnectTimeout = DefaultStartRetry
+
 // MigrateResult says what one run of the runner did.
 type MigrateResult struct {
 	// Applied lists the versions that this run applied, in order.
@@ -170,7 +178,12 @@ func Migrate(ctx context.Context, connString, appliedBy string) (MigrateResult, 
 	if err != nil {
 		return MigrateResult{}, fmt.Errorf("parsing the migration connection settings: %w", err)
 	}
-	// Step 1: one connection outside the pool.
+	// Step 1: one connection outside the pool. The connect has a bound, so
+	// a server that accepts TCP and never answers stops the start (Spec
+	// 3.1.1). The lock wait of step 2 has no bound: it is meant to block.
+	if cfg.ConnectTimeout <= 0 {
+		cfg.ConnectTimeout = migrateConnectTimeout
+	}
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return MigrateResult{}, fmt.Errorf("connecting for the migration: %w", err)

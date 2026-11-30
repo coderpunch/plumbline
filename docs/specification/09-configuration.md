@@ -155,7 +155,7 @@ retention: {}
 | `server.jobApiPort` | `int` | `8444` | `PLUMBLINE_SERVER_JOB_API_PORT` | `plumbline-api`, TLS only ([Section 7.5](07-api-reporting-events.md)) |
 | `server.jobApiCertFile` | `path` | `/etc/plumbline/tls/job-api/tls.crt` | `PLUMBLINE_SERVER_JOB_API_CERT_FILE` | Certificate of the job API |
 | `server.jobApiKeyFile` | `path` | `/etc/plumbline/tls/job-api/tls.key` | `PLUMBLINE_SERVER_JOB_API_KEY_FILE` | Key of the job API |
-| `server.jobApiUrl` | `url` | `https://plumbline-api.plumbline.svc:8444` | `PLUMBLINE_SERVER_JOB_API_URL` | The value of `job-api` in each job Secret (I-01) |
+| `server.jobApiUrl` | `url` | `https://plumbline-api.plumbline.svc:8444` | `PLUMBLINE_SERVER_JOB_API_URL` | The value of `job-api` in each job Secret (I-01), without a trailing `/`. The URL has no path, query or fragment: the wrapper adds the paths `/job/v1/...` of Section 7.5. |
 | `server.requestLogger` | `bool` | `false` | `PLUMBLINE_REQUEST_LOGGER_ENABLED` | Each inbound API request at level `debug`, without credentials (EE-101) |
 | `server.leaderLease.ttl` | `duration` | `15s` (initial) | `PLUMBLINE_SERVER_LEADER_LEASE_TTL` | ADR-005, U-18 |
 | `server.leaderLease.renewEvery` | `duration` | `5s` (initial) | `PLUMBLINE_SERVER_LEADER_LEASE_RENEW_EVERY` | Must be less than half of `ttl` |
@@ -384,7 +384,7 @@ The controller writes the Merge Confidence keys into `config.json` only if three
 | `limits.clusterMaxJobs` | `int` | `6` | `PLUMBLINE_LIMITS_CLUSTER_MAX_JOBS` | Q16. The cap is the minimum of this value and ready Kata nodes x `perNodeMaxJobs` (ADR-006, Section 4.9). |
 | `limits.perNodeMaxJobs` | `int` | `2` | `PLUMBLINE_LIMITS_PER_NODE_MAX_JOBS` | Q16 |
 | `limits.tenantStartsPerMinute` | `int` | `2` | `PLUMBLINE_LIMITS_TENANT_STARTS_PER_MINUTE` | Q16 |
-| `limits.jobPriorities` | `map<string,int>` | `{}` | `PLUMBLINE_JOB_PRIORITY_OVERRIDES` (JSON) | Job reason to priority. An unknown reason stops the start (ADR-021, Section 4.6). |
+| `limits.jobPriorities` | `map<string,int>` | `{}` | `PLUMBLINE_JOB_PRIORITY_OVERRIDES` (JSON) | Job reason to priority. An unknown reason stops the start (ADR-021, Section 4.6). Each value 0 to 1000000 (CHK-18). |
 | `limits.maxPending` | `duration` | `300s` (initial) | `PLUMBLINE_LIMITS_MAX_PENDING` | Time limit for a job Pod to start (ADR-006, [Section 5.1](05-execution.md)) |
 | `limits.jobTimeoutMinutes` | `int` (1 to 50) | `30` | `PLUMBLINE_JOB_EXECUTION_TIMEOUT` | `activeDeadlineSeconds` = minutes x 60. A value above 50 stops the start, and the error names the token lifetime (EE-064, ADR-008, Q9, Section 5.6). |
 | `limits.jobTerminationGrace` | `duration` | `30s` (initial) | `PLUMBLINE_LIMITS_JOB_TERMINATION_GRACE` | `terminationGracePeriodSeconds` of the job Pod. The admission maximum is `60s` (Section 5.8). |
@@ -1089,6 +1089,7 @@ Sources: design.md Part C.5, F; owner-decisions.md (OD-4, Q5 to Q17); ADR-016; A
 - The scheduler value `off` is a string. Quote cron values, because they contain `*`.
 - A duplicate key, an anchor or an alias stops the start.
 - An unknown key stops the start, at every level (ADR-016). The free-form values are the `object` keys and these maps: `limits.jobPriorities`, `rbac.oidcGroups`, `assignments.*`, `schedulers.remediate.orgs`, `events.kafka.producerGlobalConfig` and `events.kafka.topicConfig`. These maps have their own key rules.
+- The file holds one YAML document. A second document stops the start, also an empty one after `---`. (Design decision.)
 
 ### Schema
 
@@ -1115,22 +1116,27 @@ Sources: design.md Part C.5, F; owner-decisions.md (OD-4, Q5 to Q17); ADR-016; A
 | CHK-11 | `ui.signInModes`: `gateway` alone; the keys of each mode set; `ui.publicUrl` with `https://`. With a mode, `ui.sessionKeyFile` has one line and `ui.encryptionKeyFile` has one or two lines, each of 64 hexadecimal characters. |
 | CHK-12 | `ui.csp.*` values without `*`, `'unsafe-inline'` or `'unsafe-eval'` (Section 8.7) |
 | CHK-13 | `rbac.oidcGroups` values are `admin`, `operator` or `viewer`. The `rbac.cacheTtl` values are below the maximum. |
-| CHK-14 | `server.httpDisabled: true` needs an HTTPS configuration |
+| CHK-14 | `server.httpDisabled: true` needs an HTTPS configuration in the `webhook` and `api` roles: `server.httpsConfigFile` or `PLUMBLINE_SERVER_HTTPS_CONFIG` (Section 9.3). The other roles do not run the check. `plumbline config check` cannot see the environment of the roles. Without `server.httpsConfigFile`, it gives a warning. (Design decision.) |
 | CHK-15 | `events.sinks` with `kafka` needs `metadata.broker.list` or its alias `bootstrap.servers`. Each key of the two Kafka maps is in the table of Section 9.2. With `http`, it needs `events.http.url` and the key file. |
 | CHK-16 | `depot.mergeConfidence.enabled: true` needs the key file in the `depot-http` role |
 | CHK-17 | `PGSSLMODE` is `verify-full` or `verify-ca`. The environment has no `PGPASSWORD`. |
-| CHK-18 | `limits.jobPriorities` keys are job reasons of ADR-021 |
+| CHK-18 | `limits.jobPriorities` keys are job reasons of ADR-021. Each value is from 0 to 1000000. (Design decision: `job.priority` is a PostgreSQL `integer`, and Section 4.6 adds the rule offset and the boost.) |
 | CHK-19 | `assignments` use declared queues, or `main` for a repository |
 | CHK-20 | A repository rule with `schedule` has a `name` that matches `^[a-z][a-z-]{0,30}$` ([Section 4.4](04-discovery-scheduling.md)) |
 | CHK-21 | Controller only. Each tenant secret value for the job Secret key `redact` has 8 characters or more. The values are each host-rule `token`, `password` and `httpsPrivateKey` (`tenants[].hostRulesFile`, `repositoryRules[].hostRulesFiles`) and each value of `renovateSecretsFile` and `jobEnvFile`. The `redact` key has one line for each line of an `httpsPrivateKey`, so CHK-21 checks each of these lines. An `httpsPrivateKey` must be a string. (Design decision.) The wrapper does not redact a shorter value ([Section 5.3.4](05-execution.md), [Section 11.7](11-security.md)). |
 
 CHK-21 needs the tenant files. Thus `plumbline config check` without the secret files does not run it. The controller reads the tenant files again at each dispatch (Section 9.3). CHK-21 thus sees a rotated value only at the next start of the controller. Use 8 characters or more for each rotated tenant secret value. (Design decision.)
 
+The loader parses each cron with the parser of the schedulers. A step that is not less than the size of its range (for example `*/60` or `0 */24 * * *`) stops the start. Each `sync.autodiscoverFilter` and `repositoryRules[].match` pattern must compile as in Section 4.3.1. A numeric brace range of more than 1000 values stops the start.
+
 Warnings that do not stop the start:
 
 - `rateLimits.github.holdEnabled: true` with `monitoringEnabled: false`. The hold has no data then.
 - A pool queue that is not `main`, `all` or a declared queue.
 - A `MEND_RNV_*` variable in the environment (Section 9.1).
+- `server.httpDisabled: true` without `server.httpsConfigFile` in `plumbline config check`. The `webhook` and `api` roles then need `PLUMBLINE_SERVER_HTTPS_CONFIG`.
+- `schedulers.remediate.enabled: true` in a release before M5. The OSV scheduler comes in M5 ([Section 13.4.7](13-testing-milestones.md)). Until then, no OSV scan and no `remediate` job runs. But the `remediate` presets enter the check configuration and the checksum of each pool ([Section 5.16.2](05-execution.md), layer 5). Thus, a preset that the check refuses stops the dispatch of each pool. (Design decision.)
+- `tenants[].remediate.enabled: true` in a release before M5. Until then, the key has no effect. (Design decision.)
 
 ### Report
 
@@ -1151,7 +1157,7 @@ type Problem struct {
 func Load(path string, getenv func(string) string, role Role) (*Config, []Problem)
 ```
 
-Sources: ADR-002; ADR-008; ADR-016; ADR-021; ADR-027; TM-23; r1 §4, EE-243; P1 §3.2; prototype:internal/config/config.go:L221-L235, L394-L424; https://raw.githubusercontent.com/go-yaml/yaml/v3.0.1/README.md (accessed 2026-11-28); Section 4.4; Section 7.9.
+Sources: ADR-002; ADR-008; ADR-016; ADR-021; ADR-027; TM-23; r1 §4, EE-243; P1 §3.2; prototype:internal/config/config.go:L221-L235, L394-L424; https://raw.githubusercontent.com/go-yaml/yaml/v3.0.1/README.md (accessed 2026-11-28); Section 4.4; Section 7.9; Section 4.11, Section 13.4.7.
 
 ## 9.9 Product defaults for undocumented EE defaults (U-45)
 

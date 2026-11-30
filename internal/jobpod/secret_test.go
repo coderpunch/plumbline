@@ -46,6 +46,10 @@ func TestJobSecretDataRefusesBadKeys(t *testing.T) {
 		{"config not JSON", func(d map[string][]byte) { d[KeyConfig] = []byte("{") }},
 		{"missing key", func(d map[string][]byte) { delete(d, KeyRedact) }},
 		{"extra key", func(d map[string][]byte) { d["other"] = nil }},
+		// Spec 5.5.8: the key preset-token is one line of the key redact.
+		{"empty preset token", func(d map[string][]byte) { d[KeyPresetToken] = nil }},
+		{"two lines of preset token", func(d map[string][]byte) { d[KeyPresetToken] = []byte("ghs_a\nghs_b") }},
+		{"preset token not in redact", func(d map[string][]byte) { d[KeyPresetToken] = []byte("ghs_other") }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -69,6 +73,20 @@ func TestJobSecretDataRefusesBadKeys(t *testing.T) {
 		if string(got.Data[k]) != string(v) {
 			t.Errorf("key %s = %q, want the input %q unchanged", k, got.Data[k], v)
 		}
+	}
+}
+
+// TestJobSecretDataPresetToken: Spec 5.2.5 and Spec 5.5.8: a job with a
+// preset token has the seventh key preset-token, which adoption reads.
+func TestJobSecretDataPresetToken(t *testing.T) {
+	d := testSecretData()
+	d[KeyPresetToken] = []byte("ghs_a")
+	got, err := BuildJobSecretData(testJobID, "coderpunch", "default", d)
+	if err != nil {
+		t.Fatalf("BuildJobSecretData with a preset token: %v", err)
+	}
+	if len(got.Data) != 7 || string(got.Data[KeyPresetToken]) != "ghs_a" {
+		t.Errorf("Secret data %v, want the seven keys with preset-token ghs_a", got.Data)
 	}
 }
 

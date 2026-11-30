@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/coderpunch/plumbline/internal/appsync/rules"
@@ -176,6 +177,9 @@ type syncRun struct {
 	// pending holds the enqueue results of the open fenced transaction;
 	// they count only after it committed (withFence).
 	pending []enqueued
+	// purged counts the rows that the purges of the open transaction of
+	// orgChange moved; they count in Result.Purged only after the commit.
+	purged int
 }
 
 // enqueued is the result of one enqueue: the labels reason and result of
@@ -352,7 +356,7 @@ func (r *syncRun) do() error {
 	}
 	sort.Strings(r.res.Unassigned)
 	if r.s.o.Metrics != nil {
-		r.s.o.Metrics.AppSyncUnassigned.Set(float64(len(r.res.Unassigned)))
+		r.s.o.Metrics.AppSyncUnassigned.WithLabelValues().Set(float64(len(r.res.Unassigned)))
 	}
 	if len(r.res.Unassigned) > 0 {
 		r.log.Warn("appsync: installations whose account is in no tenants[].orgs list; no org row is written",
@@ -522,20 +526,25 @@ func (r *syncRun) upsertOrg(in platform.Installation, tenant string, cur *orgRow
 // now, and each repository of the organization gets the removal effect.
 // The system stop of the active jobs follows in cancelRemovedOrgs.
 func (r *syncRun) removeOrg(o *orgRow) error {
-	err := r.fenced(func(tx pgx.Tx) error {
-		if _, err := tx.Exec(r.ctx, orgRemoveSQL, o.id); err != nil {
-			return err
-		}
+	var removed int
+	err := r.orgChange(o, func(tx pgx.Tx) error {
 		ct, err := tx.Exec(r.ctx, repoRemoveAllSQL, o.id)
 		if err != nil {
 			return err
 		}
-		r.res.RemovedRepos += int(ct.RowsAffected())
+		removed = int(ct.RowsAffected())
+		if err := r.lockPending(tx, o.id, true); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(r.ctx, orgRemoveSQL, o.id); err != nil {
+			return err
+		}
 		return r.purge(tx, o.id)
 	})
 	if err != nil {
 		return fmt.Errorf("appsync: removal of org %s: %w", o.name, err)
 	}
+	r.res.RemovedRepos += removed
 	r.res.RemovedOrgs++
 	r.log.Info("appsync: installation removed", "installation", o.installationID, "org", o.name)
 	return nil
@@ -575,14 +584,66 @@ func (r *syncRun) cancelRemovedOrgs() error {
 	return nil
 }
 
-// purge runs queue.PurgeOrg in the fenced transaction tx of the
-// organization change (Spec 4.3.1, Spec 4.3.4, Spec 4.3.5).
+// orgChange runs fn in one fenced transaction: an App Sync change of the
+// org row of o that purges the pending jobs of o (removal, suspend, step 8).
+//
+// Design choice (Spec 3.4.3, Spec 3.3.5): the claim locks the job row,
+// then the tenant row, then the org row. fn locks the pending job rows that
+// its purge moves (lockPending) before it changes the org row, in the same
+// order as the claim. Thus a claim that holds such a job row and waits for
+// the org row does not deadlock with App Sync: App Sync waits for the
+// short claim, and then the row is no longer pending. A job row that
+// becomes pending after lockPending (an enqueue, a release) and that a
+// claim takes before the purge can still cause a deadlock (SQLSTATE
+// 40P01). PostgreSQL then ends one of the two transactions; if it ends this
+// one, orgChange runs fn once again in a new fenced transaction, so that
+// the deadlock does not use up an attempt of the app-sync task
+// (Spec 4.10.3). fn must give the same result when it runs again: it sets
+// its results and does not add to them.
+func (r *syncRun) orgChange(o *orgRow, fn func(tx pgx.Tx) error) error {
+	err := r.orgChangeOnce(fn)
+	if isDeadlock(err) {
+		r.log.Warn("appsync: deadlock with a concurrent transaction; the transaction runs again",
+			"org", o.name, "error", err)
+		err = r.orgChangeOnce(fn)
+	}
+	return err
+}
+
+func (r *syncRun) orgChangeOnce(fn func(tx pgx.Tx) error) error {
+	r.purged = 0
+	err := r.fenced(fn)
+	if err == nil {
+		r.res.Purged += r.purged
+	}
+	r.purged = 0
+	return err
+}
+
+// isDeadlock reports a deadlock_detected error of PostgreSQL (SQLSTATE 40P01).
+func isDeadlock(err error) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == sqlstateDeadlock
+}
+
+const sqlstateDeadlock = "40P01"
+
+// lockPending locks the pending job rows of the organization orgID that the
+// purge of tx can move: with all, every pending row of the organization
+// (see orgChange).
+func (r *syncRun) lockPending(tx pgx.Tx, orgID int64, all bool) error {
+	_, err := tx.Exec(r.ctx, pendingLockSQL, orgID, all)
+	return err
+}
+
+// purge runs queue.PurgeOrg in the fenced transaction tx of orgChange
+// (Spec 4.3.1, Spec 4.3.4, Spec 4.3.5).
 func (r *syncRun) purge(tx pgx.Tx, orgID int64) error {
 	n, err := r.s.purger.PurgeOrg(r.ctx, r.f, tx, orgID, model.SystemAppSync)
 	if err != nil {
 		return err
 	}
-	r.res.Purged += n
+	r.purged += n
 	return nil
 }
 
@@ -625,7 +686,10 @@ func (r *syncRun) installation(in platform.Installation, o *orgRow, isNew bool) 
 	// Step 4: suspend (Spec 4.3.4). No token is minted.
 	if in.SuspendedAt != nil {
 		var changed bool
-		err := r.fenced(func(tx pgx.Tx) error {
+		err := r.orgChange(o, func(tx pgx.Tx) error {
+			if err := r.lockPending(tx, o.id, true); err != nil {
+				return err
+			}
 			ct, err := tx.Exec(r.ctx, orgSuspendSQL, o.id)
 			if err != nil {
 				return err
@@ -717,8 +781,11 @@ func (r *syncRun) installation(in platform.Installation, o *orgRow, isNew bool) 
 	// the rows that this sync removed: the removal and the request are two
 	// fenced transactions, and the sync that retries a failed request
 	// (Spec 4.10.3) finds the row already removed (see cancelRemovedOrgs).
-	var removed, cancel []int64
-	err = r.fenced(func(tx pgx.Tx) error {
+	var (
+		removed []string
+		cancel  []int64
+	)
+	err = r.orgChange(o, func(tx pgx.Tx) error {
 		removed, cancel = removed[:0], cancel[:0]
 		rows, err := tx.Query(r.ctx, repoRemoveSQL, o.id, seen)
 		if err != nil {
@@ -729,8 +796,7 @@ func (r *syncRun) installation(in platform.Installation, o *orgRow, isNew bool) 
 			name string
 		)
 		if _, err := pgx.ForEachRow(rows, []any{&id, &name}, func() error {
-			removed = append(removed, id)
-			log.Info("appsync: repository removed", "repo", name)
+			removed = append(removed, name)
 			return nil
 		}); err != nil {
 			return err
@@ -743,6 +809,9 @@ func (r *syncRun) installation(in platform.Installation, o *orgRow, isNew bool) 
 			cancel = append(cancel, id)
 			return nil
 		}); err != nil {
+			return err
+		}
+		if err := r.lockPending(tx, o.id, false); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(r.ctx, orgEnabledSQL, o.id); err != nil {
@@ -758,6 +827,9 @@ func (r *syncRun) installation(in platform.Installation, o *orgRow, isNew bool) 
 	})
 	if err != nil {
 		return err
+	}
+	for _, name := range removed {
+		log.Info("appsync: repository removed", "repo", name)
 	}
 	r.res.RemovedRepos += len(removed)
 	for _, id := range cancel {

@@ -27,13 +27,19 @@ case_run() { # $1 name, $2 codes (space list, last repeats), $3 tries arg, $4 te
       while [ $# -gt 0 ]; do a="$1"; shift; [ "$a" = --max-time ] && mt="$1"; done
       local n; n="$(cat "$tmp/n")"; echo $((n + 1)) > "$tmp/n"
       local c="${codes[n]:-${codes[-1]}}"
-      echo "CURL at=$SECONDS max=$mt code=$c" >> "$tmp/log"
+      echo "CURL at=$SECONDS left_at=$left_at max=$mt code=$c" >> "$tmp/log"
       printf '%s' "$c"; [ "$c" = 000 ] && return 28; return 0
     }
     SECONDS=1000
     term=0 term_at=0
     if [ -n "$4" ]; then term=1 term_at=$((SECONDS - $4)); fi
     eval "$funcs"
+    # SECONDS also moves with the real clock, so a real second can pass between the read of
+    # upload_left and the read of the fake curl. The check uses the clock value that
+    # upload_left read (left_at); the fake curl records both values.
+    left_at=-1
+    eval "real_$(declare -f upload_left)"
+    upload_left() { left_at=$SECONDS; real_upload_left; }
     if [ -n "$3" ]; then put /job/v1/x "$tmp/f" 65536 "" "$3"; else put /job/v1/x "$tmp/f" 65536; fi
     cat "$tmp/log"
   ) > "out.$name"
@@ -42,10 +48,12 @@ check() { # $1 name, $2 want curl count, $3 want last say pattern ("" = no say),
   local calls; calls="$(grep -c '^CURL' "out.$1")"
   [ "$calls" -eq "$2" ] || fail "$1: $calls tries, want $2"
   if [ -n "$3" ]; then grep -q -- "^SAY 40 upload .*$3" "out.$1" || fail "$1: no warning '$3'"; else ! grep -q '^SAY' "out.$1" || fail "$1: a warning"; fi
-  # no try starts after the deadline, and no try may run past it
-  while read -r _ at max _; do
-    at="${at#at=}"; max="${max#max=}"
-    [ $((at - 1000 + max)) -le "$4" ] || fail "$1: a try at $at with max-time $max passes the deadline $4"
+  # no try starts after the deadline, and no try may run past it; max-time comes from the clock
+  # read just before the try (no pause between, at most one real second of the clock)
+  while read -r _ at lat max _; do
+    at="${at#at=}"; lat="${lat#left_at=}"; max="${max#max=}"
+    [ "$lat" -ge 0 ] && [ $((at - lat)) -le 1 ] || fail "$1: a try at $at with a max-time computed at $lat"
+    [ $((lat - 1000 + max)) -le "$4" ] || fail "$1: a try at $lat with max-time $max passes the deadline $4"
   done < <(grep '^CURL' "out.$1")
 }
 case_run ok "200" "" ""; check ok 1 "" 300

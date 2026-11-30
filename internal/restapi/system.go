@@ -139,16 +139,23 @@ func splitOrgRepoName(fullName string) (org, repo string) {
 	return fullName[:i], fullName[i+1:]
 }
 
-// readBody reads a request body up to BodyLimit (Spec 7.1).
+// readBody reads a request body up to BodyLimit (Spec 7.1). The body that
+// limitBody wraps in http.MaxBytesReader gives *http.MaxBytesError above
+// the limit; both paths give body-too-large.
 func readBody(r *http.Request) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r.Body, BodyLimit+1))
+	if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge || len(b) > BodyLimit {
+		return nil, errBodyTooLarge()
+	}
 	if err != nil {
 		return nil, &apierr.Error{Code: apierr.CodeInvalidBody, Message: "the request body could not be read", Err: err}
 	}
-	if len(b) > BodyLimit {
-		return nil, apierr.Newf(apierr.CodeBodyTooLarge, "the request body is above the limit of %d bytes", BodyLimit)
-	}
 	return b, nil
+}
+
+// errBodyTooLarge is the answer to a body above BodyLimit (Spec 7.1).
+func errBodyTooLarge() error {
+	return apierr.Newf(apierr.CodeBodyTooLarge, "the request body is above the limit of %d bytes", BodyLimit)
 }
 
 // repoLookupSQL finds a repository by its full name, case-insensitively
@@ -412,6 +419,9 @@ type JobQueue struct {
 // queueName is the effective queue for pending, the queue at dequeue time
 // for the other states (U-24). g, k1 and k2 are the keyset of getJobQueue.
 //
+// The pending group sorts by order_at, the age of the claim order (Spec
+// 4.9.4 step 4); addedAt stays added_at, the real enqueue time (Spec 3.3).
+//
 // Design choice: the running list is by startedAt, and a claimed or
 // starting job that has no startedAt yet sorts by its claimed_at.
 const activeJobSelect = `SELECT j.id, r.full_name, j.priority, j.reason,
@@ -420,19 +430,19 @@ const activeJobSelect = `SELECT j.id, r.full_name, j.priority, j.reason,
        j.added_at, j.started_at, j.last_alive, j.attempts, j.pool,
        CASE WHEN j.state = 'pending' THEN 1 ELSE 0 END AS g,
        CASE WHEN j.state = 'pending' THEN -j.priority ELSE 0 END AS k1,
-       CASE WHEN j.state = 'pending' THEN j.added_at ELSE coalesce(j.started_at, j.claimed_at) END AS k2
+       CASE WHEN j.state = 'pending' THEN j.order_at ELSE coalesce(j.started_at, j.claimed_at) END AS k2
   FROM plumbline.job j
   JOIN plumbline.repo r ON r.id = j.repo_id
   JOIN plumbline.org o ON o.id = r.org_id
   LEFT JOIN plumbline.repo_effective_queue eq ON eq.repo_id = j.repo_id`
 
 // jobQueueSQL is the page of getJobQueue (Spec 7.2 keyset (group,
-// priority, added_at, id)): the active jobs by startedAt, then the pending
-// jobs by priority and age.
+// priority, order_at, id)): the active jobs by startedAt, then the pending
+// jobs in the claim order of Spec 4.9.4 by priority and age (order_at).
 //
 // Design choice: the claim order of Spec 4.9.4 also has the tenant and
 // organization round robin, which changes with each claim; the page order
-// uses the stable keyset of the table of Spec 7.2.
+// leaves it out and uses the stable keyset of the table of Spec 7.2.
 const jobQueueSQL = `SELECT * FROM (` + activeJobSelect + `) q
  WHERE ($1::int IS NULL OR (g, k1, k2, id) > ($1::int, $2::int, $3::timestamptz, $4::uuid))
  ORDER BY g, k1, k2, id

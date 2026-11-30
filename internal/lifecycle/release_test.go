@@ -264,7 +264,7 @@ func TestReleaseAndRetryWithCancelRequest(t *testing.T) {
 			refuse("pods", apierrors.NewTimeoutError("slow", 1)), false, dispatch.StartEnded, nil},
 		{"lease end before the Pod create", model.CancelRequestUser, func(o *Options) {
 			var calls atomic.Int32
-			o.LeaseValid = func(time.Duration) bool { return calls.Add(1) == 1 }
+			o.LeaseValid = func(time.Duration) bool { return calls.Add(1) <= 2 } // valid at the start and before the Secret
 		}, nil, false, dispatch.StartEnded, queue.ErrNotLeader},
 		{"retry after an admission denial", model.CancelRequestUser, nil, refuse("pods", apierrors.NewForbidden(podsGR, "x",
 			errors.New("ValidatingAdmissionPolicy 'plumbline-job-pods' denied request"))), false, dispatch.StartFailed, nil},

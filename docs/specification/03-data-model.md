@@ -1670,7 +1670,7 @@ UPDATE plumbline.leader_lease
 - The take also returns the old `expires_at` as `previous_expiry` (PostgreSQL 18 `RETURNING old`, as in Section 3.3.2). It tells when the lease before ended. The start-up rule of Section 3.4.6 uses it.
 - A renewal that returns no row means that the replica lost the lease. It stops all leader work immediately. It does not wait for the local step-down time.
 - The replica measures the local step-down time with a monotonic clock from the send time of the renewal. Thus, a slow renewal answer makes the step-down earlier, not later.
-- At a graceful stop, the leader stops new claims, waits for a claim in flight, and then releases the lease.
+- At a graceful stop, the leader stops new claims, waits for a claim in flight, and then releases the lease. A start in flight keeps its context for 5 s after the stop. After the lease check of Section 5.10.5 fails, it creates no object and releases the claim.
 
 ### 3.4.3 The fence
 
@@ -1688,6 +1688,7 @@ SELECT 1
 
 - `FOR SHARE` blocks an `UPDATE` of the lease row until the commit (PostgreSQL row-level lock table). A take is such an `UPDATE`. Thus, a new leader cannot take the lease while an old leader commits a fenced write. The old write commits under the old epoch before the take, or the fence fails.
 - A renewal also waits for the fenced transactions of its own leader. Thus, a fenced transaction must be short. The `lock_timeout` and the call timeouts of Section 3.3.12 limit it.
+- The claim (Section 3.3.5) locks the job row, then the tenant row, then the org row. A fenced transaction that changes an org row and then purges pending jobs of that organization (App Sync, Section 4.3) locks those pending job rows first, in the order of their IDs. Thus, the claim and App Sync do not wait for each other. If PostgreSQL still ends an App Sync transaction with a deadlock (SQLSTATE `40P01`), App Sync runs the transaction one more time. (Design decision.)
 - A new `FOR SHARE` lock does not wait behind a renewal that waits. (Inference from the PostgreSQL row-level lock rules.) Thus, a long chain of fenced transactions that overlap can delay a renewal. To limit the chain, the log flush stores the stdout of each job at most one time each second (Section 3.3.6). RISK-24 records this risk ([Section 13.6](13-testing-milestones.md)). The measurement MT-07 records the renewal time at 6 and at 50 active jobs ([Section 13.2](13-testing-milestones.md)). Not measured.
 - If the lease row changed during the wait, PostgreSQL checks the `WHERE` condition again on the new version of the row (PostgreSQL Read Committed rules). Thus, a take, a renewal or a fence that waited cannot pass on an old view of the row.
 - The fence covers each write of the leader: claim, state changes, stdout chunks, finalize, retry, fire records, App Sync, retention and controller tasks.

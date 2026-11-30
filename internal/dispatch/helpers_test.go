@@ -154,9 +154,15 @@ type fakeStarter struct {
 	results []StartResult
 	err     error
 	calls   []string // pools
+	// onStart, when set, runs at each start with its context, before the
+	// lock.
+	onStart func(ctx context.Context)
 }
 
-func (s *fakeStarter) Start(_ context.Context, _ queue.Fence, job *queue.Claimed, pool string) (StartResult, error) {
+func (s *fakeStarter) Start(ctx context.Context, _ queue.Fence, job *queue.Claimed, pool string) (StartResult, error) {
+	if s.onStart != nil {
+		s.onStart(ctx)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, pool)

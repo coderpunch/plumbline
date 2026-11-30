@@ -314,7 +314,9 @@ func New(o Options) (*Controller, error) {
 		rules:    rr,
 		jobs:     map[uuid.UUID]*jobState{},
 		inflight: map[uuid.UUID]bool{},
+		chunkCap: pendingChunkBytes,
 		wake:     o.Wake,
+		revokes:  newRevokeSet(),
 	}
 	return c, nil
 }

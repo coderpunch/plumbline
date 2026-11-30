@@ -88,9 +88,11 @@ func TestStartCreatesSecretThenPod(t *testing.T) {
 // watch moves the job to running with the node, then the Pod ends; the
 // controller writes finishing, revokes both tokens, waits for the ingest,
 // maps success, deletes the Pod and the Secret, writes the history row,
-// runs the rule always and wakes the dispatcher.
+// runs the rule always and wakes the dispatcher. The finishing write gets
+// limits.jobTokenGrace, here not the default (Spec 3.3.6, Spec 7.5, IT-09).
 func TestJobRunsToSuccess(t *testing.T) {
-	h := newHarness(t, nil)
+	const grace = 47 * time.Second
+	h := newHarness(t, func(o *Options) { o.Config.Limits.JobTokenGrace = grace })
 	h.run()
 	cl := h.claim("app", 1)
 	h.start(cl)
@@ -122,6 +124,9 @@ func TestJobRunsToSuccess(t *testing.T) {
 	s := h.q.snapshot()
 	if len(s.finished) != 1 || *s.finished[0].exit != 0 {
 		t.Fatalf("finishing writes %+v", s.finished)
+	}
+	if s.finished[0].grace != grace {
+		t.Fatalf("finishing write with the token grace %v, want limits.jobTokenGrace %v", s.finished[0].grace, grace)
 	}
 	if got := h.iss.revokedTokens(); !slices.Equal(got, []string{"ghs_jobtoken0001", "ghs_preset0002"}) {
 		t.Fatalf("revoked %v, want the job token and the preset token", got)
@@ -492,6 +497,33 @@ func TestDeletedByOther(t *testing.T) {
 	}
 }
 
+// TestGoneBackstop (rule 5, the backstop of step): the Pod of a running job
+// is gone, the job state says that this controller deleted it, and no end of
+// the job was claimed. The job ends with infra-failure at once; it does not
+// keep its slot until the deadline backstop.
+func TestGoneBackstop(t *testing.T) {
+	h := newHarness(t, nil)
+	h.run()
+	cl := h.claim("app", 1)
+	h.start(cl)
+	h.setStatus(cl.JobID, running)
+	h.eventually("running", func() bool { return len(h.q.snapshot().running) == 1 })
+	js := h.c.tracked(cl.JobID)
+	if js == nil {
+		t.Fatal("the job is not tracked")
+	}
+	js.mu.Lock()
+	js.ourDelete = true
+	js.mu.Unlock()
+	if err := h.kube.CoreV1().Pods(jobpod.Namespace).Delete(context.Background(), podName(cl.JobID), metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_, retry := h.waitEnd(cl.JobID)
+	if retry == nil || retry.Final.Outcome != model.OutcomeInfraFailure {
+		t.Fatalf("retry %+v", retry)
+	}
+}
+
 // TestNodeLostInHold (Spec 5.10.2, Spec 5.10.4): a Pod that stays after
 // the delete holds the retry. When its node is then lost, the controller
 // deletes the Pod with gracePeriodSeconds 0 and its Secret; the Pod counts
@@ -608,7 +640,7 @@ func TestRevokeBeforeDelete(t *testing.T) {
 		}},
 		{name: "lease margin gone before the Pod create", opts: func(o *Options) {
 			var n atomic.Int32
-			o.LeaseValid = func(time.Duration) bool { return n.Add(1) == 1 }
+			o.LeaseValid = func(time.Duration) bool { return n.Add(1) <= 2 } // valid at the start and before the Secret
 		}, do: func(h *harness) uuid.UUID {
 			cl := h.claim("app", 1)
 			_, _ = h.c.Start(context.Background(), h.f, cl, "default")

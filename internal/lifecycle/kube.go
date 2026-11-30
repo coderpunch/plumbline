@@ -150,8 +150,18 @@ const (
 	createDenied                         // each other 403, 422 and other answers: infra-failure
 )
 
-func classifyCreate(err error, isQuota, isAPI func(error) bool) createKind {
+// classifyCreate gives the case of a failed create (Spec 5.1.5, ADR-026).
+//
+// Design choice: a create whose context ended (the term ended: a step-down,
+// a rollout) is createAPI, not createDenied. client-go then returns a plain
+// context.Canceled, which is no answer of the API server, so it is no
+// refusal and no Plumbline bug (Spec 5.1.5, Spec 10.4.5 create-failed), and
+// no 409 that starts the delete and wait of create. createFailed and launch
+// end such a start as at the lease end (releaseNotLeader, Spec 3.4.2).
+func classifyCreate(ctx context.Context, err error, isQuota, isAPI func(error) bool) createKind {
 	switch {
+	case ctx.Err() != nil:
+		return createAPI
 	case isQuota(err):
 		return createQuota
 	case isAPI(err):

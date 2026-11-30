@@ -70,6 +70,10 @@ type Scheduler struct {
 	entries  []Entry
 	byName   map[model.SchedulerName]Entry
 	resolver *rules.Resolver
+	// checkEvery and backoff are CheckEvery and retryBackoff; tests set
+	// shorter values.
+	checkEvery time.Duration
+	backoff    func(n int) time.Duration
 }
 
 // New returns a scheduler. It fails for a cron value that does not parse.
@@ -103,7 +107,8 @@ func New(o Options) (*Scheduler, error) {
 	if o.Shuffle == nil {
 		o.Shuffle = rand.Shuffle
 	}
-	s := &Scheduler{o: o, entries: entries, byName: map[model.SchedulerName]Entry{}, resolver: res}
+	s := &Scheduler{o: o, entries: entries, byName: map[model.SchedulerName]Entry{}, resolver: res,
+		checkEvery: CheckEvery, backoff: retryBackoff}
 	for _, e := range entries {
 		s.byName[e.Name] = e
 	}
@@ -139,47 +144,132 @@ type Term struct {
 	mark map[model.SchedulerName]time.Time
 }
 
+func (s *Scheduler) newTerm(f leader.Fence) *Term {
+	return &Term{s: s, fence: f, state: map[model.SchedulerName]leader.SchedulerState{}, mark: map[model.SchedulerName]time.Time{}}
+}
+
 // Start begins a term after a lease take (Spec 4.2.7 step F). It writes
 // scheduler_state from the configuration (Spec 3.4.5) and runs the start
 // rule of the value always (Spec 4.4.2 case 2, ADR-026): each repository
-// that an always scheduler selects gets one entry.
+// that an always scheduler selects gets one entry. It returns the first
+// error; Run retries a plain error.
 func (s *Scheduler) Start(ctx context.Context, f leader.Fence) (*Term, error) {
-	t := &Term{s: s, fence: f, state: map[model.SchedulerName]leader.SchedulerState{}, mark: map[model.SchedulerName]time.Time{}}
-	tz := TimeZone(s.o.Config)
-	for _, e := range s.entries {
-		st, err := s.o.Fires.SyncSchedulerState(ctx, f, e.Name, e.Value, tz)
-		if err != nil {
-			return nil, fmt.Errorf("scheduler %s: state: %w", e.Name, err)
-		}
-		t.state[e.Name] = st
+	t := s.newTerm(f)
+	if err := t.syncState(ctx); err != nil {
+		return nil, err
 	}
 	now := s.o.Now()
-	for _, e := range s.entries {
-		if e.Job == "" || !e.Always() {
-			continue
+	for _, e := range s.alwaysEntries() {
+		if err := t.startAlways(ctx, e, now); err != nil {
+			return nil, err
 		}
-		n, err := s.enqueueSelection(ctx, f, e, func() time.Duration { return s.o.Jitter(s.o.Config.Schedulers.Spread) }, now)
-		if err != nil {
-			return nil, fmt.Errorf("scheduler %s: start rule of always: %w", e.Name, err)
-		}
-		s.o.Log.Info("scheduler: start rule of always enqueued the selected repositories", "scheduler", e.Name, "repositories", n)
 	}
 	return t, nil
 }
 
-// Run starts a term and checks the schedulers each CheckEvery until ctx
-// ends. It returns leader.ErrNotLeader when a fence fails.
-func (s *Scheduler) Run(ctx context.Context, f leader.Fence) error {
-	t, err := s.Start(ctx, f)
-	if err != nil {
-		return err
+// syncState writes scheduler_state for each entry (Spec 3.4.5).
+func (t *Term) syncState(ctx context.Context) error {
+	tz := TimeZone(t.s.o.Config)
+	for _, e := range t.s.entries {
+		st, err := t.s.o.Fires.SyncSchedulerState(ctx, t.fence, e.Name, e.Value, tz)
+		if err != nil {
+			return fmt.Errorf("scheduler %s: state: %w", e.Name, err)
+		}
+		t.state[e.Name] = st
 	}
-	tick := time.NewTicker(CheckEvery)
+	return nil
+}
+
+// alwaysEntries returns the job entries with the value always.
+func (s *Scheduler) alwaysEntries() []Entry {
+	var out []Entry
+	for _, e := range s.entries {
+		if e.Job != "" && e.Always() {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// startAlways runs the start rule of the value always for e (Spec 4.4.2
+// case 2). base is the time of the take; a retry keeps it, so the trigger
+// reference stays the same. The enqueue upsert makes a repeat safe.
+func (t *Term) startAlways(ctx context.Context, e Entry, base time.Time) error {
+	s := t.s
+	n, err := s.enqueueSelection(ctx, t.fence, e, func() time.Duration { return s.o.Jitter(s.o.Config.Schedulers.Spread) }, base)
+	if err != nil {
+		return fmt.Errorf("scheduler %s: start rule of always: %w", e.Name, err)
+	}
+	s.o.Log.Info("scheduler: start rule of always enqueued the selected repositories", "scheduler", e.Name, "repositories", n)
+	return nil
+}
+
+// Run starts a term and checks the schedulers each CheckEvery until ctx
+// ends. It returns leader.ErrNotLeader when a fence fails, and nil when ctx
+// ends.
+//
+// Spec 3.4.3: only a failed fence stops the leader work. A plain database
+// error (a timeout, a lost connection) of the start of the term is logged
+// and retried with a back-off, as a failed check is (Spec 10.1.2: active
+// jobs continue during a PostgreSQL outage). The cron checks need
+// scheduler_state, so they wait for it. They do not wait for the start rule
+// of always: a failed start rule is retried at a later tick while the cron
+// checks continue.
+func (s *Scheduler) Run(ctx context.Context, f leader.Fence) error {
+	t := s.newTerm(f)
+	for attempt := 0; ; attempt++ {
+		err := t.syncState(ctx)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, leader.ErrNotLeader) {
+			return err
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		s.o.Log.Warn("scheduler: state sync failed, retry", "error", err)
+		if !sleepCtx(ctx, s.backoff(attempt)) {
+			return nil
+		}
+	}
+	base := s.o.Now()
+	pending := s.alwaysEntries()
+	var (
+		retryAt time.Time
+		attempt int
+	)
+	tick := time.NewTicker(s.checkEvery)
 	defer tick.Stop()
 	for {
+		if len(pending) > 0 && !time.Now().Before(retryAt) {
+			var failed []Entry
+			for _, e := range pending {
+				err := t.startAlways(ctx, e, base)
+				if err == nil {
+					continue
+				}
+				if errors.Is(err, leader.ErrNotLeader) {
+					return err
+				}
+				if ctx.Err() != nil {
+					return nil
+				}
+				s.o.Log.Warn("scheduler: start rule of always failed, retry", "error", err)
+				failed = append(failed, e)
+			}
+			pending = failed
+			if len(pending) > 0 {
+				retryAt = time.Now().Add(s.backoff(attempt))
+				attempt++
+			}
+		}
 		if err := t.Check(ctx); err != nil {
-			if errors.Is(err, leader.ErrNotLeader) || ctx.Err() != nil {
+			if errors.Is(err, leader.ErrNotLeader) {
 				return err
+			}
+			if ctx.Err() != nil {
+				return nil
 			}
 			s.o.Log.Warn("scheduler: check failed", "error", err)
 		}
@@ -188,6 +278,31 @@ func (s *Scheduler) Run(ctx context.Context, f leader.Fence) error {
 			return nil
 		case <-tick.C:
 		}
+	}
+}
+
+// retryBackoff returns the wait before retry n (0 based) of a failed start
+// step. Design choice: CheckEvery doubled for each failure, at most
+// maxRetryWait; the spec gives no value.
+func retryBackoff(n int) time.Duration {
+	if n > 5 {
+		return maxRetryWait
+	}
+	return min(CheckEvery<<n, maxRetryWait)
+}
+
+// maxRetryWait bounds the back-off of retryBackoff.
+const maxRetryWait = 30 * time.Second
+
+// sleepCtx waits d or until ctx ends; it reports false when ctx ended.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	tm := time.NewTimer(d)
+	defer tm.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-tm.C:
+		return true
 	}
 }
 

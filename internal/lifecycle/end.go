@@ -90,6 +90,9 @@ func (c *Controller) conclude(ctx context.Context, f queue.Fence, js *jobState, 
 
 	// Step 13: the ingest wait, then the status map.
 	forClassify, row := c.waitResult(ctx, js, e.waitIngest)
+	if bad := checkResult(row); len(bad) > 0 { // forClassify is row or nil
+		log.Warn("lifecycle: job_result has values outside their range; they are not used", "columns", bad)
+	}
 	a, err := c.o.Queue.GetActive(ctx, js.id)
 	if err != nil {
 		return Classification{}, err
@@ -534,4 +537,30 @@ func (c *Controller) Finalize(ctx context.Context, jobID string) (Classification
 	js.pod = pod
 	js.mu.Unlock()
 	return c.concludeEnded(ctx, t.f, js, pod)
+}
+
+// checkResult checks each range of the job_result scalars that the
+// controller reads (Spec 11.5.5 TM-22: the api role writes the row, so the
+// controller does not trust the ranges of its ingest; Spec 7.6 gives them).
+// It sets a value outside its range to nil (NULL in the history row) and
+// returns the names of these columns. The CHECK constraints of the table
+// give only the lower bound 0. jobpod.ClassifyRule checks the enums.
+func checkResult(r *queue.JobResultRow) []string {
+	if r == nil {
+		return nil
+	}
+	var bad []string
+	if v := r.ExitCodeReported; v != nil && (*v < 0 || *v > model.MaxExitCode) {
+		r.ExitCodeReported, bad = nil, append(bad, "exit_code_reported")
+	}
+	if v := r.DurationMS; v != nil && (*v < 0 || *v > model.MaxDurationMS) {
+		r.DurationMS, bad = nil, append(bad, "duration_ms")
+	}
+	if v := r.DiskUsedBytes; v != nil && *v < 0 {
+		r.DiskUsedBytes, bad = nil, append(bad, "disk_used_bytes")
+	}
+	if v := r.ContentCreated; v != nil && (*v < 0 || *v > model.MaxContentCreated) {
+		r.ContentCreated, bad = nil, append(bad, "content_created")
+	}
+	return bad
 }

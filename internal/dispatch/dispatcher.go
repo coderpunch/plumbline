@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/leader"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/queue"
@@ -31,6 +32,18 @@ const (
 	// Design choice: Spec 3.3.12 gives no timeout for it; it is
 	// queue.WriteTimeout.
 	countTimeout = queue.WriteTimeout
+	// StartGrace is the time that a start in flight keeps a live context
+	// after the end of the term context (Spec 3.4.2: "At a graceful stop,
+	// the leader stops new claims, waits for a claim in flight, and then
+	// releases the lease").
+	//
+	// Design choice: leader.CreateMargin (5 s). After the stop the lease
+	// checks of the start fail (Spec 5.10.5): the start creates no more
+	// objects and releases the claim. The grace only bounds the calls in
+	// flight (a mint, a create), so a call that does not answer cannot hold
+	// the stop. A start that runs longer gets an ended context and ends as
+	// at the lease end. The fence still guards each write.
+	StartGrace = leader.CreateMargin
 )
 
 // Options are the inputs of New. Config, Queue, State, Starter, Images,
@@ -82,6 +95,8 @@ type Dispatcher struct {
 	clock     Clock
 	log       *slog.Logger
 	poll      time.Duration
+	// startGrace is StartGrace; a test makes it shorter.
+	startGrace time.Duration
 
 	wake chan struct{}
 
@@ -101,7 +116,7 @@ func New(o Options) (*Dispatcher, error) {
 	d := &Dispatcher{
 		cfg: o.Config, q: o.Queue, state: o.State, starter: o.Starter, images: o.Images,
 		checksums: o.Checksums, cluster: o.Cluster, depot: o.Depot, kube: o.KubeAPI, probe: o.Probe,
-		listen: o.Listen, m: o.Metrics, clock: o.Clock, log: o.Log, poll: o.Poll,
+		listen: o.Listen, m: o.Metrics, clock: o.Clock, log: o.Log, poll: o.Poll, startGrace: StartGrace,
 		wake: make(chan struct{}, 1), contentOrgs: map[string]bool{},
 	}
 	if d.depot == nil {
@@ -408,6 +423,9 @@ func (d *Dispatcher) pass(ctx context.Context, f queue.Fence) error {
 			if len(tenants) == 0 {
 				return nil
 			}
+			if ctx.Err() != nil {
+				return nil // Spec 3.4.2: no new claim after the stop
+			}
 			filter := poolFilter(p)
 			filter.Tenants = tenants
 			filter.HeldOrgs = heldOrgs
@@ -468,7 +486,9 @@ func (d *Dispatcher) observeWait(pool string, job *queue.Claimed) {
 // queue.ErrNotLeader if the fence failed.
 func (d *Dispatcher) start(ctx context.Context, f queue.Fence, job *queue.Claimed, p config.Pool,
 	c *passCounts, usable *bool) (stop bool, err error) {
-	res, err := d.starter.Start(ctx, f, job, p.Name)
+	sctx, done := startContext(ctx, d.startGrace)
+	res, err := d.starter.Start(sctx, f, job, p.Name)
+	done()
 	if err != nil {
 		if errors.Is(err, queue.ErrNotLeader) {
 			d.log.Warn("dispatch: the fence failed in the start; the dispatch stops", "job_id", job.JobID.String())
@@ -507,6 +527,27 @@ func (d *Dispatcher) start(ctx context.Context, f queue.Fence, job *queue.Claime
 		c.add(p.Name, job.TenantID, -1)
 	}
 	return false, nil
+}
+
+// startContext returns the context of one start (Spec 3.4.2, Spec 5.1.5):
+// it does not end with the term context, so a graceful stop waits for the
+// start in flight instead of cutting its mint or its creates off. It ends
+// grace after the end of the term context, or when done is called.
+func startContext(term context.Context, grace time.Duration) (ctx context.Context, done context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(term))
+	stop := context.AfterFunc(term, func() {
+		t := time.NewTimer(grace)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			cancel()
+		case <-ctx.Done():
+		}
+	})
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 // capacity is the effective cluster cap: min(limits.clusterMaxJobs,

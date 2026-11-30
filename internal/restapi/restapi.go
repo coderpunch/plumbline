@@ -263,6 +263,7 @@ type route struct {
 	system   bool   // Requirement{System: true}; else the handler authorizes
 	ext      bool   // the extension API: always strict (Spec 7.2)
 	stream   bool   // a log download: the write deadline moves before each write
+	body     bool   // the handler reads the request body with readBody
 	audit    string // the audit action of Spec 8.3, or ""
 	match    func(escapedPath string) ([]string, bool)
 	serve    func(h *Handler, c *call) error
@@ -286,7 +287,7 @@ var routes = []*route{
 	{op: "requestAppSync", method: http.MethodPost, template: "/system/v1/sync", gate: gateSystem, system: true,
 		audit: "sync.request", match: exact("/system/v1/sync"), serve: (*Handler).requestAppSync},
 	{op: "enqueueRepoJob", method: http.MethodPost, template: "/system/v1/jobs/add", gate: gateSystem, system: true,
-		audit: "job.enqueue", match: exact("/system/v1/jobs/add"), serve: (*Handler).enqueueRepoJob},
+		audit: "job.enqueue", body: true, match: exact("/system/v1/jobs/add"), serve: (*Handler).enqueueRepoJob},
 	{op: "getStatus", method: http.MethodGet, template: "/system/v1/status", gate: gateSystem, system: true,
 		match: exact("/system/v1/status"), serve: (*Handler).getStatus},
 	{op: "getTaskQueue", method: http.MethodGet, template: "/system/v1/tasks/queue", gate: gateSystem, system: true,
@@ -296,7 +297,7 @@ var routes = []*route{
 	{op: "downloadJobLogs", method: http.MethodGet, template: "/system/v1/jobs/logs/{jobId}", gate: gateSystem,
 		system: true, stream: true, match: matchJobLogs, serve: (*Handler).downloadJobLogs},
 	{op: "enqueueRepoJobPublic", method: http.MethodPost, template: "/api/v1/repos/{orgRepo}/-/jobs/run",
-		gate: gateJobs, match: matchRepoRoute("jobs/run"), serve: (*Handler).enqueueRepoJobPublic},
+		gate: gateJobs, body: true, match: matchRepoRoute("jobs/run"), serve: (*Handler).enqueueRepoJobPublic},
 	{op: opOpenAPI, method: http.MethodGet, template: "/plumbline/v1/openapi.yaml", gate: gateNone, public: true,
 		ext: true, match: exact("/plumbline/v1/openapi.yaml"), serve: (*Handler).getOpenAPI},
 	{op: opJobDetail, method: http.MethodGet, template: "/plumbline/v1/jobs/{jobId}", gate: gateExtension,
@@ -462,9 +463,37 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if err := limitBody(w, rt, r); err != nil {
+		h.fail(c, err)
+		return
+	}
+
 	if err := rt.serve(h, c); err != nil {
 		h.fail(c, err)
 	}
+}
+
+// limitBody applies the body limit of Spec 7.1 ("HTTP server limits":
+// all request bodies on port 8080) to the request of rt before the
+// operation runs. A Content-Length above BodyLimit is refused at once. The
+// body of each route reads through http.MaxBytesReader. A route that takes
+// no body reads it here (up to BodyLimit+1 bytes), so that a chunked body
+// above the limit is also refused before the operation runs.
+//
+// Design choice: the check runs after the authentication and the
+// authorization step of ServeHTTP and before the handler. A handler that
+// authorizes for the repository of the job (Spec 8.4) does that after its
+// own checks of the path and the body, as for a bad jobId.
+func limitBody(w http.ResponseWriter, rt *route, r *http.Request) error {
+	if r.ContentLength > BodyLimit {
+		return errBodyTooLarge()
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, BodyLimit)
+	if rt.body {
+		return nil
+	}
+	_, err := readBody(r)
+	return err
 }
 
 // CallerNone is the kind of caller of a request without a valid credential

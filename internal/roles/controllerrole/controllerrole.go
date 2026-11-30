@@ -392,6 +392,9 @@ func (c *controller) run(ctx context.Context) error {
 	c.stop = stop
 	errc := make(chan error, 1)
 	go func() { errc <- c.elector.Run(rctx, c) }()
+	// Each return below comes after the elector ended, so no term starts
+	// a revoke any more.
+	defer c.stopRevokes(ctx)
 	select {
 	case err := <-errc:
 		if err != nil {
@@ -406,6 +409,21 @@ func (c *controller) run(ctx context.Context) error {
 		return c.fatal
 	}
 	return nil
+}
+
+// stopRevokes ends the token revokes in back-off at the process stop
+// (Spec 5.5.3, Spec 10.10.7): one last try each, then the controller logs
+// each revoke that is still open with job_id and expires_at.
+//
+// Design choice: the grace is min(5 s, server.shutdownGrace/4), as the drain
+// delay of Spec 10.1.4, so the stop of the HTTP listener that follows keeps
+// its server.shutdownGrace within the terminationGracePeriodSeconds of the
+// chart (server.shutdownGrace + 10 s).
+func (c *controller) stopRevokes(ctx context.Context) {
+	grace := min(5*time.Second, c.cfg.Server.ShutdownGrace/4)
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), grace)
+	defer cancel()
+	c.lifecycle.StopRevokes(sctx)
 }
 
 // fatalError is a start check error that stops the process (Spec 4.1.2: a
@@ -577,15 +595,13 @@ func (c *controller) onBot(bot platform.Bot) {
 // Lead implements leader.Handler: the work of one term in the order of Spec
 // 4.2.7 and m1-seams section 1. It returns when the term ends; a failed
 // fence or another error of a part ends the term early, and the elector
-// releases the lease.
+// releases the lease. An error of step C does not end the term
+// (retryDeclared).
 func (c *controller) Lead(ctx context.Context, term leader.Term) {
 	f := term.Fence
 	log := c.log.With("lease_epoch", f.Epoch)
 	// Step C: the declared queues and assignments (Spec 9.6).
-	if _, err := declared.Reconcile(ctx, c.fencer, f, c.cfg, log); err != nil {
-		c.endTerm(ctx, log, "declared objects", err)
-		return
-	}
+	stepC := declaredStep(c.fencer, f, c.cfg, log)
 	// The lifecycle controller (the Pod watch, the adoption, the cancel scan
 	// and the node watch) starts first and runs during the start-up tasks
 	// (Spec 3.4.6, Spec 10.1.1 rule 7). Steps D and E: the start-up App Sync
@@ -616,14 +632,79 @@ func (c *controller) Lead(ctx context.Context, term leader.Term) {
 		parts = append(parts, termPart{"rate-limit", func(ctx context.Context) error { return c.rateLimits(ctx, f, log) }})
 	}
 	life := termPart{"lifecycle", func(ctx context.Context) error { return c.lifecycle.Run(ctx, f) }}
-	startup := func(ctx context.Context) error {
+	startup := func(ctx context.Context, term leader.Term) error {
 		if err := c.prepare(ctx, f, log); err != nil || ctx.Err() != nil {
 			return err
 		}
-		return c.syncer.Startup(ctx, f, term)
+		return c.syncer.Startup(ctx, term.Fence, term)
 	}
-	if err := runTerm(ctx, life, startup, parts); err != nil {
+	wait := backoff{min: initRetryMin, max: initRetryMax}
+	if err := leadTerm(ctx, term, log, wait, stepC, life, startup, parts); err != nil {
 		c.endTerm(ctx, log, "leader work", err)
+	}
+}
+
+// declaredStep is step C of Spec 4.2.7: the declared queues and
+// assignments and the tenant rows (Spec 9.6, Spec 3.4.6) in one fenced
+// transaction.
+func declaredStep(fencer leader.Fencer, f leader.Fence, cfg *config.Config, log *slog.Logger) func(context.Context) error {
+	return func(ctx context.Context) error {
+		_, err := declared.Reconcile(ctx, fencer, f, cfg, log)
+		return err
+	}
+}
+
+// backoff gives the bounds of the wait between two runs of a step after an
+// error: the wait starts at min and doubles after each failure up to max.
+type backoff struct{ min, max time.Duration }
+
+// leadTerm runs the work of one term: step C until it succeeds
+// (retryDeclared), then the other steps with runTerm. The start-up tasks
+// get term, so the start-up flag of the take (Spec 3.4.6) survives a failed
+// step C. It returns the first error that ends the term, or nil when ctx
+// ends during runTerm.
+func leadTerm(ctx context.Context, term leader.Term, log *slog.Logger, wait backoff,
+	stepC func(context.Context) error, life termPart,
+	startup func(context.Context, leader.Term) error, parts []termPart) error {
+	if err := retryDeclared(ctx, log, wait, stepC); err != nil {
+		return fmt.Errorf("declared objects: %w", err)
+	}
+	return runTerm(ctx, life, func(ctx context.Context) error { return startup(ctx, term) }, parts)
+}
+
+// retryDeclared runs step C until it succeeds. A failed fence
+// (leader.ErrNotLeader) ends the term; when ctx ends, it returns ctx.Err().
+// Another error (a call timeout of the fence, a connection reset during a
+// CNPG switchover, a failed commit) is logged and step C runs again after
+// the wait, in the same term.
+//
+// Design choice (Spec 3.4.6, Spec 4.2.7, Spec 10.1.1 rule 8): the start-up
+// tasks run only at the first lease take of the process. A term that ends
+// before step E for an error other than a lost fence would lose them for
+// the life of the process, because each later take is not the first take.
+// The wait has the bounds of initRetry.
+func retryDeclared(ctx context.Context, log *slog.Logger, wait backoff, stepC func(context.Context) error) error {
+	w := wait.min
+	for {
+		err := stepC(ctx)
+		switch {
+		case err == nil:
+			return nil
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case errors.Is(err, leader.ErrNotLeader):
+			return err
+		}
+		log.Error("writing the declared objects failed; it runs again after the wait, the term goes on",
+			"error", err.Error(), "wait", w.String())
+		t := time.NewTimer(w)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+		w = min(2*w, wait.max)
 	}
 }
 

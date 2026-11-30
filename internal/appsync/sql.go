@@ -110,6 +110,22 @@ RETURNING id, full_name`
        disabled_reason = coalesce(disabled_reason, 'platform-disabled'), updated_at = now()
  WHERE org_id = $1 AND state = 'installed'`
 
+	// pendingLockSQL locks the pending job rows of one organization ($1)
+	// in the order of their IDs, before App Sync changes the org row (see
+	// orgChange). $2 true selects every pending row; else the rows that the
+	// purge (purgeOrgSQL of internal/queue) moves with the repo rows that
+	// the transaction changed before: the org row changes of step 8 make an
+	// organization disabled only if no repository of it is enabled.
+	pendingLockSQL = `SELECT j.id
+  FROM plumbline.job j
+  JOIN plumbline.repo r ON r.id = j.repo_id
+  JOIN plumbline.org  o ON o.id = r.org_id
+ WHERE o.id = $1 AND j.state = 'pending'
+   AND ($2 OR r.state = 'removed' OR NOT r.enabled OR NOT o.enabled OR o.suspended
+        OR o.removed_at IS NOT NULL)
+ ORDER BY j.id
+   FOR UPDATE OF j`
+
 	// removedOrgsActiveSQL and removedReposActiveSQL list the removed
 	// organizations, and the removed repositories of one organization ($1),
 	// that still have an active job without a job_cancel row: the targets

@@ -529,7 +529,8 @@ func TestKVAccess(t *testing.T) {
 
 // TestPresetToken checks Spec 5.5.8: the list of one job, the host rule of
 // each repository after the tenant host rules and before the other fixed
-// host rules, and the token in the redact list.
+// host rules, the token in the redact list and the Secret key preset-token
+// (Spec 5.2.5).
 func TestPresetToken(t *testing.T) {
 	ten := config.Tenant{PresetRepositories: []string{"coderpunch/renovate-config", "Coderpunch/H3xinfra-Apps", "other/presets", "coderpunch/shared"}}
 	got := PresetRepositories(ten, "coderpunch/h3xinfra-apps")
@@ -551,6 +552,16 @@ func TestPresetToken(t *testing.T) {
 	if !strings.Contains(string(f.Redact), presetToken+"\n") {
 		t.Error("the redact list has no preset token")
 	}
+	// Spec 5.2.5: the key preset-token holds the token for adoption, so a
+	// later change of presetRepositories does not hide it.
+	if got := f.SecretData()[KeyPresetToken]; string(got) != presetToken {
+		t.Errorf("Secret key preset-token = %q, want the preset token", got)
+	}
+	j.PresetToken, j.PresetRepositories = "", nil
+	if f, _ := build(t, b, j); f.SecretData()[KeyPresetToken] != nil {
+		t.Error("a job without a preset token has the Secret key preset-token")
+	}
+	j.PresetToken = presetToken
 
 	j.PresetRepositories = nil
 	if _, err := b.Build(j); err == nil {
@@ -800,5 +811,22 @@ func TestCheckedBranchesBounds(t *testing.T) {
 				t.Errorf("an empty result is not []: %s", f.ConfigJSON)
 			}
 		})
+	}
+}
+
+// TestJobAPIKeyNoTrailingSlash (Spec 5.2.5 key job-api: "The base URL of the
+// job API"; Spec 7.5): the wrapper builds each request as "$JOB_API$path"
+// with the paths /job/v1/..., so the key has no trailing slash, also when
+// server.jobApiUrl ends with one.
+func TestJobAPIKeyNoTrailingSlash(t *testing.T) {
+	files := baseFiles()
+	b := load(t, baseYAML, files)
+	b.cfg.Server.JobAPIURL = "https://plumbline-api.plumbline.svc:8444/"
+	f, err := b.Build(testJob(t, b, files))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(f.JobAPI); got != "https://plumbline-api.plumbline.svc:8444" {
+		t.Fatalf("job-api = %q, want the URL without the trailing slash", got)
 	}
 }

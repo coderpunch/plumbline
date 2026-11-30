@@ -139,10 +139,16 @@ func TestPushExtraPatterns(t *testing.T) {
 	newFixture(RoleController, minimalYAML+"webhook: {pushExtraPatterns: [\"[\"]}\n").wantProblem(t, "webhook.pushExtraPatterns[0]", "not a valid glob")
 }
 
-// TestAutodiscoverFilter: a /RE2/ value must compile (Spec 4.3.1).
+// TestAutodiscoverFilter: a /RE2/ value must compile (Spec 4.3.1), and a
+// brace range is limited (Spec 9.8).
 func TestAutodiscoverFilter(t *testing.T) {
 	newFixture(RoleController, minimalYAML+"sync: {autodiscoverFilter: [\"coderpunch/*\", \"!coderpunch/archive-*\", \"!/^coderpunch/tmp-.+$/i\"]}\n").mustLoad(t)
 	newFixture(RoleController, minimalYAML+"sync: {autodiscoverFilter: [\"/(/\"]}\n").wantProblem(t, "sync.autodiscoverFilter[0]", "RE2")
+	// Spec 9.8: a numeric brace range of more than 1000 values stops the
+	// start; the load reports it as a problem and does not panic or hang.
+	newFixture(RoleController, minimalYAML+"sync: {autodiscoverFilter: [\"acme/{-9000000000000000000..9000000000000000000}\"]}\n").wantProblem(t, "sync.autodiscoverFilter[0]", "too large")
+	newFixture(RoleController, minimalYAML+"sync: {autodiscoverFilter: [\"acme/{9223372036854775800..9223372036854775807}\"]}\n").mustLoad(t)
+	newFixture(RoleController, minimalYAML+"repositoryRules: [{match: [\"acme/repo-{1..1001}\"]}]\n").wantProblem(t, "repositoryRules[0].match[0]", "too large")
 }
 
 // TestSkipSignatureVerificationNeedsDevMode (EE-038).

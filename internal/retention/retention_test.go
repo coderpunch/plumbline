@@ -27,7 +27,10 @@ func count(e *queuetest.Env, table, where string, args ...any) int64 {
 // TestControllerRetention: each controller rule of Spec 3.6.2 with the SQL
 // of Spec 3.6.3, run by the role plumbline_controller behind the fence, so a
 // missing grant fails the test. The rows that must stay are checked as well
-// as the rows that must go.
+// as the rows that must go. Each rule of retention.historyDays also has a row
+// of about 60 days that must stay: it is older than retention.jobLogDays (30)
+// and younger than retention.historyDays (120), so a rule that takes the
+// wrong one of the two settings fails (IT-18, Spec 3.6.2).
 func TestControllerRetention(t *testing.T) {
 	e := queuetest.New(t)
 	ctrl := e.Pool(dbtest.RoleController)
@@ -37,31 +40,37 @@ func TestControllerRetention(t *testing.T) {
 	org := e.Org("default", "acme")
 	repo := e.Repo(org, "acme/live")
 
-	// job_history: 1500 old rows (two batches of 1000) and one new row.
+	// job_history: 1500 old rows (two batches of 1000), one row of 60 days
+	// and one new row.
 	e.Exec(`INSERT INTO plumbline.job_history (id, repo_id, reason, priority, added_at, completed_at, attempts, outcome, termination)
 SELECT gen_random_uuid(), $1, 'api-request', 1, now() - interval '200 days', now() - interval '121 days', 1, 'success', 'success'
   FROM generate_series(1, 1500)`, repo)
 	e.Exec(`INSERT INTO plumbline.job_history (id, repo_id, reason, priority, added_at, completed_at, attempts, outcome, termination)
-VALUES (gen_random_uuid(), $1, 'api-request', 1, now(), now() - interval '10 days', 1, 'success', 'success')`, repo)
+VALUES (gen_random_uuid(), $1, 'api-request', 1, now(), now() - interval '10 days', 1, 'success', 'success'),
+       (gen_random_uuid(), $1, 'api-request', 1, now() - interval '61 days', now() - interval '60 days', 1, 'success', 'success')`, repo)
 
-	// job_attempt: ended long ago, ended recently, not ended.
+	// job_attempt: ended long ago, ended 60 days ago, ended recently, not ended.
 	attempt := `INSERT INTO plumbline.job_attempt (job_id, attempt, repo_id, claimed_at, claimed_epoch, pool, queue_name, log_key, ended_at)
 VALUES (gen_random_uuid(), 1, $1, now() - interval '200 days', 1, 'p', 'main', 'k', `
 	e.Exec(attempt+`now() - interval '121 days')`, repo)
+	e.Exec(attempt+`now() - interval '60 days')`, repo)
 	e.Exec(attempt+`now() - interval '1 day')`, repo)
 	e.Exec(attempt+`NULL)`, repo)
 
-	// job_result and task_history.
+	// job_result and task_history: old (goes), 60 days and new (stay).
 	e.Exec(`INSERT INTO plumbline.job_result (job_id, attempt, repo_id, received_at) VALUES (gen_random_uuid(), 1, $1, now() - interval '121 days'),
-       (gen_random_uuid(), 1, $1, now())`, repo)
+       (gen_random_uuid(), 1, $1, now() - interval '60 days'), (gen_random_uuid(), 1, $1, now())`, repo)
 	e.Exec(`INSERT INTO plumbline.task_history (id, executor, type, action, reason, priority, added_at, attempts, completed_at, result)
 VALUES ('old', 'api', 'internal', 'purge', 'cron', 1, now() - interval '200 days', 1, now() - interval '121 days', 'success'),
+       ('mid', 'api', 'internal', 'purge', 'cron', 1, now() - interval '61 days', 1, now() - interval '60 days', 'success'),
        ('new', 'api', 'internal', 'purge', 'cron', 1, now(), 1, now(), 'success')`)
 
-	// job_artifact: deleted and old (goes), deleted and new, stored and old (stay).
+	// job_artifact: deleted and old (goes); deleted 60 days ago, deleted and
+	// new, stored and old (stay).
 	artifact := `INSERT INTO plumbline.job_artifact (job_id, attempt, repo_id, kind, store, location, encoding, state, created_at, expires_at, stored_at, sha256)
 VALUES (gen_random_uuid(), 1, $1, 'debug-log', 's3', 'k', 'zstd', `
 	e.Exec(artifact+`'deleted', now() - interval '121 days', now(), NULL, NULL)`, repo)
+	e.Exec(artifact+`'deleted', now() - interval '60 days', now(), NULL, NULL)`, repo)
 	e.Exec(artifact+`'deleted', now() - interval '10 days', now(), NULL, NULL)`, repo)
 	e.Exec(artifact+`'stored', now() - interval '121 days', now() + interval '1 day', now(), '\x00')`, repo)
 
@@ -143,6 +152,9 @@ VALUES (now() - interval '366 days', 'a', 'system', 'x', 'ok'), (now() - interva
 VALUES (gen_random_uuid(), $1, 'api-request', 1, now(), 1, 'success', 'success')`, withHistory)
 	withJob := removed(org, "acme/with-job", "121 days")
 	e.Exec(`INSERT INTO plumbline.job (id, repo_id, reason, priority) VALUES (gen_random_uuid(), $1, 'api-request', 1)`, withJob)
+	// A repository removed 60 days ago: older than the log TTL, younger than
+	// the history TTL, so it stays.
+	mid := removed(org, "acme/mid", "60 days")
 	cacheOld := removed(org, "acme/cache-old", "31 days")
 	cacheNew := removed(org, "acme/cache-new", "10 days")
 	for _, r := range []int64{gone, cacheOld, cacheNew} {
@@ -156,6 +168,8 @@ VALUES ($1, 1, '\x00', 1, 1, sha256('x'), gen_random_uuid())`, r)
 	for _, o := range []int64{orgGone, orgTask, orgRepo} {
 		e.Exec(`UPDATE plumbline.org SET removed_at = now() - interval '121 days' WHERE id = $1`, o)
 	}
+	orgMid := e.Org("default", "org-mid")
+	e.Exec(`UPDATE plumbline.org SET removed_at = now() - interval '60 days' WHERE id = $1`, orgMid)
 	e.Exec(`INSERT INTO plumbline.task (executor, type, action, reason, org_id) VALUES ('controller', 'external', 'app-sync', 'cron', $1)`, orgTask)
 	e.Exec(`INSERT INTO plumbline.rate_limit_snapshot (org_id, snapshot, updated_at) VALUES ($1, '{}', now())`, orgGone)
 
@@ -197,10 +211,17 @@ VALUES ($1, 1, '\x00', 1, 1, sha256('x'), gen_random_uuid())`, r)
 		args  []any
 		want  int64
 	}{
-		{"history kept", "job_history", "true", nil, 2},
+		{"history kept", "job_history", "true", nil, 3},
+		{"history of 60 days", "job_history", "completed_at < now() - interval '59 days'", nil, 1},
 		{"attempt not ended stays", "job_attempt", "ended_at IS NULL", nil, 1},
-		{"recent attempt stays", "job_attempt", "ended_at IS NOT NULL", nil, 1},
+		{"ended attempts kept", "job_attempt", "ended_at IS NOT NULL", nil, 2},
+		{"attempt of 60 days", "job_attempt", "ended_at < now() - interval '59 days'", nil, 1},
+		{"result of 60 days", "job_result", "received_at < now() - interval '59 days'", nil, 1},
+		{"task history kept", "task_history", "true", nil, 2},
+		{"task history of 60 days", "task_history", "id = 'mid'", nil, 1},
 		{"stored artifact stays", "job_artifact", "state = 'stored'", nil, 1},
+		{"deleted artifacts kept", "job_artifact", "state = 'deleted'", nil, 2},
+		{"deleted artifact of 60 days", "job_artifact", "state = 'deleted' AND created_at < now() - interval '59 days'", nil, 1},
 		{"chunks left", "job_log_chunk", "true", nil, 5},
 		{"chunk of the active job", "job_log_chunk", "job_id = $1", []any{active}, 1},
 		{"token left", "job_token", "true", nil, 1},
@@ -216,6 +237,8 @@ VALUES ($1, 1, '\x00', 1, 1, sha256('x'), gen_random_uuid())`, r)
 		{"removed repo with history", "repo", "id = $1", []any{withHistory}, 1},
 		{"removed repo with a job", "repo", "id = $1", []any{withJob}, 1},
 		{"removed repo gone", "repo", "id = $1", []any{gone}, 0},
+		{"repo removed 60 days ago", "repo", "id = $1", []any{mid}, 1},
+		{"org removed 60 days ago", "org", "id = $1", []any{orgMid}, 1},
 		{"org with a task", "org", "id = $1", []any{orgTask}, 1},
 		{"org with a repository", "org", "id = $1", []any{orgRepo}, 1},
 		{"org gone", "org", "id = $1", []any{orgGone}, 0},

@@ -3,6 +3,7 @@ package jobpod
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -20,14 +21,19 @@ const (
 	KeyJobAPI   = "job-api"
 	KeyCA       = "ca.crt"
 	KeyRedact   = "redact"
+	// KeyPresetToken is in the Secret only when the job has a preset token
+	// (Spec 5.2.5, Spec 5.5.8).
+	KeyPresetToken = "preset-token"
 )
 
 // BuildJobSecretData returns the Secret of Spec 5.2.4 for the six keys that
-// the job configuration builder made (jobconfig.Files.SecretData, I-01),
+// the job configuration builder made (jobconfig.Files.SecretData, I-01), and
+// the key preset-token when the job has a preset token (Spec 5.2.5),
 // without the ownerReference: OwnerPatch adds it after the Pod create (Spec
 // 5.2.6). It checks each key: config.json is JSON, each env line has a name
 // on the wrapper allowlist and no name repeats (Spec 5.3.3), job-token and
-// job-api are one line each, and ca.crt is not empty (ADR-027).
+// job-api are one line each, ca.crt is not empty (ADR-027), and a
+// preset-token is one line that is also a line of redact (Spec 5.5.8).
 //
 // Design choice: jobconfig is the one source of the env and redact keys,
 // because it knows every secret value of the job (Spec 5.2.4); this
@@ -44,8 +50,11 @@ func BuildJobSecretData(jobID, tenant, pool string, data map[string][]byte) (*co
 		}
 	}
 	keys := []string{KeyConfig, KeyEnv, KeyJobToken, KeyJobAPI, KeyCA, KeyRedact}
+	if _, ok := data[KeyPresetToken]; ok {
+		keys = append(keys, KeyPresetToken)
+	}
 	if len(data) != len(keys) {
-		return nil, fmt.Errorf("jobpod: the job Secret needs exactly the keys %v", keys)
+		return nil, fmt.Errorf("jobpod: the job Secret needs exactly the keys %v and, with a preset token, %s", keys[:6], KeyPresetToken)
 	}
 	out := make(map[string][]byte, len(keys))
 	for _, k := range keys {
@@ -71,6 +80,13 @@ func BuildJobSecretData(jobID, tenant, pool string, data map[string][]byte) (*co
 	case len(out[KeyCA]) == 0:
 		// The wrapper exits with 80 without the key ca.crt (Spec 5.3.4).
 		return nil, fmt.Errorf("jobpod: the internal CA (server.internalCaFile) is empty (ADR-027)")
+	}
+	if v, ok := out[KeyPresetToken]; ok {
+		// Spec 5.5.8: the preset token is a line of the key redact.
+		tok := string(v)
+		if tok == "" || strings.ContainsAny(tok, "\r\n") || !slices.Contains(strings.Split(string(out[KeyRedact]), "\n"), tok) {
+			return nil, fmt.Errorf("jobpod: the preset token is empty, contains a line break or is not a line of redact")
+		}
 	}
 	return &corev1.Secret{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},

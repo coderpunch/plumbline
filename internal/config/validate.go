@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"net/url"
 	"path"
 	"reflect"
 	"regexp"
@@ -12,6 +13,8 @@ import (
 	"sync"
 	"time"
 	_ "time/tzdata" // the binary embeds the zone database (Spec 4.4.4)
+
+	"github.com/coderpunch/plumbline/internal/glob"
 )
 
 // validateTags applies the key rules of the struct tags (Spec 9.2): enum,
@@ -125,6 +128,11 @@ func (w *tagWalker) checkString(p string, tag reflect.StructTag, s string) {
 }
 
 func (w *tagWalker) checkRange(p string, tag reflect.StructTag, x float64, isDuration bool) {
+	// The named check reports the range, with its own message (CHK-06 names
+	// the token life); one fault gives one problem line (UT-01).
+	if tag.Get("rangecheck") != "" {
+		return
+	}
 	parse := func(s string) float64 {
 		if isDuration {
 			d, err := time.ParseDuration(s)
@@ -238,6 +246,13 @@ func (l *loader) validateKeys() {
 	if ll := c.Server.LeaderLease; ll.RenewEvery*2 >= ll.TTL {
 		l.add("server.leaderLease.renewEvery", "must be less than half of server.leaderLease.ttl (%s), got %s", ll.TTL, ll.RenewEvery)
 	}
+	// server.jobApiUrl is the base URL of the job API (Spec 5.2.5 key
+	// job-api): the wrapper appends /job/v1/... to it (Spec 5.3.4) and the job
+	// API matches these paths exactly (Spec 7.5). An empty path or "/" passes.
+	if u, err := url.Parse(string(c.Server.JobAPIURL)); err == nil &&
+		((u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "") {
+		l.add("server.jobApiUrl", "must have no path, query or fragment (the base URL of the job API), got %q", c.Server.JobAPIURL)
+	}
 	// database.maxConnections: 1 or more when set; else the role default.
 	if c.IsSet("database.maxConnections") && c.Database.MaxConnections < 1 {
 		l.add("database.maxConnections", "must be 1 or more, got %d", c.Database.MaxConnections)
@@ -328,6 +343,19 @@ func (l *loader) validateKeys() {
 	// Warnings (Spec 9.8).
 	if gh := c.RateLimits.GitHub; gh.HoldEnabled && !gh.MonitoringEnabled {
 		l.warn("rateLimits.github.holdEnabled", "true with monitoringEnabled: false; the hold has no data")
+	}
+	// Design choice (Spec 9.8, Spec 4.11, Spec 13.4.7): the OSV remediate
+	// scheduler comes in M5. Until then, remediate.enabled: true starts no
+	// scan and no remediate job, so the start says so. The scheduler switch
+	// still puts the remediate presets into the configuration check of each
+	// pool (Spec 5.16.2 layer 5), and the warning says that too.
+	if c.Schedulers.Remediate.Enabled {
+		l.warn("schedulers.remediate.enabled", remediateSchedulerBeforeM5)
+	}
+	for i, t := range c.Tenants {
+		if t.Remediate != nil && t.Remediate.Enabled != nil && *t.Remediate.Enabled {
+			l.warn(fmt.Sprintf("tenants[%d].remediate.enabled", i), remediateTenantBeforeM5)
+		}
 	}
 	declared := map[string]bool{}
 	for _, q := range c.Queues {
@@ -476,16 +504,18 @@ func isPatternEntry(s string) bool {
 	return strings.HasPrefix(s, "!") || strings.HasPrefix(s, "/") || strings.ContainsAny(s, "*?[]{}")
 }
 
-// checkFilterPattern checks one pattern of the autodiscoverFilter format:
-// a /RE2/ or /RE2/i value must compile (Spec 4.3.1). The glob matcher is the
-// task of the sync package.
+// checkFilterPattern checks one pattern of the autodiscoverFilter format
+// (Spec 4.3.1): a /RE2/ or /RE2/i value must compile, and each pattern must
+// pass glob.Compile, the compiler of App Sync, the schedulers and the inbox
+// (Spec 9.8: the load refuses what a later start would refuse).
 func checkFilterPattern(p string) error {
 	s := strings.TrimPrefix(p, "!")
 	if s == "" {
 		return fmt.Errorf("empty pattern")
 	}
 	if !strings.HasPrefix(s, "/") {
-		return nil
+		_, err := glob.Compile(p)
+		return err
 	}
 	body := strings.TrimPrefix(s, "/")
 	switch {
@@ -499,5 +529,17 @@ func checkFilterPattern(p string) error {
 	if _, err := regexp.Compile(body); err != nil {
 		return fmt.Errorf("%q is not a valid RE2 expression: %v", p, err)
 	}
-	return nil
+	_, err := glob.Compile(p)
+	return err
 }
+
+// remediateSchedulerBeforeM5 is the warning text for
+// schedulers.remediate.enabled: true before M5 (Spec 9.8, Spec 5.16.2).
+const remediateSchedulerBeforeM5 = "true starts no OSV scan and no remediate job in this release: the OSV remediate scheduler comes in milestone M5 (Section 4.11). " +
+	"The remediate presets still enter the configuration check and the checksum of each pool (Section 5.16.2), so a preset that the check refuses stops the dispatch of each pool"
+
+// remediateTenantBeforeM5 is the warning text for
+// tenants[].remediate.enabled: true before M5 (Spec 9.8). The tenant switch
+// changes no check configuration: the tenant preset enters the check through
+// the scheduler switch only (Spec 5.16.2).
+const remediateTenantBeforeM5 = "true has no effect in this release: the OSV remediate scheduler comes in milestone M5 (Section 4.11)"

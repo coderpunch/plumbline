@@ -825,3 +825,65 @@ func TestReadStats(t *testing.T) {
 		t.Errorf("stats %+v %v", s, err)
 	}
 }
+
+// inflightMapper counts the Parse calls of pull_request rows that run at the
+// same time. Each such Parse waits a moment, so that checks that are not
+// bounded overlap.
+type inflightMapper struct {
+	fakeMapper
+	mu       sync.Mutex
+	inflight int
+	max      int
+}
+
+func (f *inflightMapper) Parse(d platform.Delivery, body []byte) (platform.Event, error) {
+	if d.Event != "pull_request" {
+		return f.fakeMapper.Parse(d, body)
+	}
+	f.mu.Lock()
+	f.inflight++
+	f.max = max(f.max, f.inflight)
+	f.mu.Unlock()
+	time.Sleep(20 * time.Millisecond)
+	defer func() {
+		f.mu.Lock()
+		f.inflight--
+		f.mu.Unlock()
+	}()
+	return f.fakeMapper.Parse(d, body)
+}
+
+// TestSuspectCheckBound: many bot pushes at the same time (a burst of
+// automerges, or a restart) do not run their checks all at once. At most
+// suspectChecks checks read and parse the pull_request rows of the window at
+// the same time; the other checks wait and none is dropped (Spec 4.5.2).
+func TestSuspectCheckBound(t *testing.T) {
+	m := &inflightMapper{}
+	e := newTEnv(t, func(o *Options) {
+		o.Mapper = m
+		o.Timing.SuspectRecheck = 10 * time.Millisecond
+	})
+	for i := range 3 {
+		e.deliver(fmt.Sprintf("pr%d", i), "pull_request", closedPRBody(t, repoPID, true, "fff", "renovate/x", human), 0)
+	}
+	e.Exec(`UPDATE plumbline.webhook_inbox SET action = 'closed', result = 'mapped', processed_at = now()`)
+	b, err := loadBot(context.Background(), e.pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 30
+	for i := range n {
+		e.w.startSuspectCheck(context.Background(), pushCandidate{
+			deliveryID: fmt.Sprintf("push%d", i), receivedAt: time.Now(), repoID: repoPID,
+			repoName: "coderpunch/app", after: fmt.Sprintf("a%d", i), bot: b,
+			prefixes: []string{"renovate/"},
+		}, 0)
+	}
+	e.w.Wait()
+	if got := counterValue(t, e.suspect); got != n {
+		t.Errorf("suspect pushes %v, want %v (no check dropped)", got, n)
+	}
+	if m.max > suspectChecks {
+		t.Errorf("%d checks parsed at the same time, want at most %d", m.max, suspectChecks)
+	}
+}

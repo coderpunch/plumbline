@@ -22,7 +22,9 @@ const (
 // Starter runs the steps of Spec 5.1.5 after the claim: mint, job token,
 // Valkey user, Secret, Pod. The lifecycle controller implements it; the
 // dispatcher creates no Pod. Start does the release of Spec 3.3.14 itself
-// for the two release results.
+// for the two release results. Its context ends StartGrace after the end
+// of the term (Spec 3.4.2), so Start must check the lease itself before
+// each create (Spec 5.10.5).
 type Starter interface {
 	Start(ctx context.Context, f queue.Fence, job *queue.Claimed, pool string) (StartResult, error)
 }

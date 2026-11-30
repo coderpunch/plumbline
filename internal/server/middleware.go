@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -36,13 +37,19 @@ const RouteSkip = ""
 type RouteFunc func(r *http.Request) string
 
 // PatternRoute is the RouteFunc of a handler that is an http.ServeMux: the
-// mux sets Request.Pattern of the request that it routes. A request without
-// a pattern gets RouteOther.
+// mux sets Request.Pattern of the request that it routes. The label is the
+// path template of the pattern, without the method and the host (Spec
+// 10.4.2: "route is the route template"; Spec 10.3 measures the webhook with
+// route="/webhook"): "POST /webhook" gives "/webhook". A pattern has the form
+// "[METHOD ][HOST]/[PATH]", and neither a method nor a host contains a
+// slash, so the template starts at the first slash. A request without a
+// pattern gets RouteOther.
 func PatternRoute(r *http.Request) string {
-	if r.Pattern == "" {
+	i := strings.IndexByte(r.Pattern, '/')
+	if i < 0 {
 		return RouteOther
 	}
-	return r.Pattern
+	return r.Pattern[i:]
 }
 
 // Instrument counts each request of a listener in plumbline_http_requests_total

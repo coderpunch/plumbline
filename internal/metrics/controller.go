@@ -21,7 +21,7 @@ type Controller struct {
 	SchedulerNextFire       *prometheus.GaugeVec   // scheduler
 	AppSyncLastSuccess      prometheus.Gauge
 	AppSyncDuration         *prometheus.HistogramVec // mode
-	AppSyncUnassigned       prometheus.Gauge
+	AppSyncUnassigned       *prometheus.GaugeVec     // no labels; no series until the first App Sync of the term, cleared at a lease loss (Spec 10.4.5, Spec 10.1.1 rule 8)
 	JobWaitTime             prometheus.Summary
 	JobWaitSeconds          *prometheus.HistogramVec // pool, queue_type
 	Dispatch                *prometheus.CounterVec   // pool, result
@@ -91,7 +91,7 @@ func NewController(reg prometheus.Registerer) (*Controller, error) {
 		SchedulerNextFire:       b.gaugeVec("plumbline_scheduler_next_fire_timestamp_seconds"),
 		AppSyncLastSuccess:      b.gauge("plumbline_app_sync_last_success_timestamp_seconds"),
 		AppSyncDuration:         b.histogramVec("plumbline_app_sync_duration_seconds"),
-		AppSyncUnassigned:       b.gauge("plumbline_appsync_unassigned_installations"),
+		AppSyncUnassigned:       b.unsetGauge("plumbline_appsync_unassigned_installations"),
 		JobWaitTime:             b.summary("plumbline_job_wait_time", jobWaitObjectives),
 		JobWaitSeconds:          b.histogramVec("plumbline_job_wait_seconds"),
 		Dispatch:                b.counterVec("plumbline_dispatch_total"),
@@ -149,6 +149,7 @@ func NewController(reg prometheus.Registerer) (*Controller, error) {
 		m.LeaderEpoch, m.SchedulerNextFire, m.DispatchHeld, m.ConfigCheckState, m.KataNodes,
 		m.JobsActive, m.JobInfo, m.GitHubRateRemaining, m.GitHubRateLimit, m.GitHubRateReset,
 		m.RateHoldActive, m.GitHubContentCreations, m.HostRuleValue, m.RetentionLastSuccess, m.DBTableBytes,
+		m.AppSyncUnassigned,
 	}
 	return m, nil
 }

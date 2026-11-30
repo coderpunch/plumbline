@@ -134,7 +134,7 @@ func (s *Syncer) redeliver(ctx context.Context, f leader.Fence) (int, error) {
 			// and the next sync lists it again. A GUID whose newest
 			// delivery is older than the 3-day window of GitHub cannot be
 			// redelivered any more: it does not hold the pointer back.
-			s.o.Log.Warn("appsync: redelivery failed", "guid", g.id, "error", err)
+			s.o.Log.Warn("appsync: redelivery failed", "delivery_id", g.id, "error", err)
 			if !g.newestAt.Before(window) && (failedMin.IsZero() || g.oldest.Before(failedMin)) {
 				failedMin = g.oldest
 			}

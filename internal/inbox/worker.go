@@ -124,6 +124,11 @@ type Worker struct {
 	log  *slog.Logger
 	wake chan struct{}
 	wg   sync.WaitGroup // suspect push checks
+	// checks holds one slot for each running explained (suspectChecks).
+	checks chan struct{}
+	// mergeQuery runs mergeCandidatesSQL: Options.Pool.Query; tests inject
+	// a failure.
+	mergeQuery func(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
 
 // New returns a worker.
@@ -142,7 +147,8 @@ func New(o Options) (*Worker, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Worker{o: o, t: o.Timing.withDefaults(), log: log, wake: make(chan struct{}, 1)}, nil
+	return &Worker{o: o, t: o.Timing.withDefaults(), log: log, wake: make(chan struct{}, 1),
+		checks: make(chan struct{}, suspectChecks), mergeQuery: o.Pool.Query}, nil
 }
 
 // Run works until ctx ends: LISTEN plumbline_inbox wakes it, a poll each 5 s
@@ -327,7 +333,7 @@ func (w *Worker) ProcessOne(ctx context.Context) (ok bool, err error) {
 	w.log.Debug("inbox: mapped delivery", "delivery_id", r.deliveryID, "event", r.event,
 		"result", string(out.result), "jobs", out.jobs, "rule", out.errText)
 	if out.suspect != nil {
-		w.startSuspectCheck(parent, *out.suspect)
+		w.startSuspectCheck(parent, *out.suspect, 0)
 	}
 	return true, nil
 }

@@ -3,7 +3,9 @@
 # directory images/ of the repository, for example
 #   docker build --build-arg PLUMBLINE_RELEASE=<release> -f images/job/Dockerfile \
 #     -t ghcr.io/coderpunch/plumbline-job:45.3.2 images
-# Renovate updates this digest through a normal pull request. It never automerges it.
+# Renovate updates this pin, the label renovate-version below, the full pin of
+# Dockerfile.full and the stub in one pull request; it never automerges it
+# (Spec 5.3.6, renovate.json5).
 FROM ghcr.io/renovatebot/renovate:45.3.2@sha256:d0358088501c7665688673c8932474b02517941703a16e970e8b4fcf235299cb
 
 ARG PLUMBLINE_RELEASE

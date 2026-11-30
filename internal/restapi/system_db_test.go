@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/coderpunch/plumbline/internal/apierr"
 	"github.com/coderpunch/plumbline/internal/restapi/auth"
 )
 
@@ -69,6 +72,104 @@ func TestRequestAppSync(t *testing.T) {
 	for _, r := range rows {
 		if r.Actor != "server-secret" || r.ActorKind != "server-secret" || r.Result != "ok" || r.Target != nil || len(r.Details) != 0 {
 			t.Fatalf("audit row %+v", r)
+		}
+	}
+}
+
+// specBodyLimit is the body limit of Spec 7.1 "HTTP server limits" (EE API
+// and extension API, 1 MiB initial), stated here from the spec and not only
+// from the constant BodyLimit.
+const specBodyLimit = 1 << 20
+
+// sendBody sends one request with a body of n bytes to h: with a
+// Content-Length, or chunked (ContentLength -1).
+func sendBody(h http.Handler, method, target string, n int, chunked bool) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, target, strings.NewReader(strings.Repeat("x", n)))
+	if chunked {
+		r.Body = io.NopCloser(io.MultiReader(strings.NewReader(strings.Repeat("x", n))))
+		r.ContentLength = -1
+		r.TransferEncoding = []string{"chunked"}
+	}
+	r.Host = "plumbline.lan.example"
+	r.Header.Set("Authorization", authBearer)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r.WithContext(context.Background()))
+	return w
+}
+
+// Spec 7.1 "HTTP server limits": the limit of 1 MiB applies to all request
+// bodies on port 8080, also on the operations that take no body. A body
+// above it gets 400 body-too-large, sent with a Content-Length or chunked,
+// in the error shape of the mode of the call (the extension API is always
+// strict, Spec 7.2), and the operation does not run: no app-sync task, no
+// cancel request. A body of exactly the limit is not above it.
+func TestBodyLimitAllRoutes(t *testing.T) {
+	e := newEnv(t)
+	run := e.ActiveJob(t, "coderpunch/running")
+	_, pendRepo := e.Repo(t, "coderpunch/pending")
+	pend := e.pendingJob(t, pendRepo, 10, time.Now())
+	// One case for each operation of the route table; the op names the route.
+	cases := []struct {
+		op, method, target string
+		ext                bool
+	}{
+		{"getPrometheusMetrics", "GET", "/metrics", false},
+		{"requestAppSync", "POST", "/system/v1/sync", false},
+		{"enqueueRepoJob", "POST", "/system/v1/jobs/add", false},
+		{"getStatus", "GET", "/system/v1/status", false},
+		{"getTaskQueue", "GET", "/system/v1/tasks/queue", false},
+		{"getJobQueue", "GET", "/system/v1/jobs/queue", false},
+		{"downloadJobLogs", "GET", "/system/v1/jobs/logs/" + run.ID.String(), false},
+		{"enqueueRepoJobPublic", "POST", "/api/v1/repos/coderpunch/pending/-/jobs/run", false},
+		{opOpenAPI, "GET", "/plumbline/v1/openapi.yaml", true},
+		{opJobDetail, "GET", "/plumbline/v1/jobs/" + run.ID.String(), true},
+		{opCancelJob, "POST", "/plumbline/v1/jobs/" + run.ID.String() + "/cancel", true},
+		{opCancelJob, "POST", "/plumbline/v1/jobs/" + pend.String() + "/cancel", true},
+	}
+	covered := map[string]bool{}
+	for _, tc := range cases {
+		covered[tc.op] = true
+	}
+	for _, rt := range routes {
+		if !covered[rt.op] {
+			t.Fatalf("route %s has no case", rt.op)
+		}
+	}
+	for mode, h := range e.handlers() {
+		for _, tc := range cases {
+			for _, chunked := range []bool{false, true} {
+				w := sendBody(h, tc.method, tc.target, specBodyLimit+1, chunked)
+				b := wantError(t, w, http.StatusBadRequest, "body-too-large")
+				wantMode := apierr.Mode(mode)
+				if tc.ext {
+					wantMode = apierr.ModeStrict
+				}
+				if want := apierr.Reason(http.StatusBadRequest, apierr.CodeBodyTooLarge, wantMode); b.Reason != want {
+					t.Fatalf("%s %s chunked=%v: reason %q, want %q", mode, tc.op, chunked, b.Reason, want)
+				}
+			}
+		}
+	}
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.task WHERE action = 'app-sync'`); n != 0 {
+		t.Fatalf("%d app-sync tasks after refused requests", n)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.job_cancel`); n != 0 {
+		t.Fatalf("%d cancel rows after refused requests", n)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.job WHERE state = 'pending'`); n != 1 {
+		t.Fatalf("%d pending jobs, want 1: a refused request cancelled or added a job", n)
+	}
+	// Spec 8.3: the refused sync.request calls write failed rows with the
+	// code of the answer, never an ok row.
+	for _, r := range e.audits(t, "sync.request") {
+		if r.Result != "failed" || r.Details["code"] != "body-too-large" {
+			t.Fatalf("audit row %+v", r)
+		}
+	}
+	// Exactly the limit is not above it.
+	for _, chunked := range []bool{false, true} {
+		if w := sendBody(e.strict, "POST", "/system/v1/sync", specBodyLimit, chunked); w.Code != http.StatusOK {
+			t.Fatalf("body of the limit, chunked=%v: %d %s", chunked, w.Code, w.Body.String())
 		}
 	}
 }
@@ -358,6 +459,56 @@ func TestGetJobQueue(t *testing.T) {
 	wantError(t, do(e.strict, "GET", "/system/v1/jobs/queue?cursor="+other, "", authBearer), 400, "invalid-cursor")
 	if w := do(e.strict, "GET", "/system/v1/jobs/queue", "", ""); w.Code != 401 {
 		t.Fatalf("no auth %d", w.Code)
+	}
+}
+
+// Spec 7.3.2 getJobQueue ("in the claim order of Section 4.9") and Spec
+// 4.9.4 step 4: the age of a pending entry is order_at, not added_at. A
+// follow-up entry whose order_at moved to the end of the run of its
+// repository (finalize, Spec 3.3.7) sorts after a younger entry of the same
+// priority, also across a cursor boundary (Spec 7.2 keyset). addedAt stays
+// the real enqueue time.
+func TestGetJobQueueOrderAt(t *testing.T) {
+	e := newEnv(t)
+	base := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
+	t1, t2, t3 := base.Add(time.Hour), base.Add(2*time.Hour), base.Add(3*time.Hour)
+	// 99 older entries fill the first page up to the entry of B.
+	for i := range queuePageSize - 1 {
+		_, r := e.Repo(t, "fill/r"+uuid.NewString()[:8])
+		e.pendingJob(t, r, 50, base.Add(time.Duration(i)*time.Second))
+	}
+	_, repoA := e.Repo(t, "coderpunch/a")
+	_, repoB := e.Repo(t, "coderpunch/b")
+	a := e.pendingJob(t, repoA, 50, t1)
+	b := e.pendingJob(t, repoB, 50, t2)
+	// The run of A ended at t3: finalize moved order_at of its follow-up entry.
+	e.Exec(t, `UPDATE plumbline.job SET order_at = $2 WHERE id = $1`, a, t3)
+
+	type page struct {
+		Running []map[string]any `json:"running"`
+		Pending []map[string]any `json:"pending"`
+	}
+	for mode, h := range e.handlers() {
+		w := do(h, "GET", "/system/v1/jobs/queue", "", authBearer)
+		p := decode[page](t, w)
+		if w.Code != 200 || len(p.Running) != 0 || len(p.Pending) != queuePageSize {
+			t.Fatalf("%s page 1: %d, %d running, %d pending", mode, w.Code, len(p.Running), len(p.Pending))
+		}
+		if last := p.Pending[queuePageSize-1]; last["jobId"] != b.String() {
+			t.Fatalf("%s: the last entry of page 1 is %v, want B %s (order_at t2 < t3)", mode, last["jobId"], b)
+		}
+		cur := w.Header().Get("x-next-cursor")
+		if cur == "" {
+			t.Fatalf("%s: no next page", mode)
+		}
+		w = do(h, "GET", "/system/v1/jobs/queue?cursor="+cur, "", authBearer)
+		p2 := decode[page](t, w)
+		if w.Code != 200 || len(p2.Pending) != 1 || p2.Pending[0]["jobId"] != a.String() || w.Header().Get("x-next-cursor") != "" {
+			t.Fatalf("%s page 2: %d %v", mode, w.Code, p2.Pending)
+		}
+		if got := p2.Pending[0]["addedAt"]; got != FormatTime(t1) {
+			t.Fatalf("%s: addedAt of A %v, want the enqueue time %s", mode, got, FormatTime(t1))
+		}
 	}
 }
 

@@ -46,7 +46,8 @@ final stage also runs `gofmt`, `go vet` and the unit tests.
   nodes need more inotify instances than the default 128 of many hosts:
   `sudo sysctl -w fs.inotify.max_user_instances=512` (the CI workflow does
   it).
-- Images: the stub job image of `images/job-stub` (tag `45.3.2`), the server
+- Images: the stub job image of `images/job-stub` (its tag is the pinned CLI
+  version of its label `plumbline.h3x.cat/renovate-version`), the server
   image `ghcr.io/coderpunch/plumbline:0.0.0-kt`, the image of `fakes/` and
   `postgres:18`. The job image goes into each node, the others into the
   control-plane node. The charts use the digest that the nodes store, and

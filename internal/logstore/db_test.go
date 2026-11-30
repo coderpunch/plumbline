@@ -215,6 +215,48 @@ func TestReportArtifact(t *testing.T) {
 	}
 }
 
+// TestArtifactExpiry checks job_artifact.expires_at = now() +
+// retention.jobLogDays for a stored debug log and a stored report (Spec
+// 3.6.2, IT-18), and that logDays 0 gives DefaultLogDays: 30 days (Spec
+// 9.2 retention.jobLogDays).
+func TestArtifactExpiry(t *testing.T) {
+	env := logstoretest.New(t)
+	ctx := context.Background()
+	stores, err := NewStores(config.LogStore{}, env.API)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name     string
+		logDays  int
+		wantDays float64
+	}{
+		{"default", 0, 30},
+		{"jobLogDays 7", 7, 7},
+		{"jobLogDays 45", 45, 45},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			arts := NewArtifacts(stores, c.logDays, nil)
+			job := env.ActiveJob(t, "coderpunch/expiry-"+fmt.Sprint(c.logDays))
+			for _, kind := range []string{KindDebugLog, KindReport} {
+				body := []byte(`{"repositories":{}}` + "\n")
+				if _, err := arts.Put(ctx, env.API, PutRequest{JobID: job.ID, Attempt: 1, RepoID: job.RepoID, Kind: kind,
+					LogKey: job.LogKey, Body: bytes.NewReader(body), Max: 1 << 20}); err != nil {
+					t.Fatalf("put %s: %v", kind, err)
+				}
+				var days float64
+				if err := env.Admin.QueryRow(ctx, `SELECT extract(epoch FROM expires_at - now()) / 86400 FROM plumbline.job_artifact
+ WHERE job_id = $1 AND kind = $2 AND state = 'stored'`, job.ID, kind).Scan(&days); err != nil {
+					t.Fatalf("%s: %v", kind, err)
+				}
+				if days < c.wantDays-0.01 || days > c.wantDays+0.01 {
+					t.Errorf("%s: expires_at is %.3f days on, want %v", kind, days, c.wantDays)
+				}
+			}
+		})
+	}
+}
+
 // TestReaderFallbackAndNotFound checks the read order of Spec 3.5.5: the
 // stdout chunks when no debug log arrived (EE-100), for an active job and
 // a finished one; then 404 with "log not found" or "log expired" (U-27).

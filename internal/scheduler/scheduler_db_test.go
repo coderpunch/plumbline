@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -440,5 +441,76 @@ func TestJobsEnqueuedMetric(t *testing.T) {
 	}
 	if got := get(model.ReasonScheduleHot, queue.ChangeInserted); got != 3 {
 		t.Errorf("rule of always: inserted = %v, want 3", got)
+	}
+}
+
+// batchFailFencer fails the call failAt (0 based) of WithFence one time
+// with a plain error (a statement timeout), after fn ran, so the
+// transaction rolls back.
+type batchFailFencer struct {
+	leader.PoolFencer
+	mu     sync.Mutex
+	calls  int
+	failAt int
+}
+
+func (f *batchFailFencer) WithFence(ctx context.Context, fe leader.Fence, fn func(pgx.Tx) error) error {
+	f.mu.Lock()
+	i := f.calls
+	f.calls++
+	f.mu.Unlock()
+	if i == f.failAt {
+		return f.PoolFencer.WithFence(ctx, fe, func(tx pgx.Tx) error {
+			if err := fn(tx); err != nil {
+				return err
+			}
+			return errors.New("canceling statement due to statement timeout")
+		})
+	}
+	return f.PoolFencer.WithFence(ctx, fe, fn)
+}
+
+// TestRunRetriesFailedEnqueueBatch: Spec 3.4.3, Spec 10.1.2: a plain error
+// of an enqueue batch of the start rule of always (Spec 4.4.2 case 2, Spec
+// 4.4.5 step 3) does not end Run; the retry enqueues each selected
+// repository one time (the upsert makes the repeat safe).
+func TestRunRetriesFailedEnqueueBatch(t *testing.T) {
+	d := newDBEnv(t)
+	acme := d.e.Org("t1", "acme")
+	want := []string{"acme/a", "acme/b", "acme/c"}
+	for _, n := range want {
+		d.repo(acme, n, model.RepoStatusNew)
+	}
+	cfg := config.Defaults()
+	cfg.Schedulers.Hot = "always"
+	cfg.Schedulers.Spread = 0
+	// Call 0 is the selection, call 1 the first enqueue batch.
+	ff := &batchFailFencer{PoolFencer: d.fencer, failAt: 1}
+	s := d.scheduler(t, cfg, nil, func(o *Options) { o.Fencer = ff })
+	s.checkEvery = 5 * time.Millisecond
+	s.backoff = func(int) time.Duration { return time.Millisecond }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx, d.fence) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(d.jobs(t, model.ReasonScheduleHot)) < len(want) {
+		select {
+		case err := <-done:
+			t.Fatalf("Run returned %v on a failed enqueue batch; it must retry", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("start rule not retried: %v", d.jobs(t, model.ReasonScheduleHot))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("Run after cancel = %v, want nil", err)
+	}
+	if got := d.jobs(t, model.ReasonScheduleHot); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("entries %v, want %v", got, want)
 	}
 }

@@ -82,7 +82,7 @@ func TestNewInstallation(t *testing.T) {
 	if res.NewOrgs != 1 || len(res.Unassigned) != 1 || res.Unassigned[0] != "stranger" {
 		t.Fatalf("result %+v", res)
 	}
-	if g := gauge(t, ev.m.AppSyncUnassigned); g != 1 {
+	if g := gauge(t, ev.m.AppSyncUnassigned.WithLabelValues()); g != 1 {
 		t.Errorf("plumbline_appsync_unassigned_installations = %v, want 1", g)
 	}
 	if n := ev.e.Int(`SELECT count(*) FROM plumbline.org WHERE name = 'stranger'`); n != 0 {
@@ -177,7 +177,7 @@ func TestNewInstallation(t *testing.T) {
 	if j := ev.jobs()["stranger/repo"]; j != "installed:50" {
 		t.Errorf("stranger/repo job %q, want installed:50", j)
 	}
-	if g := gauge(t, ev.m.AppSyncUnassigned); g != 0 {
+	if g := gauge(t, ev.m.AppSyncUnassigned.WithLabelValues()); g != 0 {
 		t.Errorf("gauge after the tenant change: %v", g)
 	}
 }

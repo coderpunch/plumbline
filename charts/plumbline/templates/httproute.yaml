@@ -3,6 +3,11 @@ only (EE-177). The HMAC check of the role is the control (EE-038). */ -}}
 {{- if .Values.webhookRoute.enabled }}
 {{- if not .Values.webhookRoute.parentRefs }}{{ fail "webhookRoute.parentRefs is required with webhookRoute.enabled (Spec 10.9.4)" }}{{ end }}
 {{- if not .Values.webhookRoute.hostnames }}{{ fail "webhookRoute.hostnames is required with webhookRoute.enabled (Spec 10.9.4)" }}{{ end }}
+{{- /* Design choice: the route needs the port http of the Service
+plumbline-webhook, which config.server.httpDisabled removes (Spec 10.1.4).
+The Gateway speaks plain HTTP to a backend without a BackendTLSPolicy, so
+the port https is no backend for the route. */ -}}
+{{- if ((.Values.config).server).httpDisabled }}{{ fail "webhookRoute.enabled needs the plain HTTP port of plumbline-webhook, but config.server.httpDisabled is true: the Gateway sends plain HTTP to the backend (Spec 10.1.4, Spec 10.9.4)" }}{{ end }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:

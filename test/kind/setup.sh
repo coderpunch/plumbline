@@ -23,13 +23,17 @@ KUBECTL=(kubectl --context "$CTX")
 HELM=(helm --kube-context "$CTX")
 
 JOB_REPO=ghcr.io/coderpunch/plumbline-job
-JOB_TAG=45.3.2                       # the pinned CLI version of the stub (images/job-stub/Dockerfile)
+# The tag of the stub is the pinned CLI version: its label
+# plumbline.h3x.cat/renovate-version, which Renovate updates with the FROM line
+# (Spec 5.3.6, renovate.json5).
+JOB_TAG="$(sed -n 's/.*plumbline\.h3x\.cat\/renovate-version="\([0-9][0-9.]*\)".*/\1/p' "$ROOT/images/job-stub/Dockerfile")"
 SERVER_REPO=ghcr.io/coderpunch/plumbline
 SERVER_TAG=0.0.0-kt
 FAKES_IMAGE=kt.local/plumbline-fakes:dev
 PG_IMAGE=docker.io/library/postgres:18
 
 log() { printf '[setup] %s\n' "$*" >&2; }
+[ -n "$JOB_TAG" ] || { log "images/job-stub/Dockerfile has no label plumbline.h3x.cat/renovate-version"; exit 1; }
 for tool in kind kubectl helm docker go openssl python3; do
   command -v "$tool" >/dev/null || { log "missing tool: $tool"; exit 1; }
 done

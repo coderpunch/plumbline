@@ -157,7 +157,7 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 	// Spec 5.10.5: the leader creates a Pod only while its lease is valid
 	// with the margin of 5 s.
 	if !c.o.LeaseValid(leader.CreateMargin) {
-		return c.releaseNotLeader(ctx, f, js)
+		return c.releaseNotLeader(ctx, f, js, false)
 	}
 	p := c.poolOf(job.Pool)
 	t, tIdx := c.tenantOf(job.Tenant)
@@ -207,6 +207,9 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 	if err := c.o.Queue.AddJobToken(ctx, f, queue.JobTokenRow{
 		TokenHash: hash, JobID: js.id, Attempt: job.Attempt, RepoID: job.RepoID, TenantID: job.Tenant, TTL: ttl,
 	}); err != nil {
+		if ctx.Err() != nil {
+			return c.releaseNotLeader(ctx, f, js, false) // the start context ended (Spec 3.4.2)
+		}
 		c.revokeTokens(ctx, js)
 		// Design choice: after a database error the row stays claimed; the
 		// resync of adoption maps it (Spec 5.10.6).
@@ -245,6 +248,12 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 		return c.startInfra(ctx, f, js, log, "job Pod", err, dispatch.StartFailed)
 	}
 
+	// Spec 5.10.5, Spec 3.4.2: a term that ended during the mints and the
+	// build (a graceful stop, a step-down) creates no object; the claim is
+	// released, so no adoption sees a claimed row without a Pod.
+	if !c.o.LeaseValid(leader.CreateMargin) {
+		return c.releaseNotLeader(ctx, f, js, false)
+	}
 	// Step 5: the Secret (Spec 5.2.6: the Secret comes first).
 	if err := c.create(ctx, resSecrets, js, func() error {
 		_, err := c.o.Kube.CoreV1().Secrets(c.o.Namespace).Create(ctx, secret, metav1.CreateOptions{})
@@ -254,9 +263,7 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 	}
 	// Spec 5.10.5: check the lease again just before the Pod create.
 	if !c.o.LeaseValid(leader.CreateMargin) {
-		c.revokeTokens(ctx, js) // Spec 5.2: revoke before the delete of the Secret
-		_ = c.deleteSecret(ctx, js.podName)
-		return c.releaseNotLeader(ctx, f, js)
+		return c.releaseNotLeader(ctx, f, js, true)
 	}
 	// Spec 5.10.1: the last read of the cancel request before the Pod.
 	if stop, res, err := c.startStopped(ctx, f, js, log, true); stop {
@@ -269,13 +276,14 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 		created, err = c.o.Kube.CoreV1().Pods(c.o.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 		return err
 	}); err != nil {
+		if errors.Is(err, errLeaseMargin) || ctx.Err() != nil {
+			// As the lease check before the Pod create above. A create whose
+			// context ended is no answer of the API server (Spec 3.4.2).
+			return c.releaseNotLeader(ctx, f, js, true)
+		}
 		c.revokeTokens(ctx, js) // Spec 5.2: revoke before the delete of the Secret
 		if derr := c.deleteSecret(ctx, js.podName); derr != nil {
 			log.Warn("lifecycle: delete of the Secret after a failed Pod create failed", "error", derr.Error())
-		}
-		if errors.Is(err, errLeaseMargin) {
-			// As the lease check before the Pod create above.
-			return c.releaseNotLeader(ctx, f, js)
 		}
 		return c.createFailed(ctx, f, js, log, resPods, err)
 	}
@@ -381,7 +389,7 @@ var errLeaseMargin = errors.New("lifecycle: the lease margin ended before the Po
 func (c *Controller) create(ctx context.Context, resource string, js *jobState, do func() error) error {
 	err := do()
 	c.observe(verbCreate, resource, err, false)
-	if err == nil || classifyCreate(err, dispatch.IsQuotaRefusal, dispatch.IsAPIUnavailable) != createConflict {
+	if err == nil || classifyCreate(ctx, err, dispatch.IsQuotaRefusal, dispatch.IsAPIUnavailable) != createConflict {
 		return err
 	}
 	c.o.Log.Warn("lifecycle: an old object of the job exists; delete and wait", "job_id", js.job.ID, "resource", resource)
@@ -414,7 +422,12 @@ func (c *Controller) create(ctx context.Context, resource string, js *jobState, 
 
 // createFailed handles a failed create of step 5 or 6 (Spec 5.1.5).
 func (c *Controller) createFailed(ctx context.Context, f queue.Fence, js *jobState, log logger, resource string, err error) (dispatch.StartResult, error) {
-	switch kind := classifyCreate(err, dispatch.IsQuotaRefusal, dispatch.IsAPIUnavailable); kind {
+	if ctx.Err() != nil {
+		// The start context ended during the create (Spec 3.4.2): no answer
+		// of the API server, so no release for the gates and no outcome.
+		return c.releaseNotLeader(ctx, f, js, resource == resSecrets)
+	}
+	switch kind := classifyCreate(ctx, err, dispatch.IsQuotaRefusal, dispatch.IsAPIUnavailable); kind {
 	case createQuota, createAPI:
 		// Spec 5.1.5 failure table, steps 5 and 6: revoke the token, delete
 		// the Secret, release the claim. After a failed Pod create the
@@ -537,7 +550,6 @@ type logger interface {
 // failed comes in the error (MintedToken, github.TokenCheckError); it is
 // revoked with the others, with the back-off of Spec 5.5.3.
 func (c *Controller) mintFailed(ctx context.Context, f queue.Fence, js *jobState, log logger, err error) (dispatch.StartResult, error) {
-	c.o.Metrics.TokenOperations.WithLabelValues(opMint, resultError).Inc()
 	var checked interface{ MintedToken() platform.JobToken }
 	if errors.As(err, &checked) {
 		if t := checked.MintedToken(); t.Value != "" {
@@ -545,6 +557,12 @@ func (c *Controller) mintFailed(ctx context.Context, f queue.Fence, js *jobState
 			js.tokens = append(js.tokens, t)
 		}
 	}
+	if ctx.Err() != nil {
+		// The start context ended during the mint (Spec 3.4.2): no failure of
+		// GitHub, so no mint error count and no outcome access-token-error.
+		return c.releaseNotLeader(ctx, f, js, false)
+	}
+	c.o.Metrics.TokenOperations.WithLabelValues(opMint, resultError).Inc()
 	log.Error("lifecycle: the token mint failed", "error", err.Error())
 	_, ferr := c.conclude(ctx, f, js, ending{ctrl: jobpod.ControllerFacts{MintFailed: true}})
 	return dispatch.StartEnded, ferr
@@ -557,6 +575,11 @@ func (c *Controller) mintFailed(ctx context.Context, f queue.Fence, js *jobState
 // file) is StartEnded, with no dispatch count and no gate effect.
 func (c *Controller) startInfra(ctx context.Context, f queue.Fence, js *jobState, log logger, what string, err error,
 	res dispatch.StartResult) (dispatch.StartResult, error) {
+	if ctx.Err() != nil {
+		// The start context ended during the step (Spec 3.4.2): no build
+		// failure.
+		return c.releaseNotLeader(ctx, f, js, false)
+	}
 	log.Error("lifecycle: the start failed", "step", what, "error", err.Error())
 	_, ferr := c.conclude(ctx, f, js, ending{pod: jobpod.PodFacts{NeverStarted: jobpod.NeverStartedCreateRefused}})
 	return res, ferr
@@ -595,10 +618,25 @@ func (c *Controller) startStopped(ctx context.Context, f queue.Fence, js *jobSta
 	return true, dispatch.StartEnded, err
 }
 
-// releaseNotLeader: the lease is about to end. The controller releases the
-// claim (Spec 3.3.14) and reports the fence error, so the dispatch stops.
-func (c *Controller) releaseNotLeader(ctx context.Context, f queue.Fence, js *jobState) (dispatch.StartResult, error) {
+// releaseNotLeader: the lease is about to end, or the context of the start
+// ended (the term ended: a graceful stop, a step-down, Spec 3.4.2). The
+// controller revokes the tokens, deletes the Secret when secret is true
+// (Spec 5.2: revoke first), releases the claim (Spec 3.3.14) and reports the
+// fence error, so the dispatch stops. The row is then pending again with
+// its attempts unchanged, not a claimed row that the next adoption ends
+// with infra-failure (Spec 5.10.6). After the end of ctx these steps run on
+// cleanupContext. A failed release leaves the row claimed for that
+// adoption.
+func (c *Controller) releaseNotLeader(ctx context.Context, f queue.Fence, js *jobState, secret bool) (dispatch.StartResult, error) {
+	ctx, cancel := cleanupContext(ctx)
+	defer cancel()
 	c.revokeTokens(ctx, js)
+	if secret {
+		if err := c.deleteSecret(ctx, js.podName); err != nil {
+			c.o.Log.Warn("lifecycle: delete of the Secret at the lease end failed; the resync deletes it",
+				"job_id", js.job.ID, "error", err.Error())
+		}
+	}
 	follow, err := c.o.Queue.Release(ctx, f, js.id, false)
 	if _, ok := queue.CancelRequestOf(err); ok {
 		_, err = c.releaseCancelled(ctx, f, js, err)
@@ -609,6 +647,24 @@ func (c *Controller) releaseNotLeader(ctx context.Context, f queue.Fence, js *jo
 		c.o.Log.Warn("lifecycle: release at the lease end failed", "job_id", js.job.ID, "error", err.Error())
 	}
 	return dispatch.StartEnded, queue.ErrNotLeader
+}
+
+// startCleanupTimeout bounds the last steps of a start whose context ended:
+// the delete of the Secret and the release (cleanupContext).
+//
+// Design choice: queue.WriteTimeout (10 s). The dispatcher runs a start on
+// a context that the term end does not cancel at once (dispatch.StartGrace,
+// Spec 3.4.2); a start that still runs after that grace ends as at the lease
+// end, and its last writes get this time. The fence still guards them.
+const startCleanupTimeout = queue.WriteTimeout
+
+// cleanupContext returns ctx while it is live; after its end, a context
+// without its cancel, bounded by startCleanupTimeout.
+func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx.Err() == nil {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), startCleanupTimeout)
 }
 
 // releaseCancelled handles an error of a release. A release of a job with a

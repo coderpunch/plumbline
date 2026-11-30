@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"io/fs"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -18,3 +19,10 @@ func RunMigrations(ctx context.Context, conn *pgx.Conn, migs []Migration, applie
 
 // PoolConfig exposes poolConfig: the pgxpool settings that Open uses.
 var PoolConfig = poolConfig
+
+// SetMigrateConnectTimeout sets the connect bound of Migrate for one test.
+func SetMigrateConnectTimeout(t interface{ Cleanup(func()) }, d time.Duration) {
+	old := migrateConnectTimeout
+	migrateConnectTimeout = d
+	t.Cleanup(func() { migrateConnectTimeout = old })
+}

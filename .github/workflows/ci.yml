@@ -40,9 +40,11 @@ env:
 jobs:
   go:
     name: gofmt, go vet, go test -race
-    # The ARC Kata runners of the runner group h3xinfra (Section 12.8.4), or a
-    # GitHub-hosted runner when the repository variable is not set.
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    # The runner rule of Section 12.8.4: the runner of the repository variable
+    # CI_RUNNER (the ARC Kata runners of the runner group h3xinfra), else the
+    # GitHub-hosted runner ubuntu-24.04. No job uses a moving runner label.
+    # Each job of this file has the same rule (TestRunnerRule).
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
     services:
       postgres:
@@ -100,7 +102,7 @@ jobs:
 
   spec:
     name: specification checks
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,7 +123,7 @@ jobs:
 
   charts:
     name: helm lint and helm template
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -184,7 +186,7 @@ jobs:
 
   images:
     name: docker build and image checks (DT-01)
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 60
     env:
       # The builder image of the release guard test and the cosign of the base image check.
@@ -272,6 +274,10 @@ jobs:
           set -euo pipefail
           images/test/dt01_tls.sh "localhost/plumbline-job:$RENOVATE"
           images/test/dt01_tls.sh "ghcr.io/coderpunch/plumbline-job:$RENOVATE"
+      # Section 5.3.6: one Renovate pull request moves every pin of the CLI
+      # version (FROM lines, labels, Section 5.3.1) and is never automerged.
+      - name: Renovate rules of the job image pin (renovate.json5)
+        run: images/test/renovate_config_test.sh
       # The release guard test exports OCI layouts, which the docker driver
       # without the containerd image store cannot do. The builder is not the
       # default, so the steps above keep loading their images into Docker.
@@ -296,7 +302,7 @@ jobs:
 
   licenses:
     name: Go module licenses
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -328,9 +334,11 @@ jobs:
   # handler runc, a test-only substitute.
   kind:
     name: kind tests (KT-01 to KT-04, KT-07, ST-07, SP-16)
-    # A GitHub-hosted runner: kind needs a Docker daemon that can run
-    # privileged nested containers, which the ARC Kata runners do not offer.
-    runs-on: ubuntu-24.04
+    # The runner rule of Section 12.8.4, as each job of this file. Section
+    # 13.1.2 expects kind to start on the ARC Kata runners (dockerd); SP-18
+    # checks it. If SP-18 fails, this job gets runs-on: ubuntu-24.04 and the
+    # specification says so (RISK-21).
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 60
     env:
       KT_WORK: ${{ github.workspace }}/.kind-work
@@ -387,7 +395,7 @@ jobs:
     name: ci-ok
     if: always()
     needs: [go, spec, charts, images, licenses, kind]
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
       - name: All jobs passed

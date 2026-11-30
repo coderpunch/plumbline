@@ -248,6 +248,12 @@ type Queue interface {
 // merge into it.
 var ErrCancelRequested = errors.New("queue: the job has a cancel request")
 
+// ErrNoJobRow is the error of RequestCancel for a job that has no row in
+// plumbline.job: it ended (or never existed) after the caller read its
+// state. No request row is inserted. The caller reads the state again
+// (Spec 7.5: 409 job-finished).
+var ErrNoJobRow = errors.New("queue: the job has no row in plumbline.job")
+
 // CancelRequestedError carries the reason of the job_cancel row. It matches
 // ErrCancelRequested with errors.Is.
 type CancelRequestedError struct {

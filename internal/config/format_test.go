@@ -79,6 +79,29 @@ func TestEmptyAndMissingFile(t *testing.T) {
 	f.wantProblem(t, "", "not valid YAML")
 }
 
+// TestOneDocument: Spec 9.8 File format, "An unknown key stops the start, at
+// every level (ADR-016)" (FR-CFG-002). The file holds one YAML document: a
+// second document is refused, not dropped without a check. Design choice:
+// an empty second document (a trailing "---") is refused too.
+func TestOneDocument(t *testing.T) {
+	for name, yaml := range map[string]string{
+		"second document":     minimalYAML + "---\nlimits: {jobTimeoutMinutes: 999}\nbogusKey: 1\n",
+		"empty second":        minimalYAML + "---\n",
+		"invalid second":      minimalYAML + "---\na: [\n",
+		"comment after start": minimalYAML + "---\n# nothing\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			newFixture(RoleController, yaml).wantOneProblem(t, "", "one YAML document")
+		})
+	}
+	for name, yaml := range map[string]string{
+		"leading marker": "---\n" + minimalYAML,
+		"end marker":     minimalYAML + "...\n",
+	} {
+		t.Run(name, func(t *testing.T) { newFixture(RoleController, yaml).mustLoad(t) })
+	}
+}
+
 // TestAllProblemsInOneList: the load collects all problems and reports them
 // in one error (Spec 9.8 "Report"; prototype:internal/config/config.go:
 // L422-L424).
@@ -124,9 +147,17 @@ func TestCron(t *testing.T) {
 		"0 0 * * 8":           "outside 0-7",
 		"5-1 * * * *":         "reversed",
 		"*/0 * * * *":         "positive",
-		"5/2 * * * *":         "needs * or a range",
-		"* * * *":             "five fields",
-		"":                    "required",
+		// go-cron, the parser of the schedulers, refuses a step that is not
+		// less than the size of its range (Spec 4.4.3, Spec 9.8).
+		"*/60 * * * *":   "minute field: step (60) must be less than range size (60)",
+		"0 */24 * * *":   "hour field: step (24) must be less than range size (24)",
+		"0 0 */31 * *":   "day of month field: step (31) must be less than range size (31)",
+		"0 0 1 */12 *":   "month field: step (12) must be less than range size (12)",
+		"0 0 * * */8":    "day of week field: step (8) must be less than range size (8)",
+		"0 5-10/6 * * *": "hour field: step (6) must be less than range size (6)",
+		"5/2 * * * *":    "needs * or a range",
+		"* * * *":        "five fields",
+		"":               "required",
 	}
 	for _, s := range ok {
 		if err := Cron(s).check(); err != nil {

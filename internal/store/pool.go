@@ -37,6 +37,15 @@ const DefaultStartRetry = 45 * time.Second
 // (prototype:internal/app/app.go:L250).
 const startRetryInterval = 3 * time.Second
 
+// MinStartAttempt is the smallest time budget of one first-connection
+// attempt. Each attempt ends at the end of the start window, but not before
+// this budget, so the last attempt does not get a near-zero budget (Spec
+// 3.1.1). Thus Open returns at most MinStartAttempt after the start window.
+//
+// Design choice: the spec gives only the 45 s window; 3 s is the wait
+// between two attempts.
+const MinStartAttempt = 3 * time.Second
+
 // Options are the database settings of one process: the keys database.* of
 // Spec 9.2 and the connection string. The config package fills them.
 type Options struct {
@@ -77,7 +86,7 @@ func Open(ctx context.Context, o Options) (*pgxpool.Pool, error) {
 	}
 	deadline := time.Now().Add(retry)
 	for {
-		pool, err := connectOnce(ctx, cfg)
+		pool, err := connectOnce(ctx, cfg, max(time.Until(deadline), MinStartAttempt))
 		if err == nil {
 			return pool, nil
 		}
@@ -196,12 +205,21 @@ func cloneTLS(c *tls.Config) *tls.Config {
 	return c.Clone()
 }
 
-func connectOnce(ctx context.Context, cfg *pgxpool.Config) (*pgxpool.Pool, error) {
+// connectOnce makes one first-connection attempt. The ping has the time
+// budget of the attempt, because the context of the process has no deadline
+// and pgxpool waits up to 2 minutes for a connection that has no
+// connect_timeout (Spec 3.1.1). At the end of the budget the ping returns,
+// and pool.Close stops the connection that pgxpool still makes in the
+// background. The pool itself gets ctx: it keeps that context for its
+// background work after Open returns.
+func connectOnce(ctx context.Context, cfg *pgxpool.Config, budget time.Duration) (*pgxpool.Pool, error) {
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("creating the database pool: %w", err)
 	}
-	if err := pool.Ping(ctx); err != nil {
+	pctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	if err := pool.Ping(pctx); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("pinging the database: %w", err)
 	}

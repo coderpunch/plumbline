@@ -113,7 +113,10 @@ func schemaOf(t reflect.Type, tag reflect.StructTag) map[string]any {
 		// The enum of a list applies to each item (internal/config/types.go).
 		return map[string]any{"type": "array", "items": schemaOf(t.Elem(), tag)}
 	case reflect.Map:
-		return map[string]any{"type": "object", "additionalProperties": schemaOf(t.Elem(), "")}
+		// The tags of a map apply to each value, as in the loader
+		// (internal/config validateTags), for example the range of
+		// limits.jobPriorities.
+		return map[string]any{"type": "object", "additionalProperties": schemaOf(t.Elem(), tag)}
 	case reflect.Pointer:
 		return schemaOf(t.Elem(), tag)
 	case reflect.Struct:

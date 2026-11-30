@@ -562,6 +562,20 @@ func TestChartRefusals(t *testing.T) {
 		{"PG variable in env", append(base, "--set", "api.env.PGPASSWORD=x"), "PGPASSWORD"},
 		{"replicas mismatch", append(base, "--set", "config.depot.http.replicas=3"), "depotHttp.replicas"},
 		{"depot-http above 9 replicas", append(base, "--set", "depotHttp.replicas=10"), "replicas"},
+		// Spec 9.2 int (1 to 50), Spec 9.8 Schema: helm template refuses the
+		// value, not CHK-06 at the start of each role.
+		{"jobTimeoutMinutes above 50", append(base, "--set", "config.limits.jobTimeoutMinutes=60"), "jobTimeoutMinutes"},
+		{"pool jobTimeoutMinutes 0", append(base, "-f", "plumbline/ci/inline-config-values.yaml", "--set", "config.pools[0].jobTimeoutMinutes=0"), "jobTimeoutMinutes"},
+		{"rule jobTimeoutMinutes above 50", append(base, "--set", "config.repositoryRules[0].match[0]=a/b,config.repositoryRules[0].jobTimeoutMinutes=51"), "jobTimeoutMinutes"},
+		// CHK-18 range (design choice 0 to 1000000): job.priority is a
+		// PostgreSQL integer.
+		{"jobPriorities value above the range", append(base, "--set", "config.limits.jobPriorities.automerge=3000000000"), "automerge"},
+		// Spec 10.1.4 and Spec 10.9.4: with server.httpDisabled the Service
+		// plumbline-webhook has no port http, and the Gateway speaks plain
+		// HTTP to the backend, so the route has no backend port.
+		{"route with httpDisabled", append(base, "--set", "webhookRoute.enabled=true,webhookRoute.parentRefs[0].name=gw,webhookRoute.hostnames[0]=hooks.example.com",
+			"--set", "config.server.httpDisabled=true", "--set-json", `webhook.env.PLUMBLINE_SERVER_HTTPS_CONFIG="{\"baseConfig\":{\"cert\":\"file:///tls/tls.crt\",\"key\":\"file:///tls/tls.key\"}}"`,
+			"--set-json", `api.env.PLUMBLINE_SERVER_HTTPS_CONFIG="{\"baseConfig\":{\"cert\":\"file:///tls/tls.crt\",\"key\":\"file:///tls/tls.key\"}}"`), "webhookRoute.enabled"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -443,3 +443,109 @@ func TestRevokeAfterContextEnd(t *testing.T) {
 		}
 	})
 }
+
+// captureHarness is a harness with a short LogFlush whose capture reads the
+// stored chunks of the fake queue at a resume (logstore.Resume).
+// A chunkCap above 0 replaces pendingChunkBytes.
+func captureHarness(t *testing.T, chunkCap int, faults ...startingFault) (*harness, *queue.Claimed, *io.PipeWriter) {
+	t.Helper()
+	h := newHarness(t, func(o *Options) {
+		o.Timings.LogFlush = 50 * time.Millisecond
+		o.Resume = o.Queue.(*fakeQueue).resume
+	})
+	if chunkCap > 0 {
+		h.c.chunkCap = chunkCap
+	}
+	h.q.chunkFaults = faults
+	h.run()
+	cl := h.claim("app", 1)
+	w := h.logs.pipe(podName(cl.JobID))
+	h.start(cl)
+	h.setStatus(cl.JobID, running)
+	return h, cl, w
+}
+
+// writeLines writes n lines "line <i>", one each 20 ms, and returns the text
+// that the stored chunks must hold.
+func writeLines(t *testing.T, w io.Writer, from, n int) string {
+	t.Helper()
+	var want strings.Builder
+	for i := from; i < from+n; i++ {
+		if _, err := w.Write([]byte(stamp(time.Now(), fmt.Sprintf("line %d", i)))); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&want, "line %d\n", i)
+		time.Sleep(20 * time.Millisecond)
+	}
+	return want.String()
+}
+
+// storedSeqs returns the seqs of the stored rows of the job in store order.
+func storedSeqs(chunks []storedChunk) []int {
+	var out []int
+	for _, c := range chunks {
+		for _, r := range c.c.Rows {
+			out = append(out, r.Seq)
+		}
+	}
+	return out
+}
+
+// TestCaptureStoreOutage (Spec 5.11.1: each chunk is stored "within
+// approximately 1 s" and the chunks are the fallback log of Spec 5.11.2;
+// Spec 10.1.2: writes fail until CNPG promotes the replica): the stores fail
+// for longer than three flushes, as in a short outage of the database
+// while the leader keeps its lease. The rows wait and are stored after the
+// outage: no line is missing, each line is stored once, and each failure
+// counts in plumbline_log_capture_errors_total{kind="store"}.
+func TestCaptureStoreOutage(t *testing.T) {
+	var faults []startingFault
+	for range 8 {
+		faults = append(faults, startingFault{err: errBoom})
+	}
+	h, _, w := captureHarness(t, 0, faults...)
+	want := writeLines(t, w, 0, 30)
+	h.eventually("all lines stored", func() bool { return decodeChunks(t, h.q.snapshot().chunks) == want })
+	seqs := storedSeqs(h.q.snapshot().chunks)
+	if !slices.IsSorted(seqs) || len(slices.Compact(slices.Clone(seqs))) != len(seqs) {
+		t.Fatalf("stored seqs %v, want each seq once in order", seqs)
+	}
+	if v := h.counter("plumbline_log_capture_errors_total", map[string]string{"kind": "store"}); v != 8 {
+		t.Fatalf("plumbline_log_capture_errors_total{kind=store} = %v, want 8", v)
+	}
+}
+
+// TestCaptureStoreLostCommit (Spec 5.11.1, Spec 3.2.9 UNIQUE (job_id,
+// attempt, seq)): the first store commits, but its answer is an error. The
+// next flush holds these rows and new ones; it must not fail on the unique
+// key forever. All lines are stored exactly once.
+func TestCaptureStoreLostCommit(t *testing.T) {
+	h, _, w := captureHarness(t, 0, startingFault{err: errBoom, commit: true})
+	want := writeLines(t, w, 0, 20)
+	h.eventually("all lines stored", func() bool { return decodeChunks(t, h.q.snapshot().chunks) == want })
+	seqs := storedSeqs(h.q.snapshot().chunks)
+	if len(slices.Compact(slices.Clone(seqs))) != len(seqs) {
+		t.Fatalf("stored seqs %v, want each seq once", seqs)
+	}
+}
+
+// TestCapturePendingCap (Spec 5.11.1): during a long outage the rows that
+// wait are bounded; past the cap the oldest rows go, with a count in
+// plumbline_log_capture_errors_total{kind="store"}. The newest lines are
+// stored after the outage.
+func TestCapturePendingCap(t *testing.T) {
+	var faults []startingFault
+	for range 10 {
+		faults = append(faults, startingFault{err: errBoom})
+	}
+	h, _, w := captureHarness(t, 1, faults...) // keep only the newest row
+	_ = writeLines(t, w, 0, 30)
+	h.eventually("stored after the outage", func() bool { return len(h.q.snapshot().chunks) > 0 })
+	text := decodeChunks(t, h.q.snapshot().chunks)
+	if strings.Contains(text, "line 0\n") {
+		t.Fatalf("stored %q: the oldest line was kept past the cap", text)
+	}
+	if v := h.counter("plumbline_log_capture_errors_total", map[string]string{"kind": "store"}); v <= 10 {
+		t.Fatalf("plumbline_log_capture_errors_total{kind=store} = %v, want the 10 failures and the drops", v)
+	}
+}

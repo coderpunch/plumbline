@@ -405,12 +405,23 @@ func (c *Controller) step(t *term, js *jobState) (done bool, err error) {
 		c.startCapture(t, js) // a short job can end before the watch saw it run
 		_, err := c.concludeEnded(ctx, f, js, pod)
 		return true, ignoreStateChanged(err)
-	case gone && !ours:
+	case gone:
 		// Rule 5: another client deleted the Pod before the container ended.
+		//
+		// Design choice: a backstop for a Pod that this controller deleted
+		// (ours) while no end of the job was claimed. Each delete of the Pod
+		// of the attempt runs after claimEnd today, so this state is not
+		// expected. Without the backstop the job would keep its slot until
+		// the deadline backstop, or for ever if it never ran. The Pod
+		// went away before its container end was seen: rule 5 maps it.
 		if !js.claimEnd() {
 			return true, nil
 		}
-		c.o.Log.Warn("lifecycle: another client deleted the job Pod", "job_id", js.job.ID)
+		if ours {
+			c.o.Log.Error("lifecycle: the job Pod is gone without an end of the job; rule 5 (backstop)", "job_id", js.job.ID)
+		} else {
+			c.o.Log.Warn("lifecycle: another client deleted the job Pod", "job_id", js.job.ID)
+		}
 		e := ending{pod: v.facts(running), reason: v.k8sReason(), message: v.message}
 		e.pod.DeletedByOther = true
 		_, err := c.conclude(ctx, f, js, e)

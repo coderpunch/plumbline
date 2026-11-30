@@ -158,7 +158,7 @@ var controllerDefs = []def{
 	{name: "plumbline_app_sync_duration_seconds", kind: kindHistogram, labels: []string{"mode"},
 		help: "App Sync time (bulk, batch)"},
 	{name: "plumbline_appsync_unassigned_installations", kind: kindGauge,
-		help: "Installations of the last App Sync whose account is in no tenants[].orgs list. App Sync makes no org row for them (ADR-026, Section 4.2)."},
+		help: "Installations of the last App Sync of the current lease term whose account is in no tenants[].orgs list. App Sync makes no org row for them (ADR-026, Section 4.2). The gauge has no series until the first App Sync of the term."},
 	{name: "plumbline_job_wait_time", kind: kindSummary,
 		help: "Seconds from enqueue to the claim. Quantiles 0.5, 0.9, 0.99."},
 	{name: "plumbline_job_wait_seconds", kind: kindHistogram, labels: []string{"pool", "queue_type"}, buckets: jobWaitBuckets,

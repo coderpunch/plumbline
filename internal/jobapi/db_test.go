@@ -401,24 +401,58 @@ func TestPutLog(t *testing.T) {
 	}
 	check(body, false)
 
+	// logSince returns the API log written since the mark.
+	mark := 0
+	logSince := func() string {
+		t.Helper()
+		all := e.log.String()
+		out := all[mark:]
+		mark = len(all)
+		return out
+	}
+	const (
+		cutWarning  = "above the limit"
+		hashWarning = "does not match the body"
+	)
+	logSince()
+
+	// Spec 7.5 "Content hash": the wrapper cut the log (Plumbline-Truncated)
+	// and the hash matches: no warning, the API cut nothing.
 	expect(t, e.put(PathLog, job.Token, body, map[string]string{HeaderTruncated: "true"}), 204, "")
 	check(body, true)
+	if l := logSince(); strings.Contains(l, cutWarning) || strings.Contains(l, hashWarning) {
+		t.Errorf("warning for a log that the wrapper cut, with a correct hash: %s", l)
+	}
 
+	// Spec 7.5 "Content hash": the wrapper cut the log and the hash does not
+	// match: the API stores the body with its own SHA-256 and writes the
+	// mismatch warning, not the warning of a cut above the limit.
+	expect(t, e.put(PathLog, job.Token, body, map[string]string{HeaderTruncated: "true",
+		HeaderContentSHA256: sha([]byte("other"))}), 204, "")
+	check(body, true)
+	if l := logSince(); !strings.Contains(l, hashWarning) || strings.Contains(l, cutWarning) {
+		t.Errorf("a log that the wrapper cut, with a wrong hash: want only the hash warning, log: %s", l)
+	}
+
+	// Spec 7.5: the API cut the body above the limit; the hash is not checked.
 	big := bytes.Repeat([]byte("y"), 1500)
 	expect(t, e.put(PathLog, job.Token, big, nil), 204, "")
 	check(big[:1000], true)
+	if l := logSince(); !strings.Contains(l, cutWarning) || strings.Contains(l, hashWarning) {
+		t.Errorf("a body above the limit: want only the cut warning, log: %s", l)
+	}
 
 	other := []byte("{\"msg\":\"z\"}\n")
 	expect(t, e.put(PathLog, job.Token, other, map[string]string{HeaderContentSHA256: sha([]byte("other"))}), 204, "")
 	check(other, false)
-	if !strings.Contains(e.log.String(), "does not match the body") {
-		t.Error("no hash warning")
+	if l := logSince(); !strings.Contains(l, hashWarning) {
+		t.Errorf("no hash warning: %s", l)
 	}
 	expect(t, e.put(PathLog, job.Token, other, map[string]string{"Content-Encoding": "compress"}), 415, apierr.CodeUnsupportedEncoding)
-	if got := value(e.m.Ingest.WithLabelValues(KindLog, "stored")); got != 4 {
+	if got := value(e.m.Ingest.WithLabelValues(KindLog, "stored")); got != 5 {
 		t.Errorf("stored %v", got)
 	}
-	if got := value(e.m.IngestBytes.WithLabelValues(KindLog)); got != float64(2*len(body)+1000+len(other)) {
+	if got := value(e.m.IngestBytes.WithLabelValues(KindLog)); got != float64(3*len(body)+1000+len(other)) {
 		t.Errorf("bytes %v", got)
 	}
 }
@@ -1094,5 +1128,117 @@ func TestAuthFailureLog(t *testing.T) {
 	send(http.MethodPut, PathLog, "Bearer not-a-token", "10.244.1.7:40100")
 	if got := lines(); len(got) != 1 || got[0]["suppressed"] != float64(50) {
 		t.Fatalf("after the window: %s", buf.String())
+	}
+}
+
+// TestRepoCacheRestoreMemoryBudget checks Spec 7.5 (the memory budget of a
+// plumbline-api replica) and Spec 11.5.4 TM-20 (size caps on the job API):
+// a restore (GET /job/v1/repo-cache) reserves the decoded and the stored
+// size of the cache from the budget before it reads the stored copy, waits
+// while the budget is used, and keeps the reservation until the response
+// body is closed. Thus parallel restores of a job cannot pass the budget.
+func TestRepoCacheRestoreMemoryBudget(t *testing.T) {
+	const budget = 8000
+	e := newEnvMemory(t, Limits{LogMaxBytes: 4000, CacheMaxBytes: 6000}, budget)
+	ctx := context.Background()
+	j := e.ActiveJob(t, "coderpunch/restore-mem")
+	job := JobIdentity{JobID: j.ID.String(), Attempt: j.Attempt, RepoID: j.RepoID, FullName: j.FullName}
+	free := func() bool { // the full budget is free, and stays free
+		if !e.svc.uploadMem.TryAcquire(budget) {
+			return false
+		}
+		e.svc.uploadMem.Release(budget)
+		return true
+	}
+
+	// A miss reserves nothing.
+	if _, err := e.svc.GetRepoCache(ctx, job); !errors.Is(err, ErrNoCache) {
+		t.Fatalf("GetRepoCache without a cache = %v", err)
+	}
+	if !free() {
+		t.Fatal("a miss keeps a reservation")
+	}
+	file := cacheFile(j.FullName, 1, strings.Repeat("a", 5000)) // raw + 2 x stored > budget/2
+	expect(t, e.put(PathRepoCache, j.Token, file, nil), 204, "")
+
+	first, err := e.svc.GetRepoCache(ctx, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if free() {
+		t.Fatal("an open restore holds no reservation")
+	}
+	// An upload waits for the open restore: the budget is one for both.
+	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if err := e.svc.PutLog(short, job, bytes.NewReader([]byte("{}\n")), sha([]byte("{}\n")), false); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("PutLog beside an open restore = %v, want DeadlineExceeded", err)
+	}
+	// A second restore waits while the budget is used; the wait ends with
+	// the context of the request.
+	short2, cancel2 := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel2()
+	if _, err := e.svc.GetRepoCache(short2, job); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("GetRepoCache above the budget = %v, want DeadlineExceeded", err)
+	}
+	type result struct {
+		body io.ReadCloser
+		err  error
+	}
+	second := make(chan result, 1)
+	go func() { b, err := e.svc.GetRepoCache(ctx, job); second <- result{b, err} }()
+	select {
+	case <-second:
+		t.Fatal("a parallel restore runs above the budget")
+	case <-time.After(200 * time.Millisecond):
+	}
+	got, err := io.ReadAll(first)
+	if err != nil || !bytes.Equal(got, file) {
+		t.Fatalf("first restore: %v, %d bytes", err, len(got))
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = first.Close() // a second Close releases nothing more (the semaphore panics)
+	var r result
+	select {
+	case r = <-second:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiting restore does not start after the Close")
+	}
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	if got, _ := io.ReadAll(r.body); !bytes.Equal(got, file) {
+		t.Fatal("second restore body")
+	}
+	_ = r.body.Close()
+	if !free() {
+		t.Fatal("a closed restore keeps its reservation")
+	}
+
+	// The handler closes the body: parallel GETs end with a free budget.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			w := e.do(req{method: http.MethodGet, path: PathRepoCache, token: j.Token,
+				hdr: map[string]string{"Accept-Encoding": "identity"}})
+			if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), file) {
+				t.Errorf("GET %d, %d bytes", w.Code, w.Body.Len())
+			}
+		})
+	}
+	wg.Wait()
+	if !free() {
+		t.Fatal("the handler keeps a reservation")
+	}
+
+	// A damaged stored copy (an error after the reservation) releases it.
+	e.Exec(t, `UPDATE plumbline.repo_cache SET sha256 = $2 WHERE repo_id = $1`, j.RepoID, bytes.Repeat([]byte{1}, 32))
+	if _, err := e.svc.GetRepoCache(ctx, job); err == nil || errors.Is(err, ErrNoCache) {
+		t.Fatalf("GetRepoCache of a damaged copy = %v", err)
+	}
+	if !free() {
+		t.Fatal("a failed restore keeps its reservation")
 	}
 }

@@ -158,3 +158,94 @@ func TestProbeLoop(t *testing.T) {
 		t.Errorf("probes = %d, want 1", probes)
 	}
 }
+
+// TestStopWaitsForStartInFlight (Spec 3.4.2: "At a graceful stop, the leader
+// stops new claims, waits for a claim in flight, and then releases the
+// lease"; Spec 5.1.5, Spec 5.10.6): the term context ends while a start
+// runs. The start keeps a live context for the grace, so its mint and its
+// creates are not cut off (a cut start would leave a claimed row that the
+// next adoption ends with infra-failure). Run returns only after the start
+// returned, and the dispatcher claims nothing after the stop.
+func TestStopWaitsForStartInFlight(t *testing.T) {
+	h := newHarness(t, nil)
+	h.q.add("t1", 1, "main")
+	h.q.add("t1", 1, "main")
+	ctx, cancel := context.WithCancel(context.Background())
+	inStart := make(chan struct{})
+	var liveAfterStop bool
+	h.starter.onStart = func(sctx context.Context) {
+		select {
+		case <-inStart:
+			return // a second start: the check below fails the test
+		default:
+		}
+		close(inStart)
+		<-ctx.Done()
+		time.Sleep(50 * time.Millisecond)
+		liveAfterStop = sctx.Err() == nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- h.d.Run(ctx, testFence) }()
+	<-inStart
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+	if !liveAfterStop {
+		t.Fatal("the context of the start in flight ended with the term")
+	}
+	h.starter.mu.Lock()
+	defer h.starter.mu.Unlock()
+	if len(h.starter.calls) != 1 {
+		t.Fatalf("%d starts, want 1: no claim after the stop", len(h.starter.calls))
+	}
+}
+
+// TestStartGraceEnds (Spec 3.4.2): a start that still runs StartGrace after
+// the end of the term context gets an ended context, so the stop of the
+// leader does not wait without a limit for a call that does not answer.
+func TestStartGraceEnds(t *testing.T) {
+	h := newHarness(t, nil)
+	h.d.startGrace = 30 * time.Millisecond
+	h.q.add("t1", 1, "main")
+	ctx, cancel := context.WithCancel(context.Background())
+	inStart := make(chan struct{})
+	var waited time.Duration
+	h.starter.onStart = func(sctx context.Context) {
+		close(inStart)
+		<-ctx.Done()
+		at := time.Now()
+		<-sctx.Done()
+		waited = time.Since(at)
+	}
+	done := make(chan error, 1)
+	go func() { done <- h.d.Run(ctx, testFence) }()
+	<-inStart
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after the grace")
+	}
+	if waited < 20*time.Millisecond {
+		t.Fatalf("the start context ended %v after the term, want the grace of 30ms", waited)
+	}
+}
+
+// TestStartContextAfterStart: the context of a finished start ends, so its
+// timer and its watch of the term context stop (no leak).
+func TestStartContextAfterStart(t *testing.T) {
+	term, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sctx, done := startContext(term, time.Hour)
+	if sctx.Err() != nil {
+		t.Fatal("the start context ended before the start")
+	}
+	done()
+	if sctx.Err() == nil {
+		t.Fatal("the start context lives after the start")
+	}
+}

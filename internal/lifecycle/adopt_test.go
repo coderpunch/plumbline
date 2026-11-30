@@ -31,7 +31,8 @@ func oldSecret(id string, owner *corev1.Pod) *corev1.Secret {
 				`"repositories":["coderpunch/job"],"hostRules":[` +
 				`{"hostType":"github","matchHost":"https://api.github.com/repos/coderpunch/renovate-config/","token":"ghs_oldpreset_` + id[:4] + `"},` +
 				`{"matchHost":"ghcr.io","token":"not-a-github-token"}]}`),
-			jobconfig.KeyRedact: []byte("ghs_old_" + id[:4] + "\n"),
+			jobconfig.KeyRedact:      []byte("ghs_old_" + id[:4] + "\nghs_oldpreset_" + id[:4] + "\n"),
+			jobconfig.KeyPresetToken: []byte("ghs_oldpreset_" + id[:4]),
 		},
 	}
 	if owner != nil {
@@ -225,19 +226,20 @@ func TestAdoptedSignal(t *testing.T) {
 	}
 }
 
-// TestAdoptionPresetTokenAfterTenantRule (Spec 5.5.8, Spec 5.10.6):
-// adoption reads the preset token from the host rules of the preset form.
-// A tenant host rule of the same form placed before the preset rule is not
-// taken for the preset token: the minted preset token is revoked, and the
-// tenant credential is not sent to the revoke.
-func TestAdoptionPresetTokenAfterTenantRule(t *testing.T) {
-	h := newHarness(t, nil)
+// TestAdoptionPresetTokenAfterConfigChange (Spec 5.5.8, Spec 5.10.6): the
+// preset token comes from the Secret key preset-token, not from the
+// configuration. A configuration change that removed all preset names of
+// the tenant after the start does not hide it: adoption revokes it. A
+// tenant host rule of the preset form is never sent to the revoke.
+func TestAdoptionPresetTokenAfterConfigChange(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.Config.Tenants[0].PresetRepositories = nil })
 	lost := h.addRow("lost", model.JobRunning, 1)
 	id := lost.JobID.String()
 	sec := oldSecret(id, nil)
 	sec.Data[jobconfig.KeyConfig] = []byte(`{"token":"ghs_old","hostRules":[` +
 		`{"hostType":"github","matchHost":"https://api.github.com/repos/coderpunch/tools/","token":"tenant-static-token"},` +
 		`{"hostType":"github","matchHost":"https://api.github.com/repos/coderpunch/renovate-config/","token":"ghs_oldpreset"}]}`)
+	sec.Data[jobconfig.KeyPresetToken] = []byte("ghs_oldpreset")
 	h.create(sec)
 	h.run()
 	_, retry := h.waitEnd(lost.JobID)
@@ -255,39 +257,30 @@ func TestAdoptionPresetTokenAfterTenantRule(t *testing.T) {
 	}
 }
 
-// TestSecretTokensPresetRules (Spec 5.5.8: "matchHost is the endpoint of
-// the job, then repos/<owner>/<repo>/"; Spec 5.10.6: "The tokens" are the job
-// token and the preset token): adoption takes for the preset token only a
-// github rule whose matchHost is the endpoint of the job, then
-// repos/<preset>/, for a preset repository of the tenant. A tenant host rule
-// of the same form, a rule for another host and, without preset
-// repositories, every rule are left out: a tenant credential never goes to
+// TestSecretTokensPresetKey (Spec 5.2.5, Spec 5.5.8; Spec 5.10.6: "The
+// tokens" are the job token and the preset token): the job token is the key
+// token of config.json, the preset token is the Secret key preset-token. No
+// host rule of config.json is taken, so a tenant credential never goes to
 // the revoke of the job endpoint.
-func TestSecretTokensPresetRules(t *testing.T) {
-	sec := &corev1.Secret{Data: map[string][]byte{jobconfig.KeyConfig: []byte(`{"token":"ghs_job","hostRules":[` +
+func TestSecretTokensPresetKey(t *testing.T) {
+	const cfg = `{"token":"ghs_job","hostRules":[` +
 		`{"hostType":"github","matchHost":"https://api.github.com/repos/a/b/","token":"tenant-pat"},` +
-		`{"hostType":"github","matchHost":"https://ghes.example.com/api/v3/repos/c/d/","token":"ghes-pat"},` +
-		`{"hostType":"github","matchHost":"https://api.github.com/repos/C/D/","token":"ghs_preset"},` +
-		`{"hostType":"github","matchHost":"https://api.github.com/repos/e/f/","token":"ghs_preset"},` +
-		`{"matchHost":"ghcr.io","token":"x"}]}`)}}
-	const endpoint = "https://api.github.com/"
+		`{"hostType":"github","matchHost":"https://api.github.com/repos/c/d/","token":"ghs_preset"}]}`
 	cases := []struct {
-		name     string
-		endpoint string
-		presets  []string
-		want     []string
+		name string
+		data map[string][]byte
+		want []string
 	}{
-		{"no preset repositories", endpoint, nil, []string{"ghs_job"}},
-		{"preset repositories of the tenant", endpoint, []string{"c/d", "e/f"}, []string{"ghs_job", "ghs_preset"}},
-		{"one preset left after a configuration change", endpoint, []string{"e/f"}, []string{"ghs_job", "ghs_preset"}},
-		{"the tenant rule names no preset", endpoint, []string{"x/y"}, []string{"ghs_job"}},
-		{"endpoint without the slash", "https://api.github.com", []string{"c/d"}, []string{"ghs_job", "ghs_preset"}},
-		{"another endpoint", "https://ghes.example.com/api/v3/", []string{"c/d"}, []string{"ghs_job", "ghes-pat"}},
+		{"no key preset-token", map[string][]byte{jobconfig.KeyConfig: []byte(cfg)}, []string{"ghs_job"}},
+		{"key preset-token", map[string][]byte{jobconfig.KeyConfig: []byte(cfg), jobconfig.KeyPresetToken: []byte("ghs_preset")}, []string{"ghs_job", "ghs_preset"}},
+		{"empty key preset-token", map[string][]byte{jobconfig.KeyConfig: []byte(cfg), jobconfig.KeyPresetToken: nil}, []string{"ghs_job"}},
+		{"config.json not JSON", map[string][]byte{jobconfig.KeyConfig: []byte("{"), jobconfig.KeyPresetToken: []byte("ghs_preset")}, []string{"ghs_preset"}},
+		{"preset token equals the job token", map[string][]byte{jobconfig.KeyConfig: []byte(cfg), jobconfig.KeyPresetToken: []byte("ghs_job")}, []string{"ghs_job"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var got []string
-			toks, _ := secretTokens(sec, nil, tc.endpoint, tc.presets)
+			toks, _ := secretTokens(&corev1.Secret{Data: tc.data}, nil)
 			for _, tk := range toks {
 				got = append(got, tk.Value)
 			}
@@ -298,11 +291,11 @@ func TestSecretTokensPresetRules(t *testing.T) {
 	}
 }
 
-// TestOrphanSecretTenantRule (Spec 5.5.8, Spec 5.10.6 orphan rows): an
-// orphan Pod and an orphan Secret have no row; the tenant comes from the
-// Secret label and the repository from config.json. The preset token is
-// revoked; a tenant credential of the preset form is not sent to the revoke.
-func TestOrphanSecretTenantRule(t *testing.T) {
+// TestOrphanSecretPresetKey (Spec 5.5.8, Spec 5.10.6 orphan rows): an
+// orphan Pod and an orphan Secret have no row. Adoption revokes the job
+// token of config.json and the preset token of the key preset-token; a
+// tenant credential of the preset form is not sent to the revoke.
+func TestOrphanSecretPresetKey(t *testing.T) {
 	h := newHarness(t, nil)
 	orphan := adoptablePod(t, h, queue.ActiveJob{JobID: [16]byte{7, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
 		TenantID: "coderpunch", Pool: "default", RepoFullName: "coderpunch/gone", Attempt: 1})
@@ -313,6 +306,7 @@ func TestOrphanSecretTenantRule(t *testing.T) {
 			`{"hostType":"github","matchHost":"https://api.github.com/repos/coderpunch/tools/","token":"tenant-pat"},` +
 			`{"hostType":"github","matchHost":"https://api.github.com/repos/coderpunch/renovate-config/","token":"ghs_preset_` +
 			sec.Labels[jobpod.LabelJob][:4] + `"}]}`)
+		sec.Data[jobconfig.KeyPresetToken] = []byte("ghs_preset_" + sec.Labels[jobpod.LabelJob][:4])
 		h.create(sec)
 	}
 	h.create(orphan)

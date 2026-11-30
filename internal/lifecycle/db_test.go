@@ -7,6 +7,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/plumbline/internal/dbtest"
 	"github.com/coderpunch/plumbline/internal/dispatch"
@@ -120,5 +122,42 @@ func TestDBStaleEpoch(t *testing.T) {
 	}
 	if h.secret(cl.JobID) != nil || h.pod(cl.JobID) != nil {
 		t.Fatal("objects under a stale epoch")
+	}
+}
+
+// TestDBStartContextEnds (Spec 3.4.2, Spec 3.3.14, Spec 5.10.6): the context
+// of a start ends during the Secret create (the term ended and the grace of
+// the dispatcher ran out). The fenced writes of queue.PG fail on an ended
+// context, so the release runs on a context of its own: the row is pending
+// again with the attempts of before the claim and no job_attempt row, not a
+// claimed row that the next adoption ends with infra-failure.
+func TestDBStartContextEnds(t *testing.T) {
+	h, cl := newDBHarness(t)
+	var before int64
+	h.env.Scan(`SELECT attempts - 1 FROM plumbline.job WHERE id = $1`, []any{cl.JobID}, &before)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.kube.PrependReactor("create", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		cancel()
+		return true, nil, context.Canceled
+	})
+	res, err := h.c.Start(ctx, h.f, cl, "default")
+	if res != dispatch.StartEnded || !errors.Is(err, queue.ErrNotLeader) {
+		t.Fatalf("Start = %v, %v; want %v, ErrNotLeader", res, err, dispatch.StartEnded)
+	}
+	var state string
+	var attempts int64
+	h.env.Scan(`SELECT state, attempts FROM plumbline.job WHERE id = $1`, []any{cl.JobID}, &state, &attempts)
+	if state != "pending" || attempts != before {
+		t.Fatalf("row %s with %d attempts, want pending with %d", state, attempts, before)
+	}
+	if n := h.env.Int(`SELECT count(*) FROM plumbline.job_attempt WHERE job_id = $1`, cl.JobID); n != 0 {
+		t.Fatalf("%d job_attempt rows, want 0", n)
+	}
+	if n := h.env.Int(`SELECT count(*) FROM plumbline.job_history WHERE id = $1`, cl.JobID); n != 0 {
+		t.Fatal("a history row")
+	}
+	if got := h.iss.revokedTokens(); len(got) != 2 {
+		t.Fatalf("revoked %v, want both tokens", got)
 	}
 }

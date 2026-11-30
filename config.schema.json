@@ -781,6 +781,8 @@
         },
         "jobPriorities": {
           "additionalProperties": {
+            "maximum": 1000000,
+            "minimum": 0,
             "type": "integer"
           },
           "type": "object"
@@ -797,6 +799,8 @@
           ]
         },
         "jobTimeoutMinutes": {
+          "maximum": 50,
+          "minimum": 1,
           "type": "integer"
         },
         "jobTokenGrace": {
@@ -1012,6 +1016,8 @@
             "type": "string"
           },
           "jobTimeoutMinutes": {
+            "maximum": 50,
+            "minimum": 1,
             "type": "integer"
           },
           "maxConcurrentJobs": {
@@ -1273,6 +1279,8 @@
             "type": "array"
           },
           "jobTimeoutMinutes": {
+            "maximum": 50,
+            "minimum": 1,
             "type": "integer"
           },
           "match": {

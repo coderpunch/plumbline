@@ -798,14 +798,14 @@ flowchart LR
 
 For each request, the role does these steps:
 
-1. Read the body up to 25 MiB. A larger body gets `413`. GitHub caps payloads at 25 MB (P2 §4.4; prototype:internal/httpserver/httpserver.go:L32).
+1. Read the body up to 25 MiB. A larger body gets `413`. A request whose `Content-Length` is above 25 MiB gets `413` before the read. GitHub caps payloads at 25 MB (P2 §4.4; prototype:internal/httpserver/httpserver.go:L32). Before the read, the request takes a part of the body budget: its `Content-Length`, or 25 MiB if the length is not known. The body budget is 64 MiB for each process. If the request cannot get its part within 2 s, it gets `503` and no row. (Design decision: the read comes before the signature check, so the budget limits the memory that a client without the secret can use.)
 2. Check `X-Hub-Signature-256`: the prefix `sha256=` and the hex HMAC-SHA256 of the raw body, with a constant-time comparison. A bad or absent signature gets `401` (prototype:internal/httpserver/httpserver.go:L34-L47).
 3. Read the headers `X-GitHub-Event` and `X-GitHub-Delivery`. If a header is absent or empty, answer `400`. Do not parse the body (ADR-029).
 4. Insert one row: delivery ID, platform, event and the raw body as bytes (`webhook_inbox.body`), with `ON CONFLICT (delivery_id) DO NOTHING`. The column `action` stays `NULL`. Send `NOTIFY plumbline_inbox` in the same transaction (I-06). [Section 3.3](03-data-model.md) gives the statement.
 5. Answer `202` with an empty JSON object. A duplicate delivery ID also gets `202`.
 6. If the insert fails, answer `503`. GitHub then shows the delivery as failed, and App Sync can ask for a redelivery (Section 4.2.6).
 
-The role reads no field of the body. It refuses a request only for its size (`413`), its signature (`401`) or a header (`400`). A body that is not JSON still gets `202` and an inbox row. The inbox worker handles it (Section 4.5.2). GitHub wants a `2XX` answer within 10 seconds (P1 §4.3). The insert is the only work of the request, so the answer is fast. (Inference.)
+The role reads no field of the body. It refuses a request only for its size (`413`), its signature (`401`), a header (`400`) or a full body budget (`503`). A body that is not JSON still gets `202` and an inbox row. The inbox worker handles it (Section 4.5.2). GitHub wants a `2XX` answer within 10 seconds (P1 §4.3). The insert is the only work of the request, so the answer is fast. (Inference.)
 
 | Setting | Default | Rule | Source |
 | --- | --- | --- | --- |
@@ -832,6 +832,7 @@ Suspect push (ADR-034, TM-28 of [Section 11.5](11-security.md)): a suspect push 
 - The inbox has no SQL access to body fields (ADR-029). Thus, the worker selects the rows with `event = 'pull_request'`, `action = 'closed'` and a `received_at` at most 10 minutes (initial) before or after the push. It parses the body of each row in memory and compares the fields.
 - The two deliveries can arrive in each order. Thus, the worker does the check when it maps the push. If it finds no such delivery, it does the check one more time after 60 s (initial). Only a miss of the second check counts.
 - The second check is a timer in the memory of the worker. At its start, a worker repeats the check for each such push that it mapped in the last 5 minutes (initial). A restart can thus count one push two times. The alert needs only the first count.
+- At most 2 checks read and parse the `pull_request` rows at the same time. The other checks wait. The worker does not drop a check. The worker reads and parses the rows one at a time. At its start, the worker starts each repeated check after a random delay of less than 60 s (initial). Thus, the checks of a burst do not all occur at the same time (design decision).
 - A repository with branch automerge gives such pushes in normal work (Section 4.5.6). The runbook of the alert covers this case ([Section 10.5](10-operations.md)).
 
 The map runs in `plumbline-api`, not in the controller. Thus, the holder of the App key never parses a webhook payload (ADR-013). The API role reads the bot identity from the `platform` row that the controller writes.
@@ -1181,7 +1182,7 @@ OD-1 tells Plumbline to port the webhook map of the prototype. This table gives 
 | Installation jobs (one run over all repositories) | L426-L436 | Change: `app-sync` and one job for each repository |
 | Tests | hook_test.go | Port all cases. Change the expected reasons. Add cases for the new rows. |
 
-The prototype answers `500` when an enqueue fails (prototype:internal/httpserver/httpserver.go:L180-L189). Plumbline answers `503` only when the inbox insert fails. The map runs later (Section 4.5.1).
+The prototype answers `500` when an enqueue fails (prototype:internal/httpserver/httpserver.go:L180-L189). Plumbline answers `503` only when the inbox insert fails or the body budget stays full for 2 s (Section 4.5.1). The map runs later (Section 4.5.1).
 
 ### 4.5.10 GitLab and Bitbucket Data Center event maps (M7, U-03)
 

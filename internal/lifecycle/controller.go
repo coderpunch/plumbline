@@ -42,6 +42,10 @@ type Controller struct {
 	seq      uint64
 	adopting int
 	touched  map[uuid.UUID]uint64
+	// chunkCap is pendingChunkBytes; a test makes it smaller.
+	chunkCap int
+	// revokes tracks the revokes in back-off for StopRevokes (Spec 5.5.3).
+	revokes *revokeSet
 }
 
 // Adopted returns a channel that is closed when Run of the term with this

@@ -270,7 +270,7 @@ The `Link` URL is relative. It keeps all query parameters of the request and cha
 | `getOrgRepos` | Full name, A to Z | (`full_name_lower`, `id`) | OA |
 | `getRepoJobs` | `addedAt`, newest first | (`added_at`, `id`), newest first | OA |
 | `getOrgRateLimitSnapshots` | Name, A to Z; with `sort=usage`, highest core usage first | (`usage`, `name_lower`, `id`) | OA |
-| `getJobQueue` | Active jobs by `startedAt`, then `pending` jobs in claim order | (`group`, `priority`, `added_at`, `id`) | Extension |
+| `getJobQueue` | Active jobs by `startedAt`, then `pending` jobs in claim order | (`group`, `priority`, `order_at`, `id`) | Extension |
 | `getTaskQueue` | Priority, highest first, then `addedAt` | (`priority`, `added_at`, `id`) | Extension |
 | `GET /plumbline/v1/audit` (Section 7.4) | `id`, newest first | (`id`) | Extension |
 | `getPullRequests` | `prNumber`, highest first | — | None, as in OA (EE-145) |
@@ -956,7 +956,7 @@ Each `PUT` has the header `Plumbline-Content-SHA256` with the lowercase hex SHA-
 
   Check 1 is a second guard after a retry. The retry revokes the token of the old attempt ([Section 3.3](03-data-model.md)), but an upload can start before the revoke. [Section 6.2](06-depot.md) gives the two generations of `depot-state` (EE-233). After a stored upload, the API sets `job_result.repo_cache_stored`.
 
-A `plumbline-api` replica holds the upload bodies of at most 512 MiB in memory at one time. An upload reserves the limit of its kind (two times the limit for a repository cache) before it reads its body, and waits while the budget is used. (Design decision.)
+A `plumbline-api` replica holds the upload bodies and the restored repository caches of at most 512 MiB in memory at one time. An upload reserves the limit of its kind (two times the limit for a repository cache) before it reads its body. A restore of the repository cache reserves the decoded size and two times the stored size before it reads the stored copy, and keeps the reservation until the response ends. A request waits while the budget is used. (Design decision.)
 
 ### Cancel and the job API
 

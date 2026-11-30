@@ -104,7 +104,9 @@ if [ -n "${PLUMBLINE_REPO_CACHE_FILE:-}" ]; then
   [[ "${PLUMBLINE_CACHE_RESTORE_TIMEOUT:-}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && \
     [[ "${PLUMBLINE_CACHE_UPLOAD_ATTEMPTS:-}" =~ ^[1-9][0-9]*$ ]] || \
     { say 50 "job settings of the repository cache are absent or not valid"; exit 80; }
-  code="$(curl -sS --proto '=https' --max-time "$PLUMBLINE_CACHE_RESTORE_TIMEOUT" --retry 2 --retry-connrefused --compressed \
+  # The time limit is for the GET with its new tries: curl applies --max-time to each try.
+  code="$(timeout --foreground "$PLUMBLINE_CACHE_RESTORE_TIMEOUT" \
+    curl -sS --proto '=https' --max-time "$PLUMBLINE_CACHE_RESTORE_TIMEOUT" --retry 2 --retry-connrefused --compressed \
     -H @<(auth) -o "$WORK/cache.in" -w '%{http_code}' "$JOB_API/job/v1/repo-cache")" || code=000
   case "$code" in
     200) mkdir -p "$(dirname "$PLUMBLINE_REPO_CACHE_FILE")" && mv "$WORK/cache.in" "$PLUMBLINE_REPO_CACHE_FILE"
@@ -123,6 +125,9 @@ else
   /usr/local/sbin/renovate &
 fi
 pid=$!
+# A SIGTERM after the check above and before the fork reached the group before the CLI existed.
+# Send it again to the whole group: the launcher runs Node.js as its child. The trap records it again.
+if [ "$term" -eq 1 ]; then kill -TERM 0 2>/dev/null; fi
 rc=0
 wait "$pid" || rc=$?
 while [ "$rc" -gt 128 ] && kill -0 "$pid" 2>/dev/null; do
@@ -151,16 +156,31 @@ printf '{"exitCode":%d,"sigterm":%s,"disks":[%s]}\n' "$rc" "$sig" "$disks" > "$W
 # 7. Upload the results with size caps. The job API applies the same caps. The uploads share one
 #    deadline: 300 s after the start of this step, or 20 s after SIGTERM if that is earlier.
 readonly UPLOAD_END=$((SECONDS + 300))
-upload_left() { # the seconds until the shared deadline of the uploads
+upload_left() { # sets left to the seconds until the shared deadline of the uploads (no subshell)
   local end="$UPLOAD_END"
   if [ "$term" -eq 1 ] && [ $((term_at + 20)) -lt "$end" ]; then end=$((term_at + 20)); fi
-  echo $((end - SECONDS))
+  left=$((end - SECONDS))
+}
+# dumb-init sends SIGTERM to the whole process group, and a helper that it stops leaves a cut
+# file (a cut gzip stream gets HTTP 400 and no new try). So the helpers that make the body run
+# in a subshell that ignores SIGTERM, and Node.js, which resets that at its start, in its own
+# session. wait returns at the signal, so the trap records its time at once.
+shielded() { # $@ a function or a command; returns its exit code
+  local pid rc=0
+  ( trap '' TERM; "$@" ) &
+  pid=$!
+  wait "$pid" || rc=$?
+  while [ "$rc" -gt 128 ] && kill -0 "$pid" 2>/dev/null; do
+    rc=0
+    wait "$pid" || rc=$?
+  done
+  return "$rc"
 }
 # redact replaces each line of the Secret key redact with **redacted**, the text of the CLI.
 # Node.js is the runtime of the CLI in the image (renovate/tools/docker/Dockerfile:L99-L102).
 redact() { # $1 file, changed in place
   [ -s "$JOB_DIR/redact" ] || return 0
-  /usr/local/renovate/node -e '
+  setsid -w /usr/local/renovate/node -e '
     const fs = require("fs");
     // Longest first: a value that is a part of a longer value must not cut the longer one.
     const values = fs.readFileSync(process.argv[1], "utf8").split("\n").filter((v) => v.length >= 8)
@@ -169,59 +189,88 @@ redact() { # $1 file, changed in place
     for (const v of values) text = text.split(v).join("**redacted**");
     fs.writeFileSync(process.argv[2], text);' "$JOB_DIR/redact" "$1"
 }
-put() { # $1 API path, $2 file, $3 cap in bytes, $4 options: "tail" keeps the end of a large file, "redact",
-         # $5 tries (default 0: no limit but the deadline). Only a timeout, a connection error
-         # and 408/429/5xx get a new try, after 2 s, 4 s, 8 s, then each 15 s.
-  local path="$1" file="$2" cap="$3" opts=" ${4:-} " tries="${5:-0}" size sha left try=0 pause=2 code=000 extra=()
-  [ -s "$file" ] || return 0
-  size="$(stat -c %s "$file")"
+prepare() { # $1 API path, $2 file, $3 cap in bytes, $4 options. It writes put.gz and put.sha.
+             # Exit 0: ready; 3: ready and cut (Plumbline-Truncated); 4: skipped, with a warning;
+             # 5: a helper failed.
+  local path="$1" file="$2" cap="$3" opts="$4" size trunc=0
+  size="$(stat -c %s "$file")" || return 5
   # A cut can fall inside a line and inside a redact value. No value holds a line feed,
   # so the kept end starts after the first line feed: it holds no part of a cut value.
   if [ "$size" -gt "$cap" ]; then
-    if [[ "$opts" != *" tail "* ]]; then say 40 "upload $path skipped: over the size cap"; return 0; fi
+    if [[ "$opts" != *" tail "* ]]; then say 40 "upload $path skipped: over the size cap"; return 4; fi
     tail -c "$cap" "$file" | tail -n +2 > "$WORK/put.raw"
-    extra=(-H 'Plumbline-Truncated: true')
+    [ "${PIPESTATUS[*]}" = "0 0" ] || return 5
+    trunc=1
   else
-    cp "$file" "$WORK/put.raw"
+    cp "$file" "$WORK/put.raw" || return 5
   fi
   if [[ "$opts" == *" redact "* ]] && ! redact "$WORK/put.raw"; then
-    rm -f "$WORK/put.raw"; say 40 "upload $path skipped: the redaction failed"; return 0
+    say 40 "upload $path skipped: the redaction failed"; return 4
   fi
   # **redacted** is longer than a value of 8 to 11 bytes: the redacted text can pass the cap.
-  if [ "$(stat -c %s "$WORK/put.raw")" -gt "$cap" ]; then
-    if [[ "$opts" != *" tail "* ]]; then rm -f "$WORK/put.raw"; say 40 "upload $path skipped: over the size cap"; return 0; fi
-    tail -c "$cap" "$WORK/put.raw" | tail -n +2 > "$WORK/put.cut"; mv "$WORK/put.cut" "$WORK/put.raw"
-    extra=(-H 'Plumbline-Truncated: true')
+  size="$(stat -c %s "$WORK/put.raw")" || return 5
+  if [ "$size" -gt "$cap" ]; then
+    if [[ "$opts" != *" tail "* ]]; then say 40 "upload $path skipped: over the size cap"; return 4; fi
+    tail -c "$cap" "$WORK/put.raw" | tail -n +2 > "$WORK/put.cut"
+    [ "${PIPESTATUS[*]}" = "0 0" ] && mv "$WORK/put.cut" "$WORK/put.raw" || return 5
+    trunc=1
   fi
-  if [ ! -s "$WORK/put.raw" ]; then
-    rm -f "$WORK/put.raw"; say 40 "upload $path skipped: no whole line in the kept end"; return 0
-  fi
-  sha="$(sha256sum "$WORK/put.raw" | cut -d' ' -f1)"
-  gzip -c "$WORK/put.raw" > "$WORK/put.gz"
-  while left="$(upload_left)"; [ "$left" -gt 0 ]; do
+  if [ ! -s "$WORK/put.raw" ]; then say 40 "upload $path skipped: no whole line in the kept end"; return 4; fi
+  sha256sum "$WORK/put.raw" | cut -d' ' -f1 > "$WORK/put.sha"
+  [ "${PIPESTATUS[*]}" = "0 0" ] || return 5
+  gzip -c "$WORK/put.raw" > "$WORK/put.gz" && gzip -t "$WORK/put.gz" || return 5
+  return $((trunc * 3))
+}
+put() { # $1 API path, $2 file, $3 cap in bytes, $4 options: "tail" keeps the end of a large file, "redact",
+         # "noterm" makes no try after SIGTERM; $5 tries (default 0: no limit but the deadline). Only
+         # a timeout, a connection error and 408/429/5xx get a new try, after 2 s, 4 s, 8 s, then each 15 s.
+  local path="$1" file="$2" cap="$3" opts=" ${4:-} " tries="${5:-0}" sha left try=0 pause=2 code=000 prep made=0 extra=()
+  [ -s "$file" ] || return 0
+  # A failed preparation (a helper that failed or was stopped) runs again once.
+  while prep=0; shielded prepare "$path" "$file" "$cap" "$opts" || prep=$?; [ "$prep" -ne 0 ] && [ "$prep" -ne 3 ]; do
+    made=$((made + 1))
+    upload_left
+    if [ "$prep" -eq 4 ] || [ "$made" -ge 2 ] || [ "$left" -le 0 ]; then
+      rm -f "$WORK/put.raw" "$WORK/put.cut" "$WORK/put.sha" "$WORK/put.gz"
+      [ "$prep" -eq 4 ] || say 40 "upload $path skipped: the preparation of the file failed"
+      return 0
+    fi
+  done
+  [ "$prep" -eq 3 ] && extra=(-H 'Plumbline-Truncated: true')
+  read -r sha < "$WORK/put.sha"
+  while upload_left; [ "$left" -gt 0 ]; do
+    if [[ "$opts" == *" noterm "* ]] && [ "$term" -eq 1 ]; then code=sigterm; break; fi
     try=$((try + 1))
     code="$(curl -sS --proto '=https' --max-time "$left" \
       -H @<(auth) -H 'Content-Type: application/octet-stream' -H 'Content-Encoding: gzip' \
       -H "Plumbline-Content-SHA256: $sha" "${extra[@]}" \
       -T "$WORK/put.gz" -o /dev/null -w '%{http_code}' "$JOB_API$path")" || code=000
     case "$code" in 2??) break ;; 000|408|429|5??) ;; *) break ;; esac
-    { [ "$tries" -eq 0 ] || [ "$try" -lt "$tries" ]; } && [ "$(upload_left)" -gt "$pause" ] || break
+    { [ "$tries" -eq 0 ] || [ "$try" -lt "$tries" ]; } && upload_left && [ "$left" -gt "$pause" ] || break
     sleep "$pause"
     pause=$((pause < 8 ? pause * 2 : 15))
   done
-  rm -f "$WORK/put.raw" "$WORK/put.gz"
-  case "$code" in 2??) ;; *) say 40 "upload $path failed with HTTP $code after $try tries" ;; esac
+  rm -f "$WORK/put.raw" "$WORK/put.sha" "$WORK/put.gz"
+  case "$code" in
+    2??) ;;
+    sigterm) say 40 "upload $path stopped: SIGTERM after $try tries" ;;
+    *) say 40 "upload $path failed with HTTP $code after $try tries" ;;
+  esac
 }
 put /job/v1/stats "$WORK/stats.json" 65536
 put /job/v1/log "$LOG_FILE" "$PLUMBLINE_LOG_MAX_BYTES" "tail redact"
 put /job/v1/report "$PLUMBLINE_REPORT_FILE" "$PLUMBLINE_REPORT_MAX_BYTES" redact
-if [ -n "${PLUMBLINE_REPO_CACHE_FILE:-}" ] && [ "$term" -eq 0 ] && \
+# The cache never goes up after SIGTERM: the hash runs shielded (a stopped hash would look like a
+# change), and put with noterm makes no try after the signal, also no new try after a stopped curl.
+cache_sha() { sha256sum "$PLUMBLINE_REPO_CACHE_FILE" | cut -d' ' -f1 > "$WORK/cache.sha"; [ "${PIPESTATUS[*]}" = "0 0" ]; }
+if [ -n "${PLUMBLINE_REPO_CACHE_FILE:-}" ] && [ -s "$PLUMBLINE_REPO_CACHE_FILE" ] && [ "$term" -eq 0 ] && \
    { [ "$rc" -eq 0 ] || grep -q '"msg":"Repository finished"' "$LOG_FILE" 2>/dev/null; }; then
-  if [ -s "$PLUMBLINE_REPO_CACHE_FILE" ] && \
-     [ "$(sha256sum "$PLUMBLINE_REPO_CACHE_FILE" | cut -d' ' -f1)" = "$restored_sha" ]; then
+  if ! shielded cache_sha || ! read -r now < "$WORK/cache.sha"; then
+    say 40 "upload /job/v1/repo-cache skipped: the hash of the file failed"
+  elif [ "$now" = "$restored_sha" ]; then
     say 30 "repository cache did not change; no upload"
   else
-    put /job/v1/repo-cache "$PLUMBLINE_REPO_CACHE_FILE" "$PLUMBLINE_CACHE_MAX_BYTES" "" "$PLUMBLINE_CACHE_UPLOAD_ATTEMPTS"
+    put /job/v1/repo-cache "$PLUMBLINE_REPO_CACHE_FILE" "$PLUMBLINE_CACHE_MAX_BYTES" noterm "$PLUMBLINE_CACHE_UPLOAD_ATTEMPTS"
   fi
 fi
 

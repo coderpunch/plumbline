@@ -17,6 +17,7 @@ var oldLogKeys = map[string]string{
 	"job":        "job_id",
 	"repository": "repo",
 	"delivery":   "delivery_id",
+	"guid":       "delivery_id", // the X-GitHub-Delivery GUID (webhook_inbox.delivery_id)
 	"task":       "task_id",
 	"epoch":      "lease_epoch",
 	"err":        "error",

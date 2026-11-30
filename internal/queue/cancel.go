@@ -162,11 +162,6 @@ func (q *PG) CancelPending(ctx context.Context, id uuid.UUID, actor string) (boo
 // jobRowSQL finds the row of a job, in any state (RequestCancel).
 const jobRowSQL = `SELECT 1 FROM plumbline.job WHERE id = $1`
 
-// ErrNoJobRow is the error of RequestCancel for a job that has no row in
-// plumbline.job: it ended (or never existed) after the caller read its
-// state. No request row is inserted. The caller reads the state again.
-var ErrNoJobRow = errors.New("queue: the job has no row in plumbline.job")
-
 // RequestCancel implements Queue (Spec 3.3.9, Spec 5.10.1): a cancel request
 // with the reason user for an active job, and a wake-up of the controller.
 func (q *PG) RequestCancel(ctx context.Context, id uuid.UUID, actor string) error {

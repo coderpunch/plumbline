@@ -168,7 +168,10 @@ func TestST07AdmissionPolicy(t *testing.T) {
 			ctr(p).Image, ini(p).Image = img, img
 		}},
 		{"full image of a pool not in the list", func(p *corev1.Pod) {
-			img := strings.Replace(kt.jobImage, ":45.3.2@", ":45.3.2-full@", 1)
+			// The -full variant of the tag of the stub (Spec 5.3.1), so the
+			// case follows a Renovate update of the pin (Spec 5.3.6).
+			ref, digest, _ := strings.Cut(kt.jobImage, "@")
+			img := ref + "-full@" + digest
 			ctr(p).Image, ini(p).Image = img, img
 		}},
 		{"init image differs", func(p *corev1.Pod) {

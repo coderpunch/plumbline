@@ -13,13 +13,9 @@ import (
 	"time"
 
 	cron "github.com/netresearch/go-cron"
-)
 
-// parser is netresearch/go-cron v0.19.0 with five fields and the option
-// DowOrDom: a day-of-month field and a day-of-week field match with OR
-// (Spec 4.4.3, P3 §4.2). Descriptors, L, #, W and the seconds field are not
-// enabled, so the parser refuses them too.
-var parser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.DowOrDom)
+	"github.com/coderpunch/plumbline/internal/cronexpr"
+)
 
 var fieldNames = []string{"minute", "hour", "day of month", "month", "day of week"}
 
@@ -65,13 +61,10 @@ func ParseCron(expr string, loc *time.Location) (*Cron, error) {
 				expr, fieldNames[i], f)
 		}
 	}
-	sched, err := parser.Parse(strings.Join(fields, " "))
+	// The parser of the configuration loader too (Spec 4.4.3, Spec 9.8).
+	spec, err := cronexpr.Parse(strings.Join(fields, " "))
 	if err != nil {
 		return nil, fmt.Errorf("cron %q: %w", expr, err)
-	}
-	spec, ok := sched.(*cron.SpecSchedule)
-	if !ok {
-		return nil, fmt.Errorf("cron %q: not a field schedule", expr)
 	}
 	if loc == nil {
 		loc = time.UTC

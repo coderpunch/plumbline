@@ -266,7 +266,7 @@ func TestInstrument(t *testing.T) {
 		}
 		_ = resp.Body.Close()
 	}
-	if v := counterValue(t, m.HTTPRequests.WithLabelValues(ListenerAPI, "GET /items/{id}", "GET", "418")); v != 2 {
+	if v := counterValue(t, m.HTTPRequests.WithLabelValues(ListenerAPI, "/items/{id}", "GET", "418")); v != 2 {
 		t.Errorf("route template count %v, want 2", v)
 	}
 	if v := counterValue(t, m.HTTPRequests.WithLabelValues(ListenerAPI, RouteOther, "GET", "404")); v != 1 {
@@ -278,7 +278,7 @@ func TestInstrument(t *testing.T) {
 	if strings.Contains(logBuf.String(), "secret-value") || strings.Contains(logBuf.String(), "/items/1") {
 		t.Errorf("the request log has the path or a query value: %s", logBuf.String())
 	}
-	if !strings.Contains(logBuf.String(), `"route":"GET /items/{id}"`) {
+	if !strings.Contains(logBuf.String(), `"route":"/items/{id}"`) {
 		t.Errorf("the request log has no route template: %s", logBuf.String())
 	}
 	// Spec 10.6 rule 3: one line for each request; a RouteSkip handler
@@ -292,6 +292,42 @@ func TestInstrument(t *testing.T) {
 // a client, for example a job, cannot add label values). net/http accepts
 // any token as a method; each method outside the standard set counts as
 // other.
+// TestPatternRoute: Spec 10.4.2 "route is the route template, not the
+// path"; Spec 10.3 measures the webhook target with route="/webhook". The
+// label is thus the path template of the mux pattern, without the method
+// and the host, the same form as the job API and the REST API write.
+func TestPatternRoute(t *testing.T) {
+	for _, c := range []struct{ pattern, want string }{
+		{"", RouteOther},
+		{"POST /webhook", "/webhook"},
+		{"GET /metrics", "/metrics"},
+		{"GET /livez", "/livez"},
+		{"GET /items/{id}", "/items/{id}"},
+		{"/webhook", "/webhook"},
+		{"example.com/x/{y...}", "/x/{y...}"},
+		{"GET example.com/x", "/x"},
+		{"GET /", "/"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Pattern = c.pattern
+		if got := PatternRoute(r); got != c.want {
+			t.Errorf("PatternRoute(%q) = %q, want %q", c.pattern, got, c.want)
+		}
+	}
+	// Through a mux: the label of a POST to /webhook is "/webhook".
+	reg := prometheus.NewRegistry()
+	m, err := metrics.NewCommon(reg, metrics.Info{Role: "webhook", Version: "1", Revision: "r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /webhook", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) })
+	Instrument(ListenerAPI, m, nil, false, nil, mux).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/webhook", nil))
+	if v := counterValue(t, m.HTTPRequests.WithLabelValues(ListenerAPI, "/webhook", "POST", "202")); v != 1 {
+		t.Errorf("route=\"/webhook\" count %v, want 1 (Spec 10.3)", v)
+	}
+}
+
 func TestInstrumentMethodLabel(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	m, err := metrics.NewCommon(reg, metrics.Info{Role: "api", Version: "1", Revision: "r"})
