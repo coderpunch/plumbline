@@ -242,3 +242,80 @@ func TestValuesSchemaClosed(t *testing.T) {
 	}
 	walk("", doc)
 }
+
+// configSchemaFile is the one JSON Schema of the YAML file in the
+// repository (Spec 9.8 "Schema").
+const configSchemaFile = "../config.schema.json"
+
+// fileSchema returns config.schema.json: the schema of the YAML file of Spec
+// 9.2 from the Go types of internal/config, without the two chart keys.
+func fileSchema(t *testing.T) map[string]any {
+	t.Helper()
+	s := normalize(t, configSchema()).(map[string]any)
+	props := s["properties"].(map[string]any)
+	delete(props, "existingConfigMap")
+	delete(props, "checksum")
+	s["$schema"] = "http://json-schema.org/draft-07/schema#" // as values.schema.json
+	s["$id"] = "https://github.com/coderpunch/plumbline/config.schema.json"
+	s["description"] = "The YAML file of Spec 9.2 (generated from internal/config by charts/schema_test.go)"
+	return s
+}
+
+// TestConfigSchemaFile checks Spec 9.8 "Schema": the repository has one JSON
+// Schema of the file, config.schema.json, made from the Go types that the
+// binary checks at start (the single source of the key rules), and the
+// property config of the chart values.schema.json is a copy of it with the
+// chart keys existingConfigMap and checksum. go test ./charts -run
+// TestConfigSchemaFile -update rewrites the file.
+func TestConfigSchemaFile(t *testing.T) {
+	want := fileSchema(t)
+	if *update {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(want); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(configSchemaFile, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	raw, err := os.ReadFile(configSchemaFile)
+	if err != nil {
+		t.Fatalf("%v; run go test ./charts -run TestConfigSchemaFile -update", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("%s: %v", configSchemaFile, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s differs from internal/config; run go test ./charts -run TestConfigSchemaFile -update", configSchemaFile)
+	}
+
+	// The chart copy: config.schema.json plus the two chart keys.
+	vraw, err := os.ReadFile(valuesSchemaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(vraw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	copyOf := normalize(t, doc["properties"].(map[string]any)["config"]).(map[string]any)
+	cprops := copyOf["properties"].(map[string]any)
+	for _, k := range []string{"existingConfigMap", "checksum"} {
+		if _, ok := cprops[k]; !ok {
+			t.Errorf("the chart copy has no chart key %s", k)
+		}
+		delete(cprops, k)
+	}
+	for _, k := range []string{"$schema", "$id", "description", "default"} {
+		delete(copyOf, k)
+		delete(got, k)
+	}
+	if !reflect.DeepEqual(copyOf, got) {
+		t.Error("the property config of values.schema.json is not a copy of config.schema.json (Spec 9.8)")
+	}
+}

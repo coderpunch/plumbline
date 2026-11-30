@@ -176,3 +176,74 @@ func TestRegistryDigestCheck(t *testing.T) {
 		t.Errorf("a changed body passed: %v", err)
 	}
 }
+
+// TestRegistryNeedsCredentials is D-6 (Spec 5.3.2 steps 1 and 4, ADR-035):
+// version 1 reads a pool image without credentials. An image that the
+// registry gives only with credentials is image-refused, with a message that
+// names the cause, and is not read again. A token service that fails for
+// another cause is a read failure that is tried again.
+func TestRegistryNeedsCredentials(t *testing.T) {
+	const repoPath = "/v2/coderpunch/private-job/manifests/"
+	tests := []struct {
+		name      string
+		token     int    // the status of the token service
+		challenge string // the WWW-Authenticate header of the registry; "" with the realm
+		registry  int    // the status of the registry with the anonymous token
+		refused   bool   // image-refused (true) or a read failure that is retried
+	}{
+		{"token service 401", http.StatusUnauthorized, "", 0, true},
+		{"token service 403", http.StatusForbidden, "", 0, true},
+		{"anonymous token refused", http.StatusOK, "", http.StatusUnauthorized, true},
+		{"registry 403", http.StatusOK, "", http.StatusForbidden, true},
+		{"basic challenge", 0, `Basic realm="registry"`, 0, true},
+		{"token service 503", http.StatusServiceUnavailable, "", 0, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var srv *httptest.Server
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /token", func(w http.ResponseWriter, _ *http.Request) {
+				if tc.token != http.StatusOK {
+					w.WriteHeader(tc.token)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]string{"token": "anon-token"})
+			})
+			mux.HandleFunc("GET "+repoPath+"{digest}", func(w http.ResponseWriter, req *http.Request) {
+				if req.Header.Get("Authorization") == "Bearer anon-token" {
+					w.WriteHeader(tc.registry)
+					return
+				}
+				ch := tc.challenge
+				if ch == "" {
+					ch = `Bearer realm="` + srv.URL + `/token",service="fake",scope="repository:coderpunch/private-job:pull"`
+				}
+				w.Header().Set("WWW-Authenticate", ch)
+				w.WriteHeader(http.StatusUnauthorized)
+			})
+			srv = httptest.NewTLSServer(mux)
+			t.Cleanup(srv.Close)
+			host := strings.TrimPrefix(srv.URL, "https://")
+			ref := host + "/coderpunch/private-job:45.3.2@" + digestOf([]byte("private"))
+			ri := NewRegistryImages(&config.Config{Pools: []config.Pool{{Name: "p", Image: ref}}},
+				srv.Client(), "https", slog.New(slog.DiscardHandler))
+			ri.checkAll(context.Background(), false)
+			if ri.Supported("p") {
+				t.Fatal("a pool whose image needs credentials is usable")
+			}
+			if got := ri.failed["p"]; got == tc.refused {
+				t.Fatalf("retried = %v, want %v", got, !tc.refused)
+			}
+			if !tc.refused {
+				return
+			}
+			err := ri.results["p"]
+			if err == nil || !strings.Contains(err.Error(), "needs credentials") || !strings.Contains(err.Error(), "must be public") {
+				t.Errorf("message %v: it must tell that the image needs credentials", err)
+			}
+			if strings.Contains(err.Error(), "anon-token") {
+				t.Error("the message names the token")
+			}
+		})
+	}
+}

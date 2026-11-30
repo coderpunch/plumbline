@@ -63,6 +63,16 @@ var ExecOptions = []string{
 	"allowCustomJuliaRegistries",
 }
 
+// TLSOffEnvNames are the environment names that turn TLS verification off
+// (Spec 11.8.3, EE-235). Plumbline has no such switch: a layer that sets one
+// in customEnvVariables or env stops the start.
+var TLSOffEnvNames = []string{"NODE_TLS_REJECT_UNAUTHORIZED", "GIT_SSL_NO_VERIFY"}
+
+// envObjectOptions are the options whose object keys are environment names
+// of the child processes of the CLI (Spec 11.8.3: "customEnvVariables or
+// another configuration layer").
+var envObjectOptions = []string{"customEnvVariables", "env"}
+
 // IsExecConfig reports an exec pool: allowedCommands or
 // allowedUnsafeExecutions not empty, or allowScripts or allowPlugins true
 // (Spec 9.5).
@@ -115,6 +125,15 @@ func CheckLayerPolicy(layer Layer, path string, rc RenovateConfig) []Problem {
 				}
 			case k == "hostRules":
 				out = append(out, checkLayerHostRules(kp, obj[k])...)
+			}
+			if contains(envObjectOptions, k) {
+				if env, ok := obj[k].(map[string]any); ok {
+					for _, name := range TLSOffEnvNames {
+						if _, set := env[name]; set {
+							add(kp+"."+name, "%s turns TLS verification off; Plumbline has no such switch, add a CA bundle instead (Spec 11.8.3, EE-235)", name)
+						}
+					}
+				}
 			}
 		}
 		if layer == LayerPool {

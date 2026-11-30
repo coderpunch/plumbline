@@ -122,8 +122,14 @@ func NewKubeAPIGate(clock Clock) *KubeAPIGate {
 
 // Observe counts one call to the API server. A failed call (IsAPIUnavailable)
 // counts towards the close; each other result is an answer and ends the row
-// of failures. An answer does not open a closed gate: only a probe does.
+// of failures. An answer does not open a closed gate: only a probe does. A
+// call that this process cancelled itself (context.Canceled, also inside the
+// *url.Error of client-go) is neither: Spec 4.9.2 counts only a timeout, a
+// connection error, or an answer 429 or 5xx.
 func (g *KubeAPIGate) Observe(err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	if IsAPIUnavailable(err) {
 		g.Failed()
 		return
@@ -160,7 +166,8 @@ func (g *KubeAPIGate) ProbeDue() bool {
 }
 
 // Probe runs probe if a probe is due and opens the gate if the API server
-// answered. It reports whether the gate opened.
+// answered. It reports whether the gate opened. A probe that this process
+// cancelled (ctx ended, or context.Canceled) does not open the gate.
 //
 // Design choice: a probe is good when the API server answered, also with an
 // error status below 500 other than 429 (for example 403): the gate is about
@@ -172,10 +179,10 @@ func (g *KubeAPIGate) Probe(ctx context.Context, probe func(context.Context) err
 	g.mu.Lock()
 	g.lastProbe = g.clock.Now()
 	g.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, kubeProbeTimeout)
-	err := probe(ctx)
+	pctx, cancel := context.WithTimeout(ctx, kubeProbeTimeout)
+	err := probe(pctx)
 	cancel()
-	if IsAPIUnavailable(err) {
+	if IsAPIUnavailable(err) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
 		return false
 	}
 	g.mu.Lock()

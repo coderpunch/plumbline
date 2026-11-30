@@ -1,0 +1,122 @@
+# Reviewed classes of the global-only options of the CLI 45.3.2 (CT-07, Spec 13.2).
+# One line: <option> <class> [# note]. The classes:
+#   exec     an option that lets job code run: config.ExecOptions, pool layer only (Spec 5.4.5, Spec 9.5)
+#   fixed    a fixed key of config.json: config.FixedKeys (Spec 5.4.1)
+#   refused  refused in every layer (Spec 5.4.1, Spec 9.5)
+#   other    reviewed: no exec option by the table of Spec 5.4.5
+# The test fails when the CLI has a global-only option without a line here, or a line
+# names an option that the CLI no longer has. A note "review:" marks an option that
+# the owner checks against Spec 5.4.5 at this pin.
+allowCustomCrateGitRegistries exec
+allowCustomJuliaRegistries exec
+allowedCommands exec
+allowedEnv exec
+allowedHeaders other  # no code run; HTTP headers that the repository configuration can set
+allowedUnsafeExecutions exec
+allowInternal other
+allowPlugins exec
+allowScripts exec
+allowShellExecutorForPostUpgradeCommands exec
+autodiscover fixed
+autodiscoverFilter refused
+autodiscoverNamespaces other
+autodiscoverProjects other
+autodiscoverRepoOrder other
+autodiscoverRepoSort other
+autodiscoverTopics other
+baseDir fixed
+bbUseDevelopmentBranch other
+binarySource fixed
+cacheDir fixed
+cacheHardTtlMinutes fixed
+cachePrivatePackages fixed
+cacheTtlOverride other
+checkedBranches fixed
+configFileNames other
+configValidationError other
+containerbaseDir refused
+customEnvVariables exec
+deleteAdditionalConfigFile other
+deleteConfigFile other
+detectGlobalManagerConfig other
+detectHostRulesFromEnv exec
+dockerChildPrefix other  # no code run; binarySource is never docker
+dockerCliOptions other  # review: options of docker run; binarySource is never docker (Spec 5.4.5)
+dockerMaxPages other
+dockerSidecarImage refused
+dockerUser other  # review: user of docker run; binarySource is never docker (Spec 5.4.5)
+dryRun fixed
+encryptedWarning other
+endpoint fixed
+executionTimeout other
+exitCodeForErrors fixed
+exposeAllEnv exec
+force other
+forceCli other
+forkCreation other
+forkOrg other
+forkToken other
+githubTokenWarn other
+gitNoVerify other  # review: git hooks of commit and push
+gitPrivateKey other
+gitPrivateKeyPassphrase other
+gitTimeout other
+gitUrl other
+globalExtends other
+goEnvFromHostRules other  # review: experimental; GOPRIVATE and GOINSECURE from host rules for go commands
+httpCacheTtlDays other
+ignorePrAuthor other
+includeMirrors other
+inheritConfig other
+inheritConfigFileName other
+inheritConfigRepoName other
+inheritConfigStrict other
+inheritConfigTrusted other  # review: experimental; trusts the inherited configuration of the organization
+internalHostAccess fixed
+logContext other
+mergeConfidenceDatasources other
+mergeConfidenceEndpoint fixed
+migratePresets other
+onboarding other
+onboardingAutoCloseAge other
+onboardingBranch other
+onboardingCommitMessage other
+onboardingConfig other
+onboardingConfigFileName other
+onboardingNoDeps other
+onboardingPrTitle other
+onboardingRebaseCheckbox other
+optimizeForDisabled other
+password other
+persistRepoData other
+platform fixed
+prCacheSyncMaxPages other
+prCommitsPerRunLimit other
+presetCachePersistence other
+privateKey refused
+privateKeyOld refused
+privateKeyPath other  # review: reads a key file of the VM
+privateKeyPathOld other  # review: reads a key file of the VM
+processEnv other  # review: the process environment of child processes; not in the exec table of Spec 5.4.5
+productLinks other
+rebaseAllOpenBranches other
+redisPrefix fixed
+redisUrl refused
+reportFormatting other
+reportPath fixed
+reportType fixed
+repositories fixed
+repositoryCache fixed
+repositoryCacheForceLocal other
+repositoryCacheType fixed
+requireConfig other
+s3Endpoint other
+s3PathStyle other
+secrets refused
+token fixed
+unicodeEmoji other
+useCloudMetadataServices other  # review: reads the cloud metadata service of the VM (Spec 5.4.5 'read more of the VM')
+userAgent other
+username fixed
+variables other
+writeDiscoveredRepos refused

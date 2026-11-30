@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -89,7 +91,7 @@ func (c *Controller) adopt(ctx context.Context, f queue.Fence) error {
 		c.o.Log.Warn("lifecycle: Pod without an active job row", "event", "orphan-pod", "job", key, "pod", pod.Name)
 		js := newJobState(ClaimedJob{ID: key, Repository: pod.Annotations[jobpod.AnnotRepo]}, id.UUID())
 		if sec := secrets[key]; sec != nil {
-			js.tokens, _ = secretTokens(sec, nil)
+			js.tokens, _ = secretTokens(sec, nil, nil)
 		}
 		delete(secrets, key)
 		c.revokeTokens(ctx, js)
@@ -104,7 +106,7 @@ func (c *Controller) adopt(ctx context.Context, f queue.Fence) error {
 		}
 		// Secret without an owner and without a Pod: revoke, then delete.
 		js := newJobState(ClaimedJob{ID: key}, id.UUID())
-		js.tokens, _ = secretTokens(sec, nil)
+		js.tokens, _ = secretTokens(sec, nil, nil)
 		c.revokeTokens(ctx, js)
 		if err := c.deleteSecret(ctx, sec.Name); err != nil {
 			c.o.Log.Warn("lifecycle: delete of an orphan Secret failed", "job", key, "error", err.Error())
@@ -120,7 +122,18 @@ func (c *Controller) adoptRow(ctx context.Context, t *term, a queue.ActiveJob, p
 	js := newJobState(job, a.JobID)
 	js.state, js.cancelReq = a.State, a.Cancel
 	if sec != nil {
-		js.tokens, js.secrets = secretTokens(sec, a.TokenExpiresAt)
+		var presets []string
+		if tn, _ := c.tenantOf(a.TenantID); tn != nil {
+			presets = jobconfig.PresetRepositories(*tn, a.RepoFullName)
+		}
+		js.tokens, js.secrets = secretTokens(sec, a.TokenExpiresAt, presets)
+		// D-8: another replica minted the tokens of an adopted job.
+		for _, tok := range js.tokens {
+			c.o.Redact([]byte(tok.Value))
+		}
+		if v := sec.Data[jobconfig.KeyJobToken]; len(v) > 0 {
+			c.o.Redact(v)
+		}
 	}
 	if a.StartedAt != nil {
 		js.startedAt = *a.StartedAt
@@ -185,7 +198,7 @@ func (c *Controller) rowJob(a queue.ActiveJob, pod *corev1.Pod, epoch int64) Cla
 		Queue: a.Queue, LogKey: a.LogKey,
 	}
 	if p := c.poolOf(a.Pool); p != nil {
-		class, timeout := c.rules.runValues(*p, c.o.Config.Limits.DefaultClass, a.RepoFullName)
+		class, timeout := c.runValues(*p, a.RepoFullName)
 		job.TimeoutMinutes = timeout
 		if job.SizeClass == "" {
 			job.SizeClass = class
@@ -211,9 +224,15 @@ func containerImage(pod *corev1.Pod) string {
 var presetHost = regexp.MustCompile(`^https?://.+/repos/[^/]+/[^/]+/$`)
 
 // secretTokens reads the job token and the preset token from the key
-// config.json of a job Secret (Spec 5.10.6: the key token and each host rule
-// whose matchHost has the preset form), and the redact lines.
-func secretTokens(s *corev1.Secret, expires *time.Time) ([]platform.JobToken, [][]byte) {
+// config.json of a job Secret (Spec 5.5.8, Spec 5.10.6: the key token and
+// each host rule whose matchHost has the preset form), and the redact
+// lines. presets are the preset repositories of the tenant, when known: a
+// rule for one of them is the preset rule, so a tenant host rule of the same
+// form is not taken for the preset token. Without presets, or when no rule
+// names one of them (the configuration changed), each distinct token of a
+// rule of the preset form is returned: a token that is no installation token
+// gets a harmless 401 or 403 from the revoke.
+func secretTokens(s *corev1.Secret, expires *time.Time, presets []string) ([]platform.JobToken, [][]byte) {
 	var cfg struct {
 		Token     string `json:"token"`
 		HostRules []struct {
@@ -231,12 +250,33 @@ func secretTokens(s *corev1.Secret, expires *time.Time) ([]platform.JobToken, []
 		if cfg.Token != "" {
 			out = append(out, platform.JobToken{Value: cfg.Token, ExpiresAt: exp})
 		}
+		var form, exact []string
 		for _, r := range cfg.HostRules {
-			if r.HostType == "github" && r.Token != "" && presetHost.MatchString(r.MatchHost) {
-				out = append(out, platform.JobToken{Value: r.Token, ExpiresAt: exp})
-				break // one preset token covers all preset rules
+			if r.HostType != "github" || r.Token == "" || !presetHost.MatchString(r.MatchHost) {
+				continue
+			}
+			form = appendNew(form, r.Token)
+			for _, p := range presets {
+				if strings.HasSuffix(r.MatchHost, "/repos/"+p+"/") {
+					exact = appendNew(exact, r.Token)
+				}
+			}
+		}
+		if len(exact) == 0 {
+			exact = form
+		}
+		for _, v := range exact {
+			if v != cfg.Token {
+				out = append(out, platform.JobToken{Value: v, ExpiresAt: exp})
 			}
 		}
 	}
 	return out, redactLines(s.Data[jobconfig.KeyRedact])
+}
+
+func appendNew(list []string, v string) []string {
+	if slices.Contains(list, v) {
+		return list
+	}
+	return append(list, v)
 }

@@ -5,6 +5,9 @@
 image:
   tag: 0.1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 caConfigMap: plumbline-ca
+# Spec 12.10 is the M1 file: the depot is off (Spec 13.4.3).
+depotKv: {enabled: false}
+depotHttp: {enabled: false}
 config:
   # Spec 12.10 with the placeholders replaced by test values.
   schemaVersion: 1

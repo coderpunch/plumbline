@@ -34,6 +34,18 @@ func (h *Handler) downloadJobLogs(c *call) error {
 	if raw == "" {
 		return apierr.New(apierr.CodeInvalidParameter, MessageNoJobID)
 	}
+	// Spec 7.3.4: the path is checked first, so that the 404 of an unknown
+	// repository can carry the jobId of the only 404 schema of the
+	// operation, LogsNotFound (Spec 7.3.1 row 10, OA:L2198-L2203).
+	latest := raw == JobIDLatest
+	var id uuid.UUID
+	if !latest {
+		parsed, err := uuid.Parse(raw)
+		if err != nil || len(raw) != 36 {
+			return apierr.New(apierr.CodeInvalidParameter, "jobId must be a UUID or latest")
+		}
+		id = parsed
+	}
 	repoName := c.r.URL.Query().Get("repository")
 	var ref *repoRef
 	if repoName != "" {
@@ -48,30 +60,31 @@ func (h *Handler) downloadJobLogs(c *call) error {
 			return err
 		}
 		if ref == nil {
-			return apierr.New(apierr.CodeRepoNotInstalled, MessageRepoNotInstalled)
+			// Design choice: with latest there is no job ID, so the body
+			// has the nil UUID, as for latest without a finished job.
+			apierr.WriteLogsNotFound(c.w, apierr.CodeRepoNotInstalled, id.String(), "")
+			return nil
 		}
 	}
 
-	var id uuid.UUID
-	if raw == JobIDLatest {
+	if latest {
 		if ref == nil {
 			return apierr.New(apierr.CodeLatestNeedsRepository, "jobId latest needs the query parameter repository")
 		}
-		latest, err := h.logs.LatestJob(ctx, ref.ID)
+		found, err := h.logs.LatestJob(ctx, ref.ID)
 		if errors.Is(err, logstore.ErrJobNotFound) {
-			apierr.WriteLogsNotFound(c.w, apierr.CodeLogNotFound, JobIDLatest, "")
+			// Spec 7.3.4, Spec 7.11: the body is LogsNotFound, whose jobId
+			// has the schema JobId (format uuid, OA:L2846-L2856,
+			// OA:L3612-L3614); no row of the 7.11 table allows another
+			// value. Design choice: with no finished job there is no job ID,
+			// so the body has the nil UUID (RFC 9562), never "latest".
+			apierr.WriteLogsNotFound(c.w, apierr.CodeLogNotFound, uuid.Nil.String(), "")
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		id = latest
-	} else {
-		parsed, err := uuid.Parse(raw)
-		if err != nil || len(raw) != 36 {
-			return apierr.New(apierr.CodeInvalidParameter, "jobId must be a UUID or latest")
-		}
-		id = parsed
+		id = found
 	}
 
 	jl, err := h.logs.Open(ctx, id)

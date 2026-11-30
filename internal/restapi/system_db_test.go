@@ -94,6 +94,10 @@ func TestEnqueueRepoJob(t *testing.T) {
 		{"unknown field", `{"repository":"coderpunch/h3xinfra","x":1}`, 400, "invalid-body", ""},
 		{"not JSON", `{"repository":`, 400, "invalid-body", ""},
 		{"wrong type", `{"repository":"coderpunch/h3xinfra","checkedBranches":"main"}`, 400, "invalid-body", ""},
+		// Spec 7.2 "Extension fields": AddJobRequest has additionalProperties
+		// false, and JSON Schema keys are case-sensitive.
+		{"key case", `{"REPOSITORY":"coderpunch/h3xinfra","checkedbranches":["renovate/x"]}`, 400, "invalid-body", ""},
+		{"null", `null`, 400, "invalid-body", ""},
 		{"one segment", `{"repository":"coderpunch"}`, 400, "invalid-org-repo", ""},
 		{"unknown", `{"repository":"coderpunch/nothing"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
 		{"removed", `{"repository":"gone/repo"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
@@ -200,6 +204,11 @@ func TestEnqueueRepoJobPublic(t *testing.T) {
 	const path = "/api/v1/repos/coderpunch/warren/-/jobs/run"
 	for mode, h := range e.handlers() {
 		wantError(t, do(h, "POST", path, `{"repository":"x/y"}`, authBearer), 400, "invalid-body")
+		// Spec 7.2: EnqueueJobOptions is strict and case-sensitive; Spec
+		// 7.3.4: the body is empty, {} or EnqueueJobOptions, so null is refused.
+		wantError(t, do(h, "POST", path, `{"CheckedBranches":["main"]}`, authBearer), 400, "invalid-body")
+		wantError(t, do(h, "POST", path, `null`, authBearer), 400, "invalid-body")
+		wantError(t, do(h, "POST", path, `[]`, authBearer), 400, "invalid-body")
 		wantError(t, do(h, "POST", "/api/v1/repos/coderpunch/-/jobs/run", "", authBearer), 400, "invalid-org-repo")
 		wantError(t, do(h, "POST", "/api/v1/repos/coderpunch/none/-/jobs/run", "", authBearer), 404, "repo-not-installed")
 		if w := do(h, "POST", path, "", authBad); w.Code != 401 {
@@ -312,8 +321,12 @@ func TestGetTaskQueue(t *testing.T) {
 	orgID, _ := e.Repo(t, "coderpunch/h3xinfra")
 	e.Exec(t, `INSERT INTO plumbline.task (executor, type, action, reason, priority, org_id, repositories, dedup_key)
 VALUES ('controller', 'external', 'app-sync', 'webhook', 80, $1, '{coderpunch/h3xinfra}', 'app-sync:1')`, orgID)
+	// Spec 4.10.4, OA TaskExternal (OA:L2795-L2808): an external app-sync
+	// task of a new installation has no org row yet (Spec 4.2.2).
+	e.Exec(t, `INSERT INTO plumbline.task (executor, type, action, reason, priority, repositories, dedup_key, payload)
+VALUES ('controller', 'external', 'app-sync', 'webhook', 70, '{}', 'app-sync:2', '{"installationId":2,"fromWebhook":true}')`)
 	e.Exec(t, `INSERT INTO plumbline.task (executor, type, action, reason, priority, added_at)
-SELECT 'api', 'internal', 'log-expire', 'cron', 10, now() - make_interval(secs => g) FROM generate_series(1, 102) g`)
+SELECT 'api', 'internal', 'log-expire', 'cron', 10, now() - make_interval(secs => g) FROM generate_series(1, 101) g`)
 	type page []map[string]any
 	w := do(e.strict, "GET", "/system/v1/tasks/queue", "", authBearer)
 	p := decode[page](t, w)
@@ -329,7 +342,13 @@ SELECT 'api', 'internal', 'log-expire', 'cron', 10, now() - make_interval(secs =
 	if repos, _ := ext["repositories"].([]any); len(repos) != 1 {
 		t.Fatalf("repositories %v", ext["repositories"])
 	}
-	in := p[1]
+	// Design choice of Spec 4.10.4 (no org row): the view shows the task
+	// as internal, as TaskInternal allows a task without an organization.
+	noOrg := p[1]
+	if _, has := noOrg["organizationName"]; has || noOrg["type"] != "internal" || noOrg["action"] != "app-sync" {
+		t.Fatalf("external task without an org row %v", noOrg)
+	}
+	in := p[2]
 	if _, has := in["organizationName"]; has || in["type"] != "internal" {
 		t.Fatalf("internal task %v", in)
 	}

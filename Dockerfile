@@ -25,6 +25,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
+# The contract file of the extension API, embedded by package api (Spec 7.4).
+COPY api ./api
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=dev
@@ -45,7 +47,9 @@ COPY charts ./charts
 COPY docs ./docs
 COPY third_party ./third_party
 COPY images ./images
-RUN test -z "$(gofmt -l cmd internal charts)" \
+# The file schema of Spec 9.8, checked against the Go types by charts/schema_test.go.
+COPY config.schema.json ./
+RUN test -z "$(gofmt -l api cmd internal charts)" \
     && go vet ./... \
     && CGO_ENABLED=1 go test -race ./...
 

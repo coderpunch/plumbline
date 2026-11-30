@@ -127,7 +127,7 @@ func MetricsHandler(g prometheus.Gatherer) http.Handler {
 // probes of plumbline-api are on port 8080).
 func MetricsMux(g prometheus.Gatherer, probes *Probes) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.Handle("GET /metrics", MetricsHandler(g))
+	mux.Handle("GET /metrics", WithWriteDeadline(MetricsHandler(g)))
 	if probes != nil {
 		probes.Register(mux, false)
 	}

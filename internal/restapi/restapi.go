@@ -11,7 +11,6 @@ package restapi
 
 import (
 	"context"
-	_ "embed" // the OpenAPI file of the extension API
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -23,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/coderpunch/plumbline/api"
 	"github.com/coderpunch/plumbline/internal/apierr"
 	"github.com/coderpunch/plumbline/internal/appsync/rules"
 	"github.com/coderpunch/plumbline/internal/config"
@@ -75,9 +75,26 @@ func NewServer(addr string, h http.Handler, errorLog *slog.Logger) *http.Server 
 // EE-110). Its value is the Plumbline version (ADR-011).
 const HeaderEEVersion = "Renovate-EE-Version"
 
-// ListenerAPI is the label listener of the HTTP metrics of port 8080
-// (Spec 10.4.7).
-const ListenerAPI = "api"
+// The values of the label listener of the HTTP metrics (Spec 10.4.7):
+// port 8080 and the EE-206 HTTPS listener (Spec 11.8.2).
+const (
+	ListenerAPI   = "api"
+	ListenerHTTPS = "https"
+)
+
+// listenerOf is the label listener of a request. The role serves this
+// handler on port 8080 and on the HTTPS listener (Spec 11.8.1, Spec
+// 11.8.2), and Instrument leaves the REST routes to this handler.
+//
+// Design choice: the HTTPS listener is the only TLS listener of the
+// handler (port 8080 is plain HTTP), so a request with a TLS connection
+// state is a request of the https listener.
+func listenerOf(r *http.Request) string {
+	if r.TLS != nil {
+		return ListenerHTTPS
+	}
+	return ListenerAPI
+}
 
 // Metrics are the metric sets that the handler writes. Each field is
 // optional.
@@ -115,8 +132,8 @@ type Options struct {
 	Authorizer auth.Authorizer
 }
 
-//go:embed plumbline-v1.yaml
-var openAPIFile []byte
+// openAPIFile is the contract file api/plumbline-v1.yaml (Spec 7.4).
+var openAPIFile = []byte(api.PlumblineV1)
 
 // Handler is the http.Handler of the REST paths of port 8080.
 type Handler struct {
@@ -365,8 +382,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := h.now()
 	sw := &statusWriter{ResponseWriter: w}
 	path := r.URL.EscapedPath()
-	reqID := uuid.NewString()
 	hd := sw.Header()
+	// The listener sets the request ID of every response (server.Headers,
+	// Spec 7.2 "Headers"); the log line reuses it.
+	reqID := hd.Get(apierr.HeaderRequestID)
+	if reqID == "" {
+		reqID = uuid.NewString()
+	}
 	hd.Set(apierr.HeaderRequestID, reqID)
 	if h.version != "" {
 		hd.Set(apierr.HeaderVersion, h.version)
@@ -388,7 +410,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		label = rt.template
 	}
 	defer func() {
-		h.observe(label, r.Method, sw.code(), start)
+		h.observe(listenerOf(r), label, r.Method, sw.code(), start)
 		if h.cfg.Server.RequestLogger {
 			h.log.Info("request", "requestId", reqID, "method", r.Method, "route", label,
 				"status", sw.code(), "durationMs", h.now().Sub(start).Milliseconds())
@@ -504,12 +526,12 @@ func writeHTML404(w http.ResponseWriter) {
 }
 
 // observe writes plumbline_http_requests_total and the duration histogram.
-func (h *Handler) observe(route, method string, code int, start time.Time) {
+func (h *Handler) observe(listener, route, method string, code int, start time.Time) {
 	if h.metrics.Common == nil {
 		return
 	}
-	h.metrics.Common.HTTPRequests.WithLabelValues(ListenerAPI, route, method, strconv.Itoa(code)).Inc()
-	h.metrics.Common.HTTPRequestDuration.WithLabelValues(ListenerAPI, route, method).Observe(h.now().Sub(start).Seconds())
+	h.metrics.Common.HTTPRequests.WithLabelValues(listener, route, method, strconv.Itoa(code)).Inc()
+	h.metrics.Common.HTTPRequestDuration.WithLabelValues(listener, route, method).Observe(h.now().Sub(start).Seconds())
 }
 
 // countAuth writes plumbline_auth_requests_total for a credential that the

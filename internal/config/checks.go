@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/coderpunch/plumbline/internal/platform"
 )
 
 // Check is one rule across keys of Spec 9.8 ("Rules across keys").
@@ -97,12 +99,13 @@ func chk01(in *checkInput) []Problem {
 	return nil
 }
 
-// CHK-02: platform.type is github before M7 (OD-2). platform.endpoint ends
-// with /.
+// CHK-02: platform.type is github before M7 (OD-2): gitlab and
+// bitbucket-server get the error "platform not available before M7" of Spec
+// 4.1.1 (platform.CheckAvailable). platform.endpoint ends with /.
 func chk02(in *checkInput) []Problem {
 	var out []Problem
-	if in.cfg.Platform.Type != "github" {
-		out = append(out, problem("platform.type", "only github starts before M7 (OD-2), got %q", in.cfg.Platform.Type))
+	if err := platform.CheckAvailable(platform.Kind(in.cfg.Platform.Type)); err != nil {
+		out = append(out, problem("platform.type", "%v", err))
 	}
 	if !strings.HasSuffix(string(in.cfg.Platform.Endpoint), "/") {
 		out = append(out, problem("platform.endpoint", "must end with / (EE-002), got %q", in.cfg.Platform.Endpoint))
@@ -283,8 +286,26 @@ func checkSecretLines(s string, maxLines, minBytes int) string {
 	return ""
 }
 
-// weakServerSecrets are the values that stop the start (Spec 8.2).
-var weakServerSecrets = []string{"abc123", "renovate", "renovate-api-secret"}
+// ServerSecretMinBytes is the length rule of the server API secret (Spec 8.2).
+const ServerSecretMinBytes = 32
+
+// serverSecretDefaults are the public values that stop the start (Spec 8.2):
+// the EE chart default, the EE webhook secret default and the OpenAPI example.
+var serverSecretDefaults = []string{"abc123", "renovate", "renovate-api-secret"}
+
+// CheckServerSecret applies the start checks of Spec 8.2 to one line of the
+// server API secret file. CHK-04 uses it at start (ST-04), and the REST
+// scheme of internal/restapi/auth uses it again, so that a weak value can
+// never authenticate. The error never holds the value.
+func CheckServerSecret(line string) error {
+	if contains(serverSecretDefaults, line) {
+		return errors.New("is a known default value of Spec 8.2")
+	}
+	if len(line) < ServerSecretMinBytes {
+		return fmt.Errorf("has %d bytes; each secret needs %d bytes or more", len(line), ServerSecretMinBytes)
+	}
+	return nil
+}
 
 // CHK-04: api.serverSecretFile, if present: one or two lines; each line 32
 // bytes or more; not abc123, renovate or renovate-api-secret (Spec 8.2).
@@ -299,10 +320,8 @@ func chk04(in *checkInput) []Problem {
 	}
 	var out []Problem
 	for i, l := range lines {
-		if contains(weakServerSecrets, l) {
-			out = append(out, problem("api.serverSecretFile", "line %d is a known default value (abc123, renovate, renovate-api-secret)", i+1))
-		} else if len(l) < 32 {
-			out = append(out, problem("api.serverSecretFile", "line %d has %d bytes; each secret needs 32 bytes or more", i+1, len(l)))
+		if err := CheckServerSecret(l); err != nil {
+			out = append(out, problem("api.serverSecretFile", "line %d %v", i+1, err))
 		}
 	}
 	if len(out) == 0 {
@@ -882,7 +901,7 @@ func (l *loader) loadHTTPSConfigs() {
 		}
 	}
 	if v, ok := l.env.lookup(EnvClientHTTPSConfig); ok {
-		cc, err := ParseClientHTTPSConfig([]byte(v))
+		cc, err := ParseClientHTTPSConfig([]byte(v), true)
 		if err != nil {
 			l.add(EnvClientHTTPSConfig, "%v", err)
 		}
@@ -891,7 +910,7 @@ func (l *loader) loadHTTPSConfigs() {
 		data, err := readSecretFile(l.opts.ReadFile, string(c.Server.ClientHTTPSConfigFile))
 		if err != nil {
 			l.add("server.clientHttpsConfigFile", "%v", err)
-		} else if cc, err := ParseClientHTTPSConfig([]byte(data)); err != nil {
+		} else if cc, err := ParseClientHTTPSConfig([]byte(data), false); err != nil {
 			l.add("server.clientHttpsConfigFile", "%v", err)
 		} else {
 			c.Process.ClientHTTPS = cc

@@ -15,6 +15,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/metrics"
+	"github.com/coderpunch/plumbline/internal/queue"
 	"github.com/coderpunch/plumbline/internal/server"
 	"github.com/coderpunch/plumbline/internal/store"
 	"github.com/coderpunch/plumbline/internal/webhook"
@@ -76,6 +77,13 @@ func Start(d *Deps, role config.Role, requiredSchema int) (*Process, error) {
 	if err != nil {
 		return nil, err
 	}
+	if d.Platform == nil {
+		f, err := NewPlatform(d.Config, d.Version, d.HTTPClient, d.Log, common.GitHubRequests)
+		if err != nil {
+			return nil, err
+		}
+		d.Platform = f
+	}
 	db := &LazyDB{}
 	health := webhook.NewHealth(db, requiredSchema, d.Log)
 	p := &Process{
@@ -115,11 +123,12 @@ func (p *Process) Go(fn func(ctx context.Context)) {
 }
 
 // Listen starts one listener of the role on its configured port with the
-// limits of the role (Spec 7.1) and the request metrics (Spec 10.4.2).
-// route gives the route label; nil reads the pattern of an http.ServeMux.
+// limits of the role (Spec 7.1), the headers of every response (Spec 7.2
+// "Headers") and the request metrics (Spec 10.4.2). route gives the route
+// label; nil reads the pattern of an http.ServeMux.
 func (p *Process) Listen(listener string, port int, h http.Handler, route server.RouteFunc, tc *tls.Config) error {
 	d := p.Deps
-	h = server.Instrument(listener, p.Common, d.Log, d.Config.Server.RequestLogger, route, h)
+	h = server.Instrument(listener, p.Common, d.Log, d.Config.Server.RequestLogger, route, server.Headers(d.Version, h))
 	srv, err := server.New(p.Role, d.Addr(listener, port), h, d.Log)
 	if err != nil {
 		return err
@@ -224,6 +233,9 @@ func (p *Process) OpenPool(ctx context.Context) (*pgxpool.Pool, error) {
 	}
 	p.pool = pool
 	p.DB.Set(pool)
+	// Spec 3.1.1: the one LISTEN connection of the process logs with the
+	// component logger.
+	queue.SetListenLogger(p.Deps.Log)
 	p.Go(func(ctx context.Context) { p.poolStats(ctx, pool) })
 	p.Go(func(ctx context.Context) { p.schemaGauge(ctx, pool) })
 	return pool, nil

@@ -101,6 +101,16 @@ type fakeQueue struct {
 	finals   []queue.Final
 	retries  []queue.RetryRequest
 	releases []bool // quota
+	onAdd    func(queue.ActiveJob)
+	// startingFaults are the answers of the next MarkStarting calls: err,
+	// after the write when commit is true (the commit succeeded, the answer
+	// was lost).
+	startingFaults []startingFault
+}
+
+type startingFault struct {
+	err    error
+	commit bool
 }
 
 type storedChunk struct {
@@ -159,12 +169,22 @@ func (q *fakeQueue) MarkStarting(_ context.Context, f queue.Fence, s queue.Start
 	if err := q.fence(f, "starting"); err != nil {
 		return err
 	}
+	var fault *startingFault
+	if len(q.startingFaults) > 0 {
+		fault, q.startingFaults = &q.startingFaults[0], q.startingFaults[1:]
+		if !fault.commit {
+			return fault.err
+		}
+	}
 	r := q.rows[s.JobID]
 	if r == nil || r.State != model.JobClaimed {
 		return queue.ErrStateChanged
 	}
 	r.State, r.PodName, r.SizeClass = model.JobStarting, s.PodName, s.SizeClass
 	q.starting = append(q.starting, s)
+	if fault != nil {
+		return fault.err
+	}
 	return nil
 }
 
@@ -319,9 +339,14 @@ type fakeIssuer struct {
 	revokeErrs []error // the answers of the revokes in order; then nil
 	revoked    []string
 	presets    [][]string
+	onMint     func()       // runs at each mint, without the lock
+	onRevoke   func(string) // runs at each revoke, without the lock
 }
 
 func (i *fakeIssuer) MintJobToken(_ context.Context, _ platform.InstallationRef, _ platform.Repository, _ string) (platform.JobToken, error) {
+	if i.onMint != nil {
+		i.onMint()
+	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.mintErr != nil {
@@ -343,6 +368,9 @@ func (i *fakeIssuer) MintPresetToken(_ context.Context, _ platform.InstallationR
 }
 
 func (i *fakeIssuer) RevokeJobToken(_ context.Context, _ platform.Repository, _ string, t platform.JobToken) error {
+	if i.onRevoke != nil {
+		i.onRevoke(t.Value)
+	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	i.revoked = append(i.revoked, t.Value)
@@ -531,7 +559,11 @@ func (h *harness) addRow(name string, st model.JobState, attempt int) queue.Acti
 	}
 	h.q.mu.Lock()
 	h.q.rows[a.JobID] = &a
+	onAdd := h.q.onAdd
 	h.q.mu.Unlock()
+	if onAdd != nil {
+		onAdd(a)
+	}
 	return a
 }
 

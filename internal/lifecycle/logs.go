@@ -105,7 +105,7 @@ func (c *Controller) runCapture(ctx context.Context, t *term, js *jobState, cp *
 		return
 	}
 	lines := make(chan logLine, 256)
-	go c.follow(ctx, js, cp, last, lines)
+	go c.follow(ctx, js, cp, last, newLineCut(secrets), lines)
 
 	var (
 		pending   []queue.ChunkRow
@@ -202,7 +202,7 @@ func (c *Controller) observeStartup(js *jobState, at time.Time) {
 // cut of the stream while the container runs, with sinceTime at the last
 // line; it drops the lines of the new stream that are not later than that
 // line (Spec 5.11.1). It closes out at the end.
-func (c *Controller) follow(ctx context.Context, js *jobState, cp *capture, since time.Time, out chan<- logLine) {
+func (c *Controller) follow(ctx context.Context, js *jobState, cp *capture, since time.Time, cut lineCut, out chan<- logLine) {
 	defer close(out)
 	for ctx.Err() == nil {
 		rc, err := c.o.Logs.Follow(ctx, c.o.Namespace, js.podName, since)
@@ -216,9 +216,10 @@ func (c *Controller) follow(ctx context.Context, js *jobState, cp *capture, sinc
 		r := bufio.NewReaderSize(rc, 64<<10)
 		filter := !since.IsZero()
 		for {
-			line, rerr := readLine(r, logstore.DefaultLineBytes+64)
+			line, truncated, rerr := readLine(r, cut.limit())
 			if len(line) > 0 || rerr == nil {
 				ts, body := splitTimestamp(line)
+				body = cut.body(body, truncated)
 				if filter && !ts.After(since) {
 					if rerr != nil {
 						err = rerr
@@ -259,21 +260,62 @@ func (c *Controller) containerEnded(js *jobState) bool {
 	return js.gone || (js.pod != nil && viewOf(js.pod).ended)
 }
 
+// stampRoom is the room for the time stamp of timestamps=true and its
+// space ("<RFC3339Nano> ", at most 36 bytes) before the line.
+const stampRoom = 64
+
+// lineCut is the cut of a long stdout line (Spec 5.11.1: the controller
+// redacts the exact secret bytes before it stores a chunk, and cuts a line
+// longer than 1 MiB). The reader keeps the longest secret minus one byte
+// more than 1 MiB, so a secret that starts below the mark is complete in
+// the kept bytes and its replace matches (Spec 11.3.2 rule 10).
+type lineCut struct {
+	secrets [][]byte
+	tail    int // the length of the longest secret minus one
+}
+
+func newLineCut(secrets [][]byte) lineCut {
+	l := lineCut{secrets: secrets}
+	for _, s := range secrets {
+		l.tail = max(l.tail, len(s)-1)
+	}
+	return l
+}
+
+// limit is the number of bytes of a raw line that the reader keeps.
+func (l lineCut) limit() int { return logstore.DefaultLineBytes + stampRoom + l.tail }
+
+// body redacts a line whose rest the reader dropped and cuts it to 1 MiB.
+// Only the last tail bytes of the redacted text can hold a part of a secret
+// that crossed the read limit, also when replacements before it moved the
+// text: they are dropped before the cut. A line that the reader kept whole
+// goes to the chunk writer as it is; the writer redacts and cuts it.
+func (l lineCut) body(body []byte, truncated bool) []byte {
+	if !truncated {
+		return body
+	}
+	body = logstore.Redact(body, l.secrets)
+	body = body[:max(len(body)-l.tail, 0)]
+	return body[:min(len(body), logstore.DefaultLineBytes)]
+}
+
 // readLine reads one line without its end. A line longer than max is cut at
-// max; the rest of it is read and dropped (Spec 5.11.1: the controller cuts
-// a line longer than 1 MiB).
-func readLine(r *bufio.Reader, max int) ([]byte, error) {
-	var line []byte
+// max; the rest of it is read and dropped, and truncated is true.
+func readLine(r *bufio.Reader, max int) (line []byte, truncated bool, err error) {
 	for {
 		frag, err := r.ReadSlice('\n')
-		if room := max - len(line); room > 0 {
+		room := max - len(line)
+		if room > 0 {
 			line = append(line, frag[:min(len(frag), room)]...)
+		}
+		if len(bytes.TrimSuffix(frag, []byte("\n"))) > room {
+			truncated = true
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
 		line = bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r"))
-		return line, err
+		return line, truncated, err
 	}
 }
 

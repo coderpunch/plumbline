@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"embed"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,15 +13,9 @@ import (
 	"strconv"
 
 	"github.com/jackc/pgx/v5"
-)
 
-// Design choice: the files live in internal/store/migrations, not in
-// internal/migrations as Spec 3.7.1 names it, because go:embed reads only
-// files below the package directory and this package owns the runner. The
-// rules of Spec 3.7.1 apply unchanged.
-//
-//go:embed migrations/*.sql
-var embeddedMigrations embed.FS
+	"github.com/coderpunch/plumbline/internal/migrations"
+)
 
 // MigrationLockKey is the session advisory lock key of the migration step:
 // the ASCII text "plumbmig" (Spec 3.7.2, step 2; Spec 3.7.7).
@@ -70,14 +63,15 @@ var (
 
 // Migrations returns the embedded migrations in version order.
 func Migrations() ([]Migration, error) {
-	return loadMigrations(embeddedMigrations)
+	return loadMigrations(migrations.FS)
 }
 
-// loadMigrations reads the *.sql files of the directory "migrations" of fsys.
+// loadMigrations reads the *.sql files at the root of fsys (Spec 3.7.1: the
+// files of internal/migrations).
 // Versions must run 1, 2, 3 ... without a gap (design choice: a gap is a
 // packaging mistake).
 func loadMigrations(fsys fs.FS) ([]Migration, error) {
-	entries, err := fs.ReadDir(fsys, "migrations")
+	entries, err := fs.ReadDir(fsys, ".")
 	if err != nil {
 		return nil, fmt.Errorf("reading the migration files: %w", err)
 	}
@@ -90,7 +84,7 @@ func loadMigrations(fsys fs.FS) ([]Migration, error) {
 		if m == nil {
 			return nil, fmt.Errorf("migration file %q: name is not NNNN_<name>.sql", e.Name())
 		}
-		data, err := fs.ReadFile(fsys, path.Join("migrations", e.Name()))
+		data, err := fs.ReadFile(fsys, e.Name())
 		if err != nil {
 			return nil, fmt.Errorf("reading migration file %q: %w", e.Name(), err)
 		}

@@ -53,6 +53,11 @@ const (
 	// The active entries by pool and state (Spec 10.4.5).
 	activeSQL = `SELECT pool, state, count(*)::int FROM plumbline.job
  WHERE state <> 'pending' GROUP BY pool, state`
+	// oldestActiveSQL is the age of the oldest active entry (Spec 10.4.5):
+	// an active row is a claimed row, and the CHECK of Spec 3.2.6 makes
+	// claimed_at not NULL exactly then.
+	oldestActiveSQL = `SELECT coalesce(extract(epoch FROM now() - min(claimed_at)), 0)::float8
+  FROM plumbline.job WHERE state <> 'pending'`
 )
 
 // PGState is the StateReader on PostgreSQL. It needs the role
@@ -112,6 +117,9 @@ func (s PGState) Read(ctx context.Context, checksums map[string]string) (State, 
 			return err
 		}
 
+		if err := tx.QueryRow(ctx, oldestActiveSQL).Scan(&st.OldestActive); err != nil {
+			return err
+		}
 		rows, err = tx.Query(ctx, activeSQL)
 		if err != nil {
 			return err

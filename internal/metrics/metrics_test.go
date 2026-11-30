@@ -218,9 +218,11 @@ func TestCatalogueMatchesSpec(t *testing.T) {
 	for _, r := range rows {
 		names[r.name] = true
 	}
-	// Spec 10.4: 103 metric names; plumbline_events_dropped_total is in two tables.
-	if len(names) != 103 || len(rows) != 104 {
-		t.Fatalf("parsed %d names in %d rows, want 103 in 104", len(names), len(rows))
+	// Spec 10.4: 104 metric names; plumbline_events_dropped_total,
+	// plumbline_tasks_total and plumbline_task_duration_seconds are in two
+	// tables (Spec 10.4.4 and Spec 10.4.5).
+	if len(names) != 104 || len(rows) != 107 {
+		t.Fatalf("parsed %d names in %d rows, want 104 in 107", len(names), len(rows))
 	}
 	for role, sections := range roleSections {
 		t.Run(role, func(t *testing.T) {
@@ -521,6 +523,12 @@ func TestControllerLease(t *testing.T) {
 		{"plumbline_retention_deleted_total", nil, 2, 0},
 		{"plumbline_depot_kv_evicted_keys_total", nil, 1, 0},
 		{"plumbline_jobs_active", nil, 1, 3},
+		// D-2 and D-3 (Spec 10.4.5): the task results of the controller and
+		// the counter of the alert PlumblineWrapperInputRefused (Spec 10.5.2).
+		{"plumbline_tasks_total", map[string]string{"result": "retried"}, 2, 0},
+		{"plumbline_tasks_total", nil, 2 * 4, 0},
+		{"plumbline_job_wrapper_input_refused_total", nil, nPools, 0},
+		{"plumbline_job_wrapper_input_refused_total", map[string]string{"pool": "untrusted"}, 1, 0},
 	})
 
 	// A counter keeps its value over a lease loss and a new take; the gauges
@@ -618,4 +626,28 @@ func TestSetConfigCheckState(t *testing.T) {
 		}
 		checkZero(t, mfs, []zeroCase{{"plumbline_config_check_state", map[string]string{"pool": "default", "state": s}, 1, want}})
 	}
+}
+
+// TestDepotKVGaugesUnset: Spec 10.4.5 plumbline_depot_kv_up ("1 if the last
+// INFO read worked") and Spec 10.5.1 PlumblineDepotKvDown
+// (max(plumbline_depot_kv_up) < 1): the leader exports no depot-kv gauge
+// series before the first INFO read, so the alert does not fire without
+// depot-kv (M1, Spec 13.4.3); after a Set the series exists.
+func TestDepotKVGaugesUnset(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	ctl, err := NewController(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl.TakeLease(1, LeaderSets{})
+	gauges := []string{"plumbline_depot_kv_up", "plumbline_depot_kv_used_memory_bytes",
+		"plumbline_depot_kv_maxmemory_bytes", "plumbline_depot_kv_acl_users"}
+	mfs := gather(t, reg)
+	for _, name := range gauges {
+		if _, ok := mfs[name]; ok {
+			t.Errorf("%s has a series before the first INFO read", name)
+		}
+	}
+	ctl.DepotKVUp.WithLabelValues().Set(1)
+	checkZero(t, gather(t, reg), []zeroCase{{"plumbline_depot_kv_up", nil, 1, 1}})
 }

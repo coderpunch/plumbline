@@ -13,6 +13,7 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -233,6 +234,54 @@ type Queue interface {
 	// scope is "org" or "repo". reason is "suspend" or "removed" (Section 3.3.9).
 	RequestSystemCancel(ctx context.Context, f Fence, scope string, id int64, reason string) (int, error) // [controller]
 	PurgePending(ctx context.Context, actor string) (int, error)                                          // [api]
+}
+
+// ErrCancelRequested is the error of Release and Retry for a job with a
+// cancel request (Spec 3.3.9, Spec 5.10.1): the row stays active, because
+// the job ends with the outcome cancelled and gets no retry. The error is a
+// *CancelRequestedError; CancelRequestOf gives the reason. The caller ends
+// the job with rule 1 or rule 2 of Spec 5.9.3 and Finalize.
+//
+// Design choice: Spec 3.3.12 has no error for this case. Without the check,
+// the row would go back to pending with its request: the claim never takes
+// such a row (Spec 3.3.5), and every later enqueue of the repository would
+// merge into it.
+var ErrCancelRequested = errors.New("queue: the job has a cancel request")
+
+// CancelRequestedError carries the reason of the job_cancel row. It matches
+// ErrCancelRequested with errors.Is.
+type CancelRequestedError struct {
+	Reason model.CancelRequestReason
+}
+
+func (e *CancelRequestedError) Error() string {
+	return ErrCancelRequested.Error() + " (reason " + string(e.Reason) + ")"
+}
+
+func (e *CancelRequestedError) Unwrap() error { return ErrCancelRequested }
+
+// CancelRequestOf returns the reason of a cancel request error.
+func CancelRequestOf(err error) (model.CancelRequestReason, bool) {
+	var e *CancelRequestedError
+	if errors.As(err, &e) {
+		return e.Reason, true
+	}
+	return "", false
+}
+
+// PendingCancelResolver ends the pending rows that have a cancel request
+// (Spec 3.3.9, Spec 5.10.1). plumbline-api reads the state and inserts the
+// request without a row lock (it cannot lock an active row, Spec 3.2.12),
+// so a request can land on a row that a retry or a release has just put
+// back to pending. The claim never takes such a row (Spec 3.3.5). The
+// controller runs this at each cancel scan. [controller]
+//
+// Design choice: Spec 3.3.12 has no method for it; *PG implements it.
+type PendingCancelResolver interface {
+	// ResolvePendingCancels runs, in one fenced transaction, the cancel of a
+	// pending job (Spec 3.3.9) with the actor of the request for each such
+	// row and deletes its request. It returns the number of rows ended.
+	ResolvePendingCancels(ctx context.Context, f Fence) (int, error)
 }
 
 // ActiveJob is one active row of job (state <> 'pending'), as the controller

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -260,6 +261,26 @@ func (v *env) waitRow(t *testing.T, pool, sum string, state model.PoolCheckState
 		return ok && rv.state == state && rv.attempts == attempts
 	})
 	return rv
+}
+
+// waitNoRow waits until the row is gone (D-4).
+func (v *env) waitNoRow(t *testing.T, pool, sum string) {
+	t.Helper()
+	waitFor(t, "no row "+pool+" "+sum[:8], func() bool { _, ok := v.row(t, pool, sum); return !ok })
+}
+
+// blockPodDelete refuses the delete of the Pod name until the returned flag
+// is false.
+func (v *env) blockPodDelete(name string) *atomic.Bool {
+	var block atomic.Bool
+	block.Store(true)
+	v.client.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if block.Load() && a.(k8stesting.DeleteAction).GetName() == name {
+			return true, nil, errors.New("test: the delete waits")
+		}
+		return false, nil, nil
+	})
+	return &block
 }
 
 func (v *env) pod(name string) (*corev1.Pod, bool) {

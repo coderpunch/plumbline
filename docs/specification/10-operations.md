@@ -394,6 +394,7 @@ The leader exports the job and dispatch metrics. A standby exports only the metr
 | `plumbline_jobs_total` | counter | `pool`, `reason`, `outcome` | Finished jobs. `outcome` is the Plumbline outcome of [Section 5.9](05-execution.md). | EE-077 |
 | `plumbline_job_flags_total` | counter | `flag` | Finished jobs that have an outcome flag: `child-oom`, `logged-errors`, `ingest-timeout`, `no-report` (ADR-026, Section 5.9). A job with two flags counts in two series. | EE-077 |
 | `plumbline_job_duration_seconds` | histogram | `pool`, `class`, `outcome` | Job run time | — |
+| `plumbline_job_wrapper_input_refused_total` | counter | `pool` | Jobs whose wrapper refused the job input with exit code 80 (rule 10 of [Section 5.9.3](05-execution.md), ADR-035). The series of each pool exists with 0 from the start. | — |
 | `plumbline_job_retries_total` | counter | `pool`, `cause` | Retries (`infra-failure`, `access-token-error`) | EE-075 |
 | `plumbline_repo_infra_failure_repeats_total` | counter | `pool` | One increase each time a repository gets its second infrastructure failure in a row (ADR-022) | — |
 | `plumbline_token_operations_total` | counter | `op`, `result` | Token mint and revoke (`mint`, `revoke`; `ok`, `expired`, `error`) | EE-003 |
@@ -417,6 +418,8 @@ The leader exports the job and dispatch metrics. A standby exports only the metr
 | `plumbline_depot_kv_acl_operations_total` | counter | `op`, `result` | ACL operations (`create`, `delete`, `recreate`) | ADR-009 |
 | `plumbline_retention_deleted_total` | counter | `target` | Rows or log objects that a cleanup deleted | EE-102, EE-103 |
 | `plumbline_retention_last_success_timestamp_seconds` | gauge | `task` | End of the last cleanup without errors | EE-102, EE-103 |
+| `plumbline_tasks_total` | counter | `type`, `result` | Tasks of the executor `controller` by result, for example `app-sync`, `schedule-fire` and `retention` ([Section 4.10](04-discovery-scheduling.md)). The names, the labels and the values are those of Section 10.4.4. | EE-048 |
+| `plumbline_task_duration_seconds` | histogram | `type` | Run time of the tasks of the executor `controller`, as in Section 10.4.4 | — |
 | `plumbline_events_dropped_total` | counter | `stream`, `sink` | Lost events of the typed stream: `event_outbox` rows that the history cleanup deleted while they still named the sink in `pending_sinks` (`stream="typed"`, [Section 3.6](03-data-model.md)) | ADR-015 |
 | `plumbline_db_table_bytes` | gauge | `table` | `pg_total_relation_size` of each table of the schema `plumbline`, read each 10 min (initial) with the query of [Section 3.9.2](03-data-model.md) | EE-092 |
 
@@ -601,6 +604,7 @@ The thresholds and `for` values are initial. The owner sets the final values (P2
 | `PlumblineMergeConfidenceErrors` | The Mend API gave a `403` or a `5xx` through the proxy in the last 15 min. | warning | Section 10.10.13 |
 | `PlumblineJobApiAuthFailures` | More than 10 failed job-token checks in 15 min ([Section 11.5](11-security.md)). | warning | Section 10.10.14 |
 | `PlumblineSuspectPush` | The Plumbline bot pushed to a default branch without a merged pull request of the bot, in the last 1 h (TM-28, Section 11.5, ADR-034). The alert fires on the first push. It is the detection for the direct push path. The ruleset of Section 11.5 closes the pull request path: a change of a workflow file needs a review of the owner. | critical | Section 10.10.18 |
+| `PlumblineWrapperInputRefused` | The wrapper of a job refused its input with exit code 80, in the last 15 min ([Section 5.9](05-execution.md), ADR-035). | warning | Section 10.10.19 |
 
 These current alerts of the cluster also cover Plumbline. Plumbline adds no copy of them:
 
@@ -624,7 +628,7 @@ The rule `PlumblineDepotHttpDown` reads `up{job="depot-http"}`. The Prometheus O
 Alerts on the first event (design decision):
 
 - An alert of the form `increase(<counter>[w]) > 0` needs two samples of the series. A series that starts with the value 1 does not fire it.
-- The counters of these alerts have fixed label sets, so each series exists with 0 from the start (Section 10.4.1): `PlumblineJobInfraFailuresRepeated`, `PlumblineJobPodCreateDenied`, `PlumblineTokenRevokeFailed`, `PlumblineEventsDropped`, `PlumblineJobApiAuthFailures` and `PlumblineSuspectPush`.
+- The counters of these alerts have fixed label sets, so each series exists with 0 from the start (Section 10.4.1): `PlumblineJobInfraFailuresRepeated`, `PlumblineJobPodCreateDenied`, `PlumblineTokenRevokeFailed`, `PlumblineEventsDropped`, `PlumblineJobApiAuthFailures`, `PlumblineSuspectPush` and `PlumblineWrapperInputRefused`.
 - `PlumblineMergeConfidenceErrors` reads a counter with the open label `code`. It uses the first-event form: the value of a series that did not exist one window before, else the increase.
 
 ```promql
@@ -846,9 +850,15 @@ spec:
           annotations:
             summary: The Plumbline bot pushed to a default branch without a merged pull request
             description: 'A job token can be in wrong hands, or a branch automerge ran. The alert covers the direct push path. The ruleset of Section 11.5 closes the pull request path. Runbook: Section 10.10.18.'
+        - alert: PlumblineWrapperInputRefused
+          expr: sum by (pool) (increase(plumbline_job_wrapper_input_refused_total[15m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: The job wrapper of pool {{ $labels.pool }} refused its input
+            description: 'The controller and the job image have different job protocols, or someone changed a job Secret. Runbook: Section 10.10.19.'
 ```
 
-Sources: ADR-009, ADR-013, ADR-015, ADR-022, ADR-025, ADR-026, ADR-034; OD-4; r1 EE-043, EE-057; r3 §5.5; P1 §10.4; P2 §10.5; P3 §10.5; Renovate spec Section 10.1; Sections 6.9, 6.10, 12.2.6, 12.7.1; `terraform/layers/22-monitoring/gha-runners-rules.yaml:L1-L12`, `cnpg-replication-rules.yaml`, `cnpg-monitoring.tf:L1-L40`, `postgres-backup-rules.yaml`, `backup-rules.yaml`, `platform-health-rules.yaml`, `node-health-rules.yaml`; `tests/monitoring/backup.test.yaml`; ServiceMonitor `jobLabel` default (https://docs.okd.io/4.12/rest_api/monitoring_apis/servicemonitor-monitoring-coreos-com-v1.html, accessed 2026-11-28).
+Sources: ADR-009, ADR-013, ADR-015, ADR-022, ADR-025, ADR-026, ADR-034, ADR-035; OD-4; r1 EE-043, EE-057; r3 §5.5; P1 §10.4; P2 §10.5; P3 §10.5; Renovate spec Section 10.1; Sections 6.9, 6.10, 12.2.6, 12.7.1; `terraform/layers/22-monitoring/gha-runners-rules.yaml:L1-L12`, `cnpg-replication-rules.yaml`, `cnpg-monitoring.tf:L1-L40`, `postgres-backup-rules.yaml`, `backup-rules.yaml`, `platform-health-rules.yaml`, `node-health-rules.yaml`; `tests/monitoring/backup.test.yaml`; ServiceMonitor `jobLabel` default (https://docs.okd.io/4.12/rest_api/monitoring_apis/servicemonitor-monitoring-coreos-com-v1.html, accessed 2026-11-28).
 
 ## 10.6 Component logs (EE-101)
 
@@ -1510,7 +1520,27 @@ Actions:
 3. Find the job that ran for the repository at the time of the push. Read its log and the repository change that it ran.
 4. Follow the incident steps of [Section 11.3](11-security.md) for the job token and the App key.
 
-Sources: ADR-005, ADR-008, ADR-009, ADR-015, ADR-016, ADR-019, ADR-022, ADR-025, ADR-026, ADR-027, ADR-034; r2 §7.4, §9; r3 §9; P1 §4.1, §13.1; P2 §9.4 (S5); Sections 6.3, 6.5, 6.10, 7.4, 12.2.4, 12.2.6; `renovate/lib/util/merge-confidence/index.ts:L284-L298`; `terraform/layers/22-monitoring/platform-health-rules.yaml`; `valkey-cli` variable `VALKEYCLI_AUTH` (https://valkey.io/topics/cli/, accessed 2026-11-28).
+### 10.10.19 Wrapper input refused (`PlumblineWrapperInputRefused`)
+
+The wrapper of a job stopped with exit code 80 ([Section 5.3.3](05-execution.md)). It refused the job input: a file, a setting or an environment name. The job got the outcome `infra-failure` (Section 5.9.3, ADR-035).
+
+The cause is one of these:
+
+- The controller and the job image have different job protocols. For example, a pool pins the image of another Plumbline release.
+- Someone changed a job Secret, or put a different Secret in its place.
+
+Checks:
+
+1. Read the log of the job. The last line of the wrapper names the refused input (Section 5.3.4).
+2. Compare the label `plumbline.h3x.cat/job-protocol` of the pool image with the job protocol of the release (Section 5.3.2).
+3. If the two protocols are equal, find who can write Secrets in the job namespace. Only the controller must have this permission.
+
+Actions:
+
+1. For different protocols, set the pool image to the job image of the release, or update the controller (Section 10.7.1).
+2. For a changed Secret, set `PLUMBLINE_DISPATCH_ENABLED=false`. Then follow the incident steps of [Section 11.3](11-security.md).
+
+Sources: ADR-005, ADR-008, ADR-009, ADR-015, ADR-016, ADR-019, ADR-022, ADR-025, ADR-026, ADR-027, ADR-034, ADR-035; r2 §7.4, §9; r3 §9; P1 §4.1, §13.1; P2 §9.4 (S5); Sections 6.3, 6.5, 6.10, 7.4, 12.2.4, 12.2.6; `renovate/lib/util/merge-confidence/index.ts:L284-L298`; `terraform/layers/22-monitoring/platform-health-rules.yaml`; `valkey-cli` variable `VALKEYCLI_AUTH` (https://valkey.io/topics/cli/, accessed 2026-11-28).
 
 ## 10.11 Parity rows of this section
 

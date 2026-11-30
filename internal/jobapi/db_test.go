@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -330,6 +331,11 @@ func TestPutStats(t *testing.T) {
 		{"unknown field", []byte(`{"exitCode":0,"x":1}`), nil, 400, apierr.CodeInvalidBody},
 		{"wrong type", []byte(`{"exitCode":"0"}`), nil, 400, apierr.CodeInvalidBody},
 		{"percent", []byte(`{"exitCode":0,"disks":[{"usedPercent":101}]}`), nil, 400, apierr.CodeInvalidBody},
+		// Spec 7.5 "Upload rules": null is not a JobStats object.
+		{"null", []byte(`null`), nil, 400, apierr.CodeInvalidBody},
+		// Spec 7.2: the keys are case-sensitive, also in a DiskUse.
+		{"key case", []byte(`{"ExitCode":1}`), nil, 400, apierr.CodeInvalidBody},
+		{"disk key case", []byte(`{"exitCode":0,"disks":[{"Source":"/dev/vda"}]}`), nil, 400, apierr.CodeInvalidBody},
 		{"too large", append([]byte(`{"exitCode":0,"disks":[`), bytes.Repeat([]byte(" "), StatsMaxBytes)...), nil, 413, apierr.CodeUploadTooLarge},
 		{"encoding", statsBody, map[string]string{"Content-Encoding": "br"}, 415, apierr.CodeUnsupportedEncoding},
 		{"identity", statsBody, map[string]string{"Content-Encoding": "identity"}, 204, ""},
@@ -341,7 +347,7 @@ func TestPutStats(t *testing.T) {
 			expect(t, e.put(PathStats, job.Token, c.body, c.hdr), c.status, c.code)
 		})
 	}
-	if got := value(e.m.Ingest.WithLabelValues(KindStats, "invalid")); got != 5 {
+	if got := value(e.m.Ingest.WithLabelValues(KindStats, "invalid")); got != 8 {
 		t.Errorf("invalid %v", got)
 	}
 	if got := value(e.m.Ingest.WithLabelValues(KindStats, "too-large")); got != 1 {
@@ -692,5 +698,83 @@ func TestAPIRoleGrants(t *testing.T) {
 	if _, err := api.Exec(ctx, `UPDATE plumbline.job_token SET revoked_at = now()`); err == nil ||
 		!strings.Contains(err.Error(), "permission denied") {
 		t.Errorf("api updates job_token: %v", err)
+	}
+}
+
+// gatedReader blocks at its first Read until release is closed, as a slow
+// client upload does; reading is closed when that Read starts.
+type gatedReader struct {
+	data             io.Reader
+	reading, release chan struct{}
+	once             sync.Once
+}
+
+func newGatedReader(data []byte) *gatedReader {
+	return &gatedReader{data: bytes.NewReader(data), reading: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (g *gatedReader) Read(p []byte) (int, error) {
+	g.once.Do(func() {
+		close(g.reading)
+		<-g.release
+	})
+	return g.data.Read(p)
+}
+
+// TestUploadReadHoldsNoConnection checks that the network read of an
+// upload body holds no connection of the pool and no transaction (Spec
+// 3.1.1 pool size: 16 connections of plumbline-api; Spec 7.5: a body read
+// takes up to 300 s), and that a second upload of the same kind and attempt
+// during the read still gets upload-in-progress (Spec 7.5 "Upload rules").
+func TestUploadReadHoldsNoConnection(t *testing.T) {
+	e := newEnv(t, Limits{})
+	ctx := context.Background()
+	for _, kind := range []string{KindLog, KindReport, KindRepoCache} {
+		t.Run(kind, func(t *testing.T) {
+			j := e.ActiveJob(t, "coderpunch/slow-"+kind)
+			job := JobIdentity{JobID: j.ID.String(), Attempt: j.Attempt, RepoID: j.RepoID, FullName: j.FullName}
+			data := []byte(`{"level":30,"msg":"x"}` + "\n")
+			if kind == KindReport {
+				data = []byte(`{"repositories":{}}`)
+			}
+			if kind == KindRepoCache {
+				data = cacheFile(j.FullName, 1, "p")
+			}
+			put := func(body io.Reader) error {
+				switch kind {
+				case KindLog:
+					return e.svc.PutLog(ctx, job, body, sha(data), false)
+				case KindReport:
+					return e.svc.PutReport(ctx, job, body, sha(data))
+				default:
+					return e.svc.PutRepoCache(ctx, job, body, sha(data))
+				}
+			}
+			g := newGatedReader(data)
+			done := make(chan error, 1)
+			go func() { done <- put(g) }()
+			<-g.reading
+			if n := e.API.Stat().AcquiredConns(); n != 0 {
+				t.Errorf("%d connections of the pool held during the body read", n)
+			}
+			var idle int64
+			if err := e.Admin.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+ WHERE state LIKE 'idle in transaction%' AND usename = 'plumbline_api' AND datname = current_database()`).Scan(&idle); err != nil {
+				t.Fatal(err)
+			}
+			if idle != 0 {
+				t.Errorf("%d sessions idle in transaction during the body read", idle)
+			}
+			if err := put(bytes.NewReader(data)); !errors.Is(err, ErrUploadInProgress) {
+				t.Errorf("second upload during the read: %v, want ErrUploadInProgress", err)
+			}
+			close(g.release)
+			if err := <-done; err != nil {
+				t.Fatalf("first upload: %v", err)
+			}
+			if err := put(bytes.NewReader(data)); err != nil {
+				t.Fatalf("upload after the first: %v", err)
+			}
+		})
 	}
 }

@@ -7,11 +7,15 @@ package store
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -108,7 +112,73 @@ func poolConfig(o Options) (*pgxpool.Config, error) {
 	cfg.MaxConnLifetime = MaxConnLifetime
 	cfg.MaxConnIdleTime = MaxConnIdleTime
 	cfg.HealthCheckPeriod = HealthCheckPeriod
+	r := &tlsReload{connString: o.ConnString, log: o.Log, last: &cfg.ConnConfig.Config}
+	cfg.BeforeConnect = r.beforeConnect
 	return cfg, nil
+}
+
+// tlsReload gives each new connection the TLS settings of the current CA
+// file (PGSSLROOTCERT or sslrootcert). Spec 11.8.5 rule 3: "The Go roles read
+// a certificate file again when it changes. They need no restart." pgconn
+// reads the CA file only in ParseConfig, and with verify-ca its chain check
+// keeps the CA pool of that parse, so a new CA (step 4 of the CA change)
+// would fail every new connection until a restart.
+//
+// Design choice: the hook parses the connection settings again before each
+// new connection and takes only the TLS settings of that parse. A new
+// connection is rare (MaxConnLifetime, a failover, the LISTEN connection),
+// and the parse reads only the environment and small files. A parse that
+// fails (for example a file in the middle of a rewrite) keeps the TLS
+// settings of the last good parse and logs a warning.
+type tlsReload struct {
+	connString string
+	log        *slog.Logger
+
+	mu   sync.Mutex
+	last *pgconn.Config // the last good parse
+}
+
+func (r *tlsReload) beforeConnect(_ context.Context, cc *pgx.ConnConfig) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if fresh, err := pgconn.ParseConfig(r.connString); err != nil {
+		if r.log != nil {
+			// pgconn redacts the password in its parse errors.
+			r.log.Warn("database TLS settings not read again; the last good settings stay", "error", err.Error())
+		}
+	} else if sameHosts(fresh, r.last) {
+		r.last = fresh
+	}
+	if !sameHosts(&cc.Config, r.last) {
+		return nil
+	}
+	cc.TLSConfig = cloneTLS(r.last.TLSConfig)
+	for i := range cc.Fallbacks {
+		cc.Fallbacks[i].TLSConfig = cloneTLS(r.last.Fallbacks[i].TLSConfig)
+	}
+	return nil
+}
+
+// sameHosts reports whether a and b connect to the same hosts in the same
+// order, so that their TLS settings (each with its server name) match.
+func sameHosts(a, b *pgconn.Config) bool {
+	if a.Host != b.Host || a.Port != b.Port || len(a.Fallbacks) != len(b.Fallbacks) {
+		return false
+	}
+	for i, f := range a.Fallbacks {
+		g := b.Fallbacks[i]
+		if f.Host != g.Host || f.Port != g.Port || (f.TLSConfig == nil) != (g.TLSConfig == nil) {
+			return false
+		}
+	}
+	return (a.TLSConfig == nil) == (b.TLSConfig == nil)
+}
+
+func cloneTLS(c *tls.Config) *tls.Config {
+	if c == nil {
+		return nil
+	}
+	return c.Clone()
 }
 
 func connectOnce(ctx context.Context, cfg *pgxpool.Config) (*pgxpool.Pool, error) {

@@ -283,7 +283,15 @@ const queuePageSize = 100
 // Design choice: "open" are the rows of table task, pending and running;
 // a finished task is in task_history. The id compares in the collation C,
 // so the order does not depend on the database locale.
-const taskQueueSQL = `SELECT t.id, t.action, t.priority, t.reason, t.type, t.repositories, t.added_at, t.attempts,
+//
+// Design choice: an external task with no org row (the app-sync task of a
+// new installation, Spec 4.2.2) has no organizationName, which OA
+// TaskExternal requires (OA:L2596-L2604, L2795-L2808); the view shows it
+// with type internal, which TaskInternal allows without an organization.
+// Spec 4.10.4 maps the org fields only from the org row.
+const taskQueueSQL = `SELECT t.id, t.action, t.priority, t.reason,
+       CASE WHEN t.type = 'external' AND o.id IS NULL THEN 'internal' ELSE t.type::text END,
+       t.repositories, t.added_at, t.attempts,
        o.name, o.installation_id, o.suspended, o.repository_selection
   FROM plumbline.task t
   LEFT JOIN plumbline.org o ON o.id = t.org_id

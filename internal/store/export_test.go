@@ -15,3 +15,6 @@ func LoadMigrations(fsys fs.FS) ([]Migration, error) { return loadMigrations(fsy
 func RunMigrations(ctx context.Context, conn *pgx.Conn, migs []Migration, appliedBy string, binarySchema int) (MigrateResult, error) {
 	return runMigrations(ctx, conn, migs, appliedBy, binarySchema)
 }
+
+// PoolConfig exposes poolConfig: the pgxpool settings that Open uses.
+var PoolConfig = poolConfig

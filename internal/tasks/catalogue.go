@@ -43,19 +43,21 @@ func AppSyncKey(installationID int64) string {
 }
 
 // AppSyncBatchKey is the dedup key of a child app-sync task of the mode
-// batch (Spec 4.2.5): the key of its installation for a group of one.
+// batch (Spec 4.2.5): app-sync:batch:<id>[,<id>...] in the order of the
+// group, also for a group of one.
 //
-// Design choice: Spec 4.10.2 gives no key for a group of more than one
-// installation; it is app-sync:<id>,<id>,... in the order of the group.
+// Design choice: Spec 4.10.2 gives no key for a batch child. A child is
+// part of the periodic sync, and "a periodic sync never absorbs a webhook
+// sync" (Spec 4.10.2). The key app-sync:<installation ID> of a child of one
+// installation would absorb the webhook sync of that installation, which
+// then loses fromWebhook: true (Spec 4.2.4). Thus, each child key has the
+// prefix app-sync:batch:.
 func AppSyncBatchKey(ids []int64) string {
-	if len(ids) == 1 {
-		return AppSyncKey(ids[0])
-	}
 	parts := make([]string, len(ids))
 	for i, id := range ids {
 		parts[i] = strconv.FormatInt(id, 10)
 	}
-	return "app-sync:" + strings.Join(parts, ",")
+	return "app-sync:batch:" + strings.Join(parts, ",")
 }
 
 // WebhookReconcileKey is the dedup key of a webhook-reconcile task (M7).
@@ -175,7 +177,9 @@ func WebhookAppSync(installationID int64, orgID *int64) queue.NewTask {
 // installation, else internal.
 func AppSyncBatchChild(ids []int64, orgID *int64) queue.NewTask {
 	if len(ids) == 1 {
-		return AppSync(model.TaskReasonParentTask, AppSyncPayload{InstallationID: ids[0]}, orgID)
+		n := AppSync(model.TaskReasonParentTask, AppSyncPayload{InstallationID: ids[0]}, orgID)
+		n.DedupKey = AppSyncBatchKey(ids)
+		return n
 	}
 	return newTask(model.TaskAppSync, model.TaskInternal, model.TaskReasonParentTask, AppSyncBatchKey(ids),
 		AppSyncPayload{Installations: ids})

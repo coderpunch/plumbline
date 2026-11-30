@@ -145,9 +145,12 @@ func Load(path string, getenv func(string) string, role Role) (*Config, []Proble
 }
 
 // CheckFile runs the checks of `plumbline config check --file <path>`: all
-// checks without the secret files and the environment (Spec 9.8).
+// checks without the secret files and the environment (Spec 9.8), with the
+// structure check of Spec 9.5 against the embedded schema of the CLI
+// (RenovateStructure).
 func CheckFile(path string) []Problem {
-	_, problems := LoadWith(path, Options{Role: RoleCheck, Getenv: func(string) string { return "" }, Environ: []string{}})
+	_, problems := LoadWith(path, Options{Role: RoleCheck, Getenv: func(string) string { return "" }, Environ: []string{},
+		RenovateSchema: RenovateStructure})
 	return problems
 }
 

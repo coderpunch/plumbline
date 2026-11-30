@@ -174,6 +174,8 @@ RETURNING p.id`
 // its Pod and Secret are gone. Case A puts the row back to pending and
 // returns nil. If a follow-up entry exists, case B merges the job into it,
 // finalizes the job with RetriedInto set and returns the follow-up ID.
+// If the job has a cancel request, neither case runs: Retry changes nothing
+// and returns a *CancelRequestedError (ErrCancelRequested).
 func (q *PG) Retry(ctx context.Context, f Fence, r RetryRequest) (*uuid.UUID, error) {
 	if err := checkFinal(r.Final); err != nil {
 		return nil, err
@@ -198,6 +200,16 @@ func (q *PG) Retry(ctx context.Context, f Fence, r RetryRequest) (*uuid.UUID, er
 
 func retryCaseA(ctx context.Context, tx pgx.Tx, r RetryRequest) error {
 	id := r.Final.JobID
+	// Spec 3.3.9, Spec 5.10.1: a job with a cancel request gets no retry.
+	// The row lock makes the check and the update one step for the
+	// controller; ResolvePendingCancels covers a request of plumbline-api
+	// that commits after the check.
+	if err := lockActive(ctx, tx, id); err != nil {
+		return err
+	}
+	if err := cancelRequested(ctx, tx, id); err != nil {
+		return err
+	}
 	ct, err := tx.Exec(ctx, retryASQL, id, seconds(r.Delay), r.RepoID)
 	if uniqueViolation(err, "job_one_pending") {
 		return errFollowUp
@@ -223,6 +235,17 @@ func retryCaseA(ctx context.Context, tx pgx.Tx, r RetryRequest) error {
 	return err
 }
 
+// lockActive locks the active row of the job. It returns ErrStateChanged if
+// the job has no active row.
+func lockActive(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	var one int
+	err := tx.QueryRow(ctx, `SELECT 1 FROM plumbline.job WHERE id = $1 AND state <> 'pending' FOR UPDATE`, id).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrStateChanged
+	}
+	return err
+}
+
 // errNoFollowUp: case B found no follow-up entry to merge into.
 var errNoFollowUp = errors.New("queue: no follow-up entry")
 
@@ -231,6 +254,14 @@ var errNoFollowUp = errors.New("queue: no follow-up entry")
 func (q *PG) retryCaseB(ctx context.Context, f Fence, r RetryRequest) (*uuid.UUID, error) {
 	var follow uuid.UUID
 	err := q.fenced(ctx, FinalizeTimeout, f, func(tx pgx.Tx) error {
+		// A cancel request that came after case A: the job ends with
+		// cancelled and does not merge (Spec 3.3.9).
+		if err := lockActive(ctx, tx, r.Final.JobID); err != nil {
+			return err
+		}
+		if err := cancelRequested(ctx, tx, r.Final.JobID); err != nil {
+			return err
+		}
 		err := tx.QueryRow(ctx, mergeSQL, r.RepoID, r.Priority, r.Reason, textArray(r.CheckedBranches)).Scan(&follow)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errNoFollowUp

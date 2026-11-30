@@ -115,8 +115,10 @@ jobs:
           tar -xzf "$dir/helm.tgz" -C "$dir" linux-amd64/helm
           echo "$dir/linux-amd64" >> "$GITHUB_PATH"
       # The chart plumbline has two required values (Section 10.9.4): the
-      # defaults render with only those (ci/minimal-values.yaml). The files of
-      # ci/ also hold the values of Section 12.2.8 and Section 12.4.2.
+      # defaults render with only those and the depot turned off
+      # (ci/minimal-values.yaml; the depot components need more required
+      # values). The files of ci/ also hold the values of Section 12.2.8 and
+      # Section 12.4.2.
       - name: helm lint and helm template, chart plumbline
         run: |
           set -euo pipefail
@@ -154,13 +156,47 @@ jobs:
           helm package charts/plumbline-job-namespace -d "$RUNNER_TEMP/charts"
 
   images:
-    name: docker build
+    name: docker build and image checks (DT-01)
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      # The builder image of the release guard test and the cosign of the base image check.
+      BUILDKIT_IMAGE: moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+      COSIGN_MODULE: github.com/sigstore/cosign/v3/cmd/cosign@v3.1.3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: CLI version and base image of the job image
+        id: v
+        run: |
+          set -euo pipefail
+          from="$(grep -E '^FROM ' images/job/Dockerfile)"
+          re='^FROM (ghcr\.io/renovatebot/renovate):([0-9]+\.[0-9]+\.[0-9]+)@(sha256:[0-9a-f]{64})$'
+          if ! [[ "$from" =~ $re ]]; then
+            echo "images/job/Dockerfile has no pinned FROM line (Section 11.10.1)"
+            exit 1
+          fi
+          echo "renovate=${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+          echo "base=${BASH_REMATCH[1]}@${BASH_REMATCH[3]}" >> "$GITHUB_OUTPUT"
+      # Section 11.10.1: the Plumbline CI verifies the signature and the
+      # attestation of the base image and stops the build without them.
+      - name: Verify the signature and the attestation of the base image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.v.outputs.base }}
+        run: |
+          set -euo pipefail
+          GOBIN="$RUNNER_TEMP/bin" go install "$COSIGN_MODULE"
+          "$RUNNER_TEMP/bin/cosign" verify "$BASE" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp '^https://github\.com/renovatebot/renovate/\.github/workflows/build\.yml@' > /dev/null
+          gh attestation verify "oci://$BASE" \
+            --repo renovatebot/renovate \
+            --signer-workflow renovatebot/renovate/.github/workflows/build.yml > /dev/null
       # The default target copies the binary from the test stage, so this
       # build also runs gofmt, go vet and go test -race (Section 2.8.4).
       - name: Server image
@@ -169,22 +205,50 @@ jobs:
             --build-arg VERSION="0.0.0-ci" \
             --build-arg REVISION="${GITHUB_SHA}" \
             -t plumbline:ci .
-      # The job images; their build context is images/ (images/job/Dockerfile).
+      # The job images; their build context is images/. The real job image
+      # gets a localhost name, so it cannot be pushed to ghcr.io by mistake.
       - name: Job image
+        env:
+          RENOVATE: ${{ steps.v.outputs.renovate }}
         run: |
-          if [ -d images/job ]; then
-            docker build --build-arg PLUMBLINE_RELEASE="0.0.0-ci" \
-              -f images/job/Dockerfile -t plumbline-job:ci images
-          else
-            echo "images/job does not exist; skipped"
-          fi
+          docker build --build-arg PLUMBLINE_RELEASE="0.0.0-ci" \
+            -f images/job/Dockerfile -t "localhost/plumbline-job:$RENOVATE" images
+      # The stub has the name and tag of the real job image (Section 13.1.2,
+      # D-1). No workflow pushes it; the release workflow refuses it.
       - name: Stub job image
+        env:
+          RENOVATE: ${{ steps.v.outputs.renovate }}
         run: |
-          if [ -d images/job-stub ]; then
-            docker build -f images/job-stub/Dockerfile -t plumbline-job-stub:ci images
-          else
-            echo "images/job-stub does not exist; skipped"
-          fi
+          docker build -f images/job-stub/Dockerfile \
+            -t "ghcr.io/coderpunch/plumbline-job:$RENOVATE" images
+      - name: Wrapper tests (images/job/test/run.sh)
+        run: images/job/test/run.sh
+      - name: DT-01 image checks, job image and stub
+        env:
+          RENOVATE: ${{ steps.v.outputs.renovate }}
+        run: |
+          set -euo pipefail
+          images/test/dt01_image.sh "localhost/plumbline-job:$RENOVATE" job 0.0.0-ci
+          images/test/dt01_image.sh "ghcr.io/coderpunch/plumbline-job:$RENOVATE" stub 0.0.0
+      - name: DT-01 run-time CA and TLS handshake, job image and stub
+        env:
+          RENOVATE: ${{ steps.v.outputs.renovate }}
+        run: |
+          set -euo pipefail
+          images/test/dt01_tls.sh "localhost/plumbline-job:$RENOVATE"
+          images/test/dt01_tls.sh "ghcr.io/coderpunch/plumbline-job:$RENOVATE"
+      # The release guard test exports OCI layouts, which the docker driver
+      # without the containerd image store cannot do. The builder is not the
+      # default, so the steps above keep loading their images into Docker.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        id: buildx
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+          use: false
+      - name: Release guard test (the stub is never pushed)
+        env:
+          BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
+        run: images/test/release_test.sh
 
   licenses:
     name: Go module licenses

@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -29,50 +30,103 @@ const minSecretLen = 8
 // also replaces the JSON-escaped form of each secret, because the JSON
 // handler escapes quotes, back slashes and control characters.
 type RedactWriter struct {
-	w io.Writer
+	w   io.Writer
+	now func() time.Time
 
 	mu      sync.RWMutex
-	secrets [][]byte // longest first
+	secrets []redactForm // longest first
+}
+
+// redactForm is one byte form of a secret. until is the end of a secret of
+// AddFor; the zero time keeps the form for the life of the process.
+type redactForm struct {
+	b     []byte
+	until time.Time
 }
 
 // NewRedactWriter returns a writer that redacts secrets before it writes to w.
 func NewRedactWriter(w io.Writer, secrets ...string) *RedactWriter {
-	r := &RedactWriter{w: w}
+	r := &RedactWriter{w: w, now: time.Now}
 	r.Add(secrets...)
 	return r
 }
 
 // Add adds known secrets, for example the secret files of the role at start.
 // A value shorter than 8 bytes is ignored.
-func (r *RedactWriter) Add(secrets ...string) {
+func (r *RedactWriter) Add(secrets ...string) { r.add(time.Time{}, secrets) }
+
+// AddFor adds secrets that live for at most ttl, for example the tokens
+// that the controller mints for a job (D-8): after ttl the token is expired
+// or revoked, and the writer forgets it, so the list does not grow with each
+// job. A value shorter than 8 bytes is ignored.
+//
+// Design choice: the controller makes tokens for each job for the life of
+// the process; a time bound keeps the work of each Write small.
+func (r *RedactWriter) AddFor(ttl time.Duration, secrets ...string) {
+	r.add(r.now().Add(ttl), secrets)
+}
+
+func (r *RedactWriter) add(until time.Time, secrets []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := r.now()
+	r.secrets = slices.DeleteFunc(r.secrets, func(f redactForm) bool { return f.expired(now) })
 	for _, s := range secrets {
 		if len(s) < minSecretLen {
 			continue
 		}
-		forms := [][]byte{[]byte(s)}
-		if esc, err := json.Marshal(s); err == nil {
-			if e := esc[1 : len(esc)-1]; !bytes.Equal(e, forms[0]) {
-				forms = append(forms, e)
-			}
-		}
-		for _, f := range forms {
-			if !slices.ContainsFunc(r.secrets, func(b []byte) bool { return bytes.Equal(b, f) }) {
-				r.secrets = append(r.secrets, f)
+		for _, f := range secretForms(s) {
+			i := slices.IndexFunc(r.secrets, func(x redactForm) bool { return bytes.Equal(x.b, f) })
+			switch {
+			case i < 0:
+				r.secrets = append(r.secrets, redactForm{b: f, until: until})
+			case r.secrets[i].until.IsZero() || until.IsZero():
+				r.secrets[i].until = time.Time{} // a permanent secret stays permanent
+			case until.After(r.secrets[i].until):
+				r.secrets[i].until = until
 			}
 		}
 	}
-	slices.SortFunc(r.secrets, func(a, b []byte) int { return len(b) - len(a) })
+	slices.SortFunc(r.secrets, func(a, b redactForm) int { return len(b.b) - len(a.b) })
 }
+
+// secretForms returns the byte forms in which a log line can hold s (Spec
+// 10.6 rule 5): the raw bytes; the JSON string form that the slog JSON
+// handler writes (no HTML escaping); the form of json.Marshal (HTML
+// escaping, for a value that a handler marshals itself); and the quoted
+// form of the slog text handler (strconv.Quote). Each form is given once.
+func secretForms(s string) [][]byte {
+	forms := [][]byte{[]byte(s)}
+	addForm := func(f []byte) {
+		if len(f) > 0 && !slices.ContainsFunc(forms, func(x []byte) bool { return bytes.Equal(x, f) }) {
+			forms = append(forms, f)
+		}
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err == nil {
+		e := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+		addForm(slices.Clone(e[1 : len(e)-1]))
+	}
+	if esc, err := json.Marshal(s); err == nil {
+		addForm(esc[1 : len(esc)-1])
+	}
+	q := strconv.Quote(s)
+	addForm([]byte(q[1 : len(q)-1]))
+	return forms
+}
+
+func (f redactForm) expired(now time.Time) bool { return !f.until.IsZero() && !now.Before(f.until) }
 
 // Write implements io.Writer.
 func (r *RedactWriter) Write(p []byte) (int, error) {
 	r.mu.RLock()
+	now := r.now()
 	out := p
 	for _, s := range r.secrets {
-		if bytes.Contains(out, s) {
-			out = bytes.ReplaceAll(out, s, []byte(Redacted))
+		if !s.expired(now) && bytes.Contains(out, s.b) {
+			out = bytes.ReplaceAll(out, s.b, []byte(Redacted))
 		}
 	}
 	r.mu.RUnlock()

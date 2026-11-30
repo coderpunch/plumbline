@@ -301,6 +301,30 @@ func TestMetricsEndpoint(t *testing.T) {
 	}
 }
 
+// Spec 10.4.7, Spec 10.4.2: a request on the EE-206 HTTPS listener (the
+// same handler on a TLS port, Spec 11.8.2) counts with listener="https".
+func TestMetricsListenerHTTPS(t *testing.T) {
+	h := noDBHandler(t, testConfig("strict"))
+	srv := httptest.NewTLSServer(h)
+	defer srv.Close()
+	rq, err := http.NewRequest("GET", srv.URL+"/system/v1/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rq.Header.Set("Authorization", authBad)
+	resp, err := srv.Client().Do(rq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	body := do(h, "GET", "/metrics", "", "").Body.String()
+	if resp.StatusCode != http.StatusUnauthorized ||
+		!strings.Contains(body, `plumbline_http_requests_total{code="401",listener="https",method="GET",role="api",route="/system/v1/status"} 1`) ||
+		strings.Contains(body, `plumbline_http_requests_total{code="401",listener="api"`) {
+		t.Fatalf("metrics: %d\n%s", resp.StatusCode, body)
+	}
+}
+
 // Spec 8.2: a weak line in the secret makes the scheme off; it can never
 // authenticate, also if the start checks were skipped.
 func TestWeakSecretNeverAuthenticates(t *testing.T) {

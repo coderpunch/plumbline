@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/coderpunch/plumbline/internal/appsync/rules"
 	"github.com/coderpunch/plumbline/internal/dispatch"
 	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/platform"
@@ -21,7 +22,7 @@ import (
 type Controller struct {
 	o     Options
 	t     Timings
-	rules *ruleResolver
+	rules *rules.Resolver
 
 	mu       sync.Mutex
 	jobs     map[uuid.UUID]*jobState // the tracked jobs of the term
@@ -115,23 +116,27 @@ type jobState struct {
 	id      uuid.UUID
 	podName string
 
-	mu        sync.Mutex
-	tokens    []platform.JobToken // the job token first, then the preset token
-	secrets   [][]byte            // the redact lines (Spec 5.11.1)
-	state     model.JobState      // the row state as this controller knows it
-	createdAt time.Time           // Pod create, or the Pod creation time at adoption
-	pod       *corev1.Pod         // the newest Pod of the watch
-	gone      bool                // the watch saw the delete of the Pod
-	ourDelete bool                // this controller deleted the Pod
-	running   bool                // MarkRunning done (or the row was running)
-	startedAt time.Time
-	stop      CancelReason // a stop that the supervisor must do
-	cancelReq model.CancelRequestReason
-	firstLine time.Time
-	capture   *capture
-	ending    bool  // one step ends the job; the others stay out
-	term      *term // the term whose supervisor drives the job
-	done      chan struct{}
+	mu      sync.Mutex
+	tokens  []platform.JobToken // the job token first, then the preset token
+	secrets [][]byte            // the redact lines (Spec 5.11.1)
+	state   model.JobState      // the row state as this controller knows it
+	// pendingStarting is the write starting that failed in launch; the
+	// supervisor writes it again (Spec 3.3.6).
+	pendingStarting *queue.Starting
+	createdAt       time.Time   // Pod create, or the Pod creation time at adoption
+	pod             *corev1.Pod // the newest Pod of the watch
+	gone            bool        // the watch saw the delete of the Pod
+	ourDelete       bool        // this controller deleted the Pod
+	running         bool        // MarkRunning done (or the row was running)
+	startedAt       time.Time
+	stop            CancelReason // a stop that the supervisor must do
+	nodeLost        bool         // checkNodes found the node of the Pod lost (Spec 5.10.4)
+	cancelReq       model.CancelRequestReason
+	firstLine       time.Time
+	capture         *capture
+	ending          bool  // one step ends the job; the others stay out
+	term            *term // the term whose supervisor drives the job
+	done            chan struct{}
 
 	kick chan struct{}
 }
@@ -148,6 +153,13 @@ func (js *jobState) poke() {
 	case js.kick <- struct{}{}:
 	default:
 	}
+}
+
+// isNodeLost reports whether checkNodes found the node of the Pod lost.
+func (js *jobState) isNodeLost() bool {
+	js.mu.Lock()
+	defer js.mu.Unlock()
+	return js.nodeLost
 }
 
 // claimEnd reports whether the caller is the one step that ends the job.

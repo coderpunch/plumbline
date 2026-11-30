@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/coderpunch/plumbline/internal/appsync/rules"
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/credprovider"
 	"github.com/coderpunch/plumbline/internal/dispatch"
@@ -225,6 +227,8 @@ func (t Timings) withDefaults() Timings {
 //   - Metrics: the metrics on a private registry.
 //   - Log: slog.Default().
 //   - Namespace: plumbline-jobs (Spec 5.2.1).
+//   - Redact: no call. The wiring connects it to the redaction of the
+//     component log (rolebase.RedactWriter, Spec 10.6 rule 5, D-8).
 type Options struct {
 	Config      *config.Config
 	Builder     *jobconfig.Builder
@@ -246,6 +250,10 @@ type Options struct {
 	Log         *slog.Logger
 	Timings     Timings
 	Namespace   string
+	// Redact gets each token that the controller mints for a job, each job
+	// API token, and the tokens of each adopted job, before the controller
+	// can log a line about the job (D-8). It must not keep the slice.
+	Redact func(secret []byte)
 }
 
 // New checks the options and returns the controller.
@@ -291,9 +299,12 @@ func New(o Options) (*Controller, error) {
 	if o.Namespace == "" {
 		o.Namespace = jobpod.Namespace
 	}
-	rr, err := newRuleResolver(o.Config.RepositoryRules)
+	if o.Redact == nil {
+		o.Redact = func([]byte) {}
+	}
+	rr, err := rules.NewResolver(o.Config.RepositoryRules)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("lifecycle: %w", err)
 	}
 	c := &Controller{
 		o:        o,

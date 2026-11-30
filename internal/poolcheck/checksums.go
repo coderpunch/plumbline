@@ -2,6 +2,7 @@ package poolcheck
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/dispatch"
@@ -11,11 +12,11 @@ import (
 
 // Checksums holds the pool checksum of Spec 5.16.2 for each pool of the
 // YAML file. It implements dispatch.Checksums for the gate config-check. The
-// values never change after the start of the process: "The controller
-// computes the checksum of each pool at each start only" (Spec 5.16.2). It
-// is safe for concurrent use.
+// controller computes the values at each start, and again in the same epoch
+// when App Sync stores a new bot user ID or login (Spec 5.16.2, D-5,
+// Runner.Rebuild). It is safe for concurrent use.
 type Checksums struct {
-	sums map[string]string
+	sums atomic.Pointer[map[string]string]
 }
 
 var _ dispatch.Checksums = (*Checksums)(nil)
@@ -27,8 +28,21 @@ func (c *Checksums) Checksum(pool string) (string, bool) {
 	if c == nil {
 		return "", false
 	}
-	s, ok := c.sums[pool]
+	m := c.sums.Load()
+	if m == nil {
+		return "", false
+	}
+	s, ok := (*m)[pool]
 	return s, ok
+}
+
+// set replaces the checksums with those of pools.
+func (c *Checksums) set(pools []poolInput) {
+	m := make(map[string]string, len(pools))
+	for _, p := range pools {
+		m[p.name] = p.sum
+	}
+	c.sums.Store(&m)
 }
 
 // poolInput is what the check of one pool needs, computed at the start.

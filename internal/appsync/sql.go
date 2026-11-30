@@ -15,8 +15,10 @@ const (
 
 	// orgByKeySQL finds the row of an account whose installation changed
 	// (a reinstall) by org.platform_key, the account ID (Spec 3.2.4): the
-	// row keeps its history (design choice).
-	orgByKeySQL = `SELECT id FROM plumbline.org WHERE platform_key = $1`
+	// row keeps its history (design choice). It also reads suspended: a
+	// row that was suspended before its removal stays suspended until the
+	// unsuspend of step 5 (Spec 4.2.2 step 5, Spec 4.3.4).
+	orgByKeySQL = `SELECT id, suspended FROM plumbline.org WHERE platform_key = $1`
 
 	// orgInsertSQL is step 2 of Spec 4.2.2. org.platform_key is the GitHub
 	// account ID as text (Spec 3.2.4).
@@ -26,10 +28,13 @@ VALUES ($1, $2, $3, $4, $5, $6, now())
 RETURNING id`
 
 	// orgUpdateSQL writes the fields of Spec 4.2.3 at each sync. A row that
-	// was removed comes back with a new installed_at.
+	// was removed, or whose account has a new installation (a reinstall),
+	// comes back with a new installed_at: installedAt is the time of the
+	// first App Sync that found the installation (Spec 4.2.3).
 	orgUpdateSQL = `UPDATE plumbline.org
    SET tenant_id = $2, platform_key = $3, name = $4, installation_id = $5, repository_selection = $6,
-       installed_at = CASE WHEN removed_at IS NOT NULL OR installed_at IS NULL THEN now() ELSE installed_at END,
+       installed_at = CASE WHEN removed_at IS NOT NULL OR installed_at IS NULL
+                            OR installation_id IS DISTINCT FROM $5 THEN now() ELSE installed_at END,
        removed_at = NULL, updated_at = now()
  WHERE id = $1
    AND (tenant_id, platform_key, name, installation_id, repository_selection, removed_at IS NULL)
@@ -51,8 +56,13 @@ RETURNING id`
                         WHERE org_id = $1 AND enabled AND state = 'installed') AS enabled) e
  WHERE o.id = $1 AND o.enabled IS DISTINCT FROM e.enabled`
 
-	// orgHasInstalledReposSQL: the newness of an installation (see isNew).
-	orgHasInstalledReposSQL = `SELECT EXISTS (SELECT 1 FROM plumbline.repo WHERE org_id = $1 AND state = 'installed')`
+	// orgHasReposSinceInstallSQL: the newness of an installation (see
+	// installation): true if a repo row of the organization was installed
+	// at or after org.installed_at, in any state. orgUpdateSQL sets a new
+	// org.installed_at at a reinstall, and repoUpsertSQL a new
+	// repo.installed_at at a re-add.
+	orgHasReposSinceInstallSQL = `SELECT EXISTS (SELECT 1 FROM plumbline.repo r JOIN plumbline.org o ON o.id = r.org_id
+                WHERE r.org_id = $1 AND r.installed_at >= o.installed_at)`
 
 	// repoUpsertSQL is step 7: the upsert by the platform repository ID
 	// (repo.platform_key), so a rename or a transfer keeps the history, the
@@ -98,13 +108,16 @@ RETURNING id, full_name`
        disabled_reason = coalesce(disabled_reason, 'platform-disabled'), updated_at = now()
  WHERE org_id = $1 AND state = 'installed'`
 
-	// enabledReposSQL lists the enabled repositories of one organization,
-	// or of all organizations that are not suspended and not removed ($1 NULL).
+	// enabledReposSQL lists the enabled repositories of one organization
+	// ($1), or of all organizations that are not suspended and not removed
+	// ($1 NULL). The list of one organization ignores org.suspended: the
+	// unsuspend of step 5 enqueues before it clears the flag (see
+	// installation).
 	enabledReposSQL = `SELECT r.id, r.full_name
   FROM plumbline.repo r
   JOIN plumbline.org o ON o.id = r.org_id
- WHERE r.enabled AND r.state = 'installed' AND NOT o.suspended AND o.removed_at IS NULL
-   AND ($1::bigint IS NULL OR r.org_id = $1)
+ WHERE r.enabled AND r.state = 'installed' AND o.removed_at IS NULL
+   AND CASE WHEN $1::bigint IS NULL THEN NOT o.suspended ELSE r.org_id = $1 END
  ORDER BY r.id`
 
 	// botSQL: Spec 4.1.2 step 3: App Sync writes the bot identity after it

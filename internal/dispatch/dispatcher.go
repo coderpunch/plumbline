@@ -327,6 +327,7 @@ func (d *Dispatcher) pass(ctx context.Context, f queue.Fence) error {
 	// Step 2: the cluster cap (Spec 4.9.3, Spec 5.12.2).
 	capacity := d.capacity()
 	d.setActive(st.Active)
+	d.m.JobsOldestActive.Set(st.OldestActive) // Spec 10.4.5, PlumblineJobStuck
 	d.setConfigChecks(st.PoolChecks)
 
 	// Organization gates: rate-hold (a WHERE condition of the claim) and

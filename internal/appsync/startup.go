@@ -28,7 +28,15 @@ func (s *Syncer) Startup(ctx context.Context, f leader.Fence, term leader.Term) 
 	}
 	cfg := s.o.Config
 	if cfg.Sync.OnStartup {
-		if _, err := s.Sync(ctx, f, Request{Startup: true}); err != nil {
+		start := s.o.Now()
+		_, err := s.Sync(ctx, f, Request{Startup: true})
+		if err == nil {
+			// The end of this App Sync for a later leader (recordStartup).
+			if err := s.o.Fencer.WithFence(ctx, f, func(tx pgx.Tx) error { return recordStartup(ctx, tx, start) }); err != nil {
+				return err
+			}
+		}
+		if err != nil {
 			if errors.Is(err, leader.ErrNotLeader) {
 				return err
 			}
@@ -46,13 +54,11 @@ func (s *Syncer) Startup(ctx context.Context, f leader.Fence, term leader.Term) 
 		return nil
 	}
 	// enabled: each enabled repository with reason schedule-all and the
-	// spread of Spec 4.4.5.
+	// spread of Spec 4.4.5, in fenced transactions of scheduler.BatchSize
+	// repositories (Spec 3.4.3, Spec 4.4.5 step 3).
 	var res Result
 	run := &syncRun{s: s, ctx: ctx, f: f, req: Request{}, res: &res, log: s.o.Log}
-	if err := s.o.Fencer.WithFence(ctx, f, func(tx pgx.Tx) error {
-		res = Result{}
-		return run.enqueueAll(tx, nil, model.ReasonScheduleAll)
-	}); err != nil {
+	if err := run.enqueueAll(nil, model.ReasonScheduleAll); err != nil {
 		return err
 	}
 	s.o.Log.Info("appsync: start-up enqueue of each enabled repository", "enqueued", res.Enqueued)

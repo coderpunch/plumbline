@@ -74,6 +74,17 @@ func (b *builder) gauge(name string) prometheus.Gauge {
 	return g
 }
 
+// unsetGauge is a gauge without labels that has no series until its first
+// WithLabelValues().Set: a vector with no labels. It is for a value that
+// may never be read, for example plumbline_depot_kv_up without depot-kv:
+// a gauge that always exports would read 0 and fire an alert (Spec 10.5.1).
+func (b *builder) unsetGauge(name string) *prometheus.GaugeVec {
+	d := b.get(name, kindGauge, false)
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: d.name, Help: d.help}, nil)
+	b.add(v)
+	return v
+}
+
 func (b *builder) histogramVec(name string) *prometheus.HistogramVec {
 	d := b.get(name, kindHistogram, true)
 	v := prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: d.name, Help: d.help, Buckets: d.buckets}, d.labels)

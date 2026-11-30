@@ -10,10 +10,13 @@
 // Mode "validate" (/usr/local/sbin/renovate-config-validator): it prints a
 // chosen message and exits with a chosen code (Section 5.16.5).
 //
-// Design choice: the choices come from the key "plumblineStub" of
-// config.json, the only input that both modes have (a check Pod has no env
-// key). A test sets it in a layer, for example in a repositoryRules entry
-// for one repository. Keys and defaults:
+// Design choice: the choices come from the object variables.plumblineStub
+// of config.json, the only input that both modes have (a check Pod has no
+// env key). variables is a real top-level option of the pinned CLI (name and
+// value pairs that only templates read), so the layer passes the structure
+// check of Spec 9.5 check 1, which refuses an unknown top-level option and
+// does not look inside a plain object option. A test sets it in a layer, for
+// example in a repositoryRules entry for one repository. Keys and defaults:
 //   exitCode 0, sleepSeconds 0, logLines [] (objects with level and msg),
 //   finished true (the line "Repository finished"), result "done",
 //   status "activated", writeRepoCache false,
@@ -40,7 +43,7 @@ const stub = Object.assign(
     validateExitCode: 0,
     validateMessage: "Config validated successfully",
   },
-  config.plumblineStub || {},
+  (config.variables || {}).plumblineStub || {},
 );
 
 if (mode === "validate") {

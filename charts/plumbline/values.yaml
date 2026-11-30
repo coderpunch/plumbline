@@ -62,6 +62,10 @@ prometheusRules:
   # Empty: the release namespace.
   namespace: ""
   labels: {}
+  # false leaves out the group plumbline-depot and the alerts PlumblineDepot*
+  # of the group plumbline.rules: for a deployment without the depot (M1,
+  # Spec 13.4.3), where they would fire for good.
+  depotAlerts: true
 grafanaDashboard:
   # The ConfigMap plumbline-dashboard (Spec 10.9.5).
   enabled: false
@@ -121,6 +125,10 @@ api:
     s3: ""
     eventsHttp: ""
   extraSecretMounts: []
+  # An existing PersistentVolumeClaim for config.logStore.filesystem.dir
+  # with config.logStore.type: filesystem (Spec 3.5); required then. The
+  # chart creates no claim (EE-240).
+  logStoreClaim: ""
 
 webhook:
   enabled: true
@@ -139,10 +147,10 @@ webhook:
     webhookSecret: ""
   extraSecretMounts: []
 
-# The depot is off by default in milestone M1 (Spec 13.4.3: the M1 file of
-# h3xinfra turns the depot off).
+# Spec 10.9.4: each component is on by default. The M1 releases turn the
+# depot off with explicit values (Spec 13.4.3, Spec 12.2).
 depotKv:
-  enabled: false
+  enabled: true
   resources:
     requests: {cpu: 100m, memory: 1280Mi}
     limits: {cpu: "1", memory: 1536Mi}
@@ -166,7 +174,7 @@ depotKv:
   restartOnCertificateChange: true
 
 depotHttp:
-  enabled: false
+  enabled: true
   replicas: 2
   resources:
     requests: {cpu: 100m, memory: 128Mi, ephemeral-storage: 64Mi}

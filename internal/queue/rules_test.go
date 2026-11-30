@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,6 +81,50 @@ func TestEnqueueMergeRules(t *testing.T) {
 			}
 			if n := s.Int(`SELECT count(*) FROM plumbline.job WHERE repo_id = $1 AND not_before <= now()`, repo); n != 1 {
 				t.Errorf("not_before is not the earlier value")
+			}
+		})
+	}
+}
+
+// TestEnqueueStoresSortedBranches: Spec 3.3.2 merge rules ("The
+// checkedBranches lists merge into one sorted list without duplicates") and
+// the result table (IT-04): the insert stores the list sorted and without
+// duplicates, so the same request a second time is "unchanged", not
+// "updated".
+func TestEnqueueStoresSortedBranches(t *testing.T) {
+	s := setup(t)
+	for _, tc := range []struct {
+		name     string
+		branches []string
+		want     []string
+	}{
+		{"unsorted", []string{"renovate/b", "renovate/a"}, []string{"renovate/a", "renovate/b"}},
+		{"duplicates", []string{"a", "a"}, []string{"a"}},
+		{"unsorted with duplicates", []string{"c", "a", "c", "b", "a"}, []string{"a", "b", "c"}},
+		{"none", nil, []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := s.repo("branches-" + strings.ReplaceAll(tc.name, " ", "-"))
+			in := slices.Clone(tc.branches)
+			var id uuid.UUID
+			for i, want := range []string{queue.ChangeInserted, queue.ChangeUnchanged} {
+				r, err := s.aq.Enqueue(ctx, nil, queue.EnqueueRequest{RepoID: repo, Reason: string(model.ReasonAPIRequest),
+					Priority: 10, CheckedBranches: tc.branches})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if r.Change != want {
+					t.Fatalf("enqueue %d: change %q, want %q", i+1, r.Change, want)
+				}
+				id = r.JobID
+			}
+			var got []string
+			s.Scan(`SELECT checked_branches FROM plumbline.job WHERE id = $1`, []any{id}, &got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("checked_branches = %v, want %v", got, tc.want)
+			}
+			if !slices.Equal(tc.branches, in) {
+				t.Errorf("Enqueue changed the slice of the caller: %v, want %v", tc.branches, in)
 			}
 		})
 	}

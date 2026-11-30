@@ -48,11 +48,26 @@ func TestCHK01(t *testing.T) {
 // /. github.appId is required for github.
 func TestCHK02(t *testing.T) {
 	runChk(t, "CHK-02", []chkCase{
-		{"gitlab", nil, newFixture(RoleController, minimalYAML+"platform: {type: gitlab}\n"), "platform.type", "only github"},
+		// Spec 4.1.1: "platform not available before M7".
+		{"gitlab", nil, newFixture(RoleController, minimalYAML+"platform: {type: gitlab}\n"), "platform.type", "platform not available before M7"},
+		{"bitbucket-server", nil, newFixture(RoleController, minimalYAML+"platform: {type: bitbucket-server}\n"), "platform.type", "platform not available before M7"},
+		{"bitbucket-server in env", nil, with(newFixture(RoleController, minimalYAML), func(f *fixture) {
+			f.env["PLUMBLINE_PLATFORM"] = "bitbucket-server"
+		}), "platform.type", "platform not available before M7"},
 		{"endpoint", newFixture(RoleController, minimalYAML+"platform: {endpoint: \"https://api.github.com/\"}\n"),
 			newFixture(RoleController, minimalYAML+"platform: {endpoint: \"https://api.github.com\"}\n"), "platform.endpoint", "must end with /"},
 		{"appId", newFixture(RoleWebhook, "schemaVersion: 1\n"), newFixture(RoleController, "schemaVersion: 1\n"), "github.appId", "is required"},
 	})
+	// A value outside the enum is a problem, not a warning.
+	foo := with(newFixture(RoleController, minimalYAML), func(f *fixture) { f.env["PLUMBLINE_PLATFORM"] = "foo" })
+	cfg, problems := foo.load()
+	found := false
+	for _, p := range problems {
+		found = found || (p.Path == "platform.type" && !p.Warning)
+	}
+	if cfg != nil || !found {
+		t.Errorf("PLUMBLINE_PLATFORM=foo: config %v, problems %v", cfg != nil, problems)
+	}
 }
 
 // TestCHK03: the role has each secret file that it needs, and the file is
@@ -184,6 +199,13 @@ func TestCHK08(t *testing.T) {
 		{"refused name", nil, newFixture(RoleController, minimalYAML+poolYAML("    env: {RENOVATE_X_EXEC_GPID_HANDLE: \"true\"}\n")), "pools[0].env.RENOVATE_X_EXEC_GPID_HANDLE", "refused"},
 		{"converted name", nil, newFixture(RoleController, minimalYAML+poolYAML("    env: {RENOVATE_X_DOCKER_MAX_PAGES: \"5\"}\n")), "pools[0].env.RENOVATE_X_DOCKER_MAX_PAGES", "refused"},
 	})
+	// The five CA names of Spec 5.3.3 step 1 come from the wrapper only; a pool env
+	// never sets one (Spec 9.2 pools[].env, UT-06).
+	for _, name := range []string{"SSL_CERT_FILE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"} {
+		t.Run("CA name "+name, func(t *testing.T) {
+			newFixture(RoleController, minimalYAML+poolYAML("    env: {"+name+": /x}\n")).wantProblem(t, "pools[0].env."+name, "not on the allowlist")
+		})
+	}
 }
 
 // TestCHK09: each renovateConfig and preset passes the policy of Spec 9.5
@@ -555,5 +577,140 @@ func TestEffectiveDepot(t *testing.T) {
 	d := cfg.EffectiveDepot(cfg.Pools[0])
 	if d.KV != "off" || d.HTTP || d.State || d.MergeConfidence {
 		t.Errorf("EffectiveDepot = %+v", d)
+	}
+}
+
+// TestST17TLSOffInLayers is UT-01 and ST-17 (Spec 11.8.3, EE-235): when
+// customEnvVariables or another configuration layer sets
+// NODE_TLS_REJECT_UNAUTHORIZED or GIT_SSL_NO_VERIFY, the role does not
+// start: the pool layer (where customEnvVariables is allowed), a tenant
+// layer (env), a rule layer and a force object.
+func TestST17TLSOffInLayers(t *testing.T) {
+	for _, name := range TLSOffEnvNames {
+		t.Run(name, func(t *testing.T) {
+			pool := newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {customEnvVariables: {"+name+": \"0\"}}\n"))
+			pool.wantProblem(t, "pools[0].renovateConfig.customEnvVariables."+name, "EE-235")
+			poolEnv := newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {env: {"+name+": \"0\"}}\n"))
+			poolEnv.wantProblem(t, "pools[0].renovateConfig.env."+name, "EE-235")
+			tenant := newFixture(RoleController, minimalYAML+"tenants: [{id: t, orgs: [o], renovateConfig: {env: {"+name+": \"0\"}}}]\n")
+			tenant.wantProblem(t, "tenants[0].renovateConfig.env."+name, "Spec 11.8.3")
+			rule := newFixture(RoleController, minimalYAML+"repositoryRules: [{match: [a/b], renovateConfig: {env: {"+name+": \"0\"}}}]\n")
+			rule.wantProblem(t, "repositoryRules[0].renovateConfig.env."+name, "EE-235")
+			force := newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {force: {customEnvVariables: {"+name+": \"0\"}}}\n"))
+			force.wantProblem(t, "pools[0].renovateConfig.force.customEnvVariables."+name, "EE-235")
+		})
+	}
+	// Other names in the pool layer still pass.
+	newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {customEnvVariables: {NODE_OPTIONS: \"--x\"}}\n")).mustLoad(t)
+}
+
+// TestClientHTTPSKeyFromEnv is UT-01 for Spec 11.3.2 rule 1 ("No Pod spec
+// has a secret in env"): the key of PLUMBLINE_CLIENT_HTTPS_CONFIG must be a
+// file:// value, as for the server form (Spec 11.8.2). The file form
+// (server.clientHttpsConfigFile) may hold the key inline. The error never
+// holds the value.
+func TestClientHTTPSKeyFromEnv(t *testing.T) {
+	const keyData = "c2VjcmV0LWtleS1ieXRlcw=="
+	for name, value := range map[string]string{
+		"inline PEM": `{"cert": "file:///tls/c.crt", "key": "-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----"}`,
+		"base64":     `{"cert": "file:///tls/c.crt", "key": "base64://` + keyData + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(RoleController, minimalYAML)
+			f.env["PLUMBLINE_CLIENT_HTTPS_CONFIG"] = value
+			f.wantProblem(t, "PLUMBLINE_CLIENT_HTTPS_CONFIG", "key must be a file:// value in PLUMBLINE_CLIENT_HTTPS_CONFIG")
+			_, problems := f.load()
+			for _, p := range problems {
+				if strings.Contains(p.Message, keyData) || strings.Contains(p.Message, "AAAA") {
+					t.Errorf("the problem holds the key value: %s", p.Message)
+				}
+			}
+		})
+	}
+	f := newFixture(RoleController, minimalYAML)
+	f.env["PLUMBLINE_CLIENT_HTTPS_CONFIG"] = `{"cert": "file:///tls/c.crt", "key": "file:///tls/c.key"}`
+	if cfg := f.mustLoad(t); cfg.Process.ClientHTTPS == nil || cfg.Process.ClientHTTPS.Key != "file:///tls/c.key" {
+		t.Error("the file:// key in env was not accepted")
+	}
+	file := with(newFixture(RoleController, minimalYAML+"server: {clientHttpsConfigFile: /run/c.json}\n"), func(f *fixture) {
+		f.files["/run/c.json"] = `{"cert": "file:///tls/c.crt", "key": "base64://` + keyData + `"}`
+	})
+	if cfg := file.mustLoad(t); cfg.Process.ClientHTTPS == nil {
+		t.Error("the file form with an inline key was refused")
+	}
+}
+
+// TestChecksWarnings is UT-01 (Spec 13.2.5): each warning of Section 9.8
+// gives a warning and no stop: rateLimits.github.holdEnabled: true with
+// monitoringEnabled: false, and a pool queue that is not main, all or a
+// declared queue. main, all and a declared queue give no warning.
+func TestChecksWarnings(t *testing.T) {
+	one := func(t *testing.T, f *fixture, path, text string) {
+		t.Helper()
+		cfg, problems := f.load()
+		if cfg == nil || Err(problems) != nil {
+			t.Fatalf("a warning stopped the load: %v", problems)
+		}
+		w := Warnings(problems)
+		if len(w) != 1 || w[0].Path != path || !w[0].Warning || !strings.Contains(w[0].Message, text) {
+			t.Errorf("warnings = %v, want one at %s with %q", w, path, text)
+		}
+	}
+	t.Run("hold without monitoring", func(t *testing.T) {
+		one(t, newFixture(RoleController, minimalYAML+"rateLimits: {github: {holdEnabled: true, monitoringEnabled: false}}\n"),
+			"rateLimits.github.holdEnabled", "monitoringEnabled: false")
+	})
+	t.Run("undeclared pool queue", func(t *testing.T) {
+		one(t, newFixture(RoleController, minimalYAML+poolYAML("    queues: [later]\n")),
+			"pools[0].queues[0]", "not main, all or a declared queue")
+	})
+	for name, yaml := range map[string]string{
+		"main":     poolYAML("    queues: [main]\n"),
+		"all":      poolYAML("    queues: [all]\n"),
+		"declared": poolYAML("    queues: [canary]\n") + "queues: [{name: canary}]\n",
+	} {
+		t.Run("no warning "+name, func(t *testing.T) {
+			cfg, problems := newFixture(RoleController, minimalYAML+yaml).load()
+			if cfg == nil || len(problems) != 0 {
+				t.Errorf("problems = %v", problems)
+			}
+		})
+	}
+}
+
+// TestST17ConvertedNames is ST-17 (Spec 13.2.12, Spec 9.2): a pool env or a
+// tenant jobEnvFile with each converted RENOVATE_X_* name of Section 9.2
+// stops the start, and the refused list is exactly the 9 names of Section
+// 9.2 plus RENOVATE_X_EXEC_GPID_HANDLE. A client setting with
+// rejectUnauthorized: false in server.clientHttpsConfigFile stops the start
+// too (EE-235).
+func TestST17ConvertedNames(t *testing.T) {
+	// Spec 9.2, the list of the names that the pinned CLI converts.
+	converted := []string{
+		"RENOVATE_X_AUTODISCOVER_REPO_SORT", "RENOVATE_X_AUTODISCOVER_REPO_ORDER", "RENOVATE_X_DOCKER_MAX_PAGES",
+		"RENOVATE_X_DELETE_CONFIG_FILE", "RENOVATE_X_S3_ENDPOINT", "RENOVATE_X_S3_PATH_STYLE",
+		"RENOVATE_X_MERGE_CONFIDENCE_API_BASE_URL", "RENOVATE_X_MERGE_CONFIDENCE_SUPPORTED_DATASOURCES",
+		"RENOVATE_X_REPO_CACHE_FORCE_LOCAL",
+	}
+	want := append(slices.Clone(converted), "RENOVATE_X_EXEC_GPID_HANDLE")
+	got := slices.Clone(refusedRenovateXNames)
+	slices.Sort(want)
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("refusedRenovateXNames = %v, want %v (Spec 9.2)", got, want)
+	}
+	for _, name := range want {
+		t.Run(name, func(t *testing.T) {
+			newFixture(RoleController, minimalYAML+poolYAML("    env: {"+name+": \"1\"}\n")).
+				wantProblem(t, "pools[0].env."+name, "refused")
+			with(newFixture(RoleController, minimalYAML+"tenants: [{id: t, orgs: [o], jobEnvFile: /run/t/env}]\n"), func(f *fixture) {
+				f.files["/run/t/env"] = name + "=12345678\n"
+			}).wantProblem(t, "tenants[0].jobEnvFile", "refused")
+		})
+	}
+	for _, role := range []Role{RoleAPI, RoleController} {
+		with(newFixture(role, minimalYAML+"server: {clientHttpsConfigFile: /run/c.json}\n"), func(f *fixture) {
+			f.files["/run/c.json"] = `{"rejectUnauthorized": false}`
+		}).wantProblem(t, "server.clientHttpsConfigFile", "EE-235")
 	}
 }

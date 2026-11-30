@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/coderpunch/plumbline/internal/webhook"
 )
@@ -47,17 +48,69 @@ func (p *Probes) AddGate(gate func() error) {
 func (p *Probes) SetStopping() { p.stopping.Store(true) }
 
 // Register adds GET /livez and GET /readyz to mux, and GET /health when
-// withHealth is true: port 8080 of plumbline-api and plumbline-webhook
+// withHealth is true: port 8080 of plumbline-webhook and port 9090
 // (Spec 7.10, EE-111).
 func (p *Probes) Register(mux *http.ServeMux, withHealth bool) {
-	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
-		writeText(w, http.StatusOK, webhook.BodyOK)
-	})
-	mux.HandleFunc("GET /readyz", p.ready)
+	mux.Handle("GET /livez", WithWriteDeadline(http.HandlerFunc(live)))
+	mux.Handle("GET /readyz", WithWriteDeadline(http.HandlerFunc(p.ready)))
 	if withHealth {
 		// U-44: /health is the same check as /readyz.
-		mux.HandleFunc("GET /health", p.ready)
+		mux.Handle("GET /health", WithWriteDeadline(http.HandlerFunc(p.ready)))
 	}
+}
+
+// Route serves the probes of Register on their exact paths (GET and HEAD)
+// and hands every other request to next as it is: port 8080 of
+// plumbline-api (Spec 7.10). It sets Request.Pattern of a probe request to
+// the pattern of Register ("GET /livez"), so the route label is the same as
+// with a mux.
+//
+// Design choice: no http.ServeMux in front of the API. A mux redirects a
+// path with an empty segment, "." or ".." to the cleaned path; the router of
+// Spec 7.2 ("Paths and the orgRepo parameter" rules 1 and 5) must see the
+// path unchanged and answer 400 invalid-org-repo itself.
+func (p *Probes) Route(withHealth bool, next http.Handler) http.Handler {
+	liveH := WithWriteDeadline(http.HandlerFunc(live))
+	readyH := WithWriteDeadline(http.HandlerFunc(p.ready))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			var h http.Handler
+			switch r.URL.EscapedPath() {
+			case "/livez":
+				h = liveH
+			case "/readyz":
+				h = readyH
+			case "/health":
+				if withHealth {
+					h = readyH
+				}
+			}
+			if h != nil {
+				r.Pattern = http.MethodGet + " " + r.URL.EscapedPath()
+				h.ServeHTTP(w, r)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func live(w http.ResponseWriter, _ *http.Request) { writeText(w, http.StatusOK, webhook.BodyOK) }
+
+// handlerWriteDeadline is the write deadline of the handlers that have no
+// server WriteTimeout on plumbline-api (Spec 7.1: "Write deadline that the
+// handler sets: 30 s for the full response"); a test shortens it.
+var handlerWriteDeadline = 30 * time.Second
+
+// WithWriteDeadline sets the write deadline of Spec 7.1 (30 s for the full
+// response) before h runs: the probes, GET /metrics and the start-up
+// placeholder of plumbline-api, whose server has no WriteTimeout (ADR-030).
+// On the other roles the server WriteTimeout of 30 s is the same bound.
+func WithWriteDeadline(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(handlerWriteDeadline))
+		h.ServeHTTP(w, r)
+	})
 }
 
 // Check returns the status code and the body of /readyz.

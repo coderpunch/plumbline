@@ -15,8 +15,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
+
+	"github.com/coderpunch/plumbline/internal/config"
 )
 
 // Scope is an RBAC scope (Spec 8.1, EE-171).
@@ -106,23 +107,13 @@ type Authorizer interface {
 	Check(ctx context.Context, p *Principal, req Requirement) error // nil or ErrForbidden
 }
 
-// MinSecretBytes is the length rule of the server API secret (Spec 8.2).
-const MinSecretBytes = 32
-
-// PublicDefaults are the values that stop the start (Spec 8.2): the EE chart
-// default, the EE webhook secret default and the OpenAPI example.
-var PublicDefaults = []string{"abc123", "renovate", "renovate-api-secret"}
-
 // CheckServerSecret applies the start checks of Spec 8.2 to one line of the
-// secret file. The configuration check CHK-04 applies the same rules at
-// start (ST-04); the scheme checks again so that a weak value can never
-// authenticate.
+// secret file. The rules have one source, config.CheckServerSecret, which
+// the configuration check CHK-04 applies at start (ST-04); the scheme checks
+// again so that a weak value can never authenticate.
 func CheckServerSecret(line string) error {
-	if slices.Contains(PublicDefaults, line) {
-		return errors.New("the server API secret is a known public default value")
-	}
-	if len(line) < MinSecretBytes {
-		return fmt.Errorf("the server API secret has %d bytes; it needs %d bytes or more", len(line), MinSecretBytes)
+	if err := config.CheckServerSecret(line); err != nil {
+		return fmt.Errorf("the server API secret %w", err)
 	}
 	return nil
 }

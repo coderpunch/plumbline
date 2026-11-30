@@ -2,6 +2,8 @@
 # - the RuntimeClass kata-ci with the handler runc, a substitute for Kata;
 # - a plain PostgreSQL 18 with TLS in place of the CNPG cluster plumbline-pg;
 # - the fake GitHub API and the read-only fake registry ghcr.io (test/kind/fakes);
+# - the node selector of the control-plane node, the node without Kata, for
+#   these Pods (cluster.yaml);
 # - NodePorts that the Go tests use from the host (see cluster.yaml).
 # setup.sh creates the Secrets and ConfigMaps that these objects mount.
 apiVersion: v1
@@ -46,6 +48,8 @@ spec:
     metadata:
       labels: {app.kubernetes.io/name: kt-postgres}
     spec:
+      # The node without Kata (cluster.yaml).
+      nodeSelector: {node-role.kubernetes.io/control-plane: ""}
       securityContext: {runAsUser: 999, runAsGroup: 999, fsGroup: 999}
       containers:
         - name: postgres
@@ -115,11 +119,15 @@ spec:
         # inputs restarts the Pod.
         kt/inputs: "@FAKES_INPUTS@"
     spec:
+      nodeSelector: {node-role.kubernetes.io/control-plane: ""}
       securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532}
       containers:
         - name: fakes
           image: kt.local/plumbline-fakes:dev
           imagePullPolicy: Never
+          # SP-16: the repository of a declared assignment that the
+          # installation does not have yet; POST /_fake/reveal adds it.
+          args: [-hidden=kt/late-sp16]
           ports:
             - {name: github, containerPort: 8443}
             - {name: registry, containerPort: 9443}

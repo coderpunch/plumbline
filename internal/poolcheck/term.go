@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -60,9 +61,14 @@ type term struct {
 	r        *Runner
 	f        leader.Fence
 	pods     corelisters.PodNamespaceLister
+	pools    []poolInput // the pools of the computation gen
+	gen      int64
 	checks   map[string]*check // the current check of each pool, by pool name
 	others   []*check
 	cleanups map[string]*cleanup // by object name
+	// prune is set when rows of old checksums can exist or a check Pod of
+	// such a row ended (Spec 5.16.3, D-4); the next pass deletes them.
+	prune bool
 }
 
 func newTerm(r *Runner, f leader.Fence, pods corelisters.PodNamespaceLister) *term {
@@ -75,13 +81,20 @@ func checkName(sum string) string {
 }
 
 // adopt reads the rows, does the start actions of Spec 5.16.3 in the first
-// term of the process, and compares the check Pods and Secrets with the
-// running rows (Spec 5.16.6).
+// term of the process and after each new computation of the checksums, and
+// compares the check Pods and Secrets with the running rows (Spec 5.16.6).
 func (t *term) adopt(ctx context.Context) error {
 	r := t.r
-	start := !r.started.Load()
-	sums := make([]string, 0, len(r.pools))
-	for _, p := range r.pools {
+	pools, gen := r.current()
+	started := r.startedGen.Load()
+	start := started != gen
+	// Design choice: an error row that ended before this process started
+	// counts as a row of an earlier start, also for a standby that takes the
+	// lease long after its start; a row that ended later is a leader change.
+	first := started == -1
+	age := time.Since(r.started).Seconds()
+	sums := make([]string, 0, len(pools))
+	for _, p := range pools {
 		sums = append(sums, p.sum)
 	}
 	var rows []row
@@ -98,10 +111,19 @@ func (t *term) adopt(ctx context.Context) error {
 			if rw.state != model.PoolCheckError || !slices.Contains(sums, rw.sum) {
 				continue
 			}
-			if _, err := tx.Exec(ctx, resetErrorSQL, rw.pool, rw.sum); err != nil {
+			var tag pgconn.CommandTag
+			var err error
+			if first {
+				tag, err = tx.Exec(ctx, resetErrorBeforeStartSQL, rw.pool, rw.sum, age)
+			} else {
+				tag, err = tx.Exec(ctx, resetErrorSQL, rw.pool, rw.sum)
+			}
+			if err != nil {
 				return err
 			}
-			rw.state, rw.attempts = model.PoolCheckPending, 0
+			if tag.RowsAffected() > 0 {
+				rw.state, rw.attempts = model.PoolCheckPending, 0
+			}
 		}
 		return nil
 	})
@@ -119,13 +141,14 @@ func (t *term) adopt(ctx context.Context) error {
 		return err
 	}
 	if start {
-		r.started.Store(true)
+		r.startedGen.Store(gen)
 	}
 
 	now := time.Now()
+	t.pools, t.gen, t.prune = pools, gen, true
 	t.checks, t.others = map[string]*check{}, nil
-	for i := range r.pools {
-		p := &r.pools[i]
+	for i := range pools {
+		p := &pools[i]
 		c := &check{pool: p.name, sum: p.sum, name: checkName(p.sum), current: true, in: p,
 			state: model.PoolCheckPending, phase: phaseWait, due: now}
 		t.checks[p.name] = c
@@ -214,7 +237,7 @@ func (t *term) runningFor(pod *corev1.Pod) *check {
 // all returns the current checks and the others.
 func (t *term) all() []*check {
 	out := make([]*check, 0, len(t.checks)+len(t.others))
-	for _, p := range t.r.pools {
+	for _, p := range t.pools {
 		out = append(out, t.checks[p.name])
 	}
 	return append(out, t.others...)
@@ -234,7 +257,15 @@ func (t *term) pass(ctx context.Context) error {
 		}
 	}
 	t.others = slices.DeleteFunc(t.others, func(c *check) bool { return c.phase != phaseRunning })
-	for _, p := range t.r.pools {
+	if t.prune {
+		if err := t.pruneRows(ctx); err != nil {
+			if errors.Is(err, leader.ErrNotLeader) {
+				return err
+			}
+			t.r.log.Warn("configuration check: delete of old rows failed; new try at the next pass", "error", err)
+		}
+	}
+	for _, p := range t.pools {
 		c := t.checks[p.name]
 		if c.phase != phaseWait || now.Before(c.due) || t.busy(c.pool) {
 			continue
@@ -251,6 +282,70 @@ func (t *term) pass(ctx context.Context) error {
 		if err := t.create(ctx, c, now); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// pruneRows deletes, in one fenced transaction, each pool_check row whose
+// checksum is not the current checksum of its pool and each row of a pool
+// that the configuration does not have, once no check Pod of that row runs
+// (Spec 5.16.3, D-4). A row is kept while its state is running, while its
+// check is running in this term, and while the delete of its Pod and Secret
+// waits. The cleanup of Spec 3.6 keeps its bound of 10 rows for each pool.
+//
+// Design choice: a pool of the configuration whose checksum could not be
+// computed (see computePools) keeps its rows: its current checksum is not
+// known.
+func (t *term) pruneRows(ctx context.Context) error {
+	current := map[string]string{}
+	for _, p := range t.pools {
+		current[p.name] = p.sum
+	}
+	configured := map[string]bool{}
+	for _, p := range t.r.cfg.Pools {
+		configured[p.Name] = true
+	}
+	live := map[string]bool{} // check names with objects or a running check
+	for name := range t.cleanups {
+		live[name] = true
+	}
+	for _, c := range t.all() {
+		if c.phase == phaseRunning {
+			live[c.name] = true
+		}
+	}
+	stale := func(pool, sum string) bool {
+		if !configured[pool] {
+			return true
+		}
+		cur, ok := current[pool]
+		return ok && cur != sum
+	}
+	var deleted int64
+	err := t.r.fenced(ctx, t.f, func(tx pgx.Tx) error {
+		rows, err := readIdleRows(ctx, tx)
+		if err != nil {
+			return err
+		}
+		deleted = 0
+		for _, k := range rows {
+			if !stale(k.pool, k.sum) || live[checkName(k.sum)] {
+				continue
+			}
+			n, err := deleteIdleRow(ctx, tx, k.pool, k.sum)
+			if err != nil {
+				return err
+			}
+			deleted += n
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	t.prune = false
+	if deleted > 0 {
+		t.r.log.Info("configuration check: rows of old checksums or removed pools deleted", "rows", deleted)
 	}
 	return nil
 }
@@ -314,6 +409,14 @@ func (t *term) create(ctx context.Context, c *check, now time.Time) error {
 	r.observe(err)
 	if err != nil {
 		t.createFailed(ctx, c, "Secret", err, now)
+		return nil
+	}
+	// Spec 5.10.5: check the lease again just before the Pod create. The
+	// cleanup deletes the Secret; busy keeps the pool until it is gone.
+	if r.lease != nil && !r.lease.ValidFor(leader.CreateMargin) {
+		r.log.Info("configuration check: the lease margin ended before the Pod create; new try later", "pool", c.pool)
+		t.addCleanup(ctx, c.name, c.pool, now)
+		c.due = now.Add(r.t.CreateRetry)
 		return nil
 	}
 	created, err := r.client.CoreV1().Pods(jobpod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
@@ -513,6 +616,7 @@ func (t *term) cleanupPass(ctx context.Context, now time.Time) {
 		}
 		if t.gone(ctx, name) {
 			delete(t.cleanups, name)
+			t.prune = true // the row of the objects can now go (Spec 5.16.3)
 			continue
 		}
 		if now.Before(cl.repeat) {

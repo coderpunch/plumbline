@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -20,6 +21,29 @@ import (
 var ctx = context.Background()
 
 func boolp(b bool) *bool { return &b }
+
+// TestOnBot (Spec 4.1.2 step 3, Spec 5.16.2, D-5): App Sync calls OnBot
+// once, after it stored a new bot identity in the platform row; a later sync
+// with the identity already stored does not call it.
+func TestOnBot(t *testing.T) {
+	ev := newEnv(t)
+	cfg := baseConfig()
+	ev.disc.set(10, "acme", false, repo(1, "acme/app"))
+	var got []platform.Bot
+	s, err := New(Options{Config: cfg, Discoverer: ev.disc, Fencer: ev.fencer, Queue: ev.q, Tasks: ev.tq,
+		Log: slog.New(slog.DiscardHandler), OnBot: func(b platform.Bot) { got = append(got, b) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := s.Sync(ctx, ev.fence, Request{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(got) != 1 || got[0].UserID != 4242 || got[0].Login != "plumbline[bot]" {
+		t.Errorf("OnBot calls %+v, want one call with the bot 4242 plumbline[bot]", got)
+	}
+}
 
 // TestNewInstallation: Spec 4.2.2 steps 1, 2, 6 and 7 for a new
 // installation (IT-02): the org row gets the tenant that names the account;
@@ -504,7 +528,7 @@ func TestBatchAndHandler(t *testing.T) {
 		tasksList = append(tasksList, tk)
 	}
 	rows.Close()
-	if len(tasksList) != 2 || tasksList[0].DedupKey != "app-sync:10" || tasksList[0].Reason != "parent-task" || tasksList[0].Type != "external" {
+	if len(tasksList) != 2 || tasksList[0].DedupKey != "app-sync:batch:10" || tasksList[0].Reason != "parent-task" || tasksList[0].Type != "external" {
 		t.Fatalf("children %+v", tasksList)
 	}
 	if err := s.Handle(ctx, tasks.Run{Task: tasksList[0], Fence: &ev.fence}); err != nil {

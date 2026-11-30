@@ -131,7 +131,9 @@ func (c *Controller) termErr(t *term) error {
 func (c *Controller) listenLoop(ctx context.Context, cancels chan<- struct{}) {
 	for ctx.Err() == nil {
 		err := c.o.Listen(ctx, func(_, payload string) {
-			if payload == "cancel" {
+			// PayloadResync: one cancel scan after each new LISTEN, because
+			// a notification of the gap is lost (Spec 3.1.1).
+			if payload == "cancel" || payload == queue.PayloadResync {
 				select {
 				case cancels <- struct{}{}:
 				default:
@@ -181,8 +183,23 @@ func (c *Controller) onPod(obj any, deleted bool) {
 }
 
 // cancelScan reads the cancel requests (Spec 5.10.1) and hands each one of
-// a tracked job to its supervisor.
+// a tracked job to its supervisor. It first ends the pending rows with a
+// request (queue.PendingCancelResolver, Spec 3.3.9): a user request that
+// landed on a row that a retry or a release put back to pending.
 func (c *Controller) cancelScan(ctx context.Context, t *term) {
+	// Design choice: an optional interface of the queue, so that the
+	// Queue interface of this package stays as it is; *queue.PG has it.
+	if r, ok := c.o.Queue.(queue.PendingCancelResolver); ok {
+		if n, err := r.ResolvePendingCancels(ctx, t.f); err != nil {
+			if errors.Is(err, queue.ErrNotLeader) {
+				t.fail(err)
+				return
+			}
+			c.o.Log.Warn("lifecycle: cancel of the pending rows with a cancel request failed", "error", err.Error())
+		} else if n > 0 {
+			c.o.Log.Info("lifecycle: cancelled pending rows with a cancel request", "count", n)
+		}
+	}
 	rows, err := c.o.Queue.ListActive(ctx)
 	if err != nil {
 		c.o.Log.Warn("lifecycle: read of the cancel requests failed", "error", err.Error())
@@ -226,9 +243,9 @@ func (c *Controller) checkNodes(nodes corelisters.NodeLister) {
 		if js.pod != nil {
 			node = js.pod.Spec.NodeName
 		}
-		stopped := js.stop != ""
+		known := js.nodeLost
 		js.mu.Unlock()
-		if node == "" || stopped {
+		if node == "" || known {
 			continue
 		}
 		n, err := nodes.Get(node)
@@ -236,8 +253,12 @@ func (c *Controller) checkNodes(nodes corelisters.NodeLister) {
 			continue
 		}
 		c.o.Log.Warn("lifecycle: the node of the job is lost", "job", js.job.ID, "node", node)
+		// A job that already ends (the retry hold of Spec 5.10.2) reads
+		// nodeLost; another job stops with CancelNodeLost, unless a stop
+		// runs already.
 		js.mu.Lock()
-		if js.stop == "" {
+		js.nodeLost = true
+		if js.stop == "" && !js.ending {
 			js.stop = CancelNodeLost
 		}
 		js.mu.Unlock()
@@ -292,6 +313,9 @@ func (c *Controller) step(t *term, js *jobState) (done bool, err error) {
 	js.mu.Unlock()
 	if isEnding {
 		return true, nil
+	}
+	if err := c.retryStarting(ctx, f, js); errors.Is(err, queue.ErrNotLeader) {
+		return false, err
 	}
 	var v podView
 	if pod != nil {

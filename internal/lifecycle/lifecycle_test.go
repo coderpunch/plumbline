@@ -3,12 +3,17 @@ package lifecycle
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
@@ -484,5 +489,211 @@ func TestDeletedByOther(t *testing.T) {
 	_, retry := h.waitEnd(cl.JobID)
 	if retry == nil || retry.Final.Outcome != model.OutcomeInfraFailure {
 		t.Fatalf("retry %+v", retry)
+	}
+}
+
+// TestNodeLostInHold (Spec 5.10.2, Spec 5.10.4): a Pod that stays after
+// the delete holds the retry. When its node is then lost, the controller
+// deletes the Pod with gracePeriodSeconds 0 and its Secret; the Pod counts
+// as gone and the retry runs.
+func TestNodeLostInHold(t *testing.T) {
+	h := newHarness(t, nil)
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: testNode, Labels: map[string]string{dispatch.KataLabel: "true"}},
+		Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{
+			Type: corev1.NodeReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Now().Add(-time.Hour)),
+		}}},
+	}
+	if _, err := h.kube.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// The kubelet of the node cannot confirm a delete with the grace of the
+	// Pod spec: the Pod stays (Terminating). Only a force delete removes it.
+	var mu sync.Mutex
+	graceDeletes := 0
+	h.kube.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		g := a.(k8stesting.DeleteAction).GetDeleteOptions().GracePeriodSeconds
+		if g != nil && *g == 0 {
+			return false, nil, nil
+		}
+		mu.Lock()
+		graceDeletes++
+		mu.Unlock()
+		return true, nil, nil
+	})
+	h.run()
+	cl := h.claim("app", 1)
+	h.start(cl)
+	h.setStatus(cl.JobID, ended(corev1.PodFailed, 143, "Error"))
+	h.eventually("the hold", func() bool { mu.Lock(); defer mu.Unlock(); return graceDeletes >= 2 })
+	if s := h.q.snapshot(); len(s.retries)+len(s.finals) != 0 {
+		t.Fatal("retry while the Pod is still there")
+	}
+	node.Status.Conditions[0].Status = corev1.ConditionUnknown
+	node.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Minute))
+	if _, err := h.kube.CoreV1().Nodes().UpdateStatus(context.Background(), node, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_, retry := h.waitEnd(cl.JobID)
+	if retry == nil || retry.Final.Outcome != model.OutcomeInfraFailure {
+		t.Fatalf("retry %+v", retry)
+	}
+	if h.pod(cl.JobID) != nil || h.secret(cl.JobID) != nil {
+		t.Fatal("the force delete left an object")
+	}
+}
+
+// revokeSeen is what the objects of a job looked like at one revoke.
+type revokeSeen struct {
+	secret, pod bool
+	actions     int // len(h.kube.Actions()) before the revoke
+}
+
+// watchRevokes records, at each revoke, whether the Secret and the Pod of
+// the job still exist.
+func (h *harness) watchRevokes(id func() uuid.UUID) func() []revokeSeen {
+	var mu sync.Mutex
+	var seen []revokeSeen
+	h.iss.onRevoke = func(string) {
+		n := len(h.kube.Actions())
+		r := revokeSeen{actions: n, secret: h.secret(id()) != nil, pod: h.pod(id()) != nil}
+		mu.Lock()
+		seen = append(seen, r)
+		mu.Unlock()
+	}
+	return func() []revokeSeen {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]revokeSeen(nil), seen...)
+	}
+}
+
+// TestRevokeBeforeDelete (Spec 5.2, Spec 5.1.5 steps 12 and 14): the
+// controller revokes the tokens while the Secret (and the Pod, where one
+// exists) is still there, because a new leader reads config.json to revoke
+// after a restart. Each delete of the Pod or the Secret comes after the last
+// revoke.
+func TestRevokeBeforeDelete(t *testing.T) {
+	cases := []struct {
+		name string
+		pod  bool // the Pod exists at the revoke
+		run  bool
+		opts func(*Options)
+		do   func(h *harness) uuid.UUID
+	}{
+		{name: "normal end (conclude)", pod: true, run: true, do: func(h *harness) uuid.UUID {
+			cl := h.claim("app", 1)
+			h.start(cl)
+			h.setStatus(cl.JobID, running)
+			h.eventually("running", func() bool { return len(h.q.snapshot().running) == 1 })
+			h.q.setResult(cl.JobID, &queue.JobResultRow{JobID: cl.JobID, Attempt: 1, CLIStatus: "activated", CLIResult: "done", ReportPresent: true})
+			h.setStatus(cl.JobID, ended(corev1.PodSucceeded, 0, "Completed"))
+			return cl.JobID
+		}},
+		{name: "cancel of a running job (stopJob)", pod: true, run: true, do: func(h *harness) uuid.UUID {
+			cl := h.claim("app", 1)
+			h.start(cl)
+			h.setStatus(cl.JobID, running)
+			h.eventually("running", func() bool { return len(h.q.snapshot().running) == 1 })
+			h.q.setCancel(cl.JobID, model.CancelRequestUser)
+			return cl.JobID
+		}},
+		{name: "adopted claimed row with a Pod", pod: true, do: func(h *harness) uuid.UUID {
+			a := h.addRow("claimed", model.JobClaimed, 1)
+			h.create(adoptablePod(t, h, a), oldSecret(a.JobID.String(), nil))
+			h.run()
+			h.eventually("adopted", func() bool { return h.c.tracked(a.JobID) != nil })
+			h.setStatus(a.JobID, ended(corev1.PodSucceeded, 0, "Completed"))
+			return a.JobID
+		}},
+		{name: "lease margin gone before the Pod create", opts: func(o *Options) {
+			var n atomic.Int32
+			o.LeaseValid = func(time.Duration) bool { return n.Add(1) == 1 }
+		}, do: func(h *harness) uuid.UUID {
+			cl := h.claim("app", 1)
+			_, _ = h.c.Start(context.Background(), h.f, cl, "default")
+			return cl.JobID
+		}},
+		{name: "Pod create refused", do: func(h *harness) uuid.UUID {
+			refuse("pods", apierrors.NewForbidden(podsGR, "x", errors.New("denied")))(h)
+			cl := h.claim("app", 1)
+			h.start(cl)
+			return cl.JobID
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, c.opts)
+			var idMu sync.Mutex
+			var id uuid.UUID
+			// The first claim gets the next ID; the hook reads it.
+			seen := h.watchRevokes(func() uuid.UUID { idMu.Lock(); defer idMu.Unlock(); return id })
+			h.q.mu.Lock()
+			h.q.onAdd = func(a queue.ActiveJob) { idMu.Lock(); id = a.JobID; idMu.Unlock() }
+			h.q.mu.Unlock()
+			if c.run {
+				h.run()
+			}
+			got := c.do(h)
+			// A release, a finalize and a retry each remove the active row.
+			h.eventually("the end of the job", func() bool {
+				h.q.mu.Lock()
+				defer h.q.mu.Unlock()
+				return h.q.rows[got] == nil
+			})
+			s := seen()
+			if len(s) != 2 {
+				t.Fatalf("%d revokes, want the job token and the preset token", len(s))
+			}
+			last := 0
+			for _, r := range s {
+				if !r.secret || (c.pod && !r.pod) {
+					t.Fatalf("revoke after a delete: %+v", r)
+				}
+				last = max(last, r.actions)
+			}
+			for i, a := range h.kube.Actions() {
+				if a.GetVerb() == "delete" && (a.GetResource().Resource == "pods" || a.GetResource().Resource == "secrets") && i < last {
+					t.Fatalf("delete %s (action %d) before the last revoke (action %d)", a.GetResource().Resource, i, last)
+				}
+			}
+		})
+	}
+}
+
+// TestStartingWriteRetried (Spec 3.3.6 claimed -> starting -> running ->
+// finishing, Spec 7.5): when the write starting fails with a database error
+// that is no fence failure, the controller keeps the row as claimed and
+// writes starting again in the watch, so running and finishing (which cuts
+// job_token.expires_at to the grace) still reach the row. A commit whose
+// answer was lost is seen by a read of the row.
+func TestStartingWriteRetried(t *testing.T) {
+	for _, commit := range []bool{false, true} {
+		t.Run(map[bool]string{false: "write failed", true: "answer lost"}[commit], func(t *testing.T) {
+			h := newHarness(t, nil)
+			h.q.startingFaults = []startingFault{{err: errBoom, commit: commit}}
+			h.run()
+			cl := h.claim("app", 1)
+			if res := h.start(cl); res != dispatch.StartOK {
+				t.Fatalf("Start = %v", res)
+			}
+			h.eventually("starting", func() bool {
+				h.q.mu.Lock()
+				defer h.q.mu.Unlock()
+				return h.q.rows[cl.JobID].State == model.JobStarting
+			})
+			h.setStatus(cl.JobID, running)
+			h.eventually("running", func() bool { return len(h.q.snapshot().running) == 1 })
+			h.q.setResult(cl.JobID, &queue.JobResultRow{JobID: cl.JobID, Attempt: 1, CLIStatus: "activated", CLIResult: "done", ReportPresent: true})
+			h.setStatus(cl.JobID, ended(corev1.PodSucceeded, 0, "Completed"))
+			fin, _ := h.waitEnd(cl.JobID)
+			if fin == nil || fin.Outcome != model.OutcomeSuccess {
+				t.Fatalf("final %+v", fin)
+			}
+			s := h.q.snapshot()
+			if len(s.starting) != 1 || len(s.finished) != 1 {
+				t.Fatalf("starting writes %d, finishing writes %d; want one each", len(s.starting), len(s.finished))
+			}
+		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -102,10 +103,11 @@ type Options struct {
 }
 
 // Runner runs the configuration checks of the pools (Spec 5.16). New
-// computes the pool checksums one time; Run is the check loop of one leader
-// term.
+// computes the pool checksums; Rebuild computes them again after a new bot
+// identity (Spec 5.16.2); Run is the check loop of one leader term.
 type Runner struct {
 	cfg     *config.Config
+	builder *jobconfig.Builder
 	client  kubernetes.Interface
 	fencer  leader.Fencer
 	images  dispatch.Images
@@ -114,14 +116,25 @@ type Runner struct {
 	m       *metrics.Controller
 	log     *slog.Logger
 	t       Timings
-	pools   []poolInput
 	sums    *Checksums
 	running atomic.Bool
-	started atomic.Bool // the start actions of Spec 5.16.3 ran in this process
+	wake    chan struct{} // wakes the loop of Run
+
+	mu    sync.Mutex
+	pools []poolInput // replaced as a whole by Rebuild, never changed in place
+	gen   int64       // counts the computations of the checksums
+
+	// startedGen is the gen whose start actions of Spec 5.16.3 ran in this
+	// process; -1 before the first adoption. The first term of the process
+	// resets only the error rows that ended before started (a standby that
+	// takes the lease continues the retries, Spec 5.16.6); a later gen (new
+	// checksums) resets each error row of the current checksums.
+	startedGen atomic.Int64
+	started    time.Time // the process start: the time of New
 }
 
 // New checks the options and computes the checksum of each pool (Spec
-// 5.16.2: at each start only).
+// 5.16.2: at each start).
 func New(o Options) (*Runner, error) {
 	if o.Config == nil || o.Builder == nil || o.Client == nil || o.Fencer == nil || o.Images == nil {
 		return nil, errors.New("poolcheck: Config, Builder, Client, Fencer and Images are required")
@@ -130,9 +143,11 @@ func New(o Options) (*Runner, error) {
 		return nil, errors.New("poolcheck: limits.classes has no class s; a check Pod has the class s (Spec 5.16.4)")
 	}
 	r := &Runner{
-		cfg: o.Config, client: o.Client, fencer: o.Fencer, images: o.Images, lease: o.Lease,
-		kube: o.KubeAPI, m: o.Metrics, log: o.Log, t: o.Timings,
+		cfg: o.Config, builder: o.Builder, client: o.Client, fencer: o.Fencer, images: o.Images, lease: o.Lease,
+		kube: o.KubeAPI, m: o.Metrics, log: o.Log, t: o.Timings, sums: &Checksums{}, wake: make(chan struct{}, 1),
 	}
+	r.startedGen.Store(-1)
+	r.started = time.Now()
 	if r.log == nil {
 		r.log = slog.Default()
 	}
@@ -162,24 +177,79 @@ func New(o Options) (*Runner, error) {
 	if r.t.EndAfter <= 0 {
 		r.t.EndAfter = time.Duration(jobpod.CheckDeadlineSeconds)*time.Second + o.Config.Limits.MaxPending + DefaultEndMargin
 	}
-	pools, failed := computePools(o.Config, o.Builder, o.Platform)
-	r.pools = pools
-	r.sums = &Checksums{sums: map[string]string{}}
-	for _, p := range r.pools {
-		r.sums.sums[p.name] = p.sum
-	}
+	r.compute(o.Platform)
+	return r, nil
+}
+
+// compute computes the checksums of the pools with the platform
+// configuration plat and reports whether a checksum changed.
+func (r *Runner) compute(plat platform.JobPlatformConfig) bool {
+	pools, failed := computePools(r.cfg, r.builder, plat)
 	for pool, err := range failed {
 		r.log.Error("the pool gets no configuration check; its gate config-check stays closed", "pool", pool, "error", err)
 	}
-	return r, nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.gen > 0 && samePools(r.pools, pools) {
+		return false
+	}
+	r.pools = pools
+	r.gen++
+	r.sums.set(pools)
+	return true
+}
+
+// samePools reports whether a and b have the same pools and checksums.
+func samePools(a, b []poolInput) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].name != b[i].name || a[i].sum != b[i].sum {
+			return false
+		}
+	}
+	return true
+}
+
+// current returns the pools of the last computation and its gen.
+func (r *Runner) current() ([]poolInput, int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.pools, r.gen
+}
+
+// Rebuild computes the pool checksums again with the platform configuration
+// plat (Spec 5.16.2, D-5). The controller calls it in the same epoch of the
+// lease controller when App Sync stores a new bot user ID or bot login: the
+// fixed keys username and gitAuthor hold them (Spec 5.4.1). When a checksum
+// changed, the gate config-check of the pool waits for a check of the new
+// checksum, and the loop of Run runs the start table of Spec 5.16.3 for the
+// new checksums. It reports whether a checksum changed. It is safe for
+// concurrent use with Run.
+func (r *Runner) Rebuild(plat platform.JobPlatformConfig) bool {
+	if !r.compute(plat) {
+		return false
+	}
+	r.log.Info("the pool checksums were computed again after a new bot identity")
+	r.poke()
+	return true
+}
+
+func (r *Runner) poke() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
 }
 
 // Checksums returns the pool checksums for the dispatcher (dispatch.Options.Checksums).
 func (r *Runner) Checksums() *Checksums { return r.sums }
 
 // Run is the check loop of one leader term with the fence f. The controller
-// calls it from leader.Handler.Lead. The first Run of the process does the
-// start actions of Spec 5.16.3; each Run does the adoption of Spec 5.16.6.
+// calls it from leader.Handler.Lead. The first Run of the process, and the
+// loop after each Rebuild, do the start actions of Spec 5.16.3; each Run
+// does the adoption of Spec 5.16.6.
 // It returns nil when ctx ends and an error that wraps leader.ErrNotLeader
 // when a fenced transaction failed: the process lost the lease.
 func (r *Runner) Run(ctx context.Context, f leader.Fence) error {
@@ -188,22 +258,15 @@ func (r *Runner) Run(ctx context.Context, f leader.Fence) error {
 	}
 	defer r.running.Store(false)
 
-	wake := make(chan struct{}, 1)
-	poke := func() {
-		select {
-		case wake <- struct{}{}:
-		default:
-		}
-	}
 	factory := informers.NewSharedInformerFactoryWithOptions(r.client, 0,
 		informers.WithNamespace(jobpod.Namespace),
 		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = checkSelector }))
 	podInformer := factory.Core().V1().Pods()
 	inf := podInformer.Informer()
 	if _, err := inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(any) { poke() },
-		UpdateFunc: func(any, any) { poke() },
-		DeleteFunc: func(any) { poke() },
+		AddFunc:    func(any) { r.poke() },
+		UpdateFunc: func(any, any) { r.poke() },
+		DeleteFunc: func(any) { r.poke() },
 	}); err != nil {
 		return err
 	}
@@ -221,6 +284,13 @@ func (r *Runner) Run(ctx context.Context, f leader.Fence) error {
 	adopted := false
 	for {
 		var err error
+		if adopted {
+			if _, gen := r.current(); gen != t.gen {
+				// Spec 5.16.3: the start table runs again after each new
+				// computation of the checksums.
+				adopted = false
+			}
+		}
 		if !adopted {
 			if err = t.adopt(ctx); err == nil {
 				adopted = true
@@ -242,7 +312,7 @@ func (r *Runner) Run(ctx context.Context, f leader.Fence) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-		case <-wake:
+		case <-r.wake:
 		}
 	}
 }

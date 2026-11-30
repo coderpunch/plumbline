@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/gauges"
 	"github.com/coderpunch/plumbline/internal/inbox"
 	"github.com/coderpunch/plumbline/internal/ingest"
 	"github.com/coderpunch/plumbline/internal/jobapi"
@@ -101,10 +102,9 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 		Metrics: &restapi.Metrics{Common: p.Common, API: am, Gatherer: d.Registry},
 		Log:     d.Log.With("component", "restapi"), Version: d.Version, Revision: d.Revision, BootTime: boot,
 	})
-	mux := http.NewServeMux()
-	p.Probes.Register(mux, true)
-	mux.Handle("/", rest)
-	public.set(mux)
+	// No http.ServeMux in front of restapi: a mux redirects a path that is
+	// not clean before the router of Spec 7.2 sees it (Probes.Route).
+	public.set(p.Probes.Route(true, rest))
 
 	// Port 8444: the job API (Spec 7.5).
 	svc, err := jobapi.NewService(jobapi.Options{
@@ -152,6 +152,7 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 	wg.Go(func() { errc <- named("tasks", runner.Run(work, taskQueue)) })
 	wg.Go(func() { rolebase.ListenTasks(work, pool, model.ExecutorAPI, runner.Wake, d.Log) })
 	wg.Go(func() { inboxGauges(work, pool, am, cfg.Platform.Type, &d) })
+	wg.Go(func() { queueGauges(work, pool, am, cfg, &d) })
 
 	p.Health.SetStarted()
 	d.Log.Info("plumbline-api started")
@@ -249,6 +250,30 @@ func inboxGauges(ctx context.Context, pool *pgxpool.Pool, am *metrics.API, platf
 	}
 }
 
+// queueGauges keeps the queue gauges of Spec 10.4.4 up to date (D-7):
+// plumbline_queue_size, plumbline_queue_max_wait, plumbline_worker_queue_*,
+// plumbline_repositories and plumbline_task_queue_size. A failed read keeps
+// the last values.
+func queueGauges(ctx context.Context, pool *pgxpool.Pool, am *metrics.API, cfg *config.Config, d *rolebase.Deps) {
+	poolQueues := make([][]string, 0, len(cfg.Pools))
+	for _, p := range cfg.Pools {
+		poolQueues = append(poolQueues, p.Queues)
+	}
+	g := gauges.NewAPIGauges(am)
+	gauges.RunEvery(ctx, GaugeEvery, func(ctx context.Context) {
+		qctx, cancel := context.WithTimeout(ctx, GaugeEvery)
+		defer cancel()
+		a, err := gauges.ReadAPI(qctx, pool, poolQueues)
+		if err != nil {
+			if ctx.Err() == nil {
+				d.Log.Warn("reading the queue gauges failed", "error", err.Error())
+			}
+			return
+		}
+		g.Apply(a)
+	})
+}
+
 // jobAPIRoute gives the route label of port 8444: the four paths of Spec 7.5.
 func jobAPIRoute(r *http.Request) string {
 	switch r.URL.Path {
@@ -271,23 +296,18 @@ var errStarting = errors.New("starting")
 // placeholder serves the probes before the database is open, and 503 for all
 // other paths. /readyz then answers "not ready".
 func placeholder(p *rolebase.Process) http.Handler {
-	mux := http.NewServeMux()
-	p.Probes.Register(mux, true)
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+	return p.Probes.Route(true, server.WithWriteDeadline(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, errStarting.Error(), http.StatusServiceUnavailable)
-	})
-	return mux
+	})))
 }
 
-// publicRoute is the route label of port 8080: the probe patterns. restapi
-// counts its own requests (listener api, Spec 10.4.2), so the listener
-// leaves them out and no request counts twice.
+// publicRoute is the route label of port 8080: the probe patterns that
+// Probes.Route sets. restapi counts its own requests (listener api, Spec
+// 10.4.2), so the listener leaves them out and no request counts twice.
 func publicRoute(r *http.Request) string {
 	switch r.Pattern {
 	case "GET /livez", "GET /readyz", "GET /health":
 		return r.Pattern
-	case "":
-		return server.RouteOther
 	}
 	return server.RouteSkip
 }

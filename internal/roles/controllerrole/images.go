@@ -46,9 +46,10 @@ const (
 // false, the dispatcher claims no job for it and the jobs wait (step 4). The
 // result is kept for each digest (step 5).
 //
-// Design choice: the reads are anonymous. The optional read token of Spec
-// 5.3.2 has no configuration key in Spec 9.2; a private image needs it
-// (reported). Each body is checked against its digest.
+// The reads are anonymous: version 1 has no registry token (Spec 5.3.2
+// step 1, ADR-035, D-6). An image that the registry does not give without
+// credentials is image-refused with a message that names the cause (step 4).
+// Each body is checked against its digest.
 type RegistryImages struct {
 	client *http.Client
 	scheme string
@@ -143,6 +144,13 @@ func (e *refusedError) Error() string { return e.err.Error() }
 func (e *refusedError) Unwrap() error { return e.err }
 
 func refuse(format string, args ...any) error { return &refusedError{fmt.Errorf(format, args...)} }
+
+// needsCredentials is the refusal of an image that the registry gives only
+// with credentials (Spec 5.3.2 step 4, ADR-035, D-6).
+func needsCredentials(repo imageRepo, why string) error {
+	return refuse("registry: the image %s/%s needs credentials (%s); version 1 reads pool images without credentials, so the image must be public (Spec 5.3.2)",
+		repo.host, repo.name, why)
+}
 
 // check reads and checks one image reference. The objects of a digest are
 // kept, a read error is not. The tag condition of step 3 belongs to the
@@ -288,7 +296,7 @@ func (r *RegistryImages) get(ctx context.Context, a *registryAuth, repo imageRep
 		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxRegistryBody+1))
 		_ = resp.Body.Close()
 		if resp.StatusCode == http.StatusUnauthorized && try == 0 {
-			if err := r.authenticate(ctx, a, resp.Header.Get("WWW-Authenticate")); err != nil {
+			if err := r.authenticate(ctx, a, repo, resp.Header.Get("WWW-Authenticate")); err != nil {
 				return nil, "", err
 			}
 			continue
@@ -296,6 +304,11 @@ func (r *RegistryImages) get(ctx context.Context, a *registryAuth, repo imageRep
 		switch {
 		case rerr != nil:
 			return nil, "", rerr
+		case resp.StatusCode == http.StatusUnauthorized:
+			// The anonymous token of the realm does not give the object.
+			return nil, "", needsCredentials(repo, "the anonymous token was refused")
+		case resp.StatusCode == http.StatusForbidden:
+			return nil, "", needsCredentials(repo, "status 403")
 		case resp.StatusCode == http.StatusNotFound:
 			return nil, "", refuse("registry: %s/%s: not found", repo.name, path)
 		case resp.StatusCode != http.StatusOK:
@@ -310,15 +323,17 @@ func (r *RegistryImages) get(ctx context.Context, a *registryAuth, repo imageRep
 		mt, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
 		return body, strings.TrimSpace(mt), nil
 	}
-	return nil, "", errors.New("registry: the token was refused")
+	return nil, "", needsCredentials(repo, "the anonymous token was refused")
 }
 
 // authenticate gets an anonymous pull token from the realm of a challenge
-// `Bearer realm="...",service="...",scope="..."`.
-func (r *RegistryImages) authenticate(ctx context.Context, a *registryAuth, challenge string) error {
+// `Bearer realm="...",service="...",scope="..."`. A challenge of another
+// scheme (for example Basic), and a token service that answers 401 or 403,
+// mean that the image needs credentials (D-6).
+func (r *RegistryImages) authenticate(ctx context.Context, a *registryAuth, repo imageRepo, challenge string) error {
 	scheme, params, ok := strings.Cut(challenge, " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") {
-		return errors.New("registry: authentication without a bearer challenge")
+		return needsCredentials(repo, "the registry asks for authentication without a bearer challenge")
 	}
 	p := map[string]string{}
 	for _, kv := range splitChallenge(params) {
@@ -347,7 +362,11 @@ func (r *RegistryImages) authenticate(ctx context.Context, a *registryAuth, chal
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return needsCredentials(repo, fmt.Sprintf("the token service answered %d", resp.StatusCode))
+	default:
 		return fmt.Errorf("registry: the token service answered %d", resp.StatusCode)
 	}
 	var t struct {

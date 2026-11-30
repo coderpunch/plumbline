@@ -30,7 +30,8 @@ func ListenTasks(ctx context.Context, pool *pgxpool.Pool, executor model.TaskExe
 		}
 		first = false
 		err := queue.Listen(ctx, pool, func(_, payload string) {
-			if payload == string(executor) {
+			// PayloadResync: one poll after each new LISTEN (Spec 3.1.1).
+			if payload == string(executor) || payload == queue.PayloadResync {
 				wake()
 			}
 		}, queue.ChannelTasks)

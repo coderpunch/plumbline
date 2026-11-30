@@ -65,6 +65,20 @@ VALUES ($1, $2, 'api-request', 50, 'running', now(), 1, 'default', 'main')`, uui
 	if n := st.Active[PoolState{Pool: "default", State: model.JobRunning}]; n != 1 || len(st.Active) != 1 {
 		t.Errorf("Active = %v", st.Active)
 	}
+	// Spec 10.4.5 plumbline_jobs_oldest_active_seconds: the age of the
+	// oldest active entry (PlumblineJobStuck: > 3900 s, Spec 10.5.2).
+	if st.OldestActive < 0 || st.OldestActive > 60 {
+		t.Errorf("OldestActive = %v, want the age of the job claimed now", st.OldestActive)
+	}
+	e.Exec(`INSERT INTO plumbline.job (id, repo_id, reason, priority, state, claimed_at, claimed_epoch, pool, queue_at_dequeue)
+VALUES ($1, $2, 'api-request', 50, 'claimed', now() - interval '4000 seconds', 1, 'default', 'main')`, uuid.New(), r2)
+	if st, err = (PGState{Pool: ctrl}).Read(ctx, nil); err != nil || st.OldestActive <= 3900 || st.OldestActive > 4100 {
+		t.Errorf("OldestActive = %v, %v; want about 4000 (above the 3900 of PlumblineJobStuck)", st.OldestActive, err)
+	}
+	e.Exec(`DELETE FROM plumbline.job WHERE state <> 'pending'`)
+	if st, err = (PGState{Pool: ctrl}).Read(ctx, nil); err != nil || st.OldestActive != 0 {
+		t.Errorf("OldestActive without an active entry = %v, %v; want 0", st.OldestActive, err)
+	}
 	e.Exec(`UPDATE plumbline.org SET rate_hold_until = now() + interval '1 hour' WHERE id = $1`, org2)
 	if st, err = (PGState{Pool: ctrl}).Read(ctx, nil); err != nil || !st.RateHold {
 		t.Errorf("RateHold = %v, %v", st.RateHold, err)

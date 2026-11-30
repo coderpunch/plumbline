@@ -291,9 +291,17 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 			r := start(t, config.RoleAPI, roles.Deps{Config: f.load(t, config.RoleAPI), OpenPool: openAs(u, dbtest.RoleAPI, t)},
 				"api", "metrics", "job-api")
 			waitBody(t, r.url("api", "/readyz"), 200, "ready")
-			m := waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_build_info`)
-			for _, want := range []string{`role="api"`, "plumbline_tasks_total", "plumbline_auth_requests_total", "plumbline_webhook_inbox_backlog ",
-				`plumbline_tls_certificate_expiry_timestamp_seconds{endpoint="job-api",role="api"}`} {
+			// The queue gauges of Spec 10.4.4 from the database (D-7). The
+			// wait is on the gauge that Apply sets last, so the scrape holds
+			// the whole first refresh.
+			m := waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_task_queue_size{executor="api",type="internal"}`)
+			for _, want := range []string{`role="api"`, `plumbline_queue_size{queue_type="requested"} 0`, "plumbline_tasks_total", "plumbline_auth_requests_total", "plumbline_webhook_inbox_backlog ",
+				`plumbline_tls_certificate_expiry_timestamp_seconds{endpoint="job-api",role="api"}`,
+				`plumbline_queue_max_wait{queue_type="schedule-hot"} 0`,
+				`plumbline_worker_queue_size{queue="main",schedule="requested",status="pending"} 0`,
+				`plumbline_worker_queue_max_wait{queue="main",schedule="schedule-all"} 0`,
+				`plumbline_worker_queue_pools{queue="main"} 1`, `plumbline_repositories{status="new"} 0`,
+				`plumbline_task_queue_size{executor="api",type="internal"}`} {
 				if !strings.Contains(m, want) {
 					t.Errorf("metrics of plumbline-api have no %s", want)
 				}
@@ -322,12 +330,31 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 			MigrateConnString: dbtest.URLAs(t, u, dbtest.RoleMigrate), Kube: fake.NewClientset(), Images: alwaysRefused{},
 		}, "metrics")
 		waitBody(t, r.url("metrics", "/readyz"), 200, "ready")
-		m := waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_leader{lease="controller"} 1`)
+		m := waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_db_table_bytes{table="job"}`)
 		for _, want := range []string{`plumbline_build_info{`, `role="controller"`, `plumbline_leader_epoch{lease="controller"}`,
-			`plumbline_dispatch_total{pool="default",result="claimed"} 0`, `plumbline_scheduler_fires_total`} {
+			`plumbline_leader{lease="controller"} 1`,
+			`plumbline_dispatch_total{pool="default",result="claimed"} 0`, `plumbline_scheduler_fires_total`,
+			// D-2, D-3 and D-7 (Spec 10.4.2, Spec 10.4.5).
+			`plumbline_tasks_total{result="retried",type="internal"} 0`,
+			`plumbline_job_wrapper_input_refused_total{pool="default"} 0`,
+			`plumbline_github_requests_total{code="200",endpoint="/app",role="controller"} 1`} {
 			if !strings.Contains(m, want) {
 				t.Errorf("metrics of the controller leader have no %s", want)
 			}
+		}
+		// D-2: a controller task counts in plumbline_tasks_total and
+		// plumbline_task_duration_seconds of the controller (Spec 10.4.5).
+		admin := dbtest.Conn(t, u)
+		if _, err := admin.Exec(context.Background(), `INSERT INTO plumbline.task (executor, type, action, reason)
+VALUES ('controller', 'internal', 'retention', 'test')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.Exec(context.Background(), `NOTIFY plumbline_tasks, 'controller'`); err != nil {
+			t.Fatal(err)
+		}
+		m = waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_tasks_total{result="success",type="internal"} 1`)
+		if !strings.Contains(m, `plumbline_task_duration_seconds_count{type="internal"} 1`) {
+			t.Error("metrics of the controller leader have no plumbline_task_duration_seconds_count{type=\"internal\"} 1")
 		}
 	})
 }

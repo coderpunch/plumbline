@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -65,6 +66,83 @@ SELECT id, repo_id, reason, priority, added_at, now(), attempts, checked_branche
        $1::text, trigger_ref, 'purged', 'purged', 'purged'
   FROM p`
 )
+
+// cancelOfSQL reads the cancel request of one job.
+const cancelOfSQL = `SELECT reason FROM plumbline.job_cancel WHERE job_id = $1`
+
+// cancelRequested returns a *CancelRequestedError if the job has a cancel
+// request (Spec 3.3.9). Release and Retry run it before they put an active
+// row back to pending.
+func cancelRequested(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	var reason string
+	err := tx.QueryRow(ctx, cancelOfSQL, id).Scan(&reason)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return &CancelRequestedError{Reason: model.CancelRequestReason(reason)}
+}
+
+// pendingCancelsSQL finds the pending rows with a cancel request
+// (PendingCancelResolver). FOR UPDATE OF j: a concurrent cancel of the
+// pending entry waits, and then the cancel below changes no row.
+const pendingCancelsSQL = `SELECT j.id, c.requested_by
+  FROM plumbline.job_cancel c
+  JOIN plumbline.job j ON j.id = c.job_id AND j.state = 'pending'
+ ORDER BY c.requested_at, j.id
+   FOR UPDATE OF j`
+
+// deleteCancelSQL deletes the request of a job (Spec 3.6.2).
+const deleteCancelSQL = `DELETE FROM plumbline.job_cancel WHERE job_id = $1`
+
+// ResolvePendingCancels implements PendingCancelResolver.
+func (q *PG) ResolvePendingCancels(ctx context.Context, f Fence) (int, error) {
+	var n int
+	err := q.fenced(ctx, WriteTimeout, f, func(tx pgx.Tx) error {
+		n = 0
+		rows, err := tx.Query(ctx, pendingCancelsSQL)
+		if err != nil {
+			return err
+		}
+		type req struct {
+			id    uuid.UUID
+			actor string
+		}
+		var reqs []req
+		for rows.Next() {
+			var r req
+			if err := rows.Scan(&r.id, &r.actor); err != nil {
+				rows.Close()
+				return err
+			}
+			reqs = append(reqs, r)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, r := range reqs {
+			ct, err := tx.Exec(ctx, cancelPendingSQL, r.id, r.actor)
+			if err != nil {
+				return err
+			}
+			if ct.RowsAffected() == 0 {
+				continue
+			}
+			if _, err := tx.Exec(ctx, deleteCancelSQL, r.id); err != nil {
+				return err
+			}
+			n++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
 
 // CancelPending implements Queue (Spec 3.3.9): it moves a pending job into
 // history. It returns false if the job is not pending (no row, or active).
@@ -152,7 +230,10 @@ type OrgPurger interface {
 	PurgeOrg(ctx context.Context, f Fence, tx pgx.Tx, orgID int64, actor string) (int, error)
 }
 
-var _ OrgPurger = (*PG)(nil)
+var (
+	_ OrgPurger             = (*PG)(nil)
+	_ PendingCancelResolver = (*PG)(nil)
+)
 
 // PurgeOrg moves the pending rows of the removed, disabled or suspended
 // repositories of one organization, or of all its repositories if the

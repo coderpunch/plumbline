@@ -47,6 +47,10 @@ type Options struct {
 	Tasks   queue.Tasks
 	Metrics *metrics.Controller // optional
 	Log     *slog.Logger
+	// OnBot is called after App Sync stored a new bot identity in the
+	// platform row (Spec 4.1.2 step 3). The controller computes the pool
+	// checksums again in the same epoch (Spec 5.16.2, D-5). nil: no call.
+	OnBot func(platform.Bot)
 	// Now and Jitter are the clock and the random start spread; tests set
 	// them. Jitter returns a uniform random duration in [0, max].
 	Now    func() time.Time
@@ -350,11 +354,17 @@ func (r *syncRun) botIdentity() {
 		r.log.Warn("appsync: bot identity not resolved", "err", err)
 		return
 	}
+	var stored bool
 	if err := r.fenced(func(tx pgx.Tx) error {
-		_, err := tx.Exec(r.ctx, botSQL, bot.UserID, bot.Login)
+		tag, err := tx.Exec(r.ctx, botSQL, bot.UserID, bot.Login)
+		stored = tag.RowsAffected() == 1
 		return err
 	}); err != nil {
 		r.log.Warn("appsync: bot identity not written", "err", err)
+		return
+	}
+	if stored && r.s.o.OnBot != nil {
+		r.s.o.OnBot(bot)
 	}
 }
 
@@ -397,7 +407,7 @@ func (r *syncRun) upsertOrg(in platform.Installation, tenant string, cur *orgRow
 			o.id, o.suspended = cur.id, cur.suspended
 			isNew = cur.removed
 		} else {
-			err := tx.QueryRow(r.ctx, orgByKeySQL, key).Scan(&o.id)
+			err := tx.QueryRow(r.ctx, orgByKeySQL, key).Scan(&o.id, &o.suspended)
 			switch {
 			case errors.Is(err, pgx.ErrNoRows):
 				suspended := in.SuspendedAt != nil
@@ -476,9 +486,9 @@ func (r *syncRun) enqueueAllowed() bool {
 
 // enqueue adds one App Sync entry with not_before = now + random(0,
 // schedulers.spread) (Spec 4.2.4, Spec 4.7.2).
-func (r *syncRun) enqueue(tx pgx.Tx, repoID int64, fullName string, reason model.Reason) error {
+func (r *syncRun) enqueue(ctx context.Context, tx pgx.Tx, repoID int64, fullName string, reason model.Reason) error {
 	res := r.s.resolver.Resolve(fullName)
-	_, err := r.s.o.Queue.Enqueue(r.ctx, tx, queue.EnqueueRequest{
+	_, err := r.s.o.Queue.Enqueue(ctx, tx, queue.EnqueueRequest{
 		RepoID: repoID, Reason: string(reason),
 		Priority:    rules.Priority(r.s.o.Config, reason, res.PriorityOffset, false),
 		Delay:       r.s.o.Jitter(r.s.o.Config.Schedulers.Spread),
@@ -513,29 +523,42 @@ func (r *syncRun) installation(in platform.Installation, o *orgRow, isNew bool) 
 		}
 		return r.systemCancel(queue.SystemCancelOrg, o.id, model.CancelRequestSuspend)
 	}
-	// Step 5: unsuspend: each enabled repository gets a job with reason unsuspend.
+	// Step 5: unsuspend: each enabled repository gets a job with reason
+	// unsuspend (Spec 4.3.4).
+	//
+	// Design choice: the enqueue runs in short fenced transactions of
+	// scheduler.BatchSize repositories (Spec 3.4.3), before the transaction
+	// that clears org.suspended. A failure between them leaves the flag set,
+	// so the next sync repeats the unsuspend (the enqueue is an upsert), and
+	// no unsuspend entry is lost. The dispatcher skips the organization until
+	// the flag is clear.
 	if o.suspended {
-		err := r.fenced(func(tx pgx.Tx) error {
-			ct, err := tx.Exec(r.ctx, orgUnsuspendSQL, o.id)
-			if err != nil || ct.RowsAffected() == 0 || !r.enqueueAllowed() {
+		if r.enqueueAllowed() {
+			if err := r.enqueueAll(&o.id, model.ReasonUnsuspend); err != nil {
 				return err
 			}
-			return r.enqueueAll(tx, &o.id, model.ReasonUnsuspend)
-		})
-		if err != nil {
+		}
+		if err := r.fenced(func(tx pgx.Tx) error {
+			_, err := tx.Exec(r.ctx, orgUnsuspendSQL, o.id)
+			return err
+		}); err != nil {
 			return err
 		}
 		o.suspended = false
 		log.Info("appsync: installation unsuspended")
 	}
 	if !isNew {
-		// The installation is also new to Plumbline while its org row has
-		// no installed repository: the sync that inserted the row failed
-		// before step 7, or a batch child runs after the parent inserted it.
-		// (Design choice.)
+		// Spec 4.2.4 "an installation that is new to Plumbline".
+		//
+		// Design choice: the installation is also new while no repo row of
+		// its organization was installed at or after org.installed_at: the
+		// sync that inserted the row, or wrote the row of a reinstall,
+		// failed before step 7, or a batch child runs after the parent wrote
+		// the row. An installation that Plumbline knows, whose repositories
+		// are all removed, is not new: it has rows from before.
 		var has bool
 		if err := r.fenced(func(tx pgx.Tx) error {
-			return tx.QueryRow(r.ctx, orgHasInstalledReposSQL, o.id).Scan(&has)
+			return tx.QueryRow(r.ctx, orgHasReposSinceInstallSQL, o.id).Scan(&has)
 		}); err != nil {
 			return err
 		}
@@ -666,36 +689,65 @@ func (r *syncRun) upsertRepo(tx pgx.Tx, o *orgRow, repo platform.Repository, rea
 	if dr != "" || o.suspended || !r.enqueueAllowed() {
 		return nil
 	}
-	return r.enqueue(tx, id, repo.FullName, reason)
+	return r.enqueue(r.ctx, tx, id, repo.FullName, reason)
 }
 
 // enqueueAll enqueues each enabled repository of the organization orgID,
-// or of all organizations for nil, with the reason.
-func (r *syncRun) enqueueAll(tx pgx.Tx, orgID *int64, reason model.Reason) error {
-	rows, err := tx.Query(r.ctx, enabledReposSQL, orgID)
-	if err != nil {
-		return err
-	}
+// or of all organizations for nil, with the reason. It reads the list in
+// one fenced transaction, then enqueues it in fenced transactions of
+// scheduler.BatchSize repositories, each under queue.EnqueueTimeout: a
+// fenced transaction must be short, because the renewal of the leader
+// waits for it (Spec 3.4.3, Spec 3.3.12; Spec 4.4.5 step 3 for the
+// start-up enqueue of Spec 4.2.7). A failed batch stops the loop; the
+// batches before it stay committed.
+func (r *syncRun) enqueueAll(orgID *int64, reason model.Reason) error {
 	type rr struct {
 		id   int64
 		name string
 	}
-	var (
-		list []rr
-		x    rr
-	)
-	if _, err := pgx.ForEachRow(rows, []any{&x.id, &x.name}, func() error {
-		list = append(list, x)
-		return nil
+	var list []rr
+	if err := r.fencedTimeout(queue.WriteTimeout, func(ctx context.Context, tx pgx.Tx) error {
+		list = list[:0]
+		rows, err := tx.Query(ctx, enabledReposSQL, orgID)
+		if err != nil {
+			return err
+		}
+		var x rr
+		_, err = pgx.ForEachRow(rows, []any{&x.id, &x.name}, func() error {
+			list = append(list, x)
+			return nil
+		})
+		return err
 	}); err != nil {
 		return err
 	}
-	for _, x := range list {
-		if err := r.enqueue(tx, x.id, x.name, reason); err != nil {
+	for start := 0; start < len(list); start += scheduler.BatchSize {
+		batch := list[start:min(start+scheduler.BatchSize, len(list))]
+		n := 0
+		err := r.fencedTimeout(queue.EnqueueTimeout, func(ctx context.Context, tx pgx.Tx) error {
+			n = 0
+			for _, x := range batch {
+				if err := r.enqueue(ctx, tx, x.id, x.name, reason); err != nil {
+					return err
+				}
+				n++
+			}
+			return nil
+		})
+		if err != nil {
+			r.res.Enqueued -= n // rolled back
 			return err
 		}
 	}
 	return nil
+}
+
+// fencedTimeout runs fn in a fenced transaction under the call timeout d
+// (Spec 3.3.12).
+func (r *syncRun) fencedTimeout(d time.Duration, fn func(context.Context, pgx.Tx) error) error {
+	ctx, cancel := context.WithTimeout(r.ctx, d)
+	defer cancel()
+	return r.s.o.Fencer.WithFence(ctx, r.f, func(tx pgx.Tx) error { return fn(ctx, tx) })
 }
 
 // batchChildren inserts one child app-sync task for each group of

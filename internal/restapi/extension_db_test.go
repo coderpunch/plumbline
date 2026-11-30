@@ -87,7 +87,12 @@ func TestDownloadJobLogs(t *testing.T) {
 			{"no log", "/system/v1/jobs/logs/" + nolog.ID.String(), nolog.ID.String(), "log not found", "log-not-found", true},
 			{"expired", "/system/v1/jobs/logs/" + expired.ID.String(), expired.ID.String(), "log expired", "log-expired", true},
 			{"other repository", "/system/v1/jobs/logs/" + done.ID.String() + "?repository=coderpunch/nolog", done.ID.String(), "log not found", "job-not-found", false},
-			{"latest without a finished job", "/system/v1/jobs/logs/latest?repository=coderpunch/live", "latest", "log not found", "log-not-found", false},
+			// Spec 7.11: jobId has the schema JobId (uuid); no job gives the nil UUID.
+			{"latest without a finished job", "/system/v1/jobs/logs/latest?repository=coderpunch/live", "00000000-0000-0000-0000-000000000000", "log not found", "log-not-found", false},
+			// Spec 7.3.1 row 10, Spec 7.2: the only 404 of downloadJobLogs is
+			// LogsNotFound (OA:L2198-L2203), also for an unknown repository.
+			{"unknown repository with latest", "/system/v1/jobs/logs/latest?repository=coderpunch/none", "00000000-0000-0000-0000-000000000000", "log not found", "repo-not-installed", false},
+			{"unknown repository with a UUID", "/system/v1/jobs/logs/" + done.ID.String() + "?repository=coderpunch/none", done.ID.String(), "log not found", "repo-not-installed", false},
 		} {
 			w := do(h, "GET", tc.path, "", authPlain)
 			if w.Code != 404 || w.Header().Get("Content-Type") != "application/json; charset=utf-8" {
@@ -109,7 +114,8 @@ func TestDownloadJobLogs(t *testing.T) {
 		wantError(t, do(h, "GET", "/system/v1/jobs/logs", "", authBearer), 400, "invalid-parameter")
 		wantError(t, do(h, "GET", "/system/v1/jobs/logs/latest", "", authBearer), 400, "latest-needs-repository")
 		wantError(t, do(h, "GET", "/system/v1/jobs/logs/not-a-uuid", "", authBearer), 400, "invalid-parameter")
-		wantError(t, do(h, "GET", "/system/v1/jobs/logs/latest?repository=coderpunch/none", "", authBearer), 404, "repo-not-installed")
+		// Spec 7.3.4: the path is checked before the repository.
+		wantError(t, do(h, "GET", "/system/v1/jobs/logs/not-a-uuid?repository=coderpunch/none", "", authBearer), 400, "invalid-parameter")
 		wantError(t, do(h, "GET", "/system/v1/jobs/logs/latest?repository=x", "", authBearer), 400, "invalid-org-repo")
 		if w := do(h, "GET", "/system/v1/jobs/logs/"+done.ID.String(), "", authBad); w.Code != 401 || w.Body.Len() != 0 {
 			t.Fatalf("%s: bad secret %d", mode, w.Code)

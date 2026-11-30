@@ -567,6 +567,9 @@ func TestNotifications(t *testing.T) {
 			}
 		}()
 		err := queue.Listen(lctx, pool, func(ch, payload string) {
+			if payload == queue.PayloadResync {
+				return // TestListenOneConnection covers it
+			}
 			if ch == queue.ChannelInbox {
 				select {
 				case <-ready:

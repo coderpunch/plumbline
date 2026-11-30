@@ -50,15 +50,15 @@ func loadOpenAPI(t *testing.T) openAPIDoc {
 	return doc
 }
 
-// Spec 7.4: the embedded copy that GET /plumbline/v1/openapi.yaml serves is
-// the contract file api/plumbline-v1.yaml, byte for byte.
-func TestOpenAPICopyMatchesContract(t *testing.T) {
+// Spec 7.4: GET /plumbline/v1/openapi.yaml serves the contract file
+// api/plumbline-v1.yaml, byte for byte.
+func TestOpenAPIServesContract(t *testing.T) {
 	b, err := os.ReadFile(contractFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(b, openAPIFile) {
-		t.Fatal("internal/restapi/plumbline-v1.yaml differs from api/plumbline-v1.yaml; copy the contract file")
+	if !bytes.Equal(b, openAPIFile) || !bytes.Equal(b, OpenAPIFile()) {
+		t.Fatal("the served OpenAPI file differs from api/plumbline-v1.yaml")
 	}
 }
 

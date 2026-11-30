@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/coderpunch/plumbline/internal/config"
@@ -142,6 +143,74 @@ func TestResolverPrecedence(t *testing.T) {
 		if got[i].Name != want[i] {
 			t.Errorf("RuleSchedulers[%d] = %s, want %s", i, got[i].Name, want[i])
 		}
+	}
+}
+
+// TestResolverRunAndJobValues: the fields that the start and the job
+// configuration read follow the same order (Spec 9.2 repositoryRules,
+// ADR-016): class and jobTimeoutMinutes give the run values with the pool
+// values as the fallback (Spec 5.6.3); hostRulesFiles of the strongest rule
+// with the key give the credential set (Spec 6.3); any matching rule with
+// trust untrusted marks the repository (Spec 6.3 "Read-only rules");
+// Matching and All give the weakest rule first (Spec 5.4.2 layer 4).
+func TestResolverRunAndJobValues(t *testing.T) {
+	ip := func(v int) *int { return &v }
+	rs := []config.RepositoryRule{
+		{Name: "glob-high", Match: []string{"org/*"}, Precedence: 9, Class: "l", JobTimeoutMinutes: ip(40),
+			HostRulesFiles: []config.Path{"/a"}},
+		{Name: "exact", Match: []string{"org/app"}, Class: "s", HostRulesFiles: []config.Path{"/b"}},
+		{Name: "glob-low", Match: []string{"org/a*"}, Trust: "untrusted"},
+		{Name: "other", Match: []string{"x/*"}},
+	}
+	r, err := NewResolver(rs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := config.Pool{Name: "default", JobTimeoutMinutes: 30}
+	tests := []struct {
+		repo      string
+		class     string
+		minutes   int
+		files     []config.Path
+		untrusted bool
+		matching  []string
+	}{
+		{"org/app", "s", 40, []config.Path{"/b"}, true, []string{"glob-low", "glob-high", "exact"}},
+		{"org/big", "l", 40, []config.Path{"/a"}, false, []string{"glob-high"}},
+		{"org/abc", "l", 40, []config.Path{"/a"}, true, []string{"glob-low", "glob-high"}},
+		{"y/none", "m", 30, nil, false, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.repo, func(t *testing.T) {
+			res := r.Resolve(tc.repo)
+			class, minutes := res.RunValues(pool, "m")
+			if class != tc.class || minutes != tc.minutes {
+				t.Errorf("RunValues = %s %d, want %s %d", class, minutes, tc.class, tc.minutes)
+			}
+			if !slices.Equal(res.HostRulesFiles, tc.files) {
+				t.Errorf("HostRulesFiles = %v, want %v", res.HostRulesFiles, tc.files)
+			}
+			if res.Untrusted != tc.untrusted {
+				t.Errorf("Untrusted = %v", res.Untrusted)
+			}
+			var names []string
+			for _, m := range r.Matching(tc.repo) {
+				names = append(names, m.Name)
+			}
+			if !slices.Equal(names, tc.matching) {
+				t.Errorf("Matching = %v, want %v", names, tc.matching)
+			}
+		})
+	}
+	if c, _ := (Resolved{}).RunValues(config.Pool{Class: "l"}, "m"); c != "l" {
+		t.Errorf("the pool class must win over the default class, got %s", c)
+	}
+	var all []string
+	for _, m := range r.All() {
+		all = append(all, m.Name)
+	}
+	if want := []string{"glob-low", "other", "glob-high", "exact"}; !slices.Equal(all, want) {
+		t.Errorf("All = %v, want %v", all, want)
 	}
 }
 

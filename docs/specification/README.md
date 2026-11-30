@@ -115,7 +115,7 @@ The text uses these marks from design.md Part 0:
 | --- | --- | --- |
 | EE-001 to EE-254 | Features of EE (r1 §1) | [Section A.2](appendix-a-ee-parity.md) |
 | U-01 to U-54 | EE behaviors that the sources do not document or that they document in two ways (r1 §3) | [Section A.3](appendix-a-ee-parity.md) |
-| ADR-001 to ADR-034 | Decision records. ADR-025 to ADR-034 are the review resolutions of 2026-11-28. | [Appendix B](appendix-b-decisions.md) |
+| ADR-001 to ADR-035 | Decision records. ADR-025 to ADR-034 are the review resolutions of 2026-11-28. ADR-035 has the M1 implementation decisions of 2026-11-29. | [Appendix B](appendix-b-decisions.md) |
 | OD-1 to OD-4 | Owner decisions of 2026-11-28 | This file (Owner decisions) and [Section B.2](appendix-b-decisions.md) |
 | Q1 to Q18 | Open questions of the owner and their defaults | [Section B.3](appendix-b-decisions.md) |
 | FR-`<AREA>`-nnn | Functional requirements | [Section 1.3](01-requirements.md) only |

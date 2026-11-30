@@ -326,6 +326,16 @@ func TestAlways(t *testing.T) {
 	if wait > 2 {
 		t.Errorf("not_before must be now when started_at + interval is past: %.0f s", wait)
 	}
+	// U-05: an attempt that never started (zero started_at) still waits
+	// alwaysMinInterval; else it would run again at once (Spec 4.4.2).
+	never := d.repo(acme, "acme/never-started", model.RepoStatusNew)
+	if r, err := s.AfterJobEnd(ctx, d.fence, never, time.Time{}); err != nil || r != model.ReasonScheduleHot {
+		t.Fatalf("AfterJobEnd(never started) = %q, %v", r, err)
+	}
+	d.e.Scan(`SELECT extract(epoch FROM not_before - now()) FROM plumbline.job WHERE repo_id = $1`, []any{never}, &wait)
+	if wait < 295 || wait > 305 {
+		t.Errorf("never started: not_before - now = %.0f s, want about 300 s (now + 5 min)", wait)
+	}
 	// The upsert adds at most one entry.
 	if _, err := s.AfterJobEnd(ctx, d.fence, newRepo, started); err != nil {
 		t.Fatal(err)

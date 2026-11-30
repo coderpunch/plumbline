@@ -40,7 +40,16 @@ func TestCatalogue(t *testing.T) {
 		{"app-sync batch group", func() (string, string, string, int, string) {
 			n := AppSyncBatchChild([]int64{1, 2}, nil)
 			return string(n.Type), string(n.Executor), n.DedupKey, n.Priority, n.Reason
-		}, [5]any{"internal", "controller", "app-sync:1,2", 80, "parent-task"}},
+		}, [5]any{"internal", "controller", "app-sync:batch:1,2", 80, "parent-task"}},
+		// Spec 4.10.2: a periodic sync never absorbs a webhook sync, so a
+		// batch child of one installation has a key of its own.
+		{"app-sync batch group of one", func() (string, string, string, int, string) {
+			n := AppSyncBatchChild([]int64{77}, &org)
+			if n.OrgID == nil || *n.OrgID != 5 || n.DedupKey == WebhookAppSync(77, &org).DedupKey {
+				t.Errorf("batch child of one %+v", n)
+			}
+			return string(n.Type), string(n.Executor), n.DedupKey, n.Priority, n.Reason
+		}, [5]any{"external", "controller", "app-sync:batch:77", 80, "parent-task"}},
 		{"purge", func() (string, string, string, int, string) {
 			n := Purge("server-secret")
 			return string(n.Type), string(n.Executor), n.DedupKey, n.Priority, n.Reason

@@ -85,8 +85,11 @@ func ParseServerHTTPSConfig(data []byte, fromEnv bool) (*ServerHTTPSConfig, erro
 }
 
 // ParseClientHTTPSConfig parses and checks a client HTTPS configuration
-// (Spec 11.8.3). rejectUnauthorized can only be true (EE-235).
-func ParseClientHTTPSConfig(data []byte) (*ClientHTTPSConfig, error) {
+// (Spec 11.8.3). rejectUnauthorized can only be true (EE-235). fromEnv is
+// true for PLUMBLINE_CLIENT_HTTPS_CONFIG, whose key value must be a file://
+// value: no Pod spec has a secret in env (Spec 11.3.2 rule 1), as for the
+// server form (Spec 11.8.2).
+func ParseClientHTTPSConfig(data []byte, fromEnv bool) (*ClientHTTPSConfig, error) {
 	var c ClientHTTPSConfig
 	if err := strictJSON(data, &c); err != nil {
 		return nil, fmt.Errorf("not a valid ClientHttpsOptions (accepted keys: ca, replaceSystemCAs, cert, key, rejectUnauthorized): %v", err)
@@ -104,6 +107,9 @@ func ParseClientHTTPSConfig(data []byte) (*ClientHTTPSConfig, error) {
 		if err := checkPEMValue(f.v); err != nil {
 			return nil, fmt.Errorf("%s: %v", f.k, err)
 		}
+	}
+	if fromEnv && c.Key != "" && !strings.HasPrefix(c.Key, "file://") {
+		return nil, fmt.Errorf("key must be a file:// value in %s", EnvClientHTTPSConfig)
 	}
 	return &c, nil
 }

@@ -197,3 +197,9 @@
       annotations:
         summary: The Plumbline bot pushed to a default branch without a merged pull request
         description: 'A job token can be in wrong hands, or a branch automerge ran. The alert covers the direct push path. The ruleset of Section 11.5 closes the pull request path. Runbook: Section 10.10.18.'
+    - alert: PlumblineWrapperInputRefused
+      expr: sum by (pool) (increase(plumbline_job_wrapper_input_refused_total[15m])) > 0
+      labels: {severity: warning}
+      annotations:
+        summary: The job wrapper of pool {{ $labels.pool }} refused its input
+        description: 'The controller and the job image have different job protocols, or someone changed a job Secret. Runbook: Section 10.10.19.'

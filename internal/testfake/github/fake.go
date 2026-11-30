@@ -286,6 +286,15 @@ func (s *Server) TokenValid(token string) bool {
 	return ok
 }
 
+// AddInstallation adds an installation of the App while the fake runs, for
+// example to test an App without an installation at the start (Spec 4.1.2
+// step 3) that gets one later.
+func (s *Server) AddInstallation(in Installation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg.Installations = append(s.cfg.Installations, in)
+}
+
 // SetSuspended changes the suspend state of an installation.
 func (s *Server) SetSuspended(id int64, at *time.Time) {
 	s.mu.Lock()

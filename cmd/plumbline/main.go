@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/roles"
@@ -53,6 +54,11 @@ const usage = `Usage:
 // startRetry is how long a role retries its first database connection
 // (Spec 3.1.1: 45 s). The tests shorten it.
 var startRetry = store.DefaultStartRetry
+
+// kubeClient is the clientset of plumbline-controller; nil gives the
+// in-cluster clientset (I-09). The tests set a fake one, so the controller
+// starts through run() without a cluster (IT-03).
+var kubeClient kubernetes.Interface
 
 func main() {
 	os.Exit(run(context.Background(), os.Args[1:], processEnv(), os.Stdout, os.Stderr))
@@ -170,7 +176,8 @@ func serve(ctx context.Context, e env, stdout, stderr io.Writer) int {
 
 	// The start checks of Spec 9.8: all problems in one report.
 	path := config.ConfigPath(e.getenv)
-	cfg, problems := config.LoadWith(path, config.Options{Role: role, Getenv: e.getenv, Environ: e.environ})
+	cfg, problems := config.LoadWith(path, config.Options{Role: role, Getenv: e.getenv, Environ: e.environ,
+		RenovateSchema: config.RenovateStructure}) // Spec 9.5 check 1
 	if err := config.Err(problems); err != nil {
 		for _, p := range config.Warnings(problems) {
 			_, _ = fmt.Fprintln(stderr, p.String())
@@ -200,7 +207,7 @@ func serve(ctx context.Context, e env, stdout, stderr io.Writer) int {
 	defer stop()
 	name := "plumbline-" + string(role)
 	d := roles.Deps{
-		Config: cfg, Log: log, Version: buildVersion(), Revision: buildRevision(),
+		Config: cfg, Log: log, Redactor: out, Version: buildVersion(), Revision: buildRevision(),
 		ConfigSHA256: sum, Replica: replica,
 		OpenPool: func(ctx context.Context) (*pgxpool.Pool, error) {
 			return store.Open(ctx, store.Options{
@@ -209,6 +216,7 @@ func serve(ctx context.Context, e env, stdout, stderr io.Writer) int {
 			})
 		},
 		MigrateConnString: appName(e, name, "user=plumbline_migrate"),
+		Kube:              kubeClient,
 	}
 	start := time.Now()
 	if err := roles.Run(ctx, role, d); err != nil {

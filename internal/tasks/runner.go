@@ -65,8 +65,9 @@ type Config struct {
 	Workers     int
 	Log         *slog.Logger
 	// Results counts the ends: plumbline_tasks_total{type, result} (Spec
-	// 10.4.4). Duration observes plumbline_task_duration_seconds{type}.
-	// Both are optional.
+	// 10.4.4 for the api runner, Spec 10.4.5 for the controller runner).
+	// Duration observes plumbline_task_duration_seconds{type}. Both are
+	// optional.
 	Results  *prometheus.CounterVec
 	Duration *prometheus.HistogramVec
 }
@@ -221,6 +222,20 @@ func (r *Runner) RunOnce(ctx context.Context, q queue.Tasks, f *queue.Fence) (ra
 
 func (r *Runner) execute(ctx context.Context, q queue.Tasks, f *queue.Fence, t *queue.Task) error {
 	log := r.cfg.Log.With("task", t.ID, "action", t.Action, "attempt", t.Attempts)
+	if t.Attempts > r.cfg.MaxAttempts {
+		// Spec 4.10.3: "After 3 failed attempts (initial), the task moves to
+		// task_history with result failed". Fail puts a task back to pending
+		// only below the maximum, so a claim above it follows attempts that
+		// ended without a result: the worker died and the lease expired.
+		// The handler does not run again.
+		text := fmt.Sprintf("the task ended without a result in %d attempts (lease expired)", t.Attempts-1)
+		if err := q.Complete(context.WithoutCancel(ctx), t.ID, r.cfg.Holder, string(model.TaskFailed), text); err != nil {
+			return r.writeErr(log, err)
+		}
+		log.Error("tasks: task failed; its lease expired after the last attempt")
+		r.count(t, string(model.TaskFailed))
+		return nil
+	}
 	r.mu.RLock()
 	h := r.handlers[t.Action]
 	r.mu.RUnlock()

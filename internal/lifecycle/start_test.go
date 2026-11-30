@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,8 +16,10 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/plumbline/internal/dispatch"
+	"github.com/coderpunch/plumbline/internal/jobconfig"
 	"github.com/coderpunch/plumbline/internal/jobpod"
 	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/queue"
 )
 
@@ -224,7 +227,7 @@ func TestRunValues(t *testing.T) {
 		repo, class string
 		minutes     int
 	}{{"coderpunch/big", "l", 40}, {"coderpunch/small", "s", 40}} {
-		class, minutes := h.c.rules.runValues(cfg.Pools[0], "m", c.repo)
+		class, minutes := h.c.rules.Resolve(c.repo).RunValues(cfg.Pools[0], "m")
 		if class != c.class || minutes != c.minutes {
 			t.Fatalf("%s: %s %d, want %s %d", c.repo, class, minutes, c.class, c.minutes)
 		}
@@ -233,5 +236,203 @@ func TestRunValues(t *testing.T) {
 	h.start(cl)
 	if p := h.pod(cl.JobID); p.Labels[jobpod.LabelClass] != "l" || *p.Spec.ActiveDeadlineSeconds != 2400 {
 		t.Fatalf("class %s, deadline %d", p.Labels[jobpod.LabelClass], *p.Spec.ActiveDeadlineSeconds)
+	}
+}
+
+// TestConflictKeepsDeletedByOther (Spec 5.9.3 rule 5, Spec 5.10.2): the
+// delete of an old Secret after a 409 is not a delete of the new Pod. When
+// another client then deletes the running Pod (only a delete event), the
+// outcome is infra-failure with a retry, not the deadline backstop.
+func TestConflictKeepsDeletedByOther(t *testing.T) {
+	h := newHarness(t, nil)
+	h.run()
+	cl := h.claim("app", 1)
+	old := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: podName(cl.JobID), Namespace: jobpod.Namespace}}
+	if _, err := h.kube.CoreV1().Secrets(jobpod.Namespace).Create(context.Background(), old, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if res := h.start(cl); res != dispatch.StartOK {
+		t.Fatalf("Start = %v", res)
+	}
+	h.setStatus(cl.JobID, running)
+	h.eventually("running", func() bool { return len(h.q.snapshot().running) == 1 })
+	zero := int64(0)
+	if err := h.kube.CoreV1().Pods(jobpod.Namespace).Delete(context.Background(), podName(cl.JobID),
+		metav1.DeleteOptions{GracePeriodSeconds: &zero}); err != nil {
+		t.Fatal(err)
+	}
+	_, retry := h.waitEnd(cl.JobID)
+	if retry == nil || retry.Final.Outcome != model.OutcomeInfraFailure {
+		t.Fatalf("retry %+v, want rule 5 infra-failure", retry)
+	}
+}
+
+// TestCancelDuringStart (Spec 5.10.1): a cancel request that arrives during
+// the start steps stops them. The controller revokes the minted tokens,
+// creates no Pod and ends the job with cancelled.
+func TestCancelDuringStart(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(h *harness, cl *queue.Claimed)
+	}{
+		{"during the mint", func(h *harness, cl *queue.Claimed) {
+			h.iss.onMint = func() { h.q.setCancel(cl.JobID, model.CancelRequestUser) }
+		}},
+		{"during the Secret create", func(h *harness, cl *queue.Claimed) {
+			h.kube.PrependReactor("create", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+				h.q.setCancel(cl.JobID, model.CancelRequestUser)
+				return false, nil, nil
+			})
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			cl := h.claim("app", 1)
+			c.setup(h, cl)
+			if res := h.start(cl); res != dispatch.StartEnded {
+				t.Fatalf("Start = %v, want ended", res)
+			}
+			fin, retry := h.waitEnd(cl.JobID)
+			if retry != nil || fin.Outcome != model.OutcomeCancelled {
+				t.Fatalf("final %+v, retry %+v", fin, retry)
+			}
+			if h.pod(cl.JobID) != nil || h.secret(cl.JobID) != nil {
+				t.Fatal("an object of the job remains after the cancel")
+			}
+			for _, a := range h.kube.Actions() {
+				if a.GetVerb() == "create" && a.GetResource().Resource == "pods" {
+					t.Fatal("a Pod was created after the cancel request")
+				}
+			}
+			if got := h.iss.revokedTokens(); len(got) != 2 {
+				t.Fatalf("revoked %v, want both tokens", got)
+			}
+		})
+	}
+}
+
+// TestLeaseMarginBeforePodCreate (Spec 5.10.5): the lease is checked again
+// just before the Pod create. When the margin is gone after the Secret
+// create, the controller deletes the Secret, revokes the tokens, releases
+// the claim, creates no Pod and reports ErrNotLeader.
+func TestLeaseMarginBeforePodCreate(t *testing.T) {
+	var calls atomic.Int32
+	h := newHarness(t, func(o *Options) {
+		o.LeaseValid = func(time.Duration) bool { return calls.Add(1) == 1 }
+	})
+	cl := h.claim("app", 1)
+	_, err := h.c.Start(context.Background(), h.f, cl, "default")
+	if !errors.Is(err, queue.ErrNotLeader) {
+		t.Fatalf("Start = %v, want ErrNotLeader", err)
+	}
+	if h.pod(cl.JobID) != nil || h.secret(cl.JobID) != nil {
+		t.Fatal("an object of the job remains")
+	}
+	var order []string
+	for _, a := range h.kube.Actions() {
+		if a.GetVerb() == "create" || a.GetVerb() == "delete" {
+			order = append(order, a.GetVerb()+" "+a.GetResource().Resource)
+		}
+	}
+	if want := []string{"create secrets", "delete secrets"}; !slices.Equal(order, want) {
+		t.Fatalf("Kubernetes writes %v, want %v", order, want)
+	}
+	if got := h.iss.revokedTokens(); !slices.Equal(got, []string{"ghs_jobtoken0001", "ghs_preset0002"}) {
+		t.Fatalf("revoked %v, want both tokens", got)
+	}
+	if s := h.q.snapshot(); !slices.Equal(s.releases, []bool{false}) {
+		t.Fatalf("releases %v", s.releases)
+	}
+}
+
+type failingBot struct{}
+
+func (failingBot) Bot(context.Context) (platform.Bot, error) { return platform.Bot{}, errBoom }
+
+// failingSelection is a Facts whose read of org.repository_selection fails.
+type failingSelection struct{ *fakeQueue }
+
+func (failingSelection) RepositorySelection(context.Context, int64) (string, error) {
+	return "", errBoom
+}
+
+// TestStartBuildFailures (Spec 10.4.5, Spec 5.1.5): a failed step between
+// the mint and the Secret create that is no admission denial and no object
+// that is not valid (a GitHub or database error, an unreadable CA file)
+// ends the attempt with infra-failure but is no create-failed: Start
+// reports StartEnded. A refused job Pod object stays StartFailed. Each case
+// revokes the minted tokens and creates no object.
+func TestStartBuildFailures(t *testing.T) {
+	cases := []struct {
+		name    string
+		opts    func(*Options)
+		attempt int
+		want    dispatch.StartResult
+	}{
+		{"the bot lookup fails", func(o *Options) { o.Bot = failingBot{} }, 1, dispatch.StartEnded},
+		{"the read of the repository selection fails", func(o *Options) { o.Facts = failingSelection{o.Facts.(*fakeQueue)} }, 1, dispatch.StartEnded},
+		{"the CA file cannot be read", func(o *Options) {
+			read := o.ReadFile
+			o.ReadFile = func(p string) ([]byte, error) {
+				if p == caFile {
+					return nil, errBoom
+				}
+				return read(p)
+			}
+		}, 1, dispatch.StartEnded},
+		{"the job Pod is not valid", nil, 3, dispatch.StartFailed},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, c.opts)
+			cl := h.claim("app", c.attempt)
+			if res := h.start(cl); res != c.want {
+				t.Fatalf("Start = %v, want %v", res, c.want)
+			}
+			if h.pod(cl.JobID) != nil || h.secret(cl.JobID) != nil {
+				t.Fatal("an object of the job exists")
+			}
+			for _, a := range h.kube.Actions() {
+				if a.GetVerb() == "create" {
+					t.Fatalf("create %s after a failed build step", a.GetResource().Resource)
+				}
+			}
+			if got := h.iss.revokedTokens(); !slices.Equal(got, []string{"ghs_jobtoken0001", "ghs_preset0002"}) {
+				t.Fatalf("revoked %v, want both minted tokens", got)
+			}
+			fin, retry := h.waitEnd(cl.JobID)
+			out := model.Outcome("")
+			if fin != nil {
+				out = fin.Outcome
+			} else {
+				out = retry.Final.Outcome
+			}
+			if out != model.OutcomeInfraFailure {
+				t.Fatalf("outcome %q, want infra-failure", out)
+			}
+		})
+	}
+}
+
+// TestCATwoCertificatesInSecret (UT-06, Spec 5.2.5): the job Secret gets
+// the internal CA file as it is, also with two certificates.
+func TestCATwoCertificatesInSecret(t *testing.T) {
+	two := caPEM + "-----BEGIN CERTIFICATE-----\nMIIBnew\n-----END CERTIFICATE-----\n"
+	h := newHarness(t, func(o *Options) {
+		read := o.ReadFile
+		o.ReadFile = func(p string) ([]byte, error) {
+			if p == caFile {
+				return []byte(two), nil
+			}
+			return read(p)
+		}
+	})
+	cl := h.claim("app", 1)
+	if res := h.start(cl); res != dispatch.StartOK {
+		t.Fatalf("Start = %v", res)
+	}
+	if got := string(h.secret(cl.JobID).Data[jobconfig.KeyCA]); got != two {
+		t.Fatalf("ca.crt = %q, want both certificates", got)
 	}
 }

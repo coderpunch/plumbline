@@ -414,7 +414,8 @@ func waitFor(t *testing.T, ok func() bool) {
 }
 
 // TestServerHTTPS: the subset of ServerHttpsConfig (Spec 11.8.2): SNI by
-// name, the base for other names, an unknown name without a base fails, a
+// name, the base for clients without SNI (and for all names without
+// SNIConfig), an unknown name with SNIConfig fails, a
 // client certificate is required with requestCert and rejectUnauthorized,
 // and the minimum version is TLS 1.2.
 func TestServerHTTPS(t *testing.T) {
@@ -463,8 +464,19 @@ func TestServerHTTPS(t *testing.T) {
 	if c, err := dial(ts, "sni.test"); err != nil || c.Subject.CommonName != "sni.test" {
 		t.Errorf("SNI name: %v %v", c, err)
 	}
-	if c, err := dial(ts, "other.test"); err != nil || c.Subject.CommonName != "base.test" {
-		t.Errorf("other name: %v %v", c, err)
+	// Spec 11.8.2: with SNIConfig, baseConfig serves only the clients
+	// without SNI, and an unknown name is refused, as in EE.
+	if c, err := dial(ts, "other.test"); err == nil {
+		t.Errorf("an unknown name with baseConfig and SNIConfig passed with %s", c.Subject.CommonName)
+	}
+	if c, err := dial(ts, ""); err != nil || c.Subject.CommonName != "base.test" {
+		t.Errorf("a client without SNI: %v %v", c, err)
+	}
+	onlyBase, _ := serve(&config.ServerHTTPSConfig{
+		BaseConfig: &config.TLSServerOptions{Cert: "file://" + baseCert, Key: "file://" + baseKey},
+	})
+	if c, err := dial(onlyBase, "any.test"); err != nil || c.Subject.CommonName != "base.test" {
+		t.Errorf("any name without SNIConfig: %v %v", c, err)
 	}
 
 	onlySNI, _ := serve(&config.ServerHTTPSConfig{
@@ -472,6 +484,9 @@ func TestServerHTTPS(t *testing.T) {
 	})
 	if _, err := dial(onlySNI, "unknown.test"); err == nil {
 		t.Error("an unknown name passed without baseConfig")
+	}
+	if _, err := dial(onlySNI, ""); err == nil {
+		t.Error("a client without SNI passed without baseConfig")
 	}
 
 	data, _ := os.ReadFile(baseCert)

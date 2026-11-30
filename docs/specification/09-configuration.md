@@ -250,7 +250,7 @@ A pool runs jobs in Kata microVMs. It replaces the EE Worker subscription (EE-05
 | `name` | `string` (`^[a-z0-9-]{1,32}$`) | required | Unique. Pod label `plumbline.h3x.cat/pool`. |
 | `queues` | `list<string>` | `[main]` | Queue names, or `all` for every queue (EE-055). A name that is not `main`, `all` or a declared queue gives a warning, because the API can make it later. An exec pool (Section 9.5) can list only queues of the `queues` section of this file, not `main` and not `all` (TM-23, [Section 11.5](11-security.md)). |
 | `class` | `enum(s, m, l)` | `limits.defaultClass` | Size class ([Section 5.6](05-execution.md)) |
-| `image` | `string` | required | `ghcr.io/coderpunch/plumbline-job:<version>@sha256:<64 hex>`. Must match the admission pattern ([Section 5.8](05-execution.md)). The controller refuses an image with an unsupported CLI version label (EE-061, U-38). |
+| `image` | `string` | required | `ghcr.io/coderpunch/plumbline-job:<version>@sha256:<64 hex>`. Must match the admission pattern ([Section 5.8](05-execution.md)). The controller refuses an image with an unsupported CLI version label (EE-061, U-38). Version 1 needs an image that the controller and the kubelet can read without credentials, as the public `ghcr.io/coderpunch/plumbline-job`. No key holds a registry token (design decision, ADR-035). A later version can add registry credentials with their own design. |
 | `imageVariant` | `enum(slim, full)` | `slim` | `full` needs the second admission pattern and gives `binarySource: global` (EE-071, ADR-007, Section 5.4) |
 | `maxConcurrentJobs` | `int` | `limits.clusterMaxJobs` | Cap of active jobs of the pool |
 | `packageIndex` | `bool` | `true` | Index the packages of each job of the pool (EE-156) |

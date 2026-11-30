@@ -167,7 +167,8 @@ var errFollowUp = errors.New("queue: follow-up entry exists")
 
 // Release implements Queue (Spec 3.3.14). If a follow-up entry exists, it
 // runs case B of Spec 3.3.8 with the outcome infra-failure and returns the
-// ID of the follow-up entry.
+// ID of the follow-up entry. If the job has a cancel request, it changes
+// nothing and returns a *CancelRequestedError (ErrCancelRequested).
 func (q *PG) Release(ctx context.Context, f Fence, id uuid.UUID, quota bool) (*uuid.UUID, error) {
 	// Design choice: at most two rounds, as in Retry. A follow-up entry that
 	// a cancel or a purge removed before case B gives the release again.
@@ -190,6 +191,11 @@ func (q *PG) release(ctx context.Context, f Fence, id uuid.UUID, quota bool) (*u
 		}
 		if row == nil || row.state != model.JobClaimed {
 			return ErrStateChanged
+		}
+		// Spec 3.3.9, Spec 5.10.1: a job with a cancel request ends with
+		// cancelled; it does not go back to pending, and case B does not run.
+		if err := cancelRequested(ctx, tx, id); err != nil {
+			return err
 		}
 		var released int
 		err = tx.QueryRow(ctx, releaseSQL, id, row.repoID, quota).Scan(&released)

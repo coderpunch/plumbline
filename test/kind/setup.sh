@@ -44,10 +44,21 @@ if ! kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
   kind "${args[@]}"
 fi
 kind export kubeconfig --name "$CLUSTER" >/dev/null
-NODE="$("${KUBECTL[@]}" get nodes -o jsonpath='{.items[0].metadata.name}')"
-# The label of a Kata node (Spec 5.12.1): the dispatcher counts it, and the
-# RuntimeClass kata-ci selects it.
-"${KUBECTL[@]}" label node "$NODE" h3xinfra.io/kata-ci=true --overwrite >/dev/null
+# Spec 13.1.2: one control-plane node and three worker nodes for jobs
+# (cluster.yaml). The workers have the label of a Kata node (Spec 5.12.1):
+# the dispatcher counts them, and the RuntimeClass kata-ci selects them.
+NODE="$("${KUBECTL[@]}" get nodes -l node-role.kubernetes.io/control-plane -o jsonpath='{.items[0].metadata.name}')"
+mapfile -t WORKERS < <("${KUBECTL[@]}" get nodes -l '!node-role.kubernetes.io/control-plane' -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+if [ "${#WORKERS[@]}" -ne 3 ]; then
+  log "the cluster $CLUSTER has ${#WORKERS[@]} worker nodes, not 3: run test/kind/teardown.sh, then setup.sh"
+  exit 1
+fi
+for w in "${WORKERS[@]}"; do
+  "${KUBECTL[@]}" label node "$w" h3xinfra.io/kata-ci=true --overwrite >/dev/null
+done
+# The control-plane node is the node without Kata: the infrastructure and the
+# Plumbline roles run there with a node selector (cluster.yaml).
+"${KUBECTL[@]}" taint node "$NODE" node-role.kubernetes.io/control-plane:NoSchedule- >/dev/null 2>&1 || true
 
 # --- 2. Keys, certificates and passwords (kept in $WORK) -----------------------
 pki="$WORK/pki"
@@ -104,26 +115,37 @@ docker image inspect "$PG_IMAGE" >/dev/null 2>&1 || docker pull -q "$PG_IMAGE" >
 # content only: a pulled multi-platform image has an index whose other
 # platforms are not in the docker store, and `kind load docker-image` then
 # fails in `ctr import`. (Older docker without `save --platform`: plain save.)
-for img in "$JOB_REPO:$JOB_TAG" "$SERVER_REPO:$SERVER_TAG" "$FAKES_IMAGE" "$PG_IMAGE"; do
-  docker save --platform linux/amd64 "$img" -o "$WORK/images/load.tar" 2>/dev/null \
-    || docker save "$img" -o "$WORK/images/load.tar"
-  kind load image-archive "$WORK/images/load.tar" --name "$CLUSTER" >/dev/null
+# The job image goes into each node (job and check Pods run on the workers);
+# the other images only into the control-plane node, where their Pods run.
+ALL_NODES="$(IFS=,; echo "$NODE,${WORKERS[*]}")"
+load() { # $1 image, $2 comma-separated nodes
+  docker save --platform linux/amd64 "$1" -o "$WORK/images/load.tar" 2>/dev/null \
+    || docker save "$1" -o "$WORK/images/load.tar"
+  kind load image-archive "$WORK/images/load.tar" --name "$CLUSTER" --nodes "$2" >/dev/null
+}
+load "$JOB_REPO:$JOB_TAG" "$ALL_NODES"
+for img in "$SERVER_REPO:$SERVER_TAG" "$FAKES_IMAGE" "$PG_IMAGE"; do
+  load "$img" "$NODE"
 done
 rm -f "$WORK/images/load.tar"
-# The digest of each image as the node stores it, and the reference
-# <repo>@<digest> in the node, so that the kubelet finds a Pod image
+# The digest of each image as the nodes store it, and the reference
+# <repo>@<digest> in each node, so that the kubelet finds a Pod image
 # <repo>:<tag>@<digest> without a pull.
-node_digest() {
-  docker exec "$NODE" ctr -n k8s.io images ls "name==$1" | awk 'NR == 2 {print $3}'
+node_digest() { # $1 node, $2 repo:tag
+  docker exec "$1" ctr -n k8s.io images ls "name==$2" | awk 'NR == 2 {print $3}'
 }
-pin() { # $1 repo:tag; prints the node digest
-  local d; d="$(node_digest "$1")"
-  [ -n "$d" ] || { log "image $1 is not in the node"; exit 1; }
-  docker exec "$NODE" ctr -n k8s.io images tag --force "$1" "${1%:*}@$d" >/dev/null
+pin() { # $1 repo:tag, $2 comma-separated nodes; prints the digest
+  local d n nodes; d="$(node_digest "$NODE" "$1")"
+  [ -n "$d" ] || { log "image $1 is not in the node $NODE"; exit 1; }
+  IFS=, read -r -a nodes <<<"$2"
+  for n in "${nodes[@]}"; do
+    [ "$(node_digest "$n" "$1")" = "$d" ] || { log "image $1 has another digest in the node $n"; exit 1; }
+    docker exec "$n" ctr -n k8s.io images tag --force "$1" "${1%:*}@$d" >/dev/null
+  done
   printf '%s' "$d"
 }
-SERVER_DIGEST="$(pin "$SERVER_REPO:$SERVER_TAG")"
-JOB_DIGEST="$(pin "$JOB_REPO:$JOB_TAG")"
+SERVER_DIGEST="$(pin "$SERVER_REPO:$SERVER_TAG" "$NODE")"
+JOB_DIGEST="$(pin "$JOB_REPO:$JOB_TAG" "$ALL_NODES")"
 
 # The fake registry serves the index, the manifests and the image
 # configurations of the job image as the node stores them, so the image

@@ -27,27 +27,27 @@ func TestLoadMigrations(t *testing.T) {
 		wantErr string
 	}{
 		{name: "ordered", files: map[string]string{
-			"migrations/0002_b.sql": "-- plumbline:min-binary-schema 1\n-- plumbline:transaction off\nSELECT 2;\n",
-			"migrations/0001_a.sql": header + "SELECT 1;\n",
-			"migrations/README.md":  "ignored",
+			"0002_b.sql": "-- plumbline:min-binary-schema 1\n-- plumbline:transaction off\nSELECT 2;\n",
+			"0001_a.sql": header + "SELECT 1;\n",
+			"README.md":  "ignored",
 		}, want: []int{1, 2}},
-		{name: "bad name", files: map[string]string{"migrations/1_a.sql": header}, wantErr: "NNNN_<name>.sql"},
-		{name: "upper-case name", files: map[string]string{"migrations/0001_Init.sql": header}, wantErr: "NNNN_<name>.sql"},
-		{name: "no header", files: map[string]string{"migrations/0001_a.sql": "SELECT 1;\n\n\n"}, wantErr: "line 1"},
-		{name: "short file", files: map[string]string{"migrations/0001_a.sql": "-- plumbline:min-binary-schema 1\n"}, wantErr: "two header lines"},
+		{name: "bad name", files: map[string]string{"1_a.sql": header}, wantErr: "NNNN_<name>.sql"},
+		{name: "upper-case name", files: map[string]string{"0001_Init.sql": header}, wantErr: "NNNN_<name>.sql"},
+		{name: "no header", files: map[string]string{"0001_a.sql": "SELECT 1;\n\n\n"}, wantErr: "line 1"},
+		{name: "short file", files: map[string]string{"0001_a.sql": "-- plumbline:min-binary-schema 1\n"}, wantErr: "two header lines"},
 		{name: "bad transaction line", files: map[string]string{
-			"migrations/0001_a.sql": "-- plumbline:min-binary-schema 1\n-- plumbline:transaction maybe\nSELECT 1;\n",
+			"0001_a.sql": "-- plumbline:min-binary-schema 1\n-- plumbline:transaction maybe\nSELECT 1;\n",
 		}, wantErr: "line 2"},
 		{name: "min-binary-schema above version", files: map[string]string{
-			"migrations/0001_a.sql": "-- plumbline:min-binary-schema 2\n-- plumbline:transaction on\nSELECT 1;\n",
+			"0001_a.sql": "-- plumbline:min-binary-schema 2\n-- plumbline:transaction on\nSELECT 1;\n",
 		}, wantErr: "newer than the file version"},
 		{name: "gap", files: map[string]string{
-			"migrations/0001_a.sql": header, "migrations/0003_c.sql": header,
+			"0001_a.sql": header, "0003_c.sql": header,
 		}, wantErr: "without a gap"},
 		{name: "duplicate", files: map[string]string{
-			"migrations/0001_a.sql": header, "migrations/0001_b.sql": header,
+			"0001_a.sql": header, "0001_b.sql": header,
 		}, wantErr: "without a gap"},
-		{name: "empty", files: map[string]string{"migrations/README.md": "x"}, wantErr: "no migration files"},
+		{name: "empty", files: map[string]string{"README.md": "x"}, wantErr: "no migration files"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -404,7 +404,7 @@ func TestRuleMetricsExist(t *testing.T) {
 }
 
 // TestDefaultRender checks the chart defaults with the two required values
-// (Spec 10.9.4): the three Plumbline roles, no depot (off in M1), no
+// (Spec 10.9.4) and the depot off as in M1: the three Plumbline roles, no depot, no
 // monitoring objects, no PodDisruptionBudget (FR-OPS-022), the checksum of the
 // rendered file (Spec 12.2.6) and the Pod rules of Spec 9.3 and Spec 11.4.3.
 func TestDefaultRender(t *testing.T) {
@@ -419,7 +419,7 @@ func TestDefaultRender(t *testing.T) {
 		}
 	}
 	if has(docs, "Deployment", "depot-kv") {
-		t.Error("the defaults render depot-kv; the depot is off in M1")
+		t.Error("the minimal values render depot-kv; they turn the depot off as in M1")
 	}
 	cm := find(t, docs, "ConfigMap", "plumbline-config")
 	file := get(cm, "data", "config.yaml").(string)

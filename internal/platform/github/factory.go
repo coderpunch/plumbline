@@ -54,6 +54,11 @@ type Options struct {
 	ReadFile func(string) ([]byte, error)
 	// Now is the clock of the controller client. Default time.Now.
 	Now func() time.Time
+	// Observe gets each HTTP attempt of the controller client with the
+	// route template of its path and the status code, or CodeError without
+	// an answer. The role wiring counts plumbline_github_requests_total
+	// with it (Spec 10.4.2, D-7). Optional.
+	Observe func(endpoint, code string)
 }
 
 // defaultHTTPTimeout bounds one attempt of a call. Design choice: the

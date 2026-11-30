@@ -541,13 +541,13 @@ One CLI version is pinned for each Plumbline release. It equals the `RENOVATE_VE
 
 The Dockerfile of Section 5.3.1 uses `45.3.2`, the newest CLI release on 2026-11-28 (Renovate spec Section 1). On that date, the CI pins an older version: `RENOVATE_VERSION=44.258.1` in `tests/tool-versions.env:L28` of h3xinfra-private. The Renovate spec names `44.261.1` for the CI of coderpunch. The first Plumbline release must make the two pins equal. Major version 45 is a new major for the CI. The controller checks each pool image before the first dispatch to it (EE-061, U-38):
 
-1. At start and after each change of the configuration, the controller reads three objects of each pool image. These are the OCI index, the `linux/amd64` manifest and the image configuration. It uses the registry API of `ghcr.io` with an optional read token from a Secret in `plumbline-system`.
+1. At start and after each change of the configuration, the controller reads three objects of each pool image. These are the OCI index, the `linux/amd64` manifest and the image configuration. It uses the registry API of `ghcr.io` without credentials. Version 1 has no registry token (design decision, ADR-035). A later version can add registry credentials with their own design.
 2. It reads the labels `plumbline.h3x.cat/job-protocol` and `plumbline.h3x.cat/renovate-version`.
 3. The pool is usable only if these three conditions are true:
    - The job protocol equals the protocol of the release. Version `1` is the contract of this part.
    - The major CLI version is one that the release supports. The release notes name the supported majors.
    - The tag of the reference equals the label.
-4. Else the controller marks the pool `image-refused`. It claims no job for that pool and raises an alert. The jobs of the pool wait in the queue.
+4. Else the controller marks the pool `image-refused`. It claims no job for that pool and raises an alert. The jobs of the pool wait in the queue. An image that the registry does not give without credentials also gets this state. Its message tells that the image needs credentials.
 5. The controller keeps the result for each digest in memory. The digest pins the content, so the result does not change.
 
 `GET /system/v1/status` reports the CLI version of the pool `default` as `renovateVersion` ([Section 7.3](07-api-reporting-events.md)).
@@ -595,7 +595,7 @@ Exit codes of the container:
 | Code | Source | Meaning |
 | --- | --- | --- |
 | 0 to 8 | The CLI | Renovate spec Sections 2.7 and 2.25, with `exitCodeForErrors: true`. |
-| 80 | The wrapper | The job input is not usable. A file or a setting is absent, a line has no `=`, a name is not on the allowlist, or `PLUMBLINE_MODE` is not `job` or `validate`. This is a Plumbline bug. |
+| 80 | The wrapper | The job input is not usable. A file or a setting is absent, a line has no `=`, a name is not on the allowlist, or `PLUMBLINE_MODE` is not `job` or `validate`. The cause is a controller and a job image with different job protocols, or a job Secret that someone changed. The controller counts it and raises an alert (Section 5.9.3). |
 | 128 + N | Signal N stopped the CLI | For example 137 for SIGKILL after a guest OOM. |
 | 143 | The wrapper | Kubernetes sent SIGTERM: deadline, cancel, drain or eviction. |
 
@@ -835,8 +835,9 @@ The wrapper measures the disks after the CLI ends. At the end of a run, the CLI 
 - Renovate never automerges the job image digest. A canary pool with one repository gets a new digest first ([Section 10.7](10-operations.md); P1 §13.1 R-7).
 - The Renovate rule that updates the base digest also updates the label `plumbline.h3x.cat/renovate-version` and the tag.
 - The server image `ghcr.io/coderpunch/plumbline` is a different image. The job image contains no Plumbline server code.
+- The release workflow refuses to push an image with the label `plumbline.h3x.cat/stub="true"`. Only the stub job image of the tests has this label. CI and `kind` load the stub into the nodes. No workflow pushes it to a registry ([Section 13.1](13-testing-milestones.md), ADR-035).
 
-Sources: ADR-006, ADR-007, ADR-018, ADR-025, ADR-027, ADR-033; EE-061, EE-068, EE-071, EE-072, EE-073; U-38, U-52; r2 §8.8; r3 §2.3, §5.3, §5.4; P2 §5.4; P3 §5.5; P1 §13.1; Renovate spec Sections 2.7, 2.25, 5.1, 5.7, 5.8, 5.9, 5.13, 7.17, 10.4; renovate/tools/docker/Dockerfile:L87-L121; renovate/tools/docker/bin/renovate:L13; renovate/lib/util/exec/common.ts:L261-L268; renovate/lib/logger/bunyan.ts:L51-L84; renovate/lib/workers/repository/index.ts:L204-L240; renovate/lib/config/options/index.ts:L1256-L1262; renovate/lib/proxy.ts:L7-L40; renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate-ce-ee/docs/tls.md:L293-L298; tests/tool-versions.env:L28; design Part C.1; context.md.
+Sources: ADR-006, ADR-007, ADR-018, ADR-025, ADR-027, ADR-033, ADR-035; EE-061, EE-068, EE-071, EE-072, EE-073; U-38, U-52; r2 §8.8; r3 §2.3, §5.3, §5.4; P2 §5.4; P3 §5.5; P1 §13.1; Renovate spec Sections 2.7, 2.25, 5.1, 5.7, 5.8, 5.9, 5.13, 7.17, 10.4; renovate/tools/docker/Dockerfile:L87-L121; renovate/tools/docker/bin/renovate:L13; renovate/lib/util/exec/common.ts:L261-L268; renovate/lib/logger/bunyan.ts:L51-L84; renovate/lib/workers/repository/index.ts:L204-L240; renovate/lib/config/options/index.ts:L1256-L1262; renovate/lib/proxy.ts:L7-L40; renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate-ce-ee/docs/tls.md:L293-L298; tests/tool-versions.env:L28; design Part C.1; context.md.
 
 ## 5.4 Job configuration
 
@@ -1776,7 +1777,7 @@ The controller reads the final Pod status after the phase is `Succeeded` or `Fai
 | 7 | `status.reason` is `Evicted`, and `status.message` names the ephemeral storage or an emptyDir volume. | `resource-limit` | `resource-limit` |
 | 8 | Container reason `OOMKilled`, and the exit code is not 0. | `kernel-out-of-memory` | Internal `kernel-out-of-memory` |
 | 9 | Exit code 143, or 137 without `OOMKilled`. Kubernetes stopped the container from outside: drain, eviction or the end of the grace period. | `infra-failure` | Unchanged |
-| 10 | Exit code 80 (wrapper input refused). | `infra-failure`, and an alert | Unchanged |
+| 10 | Exit code 80 (wrapper input refused). | `infra-failure`. The controller adds 1 to `plumbline_job_wrapper_input_refused_total{pool}`, and the alert `PlumblineWrapperInputRefused` fires ([Section 10.5](10-operations.md), ADR-035). | Unchanged |
 | 11 | Exit code 3 and `cli_result` is `out-of-memory`. | `kernel-out-of-memory` | Internal `kernel-out-of-memory` |
 | 12 | Exit code 3 and any other `cli_result`, also none. The group has only `disk-space` and `out-of-memory`. | `resource-limit` | `resource-limit` |
 | 13 | Exit code 0 and a `Repository finished` line. | `success` | `cli_status`; `OOMKilled` adds `child-oom` |
@@ -2215,12 +2216,12 @@ The pool checksum is the SHA-256, in lower-case hex, of these bytes: the pool na
 
 - Canonical JSON has the object keys in byte order and no white space (RFC 8785). (Design decision.)
 - For the checksum, each secret value is replaced by the name of its source: the file path of the setting, then `#`, then the key or the index of the value. Thus, a new secret value does not change the checksum, and a new source does.
-- The controller computes the checksum of each pool at each start only. Plumbline has no load of a changed configuration in a process that runs. A new configuration needs a restart of the controller (Section 9.5).
+- The controller computes the checksum of each pool at each start. It computes them again in the same epoch of the lease `controller` when App Sync stores a new bot user ID or bot login. The fixed keys `username` and `gitAuthor` contain these values (Section 5.4.1). The gate `config-check` of each pool then waits for a check of the new checksum. (Design decision.) Plumbline has no load of a changed configuration in a process that runs. A new configuration needs a restart of the controller (Section 9.5).
 - A pool whose image does not pass the check of Section 5.3.2 gets no configuration check. The gate `job-image` holds it.
 
 ### 5.16.3 Table `pool_check` and states
 
-The table `pool_check` holds one row for each pool and checksum ([Section 3.2](03-data-model.md)). The controller writes it. `plumbline-api` reads it. The cleanup of [Section 3.6](03-data-model.md) keeps the newest 10 rows of each pool.
+The table `pool_check` holds one row for each pool and checksum ([Section 3.2](03-data-model.md)). The controller writes it. `plumbline-api` reads it. The configuration check runner of the leader deletes old rows in its fenced loop. It deletes each row whose checksum is not current, and each row of a pool that the configuration does not have. It deletes a row only when no check Pod of that row runs. (Design decision.) The cleanup of [Section 3.6](03-data-model.md) also keeps no more than the newest 10 rows of each pool.
 
 | Column | Content |
 | --- | --- |
@@ -2244,7 +2245,7 @@ stateDiagram-v2
   error --> pending: next start of the controller
 ```
 
-At each start, the controller reads the row of each pool and its current checksum:
+At each start, and after each new computation of the checksums (Section 5.16.2), the controller reads the row of each pool and its current checksum:
 
 | Row found | Action |
 | --- | --- |

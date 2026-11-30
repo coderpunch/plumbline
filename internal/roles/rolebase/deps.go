@@ -11,6 +11,7 @@ package rolebase
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -59,7 +60,8 @@ type Deps struct {
 	// the controller has both lines (Spec 12.2).
 	MigrateConnString string
 	// Platform is the platform adapter (Spec 4.1.1); nil gives the GitHub
-	// factory of the configuration.
+	// factory of the configuration, made by Start after the metrics of all
+	// roles, so that it counts plumbline_github_requests_total.
 	Platform platform.Factory
 	// Kube is the clientset of the controller (I-09); nil gives the
 	// in-cluster clientset.
@@ -80,6 +82,10 @@ type Deps struct {
 	Addr func(listener string, port int) string
 	// OnListen is called with the bound address of each listener; optional.
 	OnListen func(listener string, addr net.Addr)
+	// Redactor is the redacting writer under Log (NewRedactWriter). The
+	// controller adds to it each token that it mints for a job and each job
+	// API token (Spec 10.6 rule 5, D-8). Optional: nil adds nothing.
+	Redactor *RedactWriter
 }
 
 // ErrMissingDeps is the error of a role without Config, Log or OpenPool.
@@ -117,23 +123,21 @@ func (d *Deps) Defaults() error {
 		}
 		d.HTTPClient = c
 	}
-	if d.Platform == nil {
-		f, err := NewPlatform(d.Config, d.Version, d.HTTPClient, d.Log)
-		if err != nil {
-			return err
-		}
-		d.Platform = f
-	}
 	return nil
 }
 
 // NewPlatform returns the platform factory of the configuration (Spec
 // 4.1.1): GitHub before M7 (CHK-02). MinJobTokenLife is check 4 of Spec
 // 5.5.2: activeDeadlineSeconds of the longest job timeout of the
-// configuration plus limits.maxPending.
-func NewPlatform(cfg *config.Config, version string, client *http.Client, log *slog.Logger) (platform.Factory, error) {
-	if cfg.Platform.Type != "" && cfg.Platform.Type != string(platform.KindGitHub) {
-		return nil, errors.New("roles: only platform.type github starts before milestone M7 (CHK-02)")
+// configuration plus limits.maxPending. requests, if not nil, counts each
+// call of the controller client: plumbline_github_requests_total{endpoint,
+// code}, curried with the role (Spec 10.4.2, D-7).
+func NewPlatform(cfg *config.Config, version string, client *http.Client, log *slog.Logger,
+	requests *prometheus.CounterVec) (platform.Factory, error) {
+	if cfg.Platform.Type != "" {
+		if err := platform.CheckAvailable(platform.Kind(cfg.Platform.Type)); err != nil {
+			return nil, fmt.Errorf("roles: %w (CHK-02)", err) // Spec 4.1.1
+		}
 	}
 	deadline, err := jobpod.ActiveDeadlineSeconds(MaxJobTimeoutMinutes(cfg))
 	if err != nil {
@@ -146,7 +150,16 @@ func NewPlatform(cfg *config.Config, version string, client *http.Client, log *s
 		MinJobTokenLife:       time.Duration(deadline)*time.Second + cfg.Limits.MaxPending,
 		HTTPClient:            client,
 		Logger:                log.With("component", "github"),
+		Observe:               observeRequests(requests),
 	})
+}
+
+// observeRequests is the github.Options.Observe hook of the counter, or nil.
+func observeRequests(requests *prometheus.CounterVec) func(endpoint, code string) {
+	if requests == nil {
+		return nil
+	}
+	return func(endpoint, code string) { requests.WithLabelValues(endpoint, code).Inc() }
 }
 
 // MaxJobTimeoutMinutes is the largest effective jobTimeoutMinutes of the

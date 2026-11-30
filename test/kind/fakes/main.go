@@ -17,6 +17,14 @@
 // Besides the GitHub routes, the first listener serves read-only views of the
 // records under /_fake/ for the tests: mints, revoked, requests and
 // token?value=<token>.
+//
+// SP-16 needs a repository that App Sync adds later. The fake of
+// internal/testfake/github has a fixed set of repositories. Thus the flag
+// -hidden names repositories of the configuration that the GitHub routes hide
+// at the start: the repository list of an installation omits them, the
+// installation of such a repository is 404, and a mint for it is 422 (the
+// answers of GitHub for a repository that the installation does not have).
+// POST /_fake/reveal?repo=<owner/name> adds one to the installation.
 package main
 
 import (
@@ -27,11 +35,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,6 +69,7 @@ func main() {
 	addr := flag.String("addr", ":8443", "listen address of the GitHub API")
 	regAddr := flag.String("registry-addr", ":9443", "listen address of the registry")
 	regDir := flag.String("registry-dir", "/etc/fakes/registry", "directory with the registry objects, one file per sha256 hex digest")
+	hiddenList := flag.String("hidden", "", "comma-separated repositories (owner/name) that the installations do not have until POST /_fake/reveal")
 	flag.Parse()
 
 	var cfg fake.Config
@@ -84,7 +97,17 @@ func main() {
 	mux.HandleFunc("GET /_fake/token", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]bool{"valid": s.TokenValid(r.URL.Query().Get("value"))})
 	})
-	mux.Handle("/", s.Config.Handler)
+	h := newHider(*hiddenList)
+	mux.HandleFunc("POST /_fake/reveal", func(w http.ResponseWriter, r *http.Request) {
+		if !h.reveal(r.URL.Query().Get("repo")) {
+			http.Error(w, "not a hidden repository", http.StatusNotFound)
+			return
+		}
+		log.Printf("revealed the repository %s", r.URL.Query().Get("repo"))
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /_fake/hidden", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, h.list()) })
+	mux.Handle("/", h.wrap(s.Config.Handler))
 
 	errc := make(chan error, 2)
 	go func() {
@@ -98,6 +121,151 @@ func main() {
 		errc <- srv.ListenAndServeTLS(*certFile, *tlsKeyFile)
 	}()
 	log.Fatal(<-errc)
+}
+
+// hider hides the repositories of -hidden from the GitHub routes until a
+// test reveals them (SP-16). Names compare without case, as on GitHub.
+type hider struct {
+	mu     sync.Mutex
+	hidden map[string]bool // lower-case owner/name
+}
+
+func newHider(list string) *hider {
+	h := &hider{hidden: map[string]bool{}}
+	for _, n := range strings.Split(list, ",") {
+		if n = strings.ToLower(strings.TrimSpace(n)); n != "" {
+			h.hidden[n] = true
+		}
+	}
+	return h
+}
+
+func (h *hider) reveal(full string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	full = strings.ToLower(full)
+	ok := h.hidden[full]
+	delete(h.hidden, full)
+	return ok
+}
+
+func (h *hider) list() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, 0, len(h.hidden))
+	for n := range h.hidden {
+		out = append(out, n)
+	}
+	return out
+}
+
+func (h *hider) isHidden(full string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hidden[strings.ToLower(full)]
+}
+
+// hiddenName reports whether a repository name without the owner (the form
+// of a mint body) is the name of a hidden repository.
+func (h *hider) hiddenName(name string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for full := range h.hidden {
+		if _, n, _ := strings.Cut(full, "/"); n == strings.ToLower(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// mintPath and installationPath are the GitHub routes that name a repository.
+var (
+	mintPath         = regexp.MustCompile(`^/app/installations/[0-9]+/access_tokens$`)
+	installationPath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/installation$`)
+)
+
+func (h *hider) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/installation/repositories":
+			h.listRepositories(next, w, r)
+			return
+		case r.Method == http.MethodGet && installationPath.MatchString(r.URL.Path):
+			if h.isHidden(installationPath.FindStringSubmatch(r.URL.Path)[1]) {
+				writeMessage(w, http.StatusNotFound, "Not Found")
+				return
+			}
+		case r.Method == http.MethodPost && mintPath.MatchString(r.URL.Path):
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				writeMessage(w, http.StatusBadRequest, "read error")
+				return
+			}
+			var body struct {
+				Repositories []string `json:"repositories"`
+			}
+			// The fake checks the body itself; only the names matter here.
+			_ = json.Unmarshal(raw, &body)
+			for _, n := range body.Repositories {
+				if h.hiddenName(n) {
+					writeMessage(w, http.StatusUnprocessableEntity,
+						"There is at least one repository that does not exist or is not accessible to the parent installation.")
+					return
+				}
+			}
+			r.Body = io.NopCloser(strings.NewReader(string(raw)))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// listRepositories removes the hidden repositories from the answer of GET
+// /installation/repositories.
+//
+// Design choice: the kind installation has fewer repositories than one page
+// of the controller (per_page=100), so total_count drops by the number of
+// repositories removed from this page.
+func (h *hider) listRepositories(next http.Handler, w http.ResponseWriter, r *http.Request) {
+	rec := httptest.NewRecorder()
+	next.ServeHTTP(rec, r)
+	var body map[string]json.RawMessage
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &body) != nil {
+		for k, v := range rec.Header() {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+		return
+	}
+	var repos []json.RawMessage
+	var total int
+	_ = json.Unmarshal(body["repositories"], &repos)
+	_ = json.Unmarshal(body["total_count"], &total)
+	kept := make([]json.RawMessage, 0, len(repos))
+	for _, raw := range repos {
+		var rp struct {
+			FullName string `json:"full_name"`
+		}
+		if json.Unmarshal(raw, &rp) == nil && h.isHidden(rp.FullName) {
+			total--
+			continue
+		}
+		kept = append(kept, raw)
+	}
+	body["repositories"], _ = json.Marshal(kept)
+	body["total_count"], _ = json.Marshal(total)
+	for k, v := range rec.Header() {
+		if k != "Content-Length" {
+			w.Header()[k] = v
+		}
+	}
+	writeJSON(w, body)
+}
+
+func writeMessage(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"message": msg})
 }
 
 // registryPath is /v2/<name>/(manifests|blobs)/sha256:<hex>.

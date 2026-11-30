@@ -217,3 +217,60 @@ func TestAdoptedSignal(t *testing.T) {
 		t.Fatal("Adopted of another epoch is closed")
 	}
 }
+
+// TestAdoptionPresetTokenAfterTenantRule (Spec 5.5.8, Spec 5.10.6):
+// adoption reads the preset token from the host rules of the preset form.
+// A tenant host rule of the same form placed before the preset rule is not
+// taken for the preset token: the minted preset token is revoked, and the
+// tenant credential is not sent to the revoke.
+func TestAdoptionPresetTokenAfterTenantRule(t *testing.T) {
+	h := newHarness(t, nil)
+	lost := h.addRow("lost", model.JobRunning, 1)
+	id := lost.JobID.String()
+	sec := oldSecret(id, nil)
+	sec.Data[jobconfig.KeyConfig] = []byte(`{"token":"ghs_old","hostRules":[` +
+		`{"hostType":"github","matchHost":"https://api.github.com/repos/coderpunch/tools/","token":"tenant-static-token"},` +
+		`{"hostType":"github","matchHost":"https://api.github.com/repos/coderpunch/renovate-config/","token":"ghs_oldpreset"}]}`)
+	h.create(sec)
+	h.run()
+	_, retry := h.waitEnd(lost.JobID)
+	if retry == nil {
+		t.Fatal("no retry for the row without a Pod")
+	}
+	revoked := h.iss.revokedTokens()
+	for _, tok := range []string{"ghs_old", "ghs_oldpreset"} {
+		if !slices.Contains(revoked, tok) {
+			t.Fatalf("token %s not revoked; revoked %d tokens", tok, len(revoked))
+		}
+	}
+	if slices.Contains(revoked, "tenant-static-token") {
+		t.Fatal("a tenant host rule was taken for the preset token")
+	}
+}
+
+// TestSecretTokensFallback (Spec 5.5.8): without the preset repositories of
+// the tenant (an orphan Secret), adoption revokes the token of each host
+// rule of the preset form, so the preset token is never skipped.
+func TestSecretTokensFallback(t *testing.T) {
+	sec := &corev1.Secret{Data: map[string][]byte{jobconfig.KeyConfig: []byte(`{"token":"ghs_job","hostRules":[` +
+		`{"hostType":"github","matchHost":"https://api.github.com/repos/a/b/","token":"t1"},` +
+		`{"hostType":"github","matchHost":"https://api.github.com/repos/c/d/","token":"ghs_preset"},` +
+		`{"hostType":"github","matchHost":"https://api.github.com/repos/e/f/","token":"ghs_preset"},` +
+		`{"matchHost":"ghcr.io","token":"x"}]}`)}}
+	var got []string
+	toks, _ := secretTokens(sec, nil, nil)
+	for _, tk := range toks {
+		got = append(got, tk.Value)
+	}
+	if want := []string{"ghs_job", "t1", "ghs_preset"}; !slices.Equal(got, want) {
+		t.Fatalf("tokens %v, want %v", got, want)
+	}
+	got = nil
+	toks, _ = secretTokens(sec, nil, []string{"c/d", "e/f"})
+	for _, tk := range toks {
+		got = append(got, tk.Value)
+	}
+	if want := []string{"ghs_job", "ghs_preset"}; !slices.Equal(got, want) {
+		t.Fatalf("tokens with the preset repositories %v, want %v", got, want)
+	}
+}

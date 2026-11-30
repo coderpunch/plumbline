@@ -53,6 +53,11 @@
           },
           "type": "array"
         },
+        "logStoreClaim": {
+          "default": "",
+          "description": "Existing PersistentVolumeClaim mounted at config.logStore.filesystem.dir; required with config.logStore.type filesystem (Spec 3.5)",
+          "type": "string"
+        },
         "nodeSelector": {
           "additionalProperties": {
             "type": "string"
@@ -2406,7 +2411,7 @@
           "type": "array"
         },
         "enabled": {
-          "default": false,
+          "default": true,
           "type": "boolean"
         },
         "env": {
@@ -2597,7 +2602,7 @@
           "type": "string"
         },
         "enabled": {
-          "default": false,
+          "default": true,
           "type": "boolean"
         },
         "image": {
@@ -2836,11 +2841,17 @@
     "prometheusRules": {
       "additionalProperties": false,
       "default": {
+        "depotAlerts": true,
         "enabled": false,
         "labels": {},
         "namespace": ""
       },
       "properties": {
+        "depotAlerts": {
+          "default": true,
+          "description": "false leaves out the group plumbline-depot and the alerts PlumblineDepot*, for a deployment without the depot",
+          "type": "boolean"
+        },
         "enabled": {
           "default": false,
           "type": "boolean"

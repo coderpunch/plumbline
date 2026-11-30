@@ -326,6 +326,10 @@ mount inside a ConfigMap volume cannot make its mount point.
 One Secret volume. Design choice: defaultMode 0440 with the fsGroup of the
 Pod, so only the role user reads the files; items name the keys of the
 table of Spec 10.9.4.
+optional (only the two api-secrets volumes) lets the Pod start when a key
+is absent: the role then sees a missing file and judges it (Spec 9.2
+api.serverSecretFile "An absent file turns the scheme off", CHK-03, CHK-04,
+CHK-11). The other mounts stay required, so they fail fast.
 Call: include "plumbline.secretVolume" (dict "name" "pgpass" "secret" "x" "items" (list "pgpass"))
 */}}
 {{- define "plumbline.secretVolume" -}}
@@ -333,6 +337,9 @@ Call: include "plumbline.secretVolume" (dict "name" "pgpass" "secret" "x" "items
   secret:
     secretName: {{ .secret }}
     defaultMode: 288
+    {{- if .optional }}
+    optional: true
+    {{- end }}
     {{- with .items }}
     items:
       {{- range . }}
@@ -413,8 +420,8 @@ depotHttp:
 {{- end }}
 {{- end }}
 {{- if and (eq $comp "api") $vals.secretMounts.apiSecrets }}
-{{ include "plumbline.secretVolume" (dict "name" "api-secrets-api" "secret" $vals.secretMounts.apiSecrets "items" (list "server-secret")) }}
-{{ include "plumbline.secretVolume" (dict "name" "api-secrets-ui" "secret" $vals.secretMounts.apiSecrets "items" (list "session-key" "encryption-key")) }}
+{{ include "plumbline.secretVolume" (dict "name" "api-secrets-api" "secret" $vals.secretMounts.apiSecrets "items" (list "server-secret") "optional" true) }}
+{{ include "plumbline.secretVolume" (dict "name" "api-secrets-ui" "secret" $vals.secretMounts.apiSecrets "items" (list "session-key" "encryption-key") "optional" true) }}
 {{- end }}
 {{- if eq $comp "controller" }}
 {{- range $tenant, $secret := $vals.secretMounts.tenants }}
@@ -426,16 +433,79 @@ depotHttp:
 {{- end }}
 {{- end -}}
 
-{{/* Probes of Spec 10.1.4 (initial periods). Call: include "plumbline.probes" "http" */}}
+{{/* Probes of Spec 10.1.4 (initial periods). Call: include "plumbline.probes" "http",
+or with a scheme: include "plumbline.probes" (list "https" "HTTPS") */}}
 {{- define "plumbline.probes" -}}
+{{- $port := . -}}
+{{- $scheme := "" -}}
+{{- if kindIs "slice" . }}{{ $port = index . 0 }}{{ $scheme = index . 1 }}{{ end -}}
 livenessProbe:
-  httpGet: {path: /livez, port: {{ . }}}
+  httpGet: {path: /livez, port: {{ $port }}{{ with $scheme }}, scheme: {{ . }}{{ end }}}
   periodSeconds: 10
   timeoutSeconds: 2
   failureThreshold: 3
 readinessProbe:
-  httpGet: {path: /readyz, port: {{ . }}}
+  httpGet: {path: /readyz, port: {{ $port }}{{ with $scheme }}, scheme: {{ . }}{{ end }}}
   periodSeconds: 5
   timeoutSeconds: 3
   failureThreshold: 2
+{{- end -}}
+
+{{/*
+The HTTPS listener of plumbline-webhook and plumbline-api (Spec 11.8.1,
+Spec 11.8.2): "true" when config.server.httpsConfigFile or the env value
+PLUMBLINE_SERVER_HTTPS_CONFIG of the component is set. Call:
+include "plumbline.httpsOn" (list $ "api")
+*/}}
+{{- define "plumbline.httpsOn" -}}
+{{- $root := index . 0 -}}
+{{- $vals := index $root.Values (index . 1) -}}
+{{- $server := (($root.Values.config).server) | default dict -}}
+{{- if or $server.httpsConfigFile (($vals.env).PLUMBLINE_SERVER_HTTPS_CONFIG) }}true{{ end -}}
+{{- end -}}
+
+{{/*
+The public ports of plumbline-webhook and plumbline-api (Spec 10.9.1, Spec
+11.8.1): http (8080) unless config.server.httpDisabled, and https
+(config.server.httpsPort, default 8443) with an HTTPS configuration. CHK-14
+makes sure that httpDisabled has an HTTPS configuration; the chart refuses
+the render without one.
+Design choice: with httpDisabled the probes use the https port with the
+scheme HTTPS, because port 8080 is not served (EE-207); the kubelet does not
+verify the certificate. Call: include "plumbline.publicPorts" (list $ "api")
+*/}}
+{{- define "plumbline.publicPorts" -}}
+{{- $root := index . 0 -}}
+{{- $server := (($root.Values.config).server) | default dict -}}
+{{- if not $server.httpDisabled }}
+- {name: http, containerPort: 8080, protocol: TCP}
+{{- end }}
+{{- if include "plumbline.httpsOn" . }}
+- {name: https, containerPort: {{ $server.httpsPort | default 8443 }}, protocol: TCP}
+{{- end }}
+{{- end -}}
+
+{{- define "plumbline.publicProbes" -}}
+{{- $root := index . 0 -}}
+{{- $server := (($root.Values.config).server) | default dict -}}
+{{- if $server.httpDisabled }}
+{{- if not (include "plumbline.httpsOn" .) }}
+{{- fail (printf "config.server.httpDisabled needs an HTTPS configuration: config.server.httpsConfigFile or %s.env.PLUMBLINE_SERVER_HTTPS_CONFIG (CHK-14, EE-207)" (index . 1)) }}
+{{- end }}
+{{- include "plumbline.probes" (list "https" "HTTPS") }}
+{{- else }}
+{{- include "plumbline.probes" "http" }}
+{{- end }}
+{{- end -}}
+
+
+{{/* The ingress ports of the public listeners in the network policy:
+the ports of plumbline.publicPorts. */}}
+{{- define "plumbline.publicPolicyPorts" -}}
+{{- $root := index . 0 -}}
+{{- $server := (($root.Values.config).server) | default dict -}}
+{{- $ports := list -}}
+{{- if not $server.httpDisabled }}{{ $ports = append $ports `{port: "8080", protocol: TCP}` }}{{ end -}}
+{{- if include "plumbline.httpsOn" . }}{{ $ports = append $ports (printf `{port: "%v", protocol: TCP}` ($server.httpsPort | default 8443)) }}{{ end -}}
+{{- join ", " $ports -}}
 {{- end -}}

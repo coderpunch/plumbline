@@ -170,7 +170,7 @@ func (s *fakeStarter) Start(_ context.Context, _ queue.Fence, job *queue.Claimed
 	switch r {
 	case StartReleasedQuota, StartReleasedAPI:
 		s.q.release(job.JobID, true)
-	case StartFailed:
+	case StartFailed, StartEnded:
 		s.q.release(job.JobID, false)
 	}
 	return r, nil

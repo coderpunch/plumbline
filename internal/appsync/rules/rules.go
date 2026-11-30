@@ -2,6 +2,7 @@ package rules
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/model"
@@ -55,8 +56,11 @@ type ScheduleValue struct {
 	Value config.Scheduler // off, always or a cron expression
 }
 
-// Resolved holds the rule values of one repository that App Sync and the
-// schedulers read (Spec 4.3.2).
+// Resolved holds the rule values of one repository (Spec 4.3.2, Spec 9.2
+// repositoryRules). App Sync and the schedulers read Enabled,
+// PriorityOffset and Schedule; the start reads Class and JobTimeoutMinutes
+// (Spec 5.6.3); the job configuration reads HostRulesFiles and Untrusted
+// (Spec 6.3).
 type Resolved struct {
 	// Enabled is the value of the winning rule with an enabled key, or nil.
 	Enabled *bool
@@ -64,10 +68,39 @@ type Resolved struct {
 	PriorityOffset int
 	// Schedule holds the schedulers that a rule changes for the repository.
 	Schedule map[model.JobScheduler]ScheduleValue
+	// Class is the size class of the winning rule with a class key, or "".
+	Class string
+	// JobTimeoutMinutes is the value of the winning rule with a
+	// jobTimeoutMinutes key, or nil.
+	JobTimeoutMinutes *int
+	// HostRulesFiles are the hostRulesFiles of the winning rule with the
+	// key, or nil (Spec 6.3: they give the credential set).
+	HostRulesFiles []config.Path
+	// Untrusted reports whether a matching rule sets trust: untrusted
+	// (Spec 6.3 "Read-only rules": the first rule that matches wins).
+	Untrusted bool
 }
 
 // Disabled reports whether a rule sets enabled: false (Spec 4.3.2).
 func (r Resolved) Disabled() bool { return r.Enabled != nil && !*r.Enabled }
+
+// RunValues returns the effective size class and jobTimeoutMinutes of a
+// job in the pool p (Spec 9.2, Spec 5.6.3): the value of the winning rule,
+// else the pool value (which holds the limits.* value after the load), and
+// defaultClass for a pool without a class.
+func (r Resolved) RunValues(p config.Pool, defaultClass string) (class string, timeoutMinutes int) {
+	class, timeoutMinutes = p.Class, p.JobTimeoutMinutes
+	if class == "" {
+		class = defaultClass
+	}
+	if r.Class != "" {
+		class = r.Class
+	}
+	if r.JobTimeoutMinutes != nil {
+		timeoutMinutes = *r.JobTimeoutMinutes
+	}
+	return class, timeoutMinutes
+}
 
 // Resolve returns the rule values for the repository fullName.
 //
@@ -80,8 +113,8 @@ func (r *Resolver) Resolve(fullName string) Resolved {
 		return out
 	}
 	var (
-		enabled, offset *compiled
-		sched           = map[model.JobScheduler]*compiled{}
+		enabled, offset, class, timeout, files *compiled
+		sched                                  = map[model.JobScheduler]*compiled{}
 	)
 	pick := func(cur **compiled, c *compiled) {
 		if *cur == nil || c.beats(**cur) {
@@ -98,6 +131,18 @@ func (r *Resolver) Resolve(fullName string) Resolved {
 		}
 		if c.rule.PriorityOffset != 0 {
 			pick(&offset, c)
+		}
+		if c.rule.Class != "" {
+			pick(&class, c)
+		}
+		if c.rule.JobTimeoutMinutes != nil {
+			pick(&timeout, c)
+		}
+		if len(c.rule.HostRulesFiles) > 0 {
+			pick(&files, c)
+		}
+		if c.rule.Trust == "untrusted" {
+			out.Untrusted = true
 		}
 		if s := c.rule.Schedule; s != nil {
 			for js, v := range scheduleValues(s) {
@@ -116,6 +161,16 @@ func (r *Resolver) Resolve(fullName string) Resolved {
 	if offset != nil {
 		out.PriorityOffset = offset.rule.PriorityOffset
 	}
+	if class != nil {
+		out.Class = class.rule.Class
+	}
+	if timeout != nil {
+		v := *timeout.rule.JobTimeoutMinutes
+		out.JobTimeoutMinutes = &v
+	}
+	if files != nil {
+		out.HostRulesFiles = files.rule.HostRulesFiles
+	}
 	for js, c := range sched {
 		if out.Schedule == nil {
 			out.Schedule = map[model.JobScheduler]ScheduleValue{}
@@ -123,6 +178,45 @@ func (r *Resolver) Resolve(fullName string) Resolved {
 		out.Schedule[js] = ScheduleValue{Rule: c.rule.Name, Value: scheduleValues(c.rule.Schedule)[js]}
 	}
 	return out
+}
+
+// Matching returns the rules that match the repository fullName, the
+// weakest first (Spec 5.4.2 layer 4, ADR-016): the job configuration merges
+// them in this order, so the strongest rule merges last and wins.
+func (r *Resolver) Matching(fullName string) []config.RepositoryRule {
+	if r == nil {
+		return nil
+	}
+	var out []config.RepositoryRule
+	for _, c := range r.ordered() {
+		if c.list.Match(fullName) {
+			out = append(out, c.rule)
+		}
+	}
+	return out
+}
+
+// All returns every rule, the weakest first (the order of Matching). The
+// configuration check job merges all rules (Spec 5.16.2).
+func (r *Resolver) All() []config.RepositoryRule {
+	if r == nil {
+		return nil
+	}
+	out := make([]config.RepositoryRule, 0, len(r.rules))
+	for _, c := range r.ordered() {
+		out = append(out, c.rule)
+	}
+	return out
+}
+
+// ordered returns the compiled rules, the weakest first.
+func (r *Resolver) ordered() []*compiled {
+	m := make([]*compiled, len(r.rules))
+	for i := range r.rules {
+		m[i] = &r.rules[i]
+	}
+	sort.SliceStable(m, func(i, j int) bool { return m[j].beats(*m[i]) })
+	return m
 }
 
 // scheduleValues maps the keys of repositoryRules[].schedule.

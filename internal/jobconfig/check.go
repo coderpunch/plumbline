@@ -98,8 +98,8 @@ func (b *Builder) checkConfig(poolName string, plat platform.JobPlatformConfig, 
 	for _, t := range b.cfg.Tenants {
 		user = append(user, t.RenovateConfig)
 	}
-	for _, r := range b.rules { // compileRules sorted them, the weakest first
-		user = append(user, r.rule.RenovateConfig)
+	for _, r := range b.rules.All() { // the weakest first
+		user = append(user, r.RenovateConfig)
 	}
 	if b.cfg.Schedulers.Remediate.Enabled {
 		user = append(user, b.cfg.Schedulers.Remediate.Preset)
@@ -138,11 +138,11 @@ func (b *Builder) checkConfig(poolName string, plat platform.JobPlatformConfig, 
 		}
 		tenantSecretKeys(t, ts.Secrets, ts.PrivateKey.Value(), ts.Npmrc.Value(), sec, secretKeys)
 	}
-	for _, r := range b.rules {
-		if len(r.rule.HostRulesFiles) == 0 {
+	for _, r := range b.rules.All() {
+		if len(r.HostRulesFiles) == 0 {
 			continue
 		}
-		rules, err := static.HostRules(context.Background(), credprovider.Request{RuleFiles: r.rule.HostRulesFiles})
+		rules, err := static.HostRules(context.Background(), credprovider.Request{RuleFiles: r.HostRulesFiles})
 		if err != nil {
 			return nil, fmt.Errorf("jobconfig: check configuration: %w", err)
 		}

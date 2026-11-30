@@ -33,6 +33,7 @@ type fakeDiscoverer struct {
 	listCalls map[int64]int
 	bot       platform.Bot
 	botCalls  int
+	pageSize  int // repositories of one page; 0 means 2
 }
 
 func newDiscoverer() *fakeDiscoverer {
@@ -61,14 +62,18 @@ func (f *fakeDiscoverer) ListRepositories(_ context.Context, inst platform.Insta
 	f.listCalls[inst.ID]++
 	repos := append([]platform.Repository(nil), f.repos[inst.ID]...)
 	fail := f.failPage[inst.ID]
+	size := f.pageSize
 	f.mu.Unlock()
+	if size <= 0 {
+		size = 2
+	}
 	page := 0
-	for i := 0; i < len(repos); i += 2 {
+	for i := 0; i < len(repos); i += size {
 		page++
 		if page == fail {
 			return errors.New("page failed")
 		}
-		if err := visit(repos[i:min(i+2, len(repos))]); err != nil {
+		if err := visit(repos[i:min(i+size, len(repos))]); err != nil {
 			return err
 		}
 	}
@@ -100,6 +105,18 @@ func (f *fakeDiscoverer) set(id int64, account string, suspended bool, repos ...
 		repos[i].Organization = account
 	}
 	f.repos[id] = repos
+}
+
+// setAccount gives the installation id the account ID accountID: a
+// reinstall of an account gets a new installation ID (Spec 3.2.4).
+func (f *fakeDiscoverer) setAccount(id, accountID int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.insts {
+		if f.insts[i].Ref.ID == id {
+			f.insts[i].AccountID = accountID
+		}
+	}
 }
 
 func (f *fakeDiscoverer) drop(id int64) {

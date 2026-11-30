@@ -1,6 +1,7 @@
 {{- /* Spec 10.9.2 (EE-240): Deployment plumbline-webhook. Ports 8080
 (/webhook) and 9090 (metrics) (Spec 10.1.4). The probes use port 8080,
-where the network policy allows the host (Spec 12.4.5, Spec 7.10). */ -}}
+where the network policy allows the host (Spec 12.4.5, Spec 7.10), or the
+https port with config.server.httpDisabled (plumbline.publicProbes). */ -}}
 {{- if .Values.webhook.enabled }}
 {{- $comp := "webhook" }}
 {{- $vals := .Values.webhook }}
@@ -34,9 +35,9 @@ spec:
           env:
             {{- include "plumbline.env" (list $ $comp "plumbline_webhook") | nindent 12 }}
           ports:
-            - {name: http, containerPort: 8080, protocol: TCP}
+            {{- include "plumbline.publicPorts" (list $ $comp) | nindent 12 }}
             - {name: metrics, containerPort: 9090, protocol: TCP}
-          {{- include "plumbline.probes" "http" | nindent 10 }}
+          {{- include "plumbline.publicProbes" (list $ $comp) | nindent 10 }}
           resources:
             {{- toYaml $vals.resources | nindent 12 }}
           {{- include "plumbline.containerSecurityContext" . | nindent 10 }}

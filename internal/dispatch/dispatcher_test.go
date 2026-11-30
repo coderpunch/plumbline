@@ -498,6 +498,29 @@ func TestStartFailed(t *testing.T) {
 	}
 }
 
+// TestStartEnded (Spec 10.4.5, Spec 5.1.5): a job that ended before a
+// create (a mint failure, a cancel, a build step that failed) adds no
+// sample of plumbline_dispatch_total besides claimed, so no create-failed
+// for PlumblineJobPodCreateDenied, and has no gate effect.
+func TestStartEnded(t *testing.T) {
+	h := newHarness(t, nil)
+	h.starter.results = []StartResult{StartEnded}
+	h.q.add("t1", 1, "main")
+	h.q.add("t1", 1, "main")
+	h.pass()
+	for _, r := range []string{resultCreateFailed, resultReleased} {
+		if got := h.dispatched("default", r); got != 0 {
+			t.Errorf("%s = %v, want 0", r, got)
+		}
+	}
+	if !h.d.quota.Open() || !h.d.KubeAPI().Open() {
+		t.Error("StartEnded changed a gate")
+	}
+	if got := h.q.activeCount(); got != 1 {
+		t.Errorf("active = %d, want 1 (the second entry started)", got)
+	}
+}
+
 // TestFenceLost: a claim whose fence fails stops the dispatch: Run returns
 // queue.ErrNotLeader (Spec 4.9.5).
 func TestFenceLost(t *testing.T) {

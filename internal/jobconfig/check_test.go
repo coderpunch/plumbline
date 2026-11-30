@@ -181,3 +181,69 @@ func TestCheckConfigLayers(t *testing.T) {
 		t.Error("CheckConfig of an unknown pool: no error")
 	}
 }
+
+// TestHostRulePrivateKey (Spec 11.4.2, Spec 5.16.4, Spec 5.2.5 redact, Spec
+// 5.11.1): the client TLS key of a tenant host rule (httpsPrivateKey) is a
+// credential like token and password. The check Secret holds "redacted",
+// the job config.json the real value, the redact list each of its lines,
+// and the pool checksum its source name.
+func TestHostRulePrivateKey(t *testing.T) {
+	const keyPEM = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n"
+	files := baseFiles()
+	rule := map[string]any{"matchHost": "registry.example.com", "httpsCertificate": "cert-text", "httpsPrivateKey": keyPEM}
+	raw, err := json.Marshal([]any{rule})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files[hostRulesFn] = string(raw)
+	b := load(t, baseYAML, files)
+	plat := githubPlatform()
+	plat.HostRules = []map[string]any{{"matchHost": "github.com", "httpsPrivateKey": "platform-key-line-1234"}}
+
+	data, err := b.CheckSecretConfig("default", plat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", "platform-key-line-1234"} {
+		if strings.Contains(string(data), secret) {
+			t.Errorf("the check configuration holds the key %q", secret)
+		}
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if r := findRule(cfg, "registry.example.com"); r == nil || r["httpsPrivateKey"] != Redacted || r["httpsCertificate"] != "cert-text" {
+		t.Errorf("check host rule = %v", r)
+	}
+
+	j := testJob(t, b, files)
+	j.Platform.HostRules = plat.HostRules
+	f, jobCfg := build(t, b, j)
+	if r := findRule(jobCfg, "registry.example.com"); r == nil || r["httpsPrivateKey"] != keyPEM {
+		t.Errorf("job host rule = %v, want the real key", r)
+	}
+	for _, line := range []string{"-----BEGIN PRIVATE KEY-----", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", "-----END PRIVATE KEY-----", "platform-key-line-1234"} {
+		if !strings.Contains(string(f.Redact), line+"\n") {
+			t.Errorf("the redact list has no line %q", line)
+		}
+	}
+
+	c, _ := b.checkConfig("default", plat, sourceSecret)
+	canon, _ := Canonical(c)
+	for _, src := range []string{hostRulesFn + "#0.httpsPrivateKey", "platform.hostRules#0.httpsPrivateKey"} {
+		if !strings.Contains(string(canon), src) {
+			t.Errorf("the checksum form has no source name %q", src)
+		}
+	}
+}
+
+func findRule(cfg map[string]any, host string) map[string]any {
+	rules, _ := cfg["hostRules"].([]any)
+	for _, r := range rules {
+		if m, ok := r.(map[string]any); ok && m["matchHost"] == host {
+			return m
+		}
+	}
+	return nil
+}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/jobconfig"
 	"github.com/coderpunch/plumbline/internal/jobpod"
+	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/queue"
@@ -147,12 +148,12 @@ func TestCaptureResume(t *testing.T) {
 func TestLongLineCut(t *testing.T) {
 	r := bytes.NewReader([]byte(strings.Repeat("x", 3<<20) + "\nshort\n"))
 	br := bufio.NewReaderSize(r, 64<<10)
-	l, err := readLine(br, 1<<20)
-	if err != nil || len(l) != 1<<20 {
-		t.Fatalf("first line %d bytes, %v", len(l), err)
+	l, truncated, err := readLine(br, 1<<20)
+	if err != nil || len(l) != 1<<20 || !truncated {
+		t.Fatalf("first line %d bytes, truncated %v, %v", len(l), truncated, err)
 	}
-	if l, _ := readLine(br, 1<<20); string(l) != "short" {
-		t.Fatalf("second line %q", l)
+	if l, truncated, _ := readLine(br, 1<<20); string(l) != "short" || truncated {
+		t.Fatalf("second line %q, truncated %v", l, truncated)
 	}
 }
 
@@ -218,4 +219,59 @@ func adoptablePod(t *testing.T, h *harness, a queue.ActiveJob) *corev1.Pod {
 	}
 	p.UID = types.UID("uid-" + a.JobID.String()[:8])
 	return p
+}
+
+// TestLongLineRedaction (Spec 5.11.1, Spec 11.3.2 rule 10, KT-04 and UT-09
+// at unit level): a secret that crosses the read limit of a line longer than
+// 1 MiB is not stored in part. The cases: a secret across the 1 MiB mark,
+// and a secret further on that an earlier long secret (whose replacement is
+// shorter) moves below the mark.
+func TestLongLineRedaction(t *testing.T) {
+	const mib = logstore.DefaultLineBytes
+	secret := strings.Repeat("0123456789abcdef", 144) // 2304 bytes, like a service-account JSON
+	long := strings.Repeat("Q", 4000)
+	cases := []struct {
+		name    string
+		secrets []string
+		body    string
+	}{
+		{"secret across the read limit", []string{secret},
+			strings.Repeat("x", mib-2000) + secret + strings.Repeat("y", mib)},
+		{"an earlier long secret shifts the text", []string{secret, long},
+			long + strings.Repeat("x", mib-4000+3000) + secret + strings.Repeat("y", mib)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			h.run()
+			cl := h.claim("app", 1)
+			w := h.logs.pipe(podName(cl.JobID))
+			h.start(cl)
+			js := h.c.tracked(cl.JobID)
+			js.mu.Lock()
+			for _, s := range c.secrets {
+				js.secrets = append(js.secrets, []byte(s))
+			}
+			js.mu.Unlock()
+			h.setStatus(cl.JobID, running)
+			go func() {
+				_, _ = w.Write([]byte(stamp(time.Now(), c.body) + stamp(time.Now(), "after")))
+			}()
+			h.eventually("the stored lines", func() bool {
+				return strings.Contains(decodeChunks(t, h.q.snapshot().chunks), "after\n")
+			})
+			text := decodeChunks(t, h.q.snapshot().chunks)
+			if strings.Contains(text, "0123456789abcdef") {
+				t.Fatal("the stored line holds a part of the secret")
+			}
+			first, _, _ := strings.Cut(text, "\n")
+			if len(first) > mib || len(first) < mib-len(long) {
+				t.Fatalf("stored line of %d bytes; want the cut at 1 MiB", len(first))
+			}
+			if len(c.secrets) > 1 && !strings.HasPrefix(first, logstore.Redacted) {
+				t.Fatal("the long secret is not redacted")
+			}
+			_ = w.Close()
+		})
+	}
 }

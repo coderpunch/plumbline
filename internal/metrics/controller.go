@@ -49,19 +49,26 @@ type Controller struct {
 	KubeRequests            *prometheus.CounterVec   // verb, resource, code
 	LogCaptureBytes         prometheus.Counter
 	LogCaptureErrors        *prometheus.CounterVec // kind
-	DepotKVUp               prometheus.Gauge
-	DepotKVUsedMemory       prometheus.Gauge
-	DepotKVMaxMemory        prometheus.Gauge
-	DepotKVEvictedKeys      prometheus.Counter
-	DepotKVKeyspaceHits     prometheus.Counter
-	DepotKVKeyspaceMisses   prometheus.Counter
-	DepotKVRestarts         prometheus.Counter
-	DepotKVACLUsers         prometheus.Gauge
-	DepotKVACLOperations    *prometheus.CounterVec // op, result
-	RetentionDeleted        *prometheus.CounterVec // target
-	RetentionLastSuccess    *prometheus.GaugeVec   // task
-	EventsDropped           *prometheus.CounterVec // stream (always "typed" here), sink
-	DBTableBytes            *prometheus.GaugeVec   // table
+	// The depot-kv gauges have no series until the first INFO read sets
+	// them with WithLabelValues().Set (Spec 10.4.5 "1 if the last INFO
+	// read worked"): without depot-kv, max(plumbline_depot_kv_up) < 1 is
+	// empty and PlumblineDepotKvDown does not fire (Spec 10.5.1).
+	DepotKVUp             *prometheus.GaugeVec // no labels
+	DepotKVUsedMemory     *prometheus.GaugeVec // no labels
+	DepotKVMaxMemory      *prometheus.GaugeVec // no labels
+	DepotKVEvictedKeys    prometheus.Counter
+	DepotKVKeyspaceHits   prometheus.Counter
+	DepotKVKeyspaceMisses prometheus.Counter
+	DepotKVRestarts       prometheus.Counter
+	DepotKVACLUsers       *prometheus.GaugeVec     // no labels
+	DepotKVACLOperations  *prometheus.CounterVec   // op, result
+	RetentionDeleted      *prometheus.CounterVec   // target
+	RetentionLastSuccess  *prometheus.GaugeVec     // task
+	EventsDropped         *prometheus.CounterVec   // stream (always "typed" here), sink
+	DBTableBytes          *prometheus.GaugeVec     // table
+	Tasks                 *prometheus.CounterVec   // type, result (D-2: the labels of Spec 10.4.4)
+	TaskDuration          *prometheus.HistogramVec // type
+	WrapperInputRefused   *prometheus.CounterVec   // pool (Spec 5.9.3 rule 10)
 }
 
 // LeaderSets are the fixed label sets of the controller that the YAML file
@@ -112,19 +119,22 @@ func NewController(reg prometheus.Registerer) (*Controller, error) {
 		KubeRequests:            b.counterVec("plumbline_kube_requests_total"),
 		LogCaptureBytes:         b.counter("plumbline_log_capture_bytes_total"),
 		LogCaptureErrors:        b.counterVec("plumbline_log_capture_errors_total"),
-		DepotKVUp:               b.gauge("plumbline_depot_kv_up"),
-		DepotKVUsedMemory:       b.gauge("plumbline_depot_kv_used_memory_bytes"),
-		DepotKVMaxMemory:        b.gauge("plumbline_depot_kv_maxmemory_bytes"),
+		DepotKVUp:               b.unsetGauge("plumbline_depot_kv_up"),
+		DepotKVUsedMemory:       b.unsetGauge("plumbline_depot_kv_used_memory_bytes"),
+		DepotKVMaxMemory:        b.unsetGauge("plumbline_depot_kv_maxmemory_bytes"),
 		DepotKVEvictedKeys:      b.counter("plumbline_depot_kv_evicted_keys_total"),
 		DepotKVKeyspaceHits:     b.counter("plumbline_depot_kv_keyspace_hits_total"),
 		DepotKVKeyspaceMisses:   b.counter("plumbline_depot_kv_keyspace_misses_total"),
 		DepotKVRestarts:         b.counter("plumbline_depot_kv_restarts_total"),
-		DepotKVACLUsers:         b.gauge("plumbline_depot_kv_acl_users"),
+		DepotKVACLUsers:         b.unsetGauge("plumbline_depot_kv_acl_users"),
 		DepotKVACLOperations:    b.counterVec("plumbline_depot_kv_acl_operations_total"),
 		RetentionDeleted:        b.counterVec("plumbline_retention_deleted_total"),
 		RetentionLastSuccess:    b.gaugeVec("plumbline_retention_last_success_timestamp_seconds"),
 		EventsDropped:           b.counterVec("plumbline_events_dropped_total"),
 		DBTableBytes:            b.gaugeVec("plumbline_db_table_bytes"),
+		Tasks:                   b.counterVec("plumbline_tasks_total"),
+		TaskDuration:            b.histogramVec("plumbline_task_duration_seconds"),
+		WrapperInputRefused:     b.counterVec("plumbline_job_wrapper_input_refused_total"),
 	}
 	b.checkAllUsed()
 	m.gate = &gate{cs: b.cs}
@@ -162,6 +172,8 @@ func (m *Controller) TakeLease(epoch int64, sets LeaderSets) {
 	ZeroInit(m.DepotKVACLOperations, aclOps, aclResults)
 	ZeroInit(m.RetentionDeleted, sets.RetentionTargets)
 	ZeroInit(m.EventsDropped, []string{streamTyped}, sets.Sinks)
+	ZeroInit(m.Tasks, strs(model.TaskTypes), append(strs(model.TaskResults), taskRetried))
+	ZeroInit(m.WrapperInputRefused, pools)
 	m.LeaderEpoch.WithLabelValues(leaseController).Set(float64(epoch))
 	m.gate.on.Store(true)
 	m.LeaderChanges.WithLabelValues(leaseController).Inc()

@@ -17,8 +17,21 @@ metadata:
     {{- end }}
 spec:
   groups:
+    {{- if .Values.prometheusRules.depotAlerts }}
     {{- .Files.Get "files/rules/plumbline.rules.yaml" | nindent 4 }}
     {{- .Files.Get "files/rules/plumbline-depot.yaml" | nindent 4 }}
+    {{- else }}
+    {{- /* Without the depot: the group plumbline.rules without the alerts
+    PlumblineDepot*, which would fire for good (absent(up{job="depot-http"}),
+    Spec 10.5.1), and no group plumbline-depot. */}}
+    {{- range (.Files.Get "files/rules/plumbline.rules.yaml" | fromYamlArray) }}
+    {{- $rules := list }}
+    {{- range .rules }}
+    {{- if not (hasPrefix "PlumblineDepot" (.alert | default "")) }}{{ $rules = append $rules . }}{{ end }}
+    {{- end }}
+    {{- toYaml (list (dict "name" .name "rules" $rules)) | nindent 4 }}
+    {{- end }}
+    {{- end }}
     {{- .Files.Get "files/rules/plumbline-job-resources.yaml" | nindent 4 }}
 ---
 apiVersion: monitoring.coreos.com/v1

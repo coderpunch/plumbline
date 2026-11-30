@@ -37,6 +37,10 @@ type State struct {
 	RateHold bool
 	// Active counts the active entries by pool and state (Spec 10.4.5).
 	Active map[PoolState]int
+	// OldestActive is the age in seconds of the oldest active entry, 0
+	// without one: plumbline_jobs_oldest_active_seconds (Spec 10.4.5,
+	// PlumblineJobStuck of Spec 10.5.2).
+	OldestActive float64
 }
 
 // OrgContent is the content-creation sum of one organization in the two

@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -99,6 +100,9 @@ type Service struct {
 	log       *slog.Logger
 	zenc      *zstd.Encoder
 	zdec      *zstd.Decoder
+
+	mu      sync.Mutex
+	running map[uploadKey]struct{} // the uploads of this process that run
 }
 
 var _ JobAPI = (*Service)(nil)
@@ -135,7 +139,7 @@ func NewService(o Options) (*Service, error) {
 		return nil, err
 	}
 	return &Service{pool: o.Pool, artifacts: o.Artifacts, tasks: o.Tasks, limits: o.Limits, filters: filters,
-		metrics: o.Metrics, log: o.Log, zenc: enc, zdec: dec}, nil
+		metrics: o.Metrics, log: o.Log, zenc: enc, zdec: dec, running: map[uploadKey]struct{}{}}, nil
 }
 
 // Limits returns the caps of the service.
@@ -250,18 +254,63 @@ func (s *Service) countCache(result string) {
 // lockKey is the advisory lock key of the uploads of one kind and attempt.
 //
 // Design choice: Spec 7.5 does not say how the replicas of plumbline-api
-// see an upload of the other replica. A session-level advisory lock of
-// PostgreSQL on a 64-bit FNV hash of kind, job and attempt holds for the
-// upload. A hash collision only gives a false 409 that the wrapper retries.
+// see an upload of the other replica. A PostgreSQL advisory lock on a
+// 64-bit FNV hash of kind, job and attempt holds for the write of an
+// upload, after its body is read. A hash collision only gives a false 409
+// that the wrapper retries.
 func lockKey(kind string, job JobIdentity) int64 {
 	h := fnv.New64a()
 	_, _ = fmt.Fprintf(h, "plumbline-upload\x00%s\x00%s\x00%d", kind, job.JobID, job.Attempt)
 	return int64(h.Sum64())
 }
 
+// uploadKey names the uploads of one kind and attempt in this process.
+type uploadKey struct {
+	kind, jobID string
+	attempt     int
+}
+
+// startUpload is the rule upload-in-progress (Spec 7.5) before the body
+// read. The read holds no connection of the pool and no transaction: the
+// pool of plumbline-api has 16 connections (Spec 3.1.1) and a read takes up
+// to 300 s (Spec 7.1). An upload of the same kind and attempt that runs in
+// this process, or that holds the lock of lockKey in its write on another
+// replica, gives ErrUploadInProgress. release ends the upload.
+//
+// Design choice: an upload of another replica that is still in its body
+// read is not seen; the later write replaces the earlier one, as a second
+// upload does (Spec 7.5). withLock refuses an overlapping write.
+func (s *Service) startUpload(ctx context.Context, kind string, job JobIdentity) (release func(), err error) {
+	k := uploadKey{kind: kind, jobID: job.JobID, attempt: job.Attempt}
+	s.mu.Lock()
+	if _, ok := s.running[k]; ok {
+		s.mu.Unlock()
+		return nil, ErrUploadInProgress
+	}
+	s.running[k] = struct{}{}
+	s.mu.Unlock()
+	release = func() {
+		s.mu.Lock()
+		delete(s.running, k)
+		s.mu.Unlock()
+	}
+	// One statement, one transaction: the lock ends with it.
+	var free bool
+	if err := s.pool.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, lockKey(kind, job)).Scan(&free); err != nil {
+		release()
+		return nil, err
+	}
+	if !free {
+		release()
+		return nil, ErrUploadInProgress
+	}
+	return release, nil
+}
+
 // withLock runs fn on one connection that holds the upload lock of kind
 // for the attempt. A held lock gives ErrUploadInProgress. The lock ends
-// with the session, so a connection whose unlock fails is closed.
+// with the session, so a connection whose unlock fails is closed. fn must
+// not read from the network: the body of an upload is read before.
 func (s *Service) withLock(ctx context.Context, kind string, job JobIdentity, fn func(conn *pgxpool.Conn) error) error {
 	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
@@ -483,8 +532,23 @@ func matchDisk(filters []diskFilter, source string) bool {
 // mismatch is a warning; the store keeps its own SHA-256 (Spec 7.5
 // "Content hash").
 func (s *Service) PutLog(ctx context.Context, job JobIdentity, body io.Reader, contentSHA256 string, truncated bool) error {
+	release, err := s.startUpload(ctx, KindLog, job)
+	if err != nil {
+		return err
+	}
+	defer release()
+	sp, err := spoolBody(body, s.limits.LogMaxBytes)
+	if err != nil {
+		return err
+	}
 	return s.withLock(ctx, KindLog, job, func(conn *pgxpool.Conn) error {
-		return s.putArtifact(ctx, conn, job, logstore.KindDebugLog, body, s.limits.LogMaxBytes, contentSHA256, truncated)
+		r, err := sp.reader()
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		return s.putArtifact(ctx, conn, job, logstore.KindDebugLog, r, s.limits.LogMaxBytes, contentSHA256,
+			truncated || sp.truncated)
 	})
 }
 
@@ -493,17 +557,22 @@ func (s *Service) PutLog(ctx context.Context, job JobIdentity, body io.Reader, c
 // not parse the report further (the ingest task does). body must stop with
 // ErrTooLarge above the limit (the handler's reader does).
 func (s *Service) PutReport(ctx context.Context, job JobIdentity, body io.Reader, contentSHA256 string) error {
+	release, err := s.startUpload(ctx, KindReport, job)
+	if err != nil {
+		return err
+	}
+	defer release()
+	data, err := io.ReadAll(io.LimitReader(body, s.limits.ReportMaxBytes+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > s.limits.ReportMaxBytes {
+		return ErrTooLarge
+	}
+	if !json.Valid(data) {
+		return invalidBody{msg: "the report is not JSON"}
+	}
 	return s.withLock(ctx, KindReport, job, func(conn *pgxpool.Conn) error {
-		data, err := io.ReadAll(io.LimitReader(body, s.limits.ReportMaxBytes+1))
-		if err != nil {
-			return err
-		}
-		if int64(len(data)) > s.limits.ReportMaxBytes {
-			return ErrTooLarge
-		}
-		if !json.Valid(data) {
-			return invalidBody{msg: "the report is not JSON"}
-		}
 		return s.putArtifact(ctx, conn, job, logstore.KindReport, bytes.NewReader(data), int64(len(data)), contentSHA256, false)
 	})
 }
@@ -593,25 +662,30 @@ func (s *Service) putRepoCache(ctx context.Context, job JobIdentity, body io.Rea
 		return false, err
 	}
 	// Check 3.
+	release, err := s.startUpload(ctx, KindRepoCache, job)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	// Check 4: the encoding and the size (the reader of the handler).
+	data, err := io.ReadAll(io.LimitReader(body, s.limits.CacheMaxBytes+1))
+	if err != nil {
+		return false, err
+	}
+	if int64(len(data)) > s.limits.CacheMaxBytes {
+		return false, ErrTooLarge
+	}
+	// Check 5.
+	sum := sha256.Sum256(data)
+	if !hashMatches(contentSHA256, sum[:]) {
+		return false, ErrContentHash
+	}
+	// Check 6.
+	if err := checkCacheFile(data, job.FullName); err != nil {
+		return false, err
+	}
+	compressed := s.zenc.EncodeAll(data, nil)
 	err = s.withLock(ctx, KindRepoCache, job, func(conn *pgxpool.Conn) error {
-		// Check 4: the encoding and the size (the reader of the handler).
-		data, err := io.ReadAll(io.LimitReader(body, s.limits.CacheMaxBytes+1))
-		if err != nil {
-			return err
-		}
-		if int64(len(data)) > s.limits.CacheMaxBytes {
-			return ErrTooLarge
-		}
-		// Check 5.
-		sum := sha256.Sum256(data)
-		if !hashMatches(contentSHA256, sum[:]) {
-			return ErrContentHash
-		}
-		// Check 6.
-		if err := checkCacheFile(data, job.FullName); err != nil {
-			return err
-		}
-		compressed := s.zenc.EncodeAll(data, nil)
 		return s.inTx(ctx, conn, func(tx pgx.Tx) error {
 			// Checks 1 and 2 again: a retry or a cancel can commit during the body read
 			// (Spec 7.5 "Cancel and the job API": from that commit the upload gets 409).

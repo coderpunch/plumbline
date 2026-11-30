@@ -35,10 +35,10 @@ spec:
     - fromEndpoints:
         - {{ toJson $envoy }}
       toPorts:
-        - ports: [{port: "8080", protocol: TCP}]
+        - ports: [{{ include "plumbline.publicPolicyPorts" (list $ "webhook") }}]
     - fromEntities: [host]
       toPorts:
-        - ports: [{port: "8080", protocol: TCP}]
+        - ports: [{{ include "plumbline.publicPolicyPorts" (list $ "webhook") }}]
     - fromEndpoints:
         - {{ toJson $prometheus }}
       toPorts:
@@ -66,10 +66,10 @@ spec:
     - fromEndpoints:
         - {{ toJson $envoy }}
       toPorts:
-        - ports: [{port: "8080", protocol: TCP}]
+        - ports: [{{ include "plumbline.publicPolicyPorts" (list $ "api") }}]
     - fromEntities: [host]
       toPorts:
-        - ports: [{port: "8080", protocol: TCP}]
+        - ports: [{{ include "plumbline.publicPolicyPorts" (list $ "api") }}]
     - fromEndpoints:
         - {{ toJson $jobs }}
       toPorts:
@@ -134,8 +134,13 @@ spec:
         - {{ toJson $depotHttp }}
       toPorts:
         - ports: [{port: "8443", protocol: TCP}]
+    # GitHub, and the pool image reads of Spec 5.3.2 step 1 without
+    # credentials (D-6): ghcr.io (the registry API and its token service) and
+    # pkg-containers.githubusercontent.com (the blob redirects of ghcr.io).
     - toFQDNs:
         - matchName: api.github.com
+        - matchName: ghcr.io
+        - matchName: pkg-containers.githubusercontent.com
       toPorts:
         - ports: [{port: "443", protocol: TCP}]
 {{- end }}

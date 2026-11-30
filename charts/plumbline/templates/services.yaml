@@ -14,7 +14,12 @@ spec:
   selector:
     {{- include "plumbline.selectorLabels" (list $ "webhook") | nindent 4 }}
   ports:
+    {{- if not (($.Values.config).server).httpDisabled }}
     - {name: http, port: 8080, targetPort: http, protocol: TCP}
+    {{- end }}
+    {{- if include "plumbline.httpsOn" (list $ "webhook") }}
+    - {name: https, port: {{ (($.Values.config).server).httpsPort | default 8443 }}, targetPort: https, protocol: TCP}
+    {{- end }}
     - {name: metrics, port: 9090, targetPort: metrics, protocol: TCP}
 {{- end }}
 {{- if .Values.api.enabled }}
@@ -31,7 +36,12 @@ spec:
   selector:
     {{- include "plumbline.selectorLabels" (list $ "api") | nindent 4 }}
   ports:
+    {{- if not (($.Values.config).server).httpDisabled }}
     - {name: http, port: 8080, targetPort: http, protocol: TCP}
+    {{- end }}
+    {{- if include "plumbline.httpsOn" (list $ "api") }}
+    - {name: https, port: {{ (($.Values.config).server).httpsPort | default 8443 }}, targetPort: https, protocol: TCP}
+    {{- end }}
     - {name: job-api, port: 8444, targetPort: job-api, protocol: TCP}
     - {name: metrics, port: 9090, targetPort: metrics, protocol: TCP}
 {{- end }}

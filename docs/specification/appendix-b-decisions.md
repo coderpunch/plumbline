@@ -1,6 +1,6 @@
 # Appendix B. Decision records
 
-This appendix gives the full text of each architecture decision record (ADR) of Plumbline. It also gives the decision log, the four owner decisions of 2026-11-28, the defaults for the other open questions and the review resolutions ADR-025 to ADR-034. [Section 2.6](02-architecture.md) gives a summary of each decision.
+This appendix gives the full text of each architecture decision record (ADR) of Plumbline. It also gives the decision log, the four owner decisions of 2026-11-28, the defaults for the other open questions, the review resolutions ADR-025 to ADR-034 and the M1 implementation decisions (ADR-035). [Section 2.6](02-architecture.md) gives a summary of each decision.
 
 Each record has five parts: Status, Context, Decision, Alternatives and Consequences. "Design decision" marks a choice of the design. "(Inference.)" marks a conclusion that no source states. "Initial" marks a start value to tune. "Not measured" marks a number that no source gives.
 
@@ -42,6 +42,7 @@ Each record has five parts: Status, Context, Decision, Alternatives and Conseque
 | ADR-032 | GitLab and Bitbucket Data Center: organizations, event maps and job credential | Accepted (review default; long-term option of 2026-11-29) | 2026-11-29 | OD-2 | [Section 4.1](04-discovery-scheduling.md), [Section 4.5](04-discovery-scheduling.md) |
 | ADR-033 | Parity corrections | Accepted (review default) | 2026-11-28 | — | [Appendix A](appendix-a-ee-parity.md), [Section 9.9](09-configuration.md) |
 | ADR-034 | Security and access corrections | Accepted (review default; long-term option of 2026-11-29) | 2026-11-29 | — | [Section 11.5](11-security.md), [Section 8.4](08-auth-rbac-ui.md) |
+| ADR-035 | M1 implementation decisions | Accepted | 2026-11-29 | — | [Section 5.3](05-execution.md), [Section 10.5](10-operations.md), [Section 13.1](13-testing-milestones.md) |
 
 ADR-025 to ADR-034 record the resolutions of the specification review of 2026-11-28. Their status "Accepted (review default)" means that the owner did not confirm them yet. The owner can change each of them. On 2026-11-29, the owner asked for the long-term option in each decision. Six decisions changed: the CA of the job image and the update strategy (ADR-027), the job credential on GitLab and Bitbucket Data Center (ADR-032), and the workflow rule, the UI role and the RBAC failure status (ADR-034).
 
@@ -901,3 +902,26 @@ Sources: review (Appendix A); Renovate spec Section 6, Section 7, Section 9, App
 - **Consequences.** A GitHub Actions update of Renovate needs one approval of the owner and does not automerge. A repository without the ruleset keeps the risk of TM-28; a deployment check finds it. EE has a separate Web UI Deployment; Plumbline has none in version 1.
 
 Sources: review (Section 8.4, Section 8.5, Section 8.6, Section 11.3, Section 11.5, Section 11.7, Section 11.10); ADR-008, ADR-012.
+
+## B.38 ADR-035 M1 implementation decisions
+
+- **Status.** Accepted, 2026-11-29.
+- **Context.** The integration of milestone M1 found three gaps in the specification:
+  - Section 13.1.2 gave the stub job image the tag `0.0.0`. Check 3 of [Section 5.3.2](05-execution.md) refuses this image, because the tag must equal the CLI version label.
+  - Rule 10 of Section 5.9.3 named an alert for exit code 80. [Section 10.5](10-operations.md) had no such alert, and Section 10.4 had no metric for it.
+  - Section 5.3.2 named an optional registry read token, but [Section 9.2](09-configuration.md) had no key for it. Thus, the controller could not read a private pool image.
+- **Decision.**
+  - The stub job image has the tag of the pinned CLI version and the labels of the real job image. Its label `plumbline.h3x.cat/release` is `0.0.0`. The extra label `plumbline.h3x.cat/stub="true"` marks it ([Section 13.1](13-testing-milestones.md)).
+  - CI and the `kind` setup build the stub and load it into the nodes. No workflow pushes it to a registry.
+  - The release workflow refuses to push an image with the label `plumbline.h3x.cat/stub="true"`. Test DT-01 checks it. The image check of the dispatcher does not change.
+  - The controller counts each exit code 80 of a job in `plumbline_job_wrapper_input_refused_total{pool}` (Section 10.4).
+  - The alert `PlumblineWrapperInputRefused` fires on each increase in 15 min, with the severity `warning`. Its runbook is Section 10.10.19.
+  - Version 1 needs a job image that the controller and the kubelet can read without credentials, as the public `ghcr.io/coderpunch/plumbline-job`.
+  - The image check refuses a pool image that needs credentials. Its message tells the cause. Section 9.2 has no key for a registry token.
+- **Alternatives.**
+  - A stub with the tag `0.0.0` and an exception in the image check: rejected, because the tests then do not run the real check.
+  - Exit code 80 only in the log: rejected, because a protocol mismatch or a changed job Secret then stays hidden.
+  - A registry token key in version 1: rejected, because the Secret, its change procedure and the pull of the kubelet need their own design. A later version can add registry credentials with their own design.
+- **Consequences.** A stub image cannot go to `ghcr.io` by mistake. A private job image needs a later version. The owner gets an alert for each job input that a wrapper refuses.
+
+Sources: M1 integration of 2026-11-29 (owner records); ADR-007, ADR-022, ADR-025; Section 5.3.2, Section 5.9.3, Section 10.4, Section 10.5, Section 13.1.2.

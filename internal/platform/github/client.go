@@ -120,7 +120,7 @@ func newClient(o Options, appID int64, key *rsa.PrivateKey, botUserID int64, com
 		apiURL:       api,
 		gitHost:      gitHost,
 		userAgent:    userAgent(o.Version),
-		http:         o.HTTPClient,
+		http:         observedClient(o.HTTPClient, api.Path, o.Observe),
 		log:          o.Logger,
 		now:          o.Now,
 		rebaseLinks:  o.RebasePaginationLinks,

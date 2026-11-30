@@ -1,6 +1,7 @@
 package jobconfig
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/coderpunch/plumbline/internal/appsync/rules"
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/credprovider"
 	"github.com/coderpunch/plumbline/internal/model"
@@ -50,7 +52,7 @@ const (
 // for concurrent use: it never changes its state after New.
 type Builder struct {
 	cfg      *config.Config
-	rules    []compiledRule
+	rules    *rules.Resolver
 	readFile func(string) ([]byte, error)
 }
 
@@ -61,7 +63,7 @@ type Builder struct {
 // readFile reads the tenant files for the check configuration; nil is
 // os.ReadFile.
 func New(cfg *config.Config, readFile func(string) ([]byte, error)) (*Builder, error) {
-	rs, err := compileRules(cfg.RepositoryRules)
+	rs, err := rules.NewResolver(cfg.RepositoryRules)
 	if err != nil {
 		return nil, err
 	}
@@ -207,11 +209,15 @@ func (b *Builder) tenant(id string) (*config.Tenant, error) {
 	return nil, fmt.Errorf("jobconfig: unknown tenant %q", id)
 }
 
-// CredentialSetFiles returns the repositoryRules[].hostRulesFiles that give
-// the credential set of the repository, or nil (Spec 6.3). The controller
-// passes them to the credential providers (credprovider.Request.RuleFiles).
+// CredentialSetFiles returns the hostRulesFiles of the strongest matching
+// repository rule that has the key, or nil (Spec 6.3, Spec 9.2
+// repositoryRules). The controller passes them to the credential providers
+// (credprovider.Request.RuleFiles).
+//
+// Design choice: the files of that one rule add to the tenant file; they do
+// not replace it (Spec 9.2: "More host-rule files with credentials").
 func (b *Builder) CredentialSetFiles(repo string) []config.Path {
-	return credentialSetFiles(matching(b.rules, repo))
+	return b.rules.Resolve(repo).HostRulesFiles
 }
 
 // KV access values of a job (Spec 6.3, "Read-only rules").
@@ -242,10 +248,8 @@ func (b *Builder) KVAccess(poolName, tenantID, repo string) (string, error) {
 	if p.IsExecPool() || t.TrustTier == "untrusted" {
 		return KVReadOnly, nil
 	}
-	for _, r := range matching(b.rules, repo) {
-		if r.rule.Trust == "untrusted" {
-			return KVReadOnly, nil
-		}
+	if b.rules.Resolve(repo).Untrusted {
+		return KVReadOnly, nil
 	}
 	return d.KV, nil
 }
@@ -262,8 +266,14 @@ func redactedSecret(_, _ string) any { return Redacted }
 
 func sourceSecret(_, source string) any { return source }
 
+// hostRuleSecretKeys are the keys of a host rule that hold a credential:
+// token and password (Spec 5.16.4), and the client TLS key httpsPrivateKey
+// (Spec 11.4.2: the check Pod gets no host rule with a credential).
+var hostRuleSecretKeys = []string{"token", "password", "httpsPrivateKey"}
+
 // credentialRule renders one credential host rule with sec for its secret
-// values (Spec 5.16.4: each token and password of a host rule).
+// values (Spec 5.16.4: each token and password of a host rule; also
+// httpsPrivateKey, see hostRuleSecretKeys).
 func credentialRule(r credprovider.HostRule, sec secretFunc) map[string]any {
 	m := r.Map()
 	if r.Token != "" {
@@ -272,17 +282,41 @@ func credentialRule(r credprovider.HostRule, sec secretFunc) map[string]any {
 	if r.Password != "" {
 		m["password"] = sec(r.Password, r.Source+".password")
 	}
+	if v, ok := privateKeyText(m); ok {
+		m["httpsPrivateKey"] = sec(v, r.Source+".httpsPrivateKey")
+	}
 	return m
 }
 
+// privateKeyText returns the httpsPrivateKey of a host rule as text.
+//
+// Design choice: a value that is not a string (config.ParseHostRules does
+// not refuse it) counts as its JSON text, so it never reaches a check Pod
+// or the redact list unchanged.
+func privateKeyText(m map[string]any) (string, bool) {
+	v, ok := m["httpsPrivateKey"]
+	if !ok || v == nil {
+		return "", false
+	}
+	if s, isString := v.(string); isString {
+		return s, s != ""
+	}
+	b, _ := json.Marshal(v) // a value decoded from JSON always encodes
+	return string(b), true
+}
+
 // platformRules copies the host rules of the platform adapter (for example
-// the github.com token on GHES, EE-007) with sec for token and password.
+// the github.com token on GHES, EE-007) with sec for each credential key.
 func platformRules(rs []map[string]any, sec secretFunc) []map[string]any {
 	out := make([]map[string]any, 0, len(rs))
 	for i, r := range rs {
 		m := deepCopy(r).(map[string]any)
-		for _, k := range []string{"token", "password"} {
-			if v, ok := m[k].(string); ok && v != "" {
+		for _, k := range hostRuleSecretKeys {
+			v, ok := m[k].(string)
+			if k == "httpsPrivateKey" {
+				v, ok = privateKeyText(m)
+			}
+			if ok && v != "" {
 				m[k] = sec(v, fmt.Sprintf("platform.hostRules#%d.%s", i, k))
 			}
 		}
@@ -496,11 +530,11 @@ func (b *Builder) Build(j Job) (*Files, error) {
 	if err != nil {
 		return nil, err
 	}
-	matched := matching(b.rules, j.Repository)
-
+	// Layer 4 (Spec 5.4.2): the matching rules, the weakest first, so the
+	// strongest rule merges last and wins.
 	user := []map[string]any{t.RenovateConfig}
-	for _, r := range matched {
-		user = append(user, r.rule.RenovateConfig)
+	for _, r := range b.rules.Matching(j.Repository) {
+		user = append(user, r.RenovateConfig)
 	}
 	if j.Reason == model.ReasonRemediate {
 		user = append(user, remediateLayers(b.cfg, t, org)...)
@@ -517,7 +551,7 @@ func (b *Builder) Build(j Job) (*Files, error) {
 		repository:      j.Repository,
 		forkProcessing:  ForkProcessing(b.cfg.Sync.ForkProcessing, model.PlatformKind(b.cfg.Platform.Type), j.RepositorySelection),
 		checkedBranches: j.CheckedBranches,
-		domainID:        DomainID(t.ID, credentialSetFiles(matched)),
+		domainID:        DomainID(t.ID, b.CredentialSetFiles(j.Repository)),
 		secrets:         secretKeys,
 	})
 	if err != nil {
@@ -671,12 +705,18 @@ func redactList(j Job) []byte {
 	c := j.Credentials
 	for _, r := range c.HostRules {
 		vals = append(vals, r.Token, r.Password)
+		if v, ok := privateKeyText(r.Extra); ok {
+			vals = append(vals, v)
+		}
 	}
 	for _, r := range j.Platform.HostRules {
 		for _, k := range []string{"token", "password"} {
 			if v, ok := r[k].(string); ok {
 				vals = append(vals, v)
 			}
+		}
+		if v, ok := privateKeyText(r); ok {
+			vals = append(vals, v)
 		}
 	}
 	for _, k := range sortedNames(c.Secrets) {

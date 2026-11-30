@@ -13,7 +13,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/plumbline/internal/dispatch"
 	"github.com/coderpunch/plumbline/internal/jobpod"
@@ -270,6 +272,35 @@ func TestCheckErrorRetries(t *testing.T) {
 	v.waitRow(t, "default", sum, model.PoolCheckPassed, 1)
 }
 
+// TestStandbyTakeIsNoStart (Spec 5.16.6: "A leader change is not a start.
+// The new leader reads the rows and continues the retries of an error row
+// from its attempts value"): a replica that started before the row went to
+// error and then takes the lease keeps the row error with its attempts.
+func TestStandbyTakeIsNoStart(t *testing.T) {
+	v := newEnv(t)
+	tm := testTimings()
+	tm.Retries = []time.Duration{}            // no retry: the error row stays
+	standby := v.runner(t, baseYAML, tm, nil) // started first, waits for the lease
+	leaderRunner := v.runner(t, baseYAML, tm, nil)
+	sum, name := sumOf(t, leaderRunner, "default")
+	stop := run(t, leaderRunner, v.fence)
+	v.waitRow(t, "default", sum, model.PoolCheckRunning, 1)
+	v.waitPod(t, name)
+	v.endPod(t, name, 99, "boom")
+	v.waitRow(t, "default", sum, model.PoolCheckError, 1)
+	v.waitGone(t, name)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	// The leader ends; the standby takes the lease. Its first term is no start.
+	run(t, standby, v.newLease(t))
+	stays(t, 300*time.Millisecond, "the error row after the take of the standby", func() bool {
+		_, exists := v.pod(name)
+		rv, _ := v.row(t, "default", sum)
+		return !exists && rv.state == model.PoolCheckError && rv.attempts == 1
+	})
+}
+
 // TestCreateRefused checks the table "Create failure of the Secret or the
 // Pod" of Spec 5.16.5: the row stays pending with attempts 0, the Secret is
 // deleted, and the controller tries again after 30 s (initial). An
@@ -354,8 +385,10 @@ func TestCreateRefused(t *testing.T) {
 }
 
 // TestChecksumChange (Spec 5.16.2, Spec 5.16.3): a new configuration gives
-// a new checksum at the next start; it gets its own row and check, the gate
-// reads the row of the current checksum only, and the old row stays.
+// a new checksum at the next start; it gets its own row and check, and the
+// gate reads the row of the current checksum only. The runner deletes the
+// row of the old checksum (D-4), so a return to the old configuration needs
+// a new check.
 func TestChecksumChange(t *testing.T) {
 	v := newEnv(t)
 	r1 := v.runner(t, baseYAML, testTimings(), nil)
@@ -383,22 +416,142 @@ func TestChecksumChange(t *testing.T) {
 	if s, _ := v.gateState(t, r2, "default"); s.GateOpen() {
 		t.Error("gate open with a passed row of the old checksum")
 	}
+	v.waitNoRow(t, "default", oldSum) // D-4: the row of the old checksum goes
 	v.endPod(t, newName, 1, "invalid")
 	v.waitRow(t, "default", newSum, model.PoolCheckFailed, 1)
-	if rv, ok := v.row(t, "default", oldSum); !ok || rv.state != model.PoolCheckPassed {
-		t.Errorf("old row = %+v, %v; want passed", rv, ok)
-	}
+	v.waitGone(t, newName)
 	if err := stop(); err != nil {
 		t.Fatal(err)
 	}
 
-	// Back to the old configuration: its passed row opens the gate at once.
+	// Back to the old configuration: its row is gone, so a new check runs,
+	// and the failed row of the other checksum goes.
 	r3 := v.runner(t, baseYAML, testTimings(), nil)
 	run(t, r3, v.newLease(t))
+	v.waitRow(t, "default", oldSum, model.PoolCheckRunning, 1)
+	if s, _ := v.gateState(t, r3, "default"); s.GateOpen() {
+		t.Errorf("gate state = %q, want closed until the new check passed", s)
+	}
+	v.waitNoRow(t, "default", newSum)
+	v.endPod(t, oldName, 0, "ok")
+	v.waitRow(t, "default", oldSum, model.PoolCheckPassed, 1)
 	if s, _ := v.gateState(t, r3, "default"); !s.GateOpen() {
 		t.Errorf("gate state = %q, want passed", s)
 	}
-	stays(t, 200*time.Millisecond, "no new check", func() bool { _, p := v.pod(oldName); return !p })
+}
+
+// TestPruneRows is D-4 (Spec 5.16.3): the runner deletes, in its fenced
+// loop, each row whose checksum is not the current checksum of its pool and
+// each row of a pool that the configuration does not have, once no check
+// Pod of that row runs. The rows of the current checksums stay.
+func TestPruneRows(t *testing.T) {
+	v := newEnv(t)
+	r := v.runner(t, baseYAML, testTimings(), nil)
+	defSum, defName := sumOf(t, r, "default")
+	canSum, _ := sumOf(t, r, "canary")
+	oldPassed, oldFailed, oldError := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+	gonePool := strings.Repeat("d", 64)
+	v.db.Exec(`INSERT INTO plumbline.pool_check (pool, config_checksum, state, attempts, finished_at) VALUES
+  ('default', $1, 'passed', 1, now()), ('default', $2, 'failed', 1, now()), ('canary', $3, 'error', 3, now()),
+  ('removed', $4, 'passed', 1, now()), ('default', $5, 'passed', 1, now()), ('canary', $6, 'failed', 1, now())`,
+		oldPassed, oldFailed, oldError, gonePool, defSum, canSum)
+
+	run(t, r, v.fence)
+	for _, k := range []struct{ pool, sum string }{
+		{"default", oldPassed}, {"default", oldFailed}, {"canary", oldError}, {"removed", gonePool},
+	} {
+		v.waitNoRow(t, k.pool, k.sum)
+	}
+	// The rows of the current checksums stay; passed and failed start no check.
+	stays(t, 200*time.Millisecond, "the current rows stay", func() bool {
+		d, okD := v.row(t, "default", defSum)
+		c, okC := v.row(t, "canary", canSum)
+		_, pod := v.pod(defName)
+		return okD && okC && d.state == model.PoolCheckPassed && c.state == model.PoolCheckFailed && !pod
+	})
+}
+
+// TestPruneWaitsForThePod is D-4 (Spec 5.16.3): a row of an old checksum
+// whose check Pod still exists stays until the Pod is gone.
+func TestPruneWaitsForThePod(t *testing.T) {
+	v := newEnv(t)
+	r := v.runner(t, baseYAML, testTimings(), nil)
+	oldSum := strings.Repeat("a", 64)
+	oldName, _ := jobpod.CheckName(oldSum)
+	v.db.Exec(`INSERT INTO plumbline.pool_check (pool, config_checksum, state, attempts, started_at)
+VALUES ('default', $1, 'running', 1, now())`, oldSum)
+	p, err := jobpod.BuildCheckPod(jobpod.CheckPod{Pool: "default", Checksum: oldSum, Epoch: 1, Image: testImage,
+		SizeS: r.cfg.Limits.Classes["s"], TerminationGrace: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.client.CoreV1().Pods(jobpod.Namespace).Create(context.Background(), p, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	v.setStatus(t, oldName, corev1.PodStatus{Phase: corev1.PodRunning})
+	blockDelete := v.blockPodDelete(oldName)
+
+	run(t, r, v.fence)
+	stays(t, 200*time.Millisecond, "the running row of the old checksum stays", func() bool {
+		rv, ok := v.row(t, "default", oldSum)
+		return ok && rv.state == model.PoolCheckRunning
+	})
+	v.endPod(t, oldName, 99, "boom")
+	v.waitRow(t, "default", oldSum, model.PoolCheckError, 1)
+	stays(t, 200*time.Millisecond, "the row stays while its Pod exists", func() bool {
+		_, ok := v.row(t, "default", oldSum)
+		_, pod := v.pod(oldName)
+		return ok && pod
+	})
+	blockDelete.Store(false)
+	v.waitGone(t, oldName)
+	v.waitNoRow(t, "default", oldSum)
+}
+
+// TestRebuild is D-5 (Spec 5.16.2, Spec 5.16.3): a new bot identity gives
+// new checksums in the same term. The dispatcher reads the new checksum, its
+// gate waits for a check of it, and the loop runs the start table for it;
+// the row of the old checksum goes (D-4). The same identity changes nothing.
+func TestRebuild(t *testing.T) {
+	v := newEnv(t)
+	r := v.runner(t, baseYAML, testTimings(), nil)
+	oldSum, oldName := sumOf(t, r, "default")
+	run(t, r, v.fence)
+	v.waitPod(t, oldName)
+	v.endPod(t, oldName, 0, "ok")
+	v.waitRow(t, "default", oldSum, model.PoolCheckPassed, 1)
+	v.waitGone(t, oldName)
+	if s, _ := v.gateState(t, r, "default"); !s.GateOpen() {
+		t.Fatalf("gate state = %q, want passed", s)
+	}
+
+	if r.Rebuild(checkPlatform()) {
+		t.Error("Rebuild with the same bot identity reported a change")
+	}
+	if s, _ := sumOf(t, r, "default"); s != oldSum {
+		t.Error("the checksum changed without a new bot identity")
+	}
+
+	plat := checkPlatform()
+	plat.GitAuthor = "coderpunch-plumbline[bot] <4242+coderpunch-plumbline[bot]@users.noreply.github.com>"
+	if !r.Rebuild(plat) {
+		t.Fatal("Rebuild with a new bot user ID reported no change")
+	}
+	newSum, newName := sumOf(t, r, "default")
+	if newSum == oldSum {
+		t.Fatal("the bot user ID is not part of the checksum")
+	}
+	if s, _ := v.gateState(t, r, "default"); s.GateOpen() {
+		t.Error("gate open for the new checksum before its check")
+	}
+	v.waitRow(t, "default", newSum, model.PoolCheckRunning, 1)
+	v.waitPod(t, newName)
+	v.waitNoRow(t, "default", oldSum)
+	v.endPod(t, newName, 0, "ok")
+	v.waitRow(t, "default", newSum, model.PoolCheckPassed, 1)
+	if s, _ := v.gateState(t, r, "default"); !s.GateOpen() {
+		t.Errorf("gate state = %q, want passed", s)
+	}
 }
 
 // TestAdoption checks the adoption table of Spec 5.16.6 at a lease take.
@@ -474,7 +627,7 @@ VALUES ('default', $1, 'running', 1, now()), ('canary', $2, 'running', 1, now())
 // TestAdoptionOfAnOldChecksum (Spec 5.16.6, Spec 5.16.1): a running row of
 // another checksum with its Pod is watched to its end, without a retry, and
 // the check of the current checksum waits for it: at most one check runs at
-// a time for each pool.
+// a time for each pool. Once its Pod is gone, the row goes (D-4).
 func TestAdoptionOfAnOldChecksum(t *testing.T) {
 	v := newEnv(t)
 	r := v.runner(t, baseYAML, testTimings(), nil)
@@ -492,18 +645,23 @@ VALUES ('default', $1, 'running', 1, now())`, oldSum)
 		t.Fatal(err)
 	}
 	v.setStatus(t, oldName, corev1.PodStatus{Phase: corev1.PodRunning})
+	// The delete of the old Pod waits, so the test sees the result row.
+	blockDelete := v.blockPodDelete(oldName)
 
 	run(t, r, v.fence)
 	stays(t, 300*time.Millisecond, "no second check of the pool", func() bool { _, ok := v.pod(curName); return !ok })
 	v.endPod(t, oldName, 99, "boom")
 	v.waitRow(t, "default", oldSum, model.PoolCheckError, 1)
+	stays(t, 200*time.Millisecond, "no check while the old Pod exists", func() bool { _, ok := v.pod(curName); return !ok })
+	blockDelete.Store(false)
 	v.waitGone(t, oldName)
 	v.waitRow(t, "default", curSum, model.PoolCheckRunning, 1)
 	v.waitPod(t, curName)
+	v.waitNoRow(t, "default", oldSum)
 	stays(t, 200*time.Millisecond, "no retry of the old checksum", func() bool {
-		rv, _ := v.row(t, "default", oldSum)
+		_, row := v.row(t, "default", oldSum)
 		_, ok := v.pod(oldName)
-		return rv.state == model.PoolCheckError && rv.attempts == 1 && !ok
+		return !row && !ok
 	})
 }
 
@@ -566,6 +724,46 @@ func TestLeaseMargin(t *testing.T) {
 	_, name := sumOf(t, r, "default")
 	run(t, r, v.fence)
 	stays(t, 200*time.Millisecond, "no create", func() bool { _, ok := v.pod(name); return !ok })
+	lease.valid.Store(true)
+	v.waitPod(t, name)
+}
+
+// TestLeaseMarginBeforePodCreate (Spec 5.10.5): the lease is checked again
+// after the Secret create, just before the Pod create. When the margin is
+// gone, no Pod is created and the Secret is deleted; the check runs once
+// the lease is valid again.
+func TestLeaseMarginBeforePodCreate(t *testing.T) {
+	v := newEnv(t)
+	cfg, b := loadConfig(t, baseYAML, baseFiles())
+	lease := &fakeLease{}
+	lease.valid.Store(true)
+	var secretCreates atomic.Int32
+	var renewFails atomic.Bool
+	renewFails.Store(true)
+	v.client.PrependReactor("create", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		secretCreates.Add(1)
+		if renewFails.Load() {
+			lease.valid.Store(false) // the lease renew fails while the create is slow
+		}
+		return false, nil, nil
+	})
+	r, err := New(Options{Config: cfg, Builder: b, Platform: checkPlatform(), Client: v.client, Fencer: v.fencer,
+		Images: images(nil), Lease: lease, Log: quiet(), Timings: testTimings()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum, name := sumOf(t, r, "default")
+	run(t, r, v.fence)
+	waitFor(t, "the Secret create", func() bool { return secretCreates.Load() > 0 })
+	v.waitGone(t, name)
+	stays(t, 200*time.Millisecond, "no Pod create", func() bool {
+		_, ok := v.pod(name)
+		return !ok
+	})
+	if rv, ok := v.row(t, "default", sum); ok && rv.state != model.PoolCheckPending {
+		t.Fatalf("row state %s, want pending", rv.state)
+	}
+	renewFails.Store(false)
 	lease.valid.Store(true)
 	v.waitPod(t, name)
 }

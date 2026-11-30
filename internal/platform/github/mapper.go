@@ -158,6 +158,11 @@ func (Mapper) Map(e platform.Event, view platform.RepoView, bot platform.Bot, cf
 		if lifecycle || row == 17 || row == 19 {
 			return acts
 		}
+		// Spec 4.5.7 rule 7: each base-branch push without a complete file
+		// list maps (fail open), also when row 18 matched before row 19.
+		if row == 18 && incompleteFileLists(e.Push.Commits) {
+			return in.enqueue(model.ReasonMainCommit, RulePushFailOpen)
+		}
 		return in.ignore(RuleDisabledMinimal)
 	}
 	return acts

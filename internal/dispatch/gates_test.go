@@ -84,6 +84,47 @@ func TestKubeAPIGateTiming(t *testing.T) {
 	}
 }
 
+// TestKubeAPIGateLocalCancel (Spec 4.9.2: "A failed call is a timeout, a
+// connection error, or an answer 429 or 5xx"): a call that this process
+// cancels itself (client-go returns *url.Error with context.Canceled) is no
+// failed call and no answer. It neither counts towards the close nor ends
+// the row of failures, and a cancelled probe does not open the gate.
+func TestKubeAPIGateLocalCancel(t *testing.T) {
+	cancelled := &url.Error{Op: "Get", URL: "https://10.0.0.1/api/v1/namespaces/plumbline-jobs/pods/x", Err: context.Canceled}
+	if !IsAPIUnavailable(cancelled) {
+		t.Fatal("the create classification changed: a cancelled create stays createAPI (release)")
+	}
+	clock := newFakeClock()
+	g := NewKubeAPIGate(clock)
+	for range 5 {
+		g.Observe(cancelled)
+	}
+	if !g.Open() {
+		t.Fatal("local cancels closed the gate")
+	}
+	g.Failed()
+	g.Failed()
+	g.Observe(cancelled) // not an answer: the row of failures goes on
+	g.Failed()
+	if g.Open() {
+		t.Fatal("a local cancel ended the row of failures")
+	}
+	clock.Advance(KubeAPIProbeEvery)
+	if g.Probe(context.Background(), func(context.Context) error { return cancelled }) || g.Open() {
+		t.Fatal("a cancelled probe opened the gate")
+	}
+	clock.Advance(KubeAPIProbeEvery)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if g.Probe(ctx, func(context.Context) error { return nil }) || g.Open() {
+		t.Fatal("a probe of an ended context opened the gate")
+	}
+	clock.Advance(KubeAPIProbeEvery)
+	if !g.Probe(context.Background(), func(context.Context) error { return nil }) {
+		t.Fatal("a good probe did not open the gate")
+	}
+}
+
 // TestQuotaGateTiming: the gate quota closes at a refusal and opens when the
 // status shows room for a Pod of each class in use and 30 s passed after
 // the last refusal (Spec 4.9.2, ADR-026, R-02). Fake clock.

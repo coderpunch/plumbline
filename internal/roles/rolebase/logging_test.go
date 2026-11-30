@@ -107,3 +107,69 @@ func TestSecretValues(t *testing.T) {
 		}
 	}
 }
+
+// TestRedactFor: a secret of AddFor is redacted until its time ends, then
+// the writer forgets it; a secret of Add stays (Spec 10.6 rule 5, D-8).
+func TestRedactFor(t *testing.T) {
+	var buf bytes.Buffer
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	w := NewRedactWriter(&buf, "permanent-secret-0123456789")
+	w.now = func() time.Time { return now }
+	w.AddFor(time.Hour, "ghs_job-token-aaaaaaaaaaaaaaaa", "short")
+	w.AddFor(time.Hour, "permanent-secret-0123456789") // stays permanent
+	line := func(s string) string {
+		buf.Reset()
+		if _, err := w.Write([]byte(s)); err != nil {
+			t.Fatal(err)
+		}
+		return buf.String()
+	}
+	if got := line("tok=ghs_job-token-aaaaaaaaaaaaaaaa p=permanent-secret-0123456789"); got != "tok="+Redacted+" p="+Redacted {
+		t.Errorf("inside the time: %q", got)
+	}
+	now = now.Add(59 * time.Minute)
+	w.AddFor(30*time.Minute, "ghs_job-token-aaaaaaaaaaaaaaaa") // a longer time wins
+	now = now.Add(29 * time.Minute)
+	if got := line("tok=ghs_job-token-aaaaaaaaaaaaaaaa"); got != "tok="+Redacted {
+		t.Errorf("after the extension: %q", got)
+	}
+	now = now.Add(time.Minute)
+	if got := line("tok=ghs_job-token-aaaaaaaaaaaaaaaa"); got != "tok=ghs_job-token-aaaaaaaaaaaaaaaa" {
+		t.Errorf("after the time: %q", got)
+	}
+	w.AddFor(time.Minute, "another-token-bbbbbbbbbbbbbbbb")
+	w.mu.RLock()
+	n := len(w.secrets)
+	w.mu.RUnlock()
+	if n != 2 { // the permanent secret and the new token; the old token is gone
+		t.Errorf("%d forms kept, want 2", n)
+	}
+	if got := line("p=permanent-secret-0123456789"); got != "p="+Redacted {
+		t.Errorf("the permanent secret: %q", got)
+	}
+}
+
+// TestRedactionHTMLAndQuote: Spec 10.6 rule 5: the handler replaces the
+// exact bytes of each known secret in the form that the log line holds. A
+// secret with both a JSON-escaped character (") and an HTML character (<,
+// &) is written by the slog JSON handler without HTML escaping, and by the
+// text handler in the strconv.Quote form; both forms are redacted.
+func TestRedactionHTMLAndQuote(t *testing.T) {
+	for _, secret := range []string{`Ab<cd"ef12`, `pa<ss"word&x`, "tab\there&<>\"9", "ctl\x01<value\"x"} {
+		for _, format := range []string{"json", "text"} {
+			var buf bytes.Buffer
+			log := NewLogger(NewRedactWriter(&buf, secret), LogOptions{Role: config.RoleController, Format: format})
+			log.Error("driver", "error", errors.New("auth failed for "+secret))
+			log.Info("attr", "v", secret)
+			out := buf.String()
+			if n := strings.Count(out, Redacted); n != 2 {
+				t.Errorf("%s %q: %d replacements, want 2: %s", format, secret, n, out)
+			}
+			for _, part := range []string{"cd", "ss", "here", "value"} {
+				if strings.Contains(secret, part) && strings.Contains(out, part) {
+					t.Errorf("%s %q: part of the secret reached the log: %s", format, secret, out)
+				}
+			}
+		}
+	}
+}

@@ -27,7 +27,9 @@ import (
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/declared"
 	"github.com/coderpunch/plumbline/internal/dispatch"
+	"github.com/coderpunch/plumbline/internal/gauges"
 	"github.com/coderpunch/plumbline/internal/jobconfig"
+	"github.com/coderpunch/plumbline/internal/jobpod"
 	"github.com/coderpunch/plumbline/internal/leader"
 	"github.com/coderpunch/plumbline/internal/lifecycle"
 	"github.com/coderpunch/plumbline/internal/metrics"
@@ -134,6 +136,8 @@ type controller struct {
 	scheduler *scheduler.Scheduler
 	lifecycle *lifecycle.Controller
 	runner    *tasks.Runner
+	limiter   platform.RateLimiter
+	gauges    *gauges.Controller
 
 	// Made at the first lease take (init).
 	checks     *poolcheck.Runner
@@ -166,6 +170,10 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 	if c.issuer, err = d.Platform.NewCredentialIssuer(creds); err != nil {
 		return nil, fmt.Errorf("the platform adapter: %w", err)
 	}
+	if c.limiter, err = d.Platform.NewRateLimiter(creds); err != nil {
+		return nil, fmt.Errorf("the platform adapter: %w", err)
+	}
+	c.gauges = gauges.NewController(m)
 
 	if c.kube = d.Kube; c.kube == nil {
 		rc, err := rest.InClusterConfig()
@@ -205,7 +213,7 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 	redeliverer, _ := c.disc.(github.Redeliverer)
 	c.syncer, err = appsync.New(appsync.Options{
 		Config: cfg, Discoverer: c.disc, Redeliverer: redeliverer, Fencer: c.fencer,
-		Queue: c.queue, Tasks: c.tasks, Metrics: m, Log: d.Log,
+		Queue: c.queue, Tasks: c.tasks, Metrics: m, Log: d.Log, OnBot: c.onBot,
 	})
 	if err != nil {
 		return nil, err
@@ -217,12 +225,16 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 	if err != nil {
 		return nil, err
 	}
+	redact, err := redactHook(cfg, d.Redactor)
+	if err != nil {
+		return nil, err
+	}
 	c.lifecycle, err = lifecycle.New(lifecycle.Options{
 		Config: cfg, Builder: c.builder, Queue: c.queue, Facts: c.queue, Kube: c.kube,
 		Issuer: c.issuer, Bot: c.disc, ReadFile: d.ReadFile,
 		Resume: lifecycle.PoolResume(pool), Listen: dispatch.PoolListener(pool),
 		Scheduler: c.scheduler, KubeAPI: c.gate, LeaseValid: c.elector.ValidFor,
-		Metrics: m, Log: d.Log.With("component", "lifecycle"),
+		Metrics: m, Log: d.Log.With("component", "lifecycle"), Redact: redact,
 	})
 	if err != nil {
 		return nil, err
@@ -233,11 +245,31 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 	return c, nil
 }
 
+// redactHook returns the lifecycle.Options.Redact hook of the component log
+// (D-8, Spec 10.6 rule 5), or nil without a redactor. A job token lives at
+// most one hour (Spec 5.5.1); the job API token lives maxPending +
+// activeDeadlineSeconds + jobTokenGrace (Spec 3.3.6). The writer forgets a
+// token after the longer of the two, counted from the call.
+func redactHook(cfg *config.Config, w *rolebase.RedactWriter) (func([]byte), error) {
+	if w == nil {
+		return nil, nil
+	}
+	deadline, err := jobpod.ActiveDeadlineSeconds(rolebase.MaxJobTimeoutMinutes(cfg))
+	if err != nil {
+		return nil, err
+	}
+	ttl := max(time.Hour, cfg.Limits.MaxPending+time.Duration(deadline)*time.Second+cfg.Limits.JobTokenGrace)
+	return func(b []byte) { w.AddFor(ttl, string(b)) }, nil
+}
+
 // newTaskRunner registers the controller actions of M1 (Spec 4.10.2):
 // app-sync, schedule-fire and retention. A missing handler stops the start.
+// The runner counts plumbline_tasks_total and
+// plumbline_task_duration_seconds of the controller (Spec 10.4.5, D-2).
 func (c *controller) newTaskRunner() (*tasks.Runner, error) {
 	r, err := tasks.New(tasks.Config{
 		Executor: model.ExecutorController, Holder: c.holder, Log: c.log.With("component", "tasks"),
+		Results: c.m.Tasks, Duration: c.m.TaskDuration,
 	})
 	if err != nil {
 		return nil, err
@@ -302,6 +334,7 @@ func (c *controller) retention(ctx context.Context, r tasks.Run) error {
 // with the series of the fixed label sets (Spec 10.4.1, Spec 10.4.5).
 func (c *controller) onTake(t leader.Term) {
 	c.p.Common.SetLeader(leader.LeaseController, true)
+	c.seedAppSyncSuccess()
 	pools := make([]string, 0, len(c.cfg.Pools))
 	for _, p := range c.cfg.Pools {
 		pools = append(pools, p.Name)
@@ -310,6 +343,30 @@ func (c *controller) onTake(t leader.Term) {
 		Pools: pools, Schedulers: c.scheduler.Names(), Sinks: c.cfg.Events.Sinks,
 		RetentionTargets: retention.ControllerTargets,
 	})
+}
+
+// seedTimeout bounds the read of seedAppSyncSuccess at a take.
+//
+// Design choice: 2 s, the database bound of the readiness check (Spec
+// 10.1.4); the take does not wait longer for a metric.
+const seedTimeout = 2 * time.Second
+
+// seedAppSyncSuccess sets plumbline_app_sync_last_success_timestamp_seconds
+// from the database before the export starts (Spec 10.4.5): a new leader
+// after a failover or a rolling update runs no start-up sync (Spec 10.1.1
+// rule 8), so the value of this process alone would be 0 and
+// PlumblineAppSyncStale would fire (Spec 10.5.1). Without a row the gauge
+// keeps its value; a failed read is logged and the next App Sync sets it.
+func (c *controller) seedAppSyncSuccess() {
+	ctx, cancel := context.WithTimeout(context.Background(), seedTimeout)
+	defer cancel()
+	last, ok, err := appsync.LastSuccess(ctx, c.pool)
+	switch {
+	case err != nil:
+		c.log.Warn("reading the last App Sync failed", "error", err.Error())
+	case ok:
+		c.m.AppSyncLastSuccess.Set(float64(last.Unix()))
+	}
 }
 
 // onEnd ends the export of the leader metrics.
@@ -379,9 +436,7 @@ func (c *controller) init(ctx context.Context, f leader.Fence) error {
 
 	checks, err := poolcheck.New(poolcheck.Options{
 		Config: c.cfg, Builder: c.builder, Client: c.kube, Fencer: c.fencer, Images: c.images,
-		Platform: c.issuer.JobPlatformConfig(platform.Repository{FullName: jobconfig.CheckRepository}, bot,
-			platform.JobToken{Value: jobconfig.Redacted}),
-		Lease: c.elector, KubeAPI: c.gate, Metrics: c.m, Log: c.log,
+		Platform: c.checkPlatform(bot), Lease: c.elector, KubeAPI: c.gate, Metrics: c.m, Log: c.log,
 	})
 	if err != nil {
 		return err
@@ -403,6 +458,23 @@ func (c *controller) init(ctx context.Context, f leader.Fence) error {
 		c.log.Warn(w)
 	}
 	return nil
+}
+
+// checkPlatform is the platform configuration of the configuration check
+// for the bot identity bot (Spec 5.16.2): the repository
+// plumbline/config-check and the token "redacted".
+func (c *controller) checkPlatform(bot platform.Bot) platform.JobPlatformConfig {
+	return c.issuer.JobPlatformConfig(platform.Repository{FullName: jobconfig.CheckRepository}, bot,
+		platform.JobToken{Value: jobconfig.Redacted})
+}
+
+// onBot is appsync.Options.OnBot: App Sync stored a new bot identity, so the
+// pool checksums are computed again in the same epoch (Spec 5.16.2, D-5).
+// App Sync runs only in a term after init, so c.checks exists then.
+func (c *controller) onBot(bot platform.Bot) {
+	if c.checks != nil {
+		c.checks.Rebuild(c.checkPlatform(bot))
+	}
 }
 
 // Lead implements leader.Handler: the work of one term in the order of Spec
@@ -460,6 +532,10 @@ func (c *controller) Lead(ctx context.Context, term leader.Term) {
 			rolebase.ListenTasks(ctx, c.pool, model.ExecutorController, c.runner.Wake, log)
 			return nil
 		}},
+		{"table-bytes", func(ctx context.Context) error { return c.tableBytes(ctx, log) }},
+	}
+	if c.cfg.RateLimits.GitHub.MonitoringEnabled {
+		parts = append(parts, part{"rate-limit", func(ctx context.Context) error { return c.rateLimits(ctx, f, log) }})
 	}
 	errc := make(chan error, len(parts))
 	var wg sync.WaitGroup
@@ -477,6 +553,45 @@ func (c *controller) Lead(ctx context.Context, term leader.Term) {
 	if err, ok := <-errc; ok {
 		c.endTerm(ctx, log, "leader work", err)
 	}
+}
+
+// tableBytes reads plumbline_db_table_bytes each gauges.TableBytesEvery
+// (Spec 10.1.3, Spec 3.9.2). A failed read keeps the last values.
+func (c *controller) tableBytes(ctx context.Context, log *slog.Logger) error {
+	gauges.RunEvery(ctx, gauges.TableBytesEvery, func(ctx context.Context) {
+		sizes, err := gauges.ReadTableBytes(ctx, c.pool)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Warn("reading the table sizes failed", "error", err.Error())
+			}
+			return
+		}
+		c.gauges.ApplyTableBytes(sizes)
+	})
+	return nil
+}
+
+// rateLimits refreshes the GET /rate_limit snapshots each
+// rateLimits.github.staleAfter (Spec 6.7, gauges.RateRefresh). A failed
+// call does not end the term (Spec 6.7: dispatch continues); a failed fence
+// does.
+func (c *controller) rateLimits(ctx context.Context, f leader.Fence, log *slog.Logger) error {
+	rr := gauges.RateRefresh{DB: c.pool, Fencer: c.fencer, Limiter: c.limiter, Gauges: c.gauges, Now: c.d.Now}
+	var fenceErr error
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	gauges.RunEvery(rctx, c.cfg.RateLimits.GitHub.StaleAfter, func(ctx context.Context) {
+		err := rr.Run(ctx, f)
+		switch {
+		case err == nil || ctx.Err() != nil:
+		case errors.Is(err, leader.ErrNotLeader):
+			fenceErr = err
+			cancel()
+		default:
+			log.Warn("the GitHub rate-limit snapshot failed; the last snapshot stays", "error", err.Error())
+		}
+	})
+	return fenceErr
 }
 
 // endTerm logs why the term ends before its lease.

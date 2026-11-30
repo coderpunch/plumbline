@@ -3,8 +3,8 @@
 # result into the Helm values `config` of both releases.
 #
 # Each repository of the fake installation (deploy/fake-github.json) has one
-# behavior of the stub CLI (images/job-stub/stub.js, key plumblineStub) set by
-# a repository rule. kind_test.go names the same repositories.
+# behavior of the stub CLI (images/job-stub/stub.js, key variables.plumblineStub) set by
+# a repository rule. The *_test.go files name the same repositories.
 schemaVersion: 1
 platform:
   type: github
@@ -21,26 +21,35 @@ schedulers:
   cold: "off"
   capped: "off"
   all: "off"
+  # No start spread (Spec 3.3.3, Spec 4.4.5): the job that App Sync enqueues
+  # for a new repository (SP-16) can start at once.
+  spread: 0s
 tenants:
   - id: kt
     orgs: [kt]
-    maxConcurrentJobs: 4
+    # Above the cluster cap, so KT-02 sees the cluster cap, not this one.
+    maxConcurrentJobs: 8
     # KT-04 and KT-03: the value of this file is a secret that the
     # controller redacts in stdout and the wrapper in the debug log.
     renovateSecretsFile: /etc/plumbline/secrets/tenants/kt/renovate-secrets.json
 queues:
   - {name: kt-bad, description: "Pool with a failing configuration check (KT-01)"}
   - {name: kt-err, description: "Pool whose configuration check ends with an error (KT-01)"}
+  - {name: kt-late, description: "Queue of a declared assignment before App Sync (SP-16)"}
 assignments:
   repos:
     kt/check-failed: kt-bad
     kt/check-error: kt-err
+    # SP-16: the fake installation hides this repository until the test
+    # adds it (test/kind/fakes, -hidden).
+    kt/late-sp16: kt-late
 pools:
   - name: default
     queues: [main]
     class: s
     image: @JOB_IMAGE@
-    maxConcurrentJobs: 4
+    # Above the cluster cap, so KT-02 sees the cluster cap, not this one.
+    maxConcurrentJobs: 8
     jobTimeoutMinutes: 5
     # depot-state on: the wrapper restores and uploads the repository cache
     # (KT-03). depot-kv and depot-http are M2 (Spec 13.4.3).
@@ -57,7 +66,8 @@ pools:
     depot: {kv: "off", http: false, state: false, mergeConfidence: false}
     egress: public443
     renovateConfig:
-      plumblineStub: {validateExitCode: 1, validateMessage: "kt: the configuration is not valid"}
+      variables:
+        plumblineStub: {validateExitCode: 1, validateMessage: "kt: the configuration is not valid"}
   - name: errcheck
     queues: [kt-err]
     class: s
@@ -66,46 +76,61 @@ pools:
     depot: {kv: "off", http: false, state: false, mergeConfidence: false}
     egress: public443
     renovateConfig:
-      plumblineStub: {validateExitCode: 2, validateMessage: "kt: the validator crashed"}
+      variables:
+        plumblineStub: {validateExitCode: 2, validateMessage: "kt: the validator crashed"}
+  # SP-16: the only pool of the queue kt-late.
+  - name: late
+    queues: [kt-late]
+    class: s
+    image: @JOB_IMAGE@
+    maxConcurrentJobs: 1
+    depot: {kv: "off", http: false, state: false, mergeConfidence: false}
+    egress: public443
 repositoryRules:
   # Section 5.9.3: one repository for each exit code and log line.
-  - {match: [kt/exit-0-noline], renovateConfig: {plumblineStub: {finished: false}}}
-  - {match: [kt/exit-0-onboarding], renovateConfig: {plumblineStub: {status: onboarding}}}
-  - {match: [kt/exit-1], renovateConfig: {plumblineStub: {exitCode: 1}}}
-  - {match: [kt/exit-1-noline], renovateConfig: {plumblineStub: {exitCode: 1, finished: false}}}
-  - {match: [kt/exit-2], renovateConfig: {plumblineStub: {exitCode: 2, finished: false}}}
-  - {match: [kt/exit-3-oom], renovateConfig: {plumblineStub: {exitCode: 3, result: out-of-memory}}}
-  - {match: [kt/exit-3-disk], renovateConfig: {plumblineStub: {exitCode: 3, result: disk-space}}}
-  - {match: [kt/exit-4], renovateConfig: {plumblineStub: {exitCode: 4, result: platform-error}}}
-  - {match: [kt/exit-5], renovateConfig: {plumblineStub: {exitCode: 5, result: config-error}}}
-  - {match: [kt/exit-6], renovateConfig: {plumblineStub: {exitCode: 6, result: temporary-error}}}
-  - {match: [kt/exit-7], renovateConfig: {plumblineStub: {exitCode: 7, result: unknown-error}}}
-  - {match: [kt/exit-8], renovateConfig: {plumblineStub: {exitCode: 8, finished: false}}}
-  - {match: [kt/exit-9], renovateConfig: {plumblineStub: {exitCode: 9}}}
-  - {match: [kt/exit-80], renovateConfig: {plumblineStub: {exitCode: 80, finished: false}}}
-  - {match: [kt/exit-137], renovateConfig: {plumblineStub: {exitCode: 137, finished: false}}}
-  - {match: [kt/exit-143], renovateConfig: {plumblineStub: {exitCode: 143, finished: false}}}
+  - {match: [kt/exit-0-noline], renovateConfig: {variables: {plumblineStub: {finished: false}}}}
+  - {match: [kt/exit-0-onboarding], renovateConfig: {variables: {plumblineStub: {status: onboarding}}}}
+  - {match: [kt/exit-1], renovateConfig: {variables: {plumblineStub: {exitCode: 1}}}}
+  - {match: [kt/exit-1-noline], renovateConfig: {variables: {plumblineStub: {exitCode: 1, finished: false}}}}
+  - {match: [kt/exit-2], renovateConfig: {variables: {plumblineStub: {exitCode: 2, finished: false}}}}
+  - {match: [kt/exit-3-oom], renovateConfig: {variables: {plumblineStub: {exitCode: 3, result: out-of-memory}}}}
+  - {match: [kt/exit-3-disk], renovateConfig: {variables: {plumblineStub: {exitCode: 3, result: disk-space}}}}
+  - {match: [kt/exit-4], renovateConfig: {variables: {plumblineStub: {exitCode: 4, result: platform-error}}}}
+  - {match: [kt/exit-5], renovateConfig: {variables: {plumblineStub: {exitCode: 5, result: config-error}}}}
+  - {match: [kt/exit-6], renovateConfig: {variables: {plumblineStub: {exitCode: 6, result: temporary-error}}}}
+  - {match: [kt/exit-7], renovateConfig: {variables: {plumblineStub: {exitCode: 7, result: unknown-error}}}}
+  - {match: [kt/exit-8], renovateConfig: {variables: {plumblineStub: {exitCode: 8, finished: false}}}}
+  - {match: [kt/exit-9], renovateConfig: {variables: {plumblineStub: {exitCode: 9}}}}
+  - {match: [kt/exit-80], renovateConfig: {variables: {plumblineStub: {exitCode: 80, finished: false}}}}
+  - {match: [kt/exit-137], renovateConfig: {variables: {plumblineStub: {exitCode: 137, finished: false}}}}
+  - {match: [kt/exit-143], renovateConfig: {variables: {plumblineStub: {exitCode: 143, finished: false}}}}
   - name: timeout
     match: [kt/timeout]
     jobTimeoutMinutes: 1
-    renovateConfig: {plumblineStub: {sleepSeconds: 200}}
+    renovateConfig: {variables: {plumblineStub: {sleepSeconds: 200}}}
   # Cancel, SIGTERM and the controller failover: long sleeps.
-  - {match: ["kt/sleep-*"], renovateConfig: {plumblineStub: {sleepSeconds: 150}}}
-  - {match: [kt/cancel], renovateConfig: {plumblineStub: {sleepSeconds: 240}}}
+  - {match: ["kt/sleep-*"], renovateConfig: {variables: {plumblineStub: {sleepSeconds: 150}}}}
+  - {match: [kt/cancel], renovateConfig: {variables: {plumblineStub: {sleepSeconds: 240}}}}
   # KT-04: a stdout line with the tenant secret, and a late line.
   - match: [kt/live]
     renovateConfig:
-      plumblineStub:
-        sleepSeconds: 8
-        logLines:
-          - {level: 30, msg: "kt-live secret kt-tenant-secret-0f3a9c1e77 in stdout"}
+      variables:
+        plumblineStub:
+          sleepSeconds: 8
+          logLines:
+            - {level: 30, msg: "kt-live secret kt-tenant-secret-0f3a9c1e77 in stdout"}
   # KT-03: repository cache rules.
-  - {match: [kt/cache-write], renovateConfig: {plumblineStub: {writeRepoCache: true}}}
-  - {match: [kt/cache-fail], renovateConfig: {plumblineStub: {writeRepoCache: true, exitCode: 2, finished: false}}}
+  - {match: [kt/cache-write], renovateConfig: {variables: {plumblineStub: {writeRepoCache: true}}}}
+  - {match: [kt/cache-fail], renovateConfig: {variables: {plumblineStub: {writeRepoCache: true, exitCode: 2, finished: false}}}}
 limits:
-  clusterMaxJobs: 4
-  perNodeMaxJobs: 4
-  tenantStartsPerMinute: 60
+  # KT-02 (Spec 5.12.2): the cluster cap is min(clusterMaxJobs, ready Kata
+  # nodes x perNodeMaxJobs). With 3 nodes it is 5 (clusterMaxJobs); with one
+  # node cordoned it is 4 (2 nodes x 2). perNodeMaxJobs is the Q16 value.
+  clusterMaxJobs: 5
+  perNodeMaxJobs: 2
+  # KT-02: a bucket of 6 starts that refills 1 start each 10 s. Design
+  # choice: above the Q16 value 2, so the other tests do not wait long.
+  tenantStartsPerMinute: 6
   defaultClass: s
   maxPending: 120s
   ingestTimeout: 30s

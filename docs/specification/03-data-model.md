@@ -270,7 +270,7 @@ Column rules:
 
 | Table and column | Rule |
 | --- | --- |
-| `repo.full_name` | The pattern makes each segment a safe path segment for the log key (Section 3.5.3). App Sync logs and skips a repository whose name does not match. |
+| `repo.full_name` | The pattern makes each segment a safe path segment for the log key (Section 3.5.3). App Sync logs and skips a repository whose name does not match. The CHECK is the minimum rule. The event map applies the stricter rule of [Section 4.5.2](04-discovery-scheduling.md) before a name reaches the table. |
 | `repo.state` | EE `RepositoryState` has also `org-suspended` (OA:L3152-L3157). The API derives it: `installed` and `org.suspended` give `org-suspended`. |
 | `repo.status` | `new` means "no finished job" (U-07). `kernel-out-of-memory` is internal. The API shows `new` as `unknown` and `kernel-out-of-memory` as `resource-limit` ([Section 5.9](05-execution.md)). |
 | `repo.enabled`, `disabled_reason` | App Sync sets them from the repository filter, the GitHub flags `archived` and `disabled`, and `repositoryRules` ([Section 4.3](04-discovery-scheduling.md)). App Sync does not filter forks. The CLI decides about a fork from the fixed key `forkProcessing` (Section 4.3.3). Thus, no fork value exists in `disabled_reason`. |
@@ -1890,7 +1890,7 @@ The names follow the EE suffix rule (ADR-016). The defaults are the EE defaults 
 | `job_cancel` | Deleted at finalize; rows without a job after 1 day | 1 day | Finalize; `history-cleanup` |
 | `webhook_inbox` | Delete rows with `received_at` older than 7 days | 7 days (P2 §3.5) | Inbox worker, `plumbline-api`, each hour (initial). The controller can read only `delivery_id` (Section 3.2.12). |
 | `scheduler_fire` | Delete rows older than 7 days. Keep the newest row of each scheduler. | 7 days | `history-cleanup`, controller |
-| `pool_check` | Keep the newest 10 rows of each pool. Never delete a row in the state `pending` or `running`, or the row of a checksum that a pool uses now. | 10 rows (ADR-025) | `history-cleanup`, controller |
+| `pool_check` | Keep the newest 10 rows of each pool. Never delete a row in the state `pending` or `running`, or the row of a checksum that a pool uses now. The configuration check runner deletes the rows of old checksums and of removed pools before this cleanup ([Section 5.16](05-execution.md)). | 10 rows (ADR-025) | `history-cleanup`, controller |
 | `event_outbox` | Delete rows older than 7 days. Add the rows with `pending_sinks` not empty to the counter of lost events. | 7 days (ADR-015) | `history-cleanup`, controller |
 | `job_log_chunk.raw_pending` | The publisher skips rows older than 7 days. It adds them to the counter of lost events, `plumbline_events_dropped_total` ([Section 10.4](10-operations.md)). | 7 days | Event publisher, `plumbline-api` |
 | `audit_log` | Delete rows older than 365 days | 365 days (P2 §3.5; owner choice) | `history-cleanup`, controller |

@@ -29,6 +29,13 @@ const (
    SET state = 'pending', attempts = 0, exit_code = NULL, message = NULL
  WHERE pool = $1 AND config_checksum = $2 AND state = 'error'`
 
+	// resetErrorBeforeStartSQL is the reset of the first term of a process:
+	// only an error row that ended before the process started. $3 is the
+	// age of the process in seconds, so the start time is on the database
+	// clock of finished_at (Spec 5.16.6: a leader change is not a start).
+	resetErrorBeforeStartSQL = resetErrorSQL + `
+   AND (finished_at IS NULL OR finished_at < now() - make_interval(secs => $3::float8))`
+
 	// Spec 5.16.3: no row, insert a row with the state pending.
 	insertSQL = `INSERT INTO plumbline.pool_check (pool, config_checksum) VALUES ($1, $2)
 ON CONFLICT (pool, config_checksum) DO NOTHING`
@@ -41,6 +48,13 @@ ON CONFLICT (pool, config_checksum) DO NOTHING`
        started_at = now(), finished_at = NULL
  WHERE pool = $1 AND config_checksum = $2 AND state IN ('pending', 'error')
 RETURNING attempts`
+
+	// Spec 5.16.3, D-4: the rows that are not running, for the delete of
+	// the rows of old checksums and of pools that are no longer configured.
+	idleRowsSQL = `SELECT pool, config_checksum FROM plumbline.pool_check WHERE state <> 'running'`
+	// The delete checks the state again: only the leader writes the table.
+	deleteIdleRowSQL = `DELETE FROM plumbline.pool_check
+ WHERE pool = $1 AND config_checksum = $2 AND state <> 'running'`
 
 	// Spec 5.16.5: the result of the attempt, in one fenced transaction.
 	finishSQL = `UPDATE plumbline.pool_check
@@ -122,4 +136,29 @@ func finish(ctx context.Context, tx pgx.Tx, pool, sum string, e ending) (int, er
 		return 0, errRowChanged
 	}
 	return attempts, err
+}
+
+// rowKey is the key of a pool_check row.
+type rowKey struct{ pool, sum string }
+
+func readIdleRows(ctx context.Context, tx pgx.Tx) ([]rowKey, error) {
+	rows, err := tx.Query(ctx, idleRowsSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []rowKey
+	for rows.Next() {
+		var k rowKey
+		if err := rows.Scan(&k.pool, &k.sum); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+func deleteIdleRow(ctx context.Context, tx pgx.Tx, pool, sum string) (int64, error) {
+	tag, err := tx.Exec(ctx, deleteIdleRowSQL, pool, sum)
+	return tag.RowsAffected(), err
 }

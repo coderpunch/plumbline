@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/coderpunch/plumbline/internal/appsync/rules"
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/model"
 )
@@ -21,67 +20,6 @@ func releaseDefaults() map[string]any {
 		"allowedCommands":         []any{},
 		"allowedUnsafeExecutions": []any{},
 	}
-}
-
-// compiledRule is one entry of repositoryRules with its compiled match list.
-type compiledRule struct {
-	index int
-	exact bool
-	rule  config.RepositoryRule
-	list  *rules.List
-}
-
-// weaker reports whether a loses against b (Spec 5.4.2 layer 4, ADR-016):
-// exact rules win over glob rules; within the same kind, higher precedence
-// wins, then the later rule in the file.
-func (a compiledRule) weaker(b compiledRule) bool {
-	if a.exact != b.exact {
-		return !a.exact
-	}
-	if a.rule.Precedence != b.rule.Precedence {
-		return a.rule.Precedence < b.rule.Precedence
-	}
-	return a.index < b.index
-}
-
-func compileRules(rs []config.RepositoryRule) ([]compiledRule, error) {
-	out := make([]compiledRule, 0, len(rs))
-	for i, r := range rs {
-		l, err := rules.Compile(r.Match)
-		if err != nil {
-			return nil, fmt.Errorf("repositoryRules[%d].match: %w", i, err)
-		}
-		out = append(out, compiledRule{index: i, exact: r.IsExact(), rule: r, list: l})
-	}
-	// The weakest rule first: the controller applies it first, so the
-	// strongest rule merges last and wins (Spec 5.4.2).
-	sort.SliceStable(out, func(i, j int) bool { return out[i].weaker(out[j]) })
-	return out, nil
-}
-
-// matching returns the rules that match the repository, the weakest first.
-func matching(rs []compiledRule, repo string) []compiledRule {
-	var out []compiledRule
-	for _, r := range rs {
-		if r.list.Match(repo) {
-			out = append(out, r)
-		}
-	}
-	return out
-}
-
-// credentialSetFiles returns the hostRulesFiles of the strongest matching
-// rule that has the key, or nil (Spec 6.3, Spec 9.2 repositoryRules).
-//
-// Design choice: the files of that one rule add to the tenant file; they do
-// not replace it (Spec 9.2: "More host-rule files with credentials").
-func credentialSetFiles(matched []compiledRule) []config.Path {
-	for i := len(matched) - 1; i >= 0; i-- {
-		if len(matched[i].rule.HostRulesFiles) > 0 {
-			return matched[i].rule.HostRulesFiles
-		}
-	}
-	return nil
 }
 
 // DomainID returns the trust domain of a repository (Spec 6.3): the tenant

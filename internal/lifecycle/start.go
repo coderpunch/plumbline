@@ -31,7 +31,8 @@ import (
 // StartReleasedAPI (the release of Spec 3.3.14 ran), StartFailed (the job
 // ended because the create was refused or its objects are not valid, the
 // create-failed of Spec 10.4.5), StartEnded (the job ended before a create:
-// a mint failure, a cancel, or the row left the state claimed).
+// a mint failure, a cancel, a build step that failed for a GitHub, database
+// or file error, or the row left the state claimed).
 // The error is queue.ErrNotLeader when the fence failed; the dispatcher
 // then stops.
 func (c *Controller) Start(ctx context.Context, f queue.Fence, cl *queue.Claimed, pool string) (dispatch.StartResult, error) {
@@ -70,7 +71,7 @@ func (c *Controller) Launch(ctx context.Context, job ClaimedJob) error {
 	}
 	if job.SizeClass == "" || job.TimeoutMinutes == 0 {
 		if p := c.poolOf(job.Pool); p != nil {
-			class, minutes := c.rules.runValues(*p, c.o.Config.Limits.DefaultClass, job.Repository)
+			class, minutes := c.runValues(*p, job.Repository)
 			if job.SizeClass == "" {
 				job.SizeClass = class
 			}
@@ -108,7 +109,7 @@ func (c *Controller) claimedJob(cl *queue.Claimed, a *queue.ActiveJob, pool stri
 	if p == nil {
 		return job, fmt.Errorf("unknown pool %q", pool)
 	}
-	job.SizeClass, job.TimeoutMinutes = c.rules.runValues(*p, c.o.Config.Limits.DefaultClass, a.RepoFullName)
+	job.SizeClass, job.TimeoutMinutes = c.runValues(*p, a.RepoFullName)
 	return job, nil
 }
 
@@ -171,6 +172,7 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 	if err != nil {
 		return c.mintFailed(ctx, f, js, log, err)
 	}
+	c.o.Redact([]byte(tok.Value))
 	c.o.Metrics.TokenOperations.WithLabelValues(opMint, resultOK).Inc()
 	js.tokens = []platform.JobToken{tok}
 	presets := jobconfig.PresetRepositories(*t, job.Repository)
@@ -181,6 +183,7 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 			// Spec 5.5.8: the controller revokes the job token.
 			return c.mintFailed(ctx, f, js, log, err)
 		}
+		c.o.Redact([]byte(preset.Value))
 		c.o.Metrics.TokenOperations.WithLabelValues(opMint, resultOK).Inc()
 		js.tokens = append(js.tokens, preset)
 	}
@@ -188,11 +191,12 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 	// Step 3: the job API token; the row commits before the Secret (Spec 3.3.6).
 	apiToken, hash, err := jobtoken.NewToken()
 	if err != nil {
-		return c.startInfra(ctx, f, js, log, "job API token", err)
+		return c.startInfra(ctx, f, js, log, "job API token", err, dispatch.StartEnded)
 	}
+	c.o.Redact([]byte(apiToken))
 	deadline, err := jobpod.ActiveDeadlineSeconds(job.TimeoutMinutes)
 	if err != nil {
-		return c.startInfra(ctx, f, js, log, "deadline", err)
+		return c.startInfra(ctx, f, js, log, "deadline", err, dispatch.StartEnded)
 	}
 	// $11 of Spec 3.3.6: maxPending + activeDeadlineSeconds + the grace.
 	// Design choice: "the grace" is limits.jobTokenGrace, the grace of the
@@ -206,16 +210,21 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 		// resync of adoption maps it (Spec 5.10.6).
 		return dispatch.StartEnded, err
 	}
+	// Spec 5.10.1: a cancel request that arrived during the mints stops the
+	// start steps.
+	if stop, res, err := c.startStopped(ctx, f, js, log, false); stop {
+		return res, err
+	}
 
 	// The job configuration (Spec 5.4) and the objects (Spec 5.2).
 	files, err := c.buildFiles(ctx, job, t, tIdx, p, tok, preset, presets, apiToken)
 	if err != nil {
-		return c.startInfra(ctx, f, js, log, "job configuration", err)
+		return c.startInfra(ctx, f, js, log, "job configuration", err, dispatch.StartEnded)
 	}
 	js.secrets = redactLines(files.Redact)
 	secret, err := jobpod.BuildJobSecretData(job.ID, job.Tenant, job.Pool, files.SecretData())
 	if err != nil {
-		return c.startInfra(ctx, f, js, log, "job Secret", err)
+		return c.startInfra(ctx, f, js, log, "job Secret", err, dispatch.StartFailed)
 	}
 	pod, err := jobpod.BuildJobPod(jobpod.JobPod{
 		JobID: job.ID, Tenant: job.Tenant, Pool: job.Pool, Repository: job.Repository,
@@ -224,7 +233,7 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 		TimeoutMinutes: job.TimeoutMinutes, TerminationGrace: c.o.Config.Limits.JobTerminationGrace,
 	})
 	if err != nil {
-		return c.startInfra(ctx, f, js, log, "job Pod", err)
+		return c.startInfra(ctx, f, js, log, "job Pod", err, dispatch.StartFailed)
 	}
 
 	// Step 5: the Secret (Spec 5.2.6: the Secret comes first).
@@ -236,8 +245,13 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 	}
 	// Spec 5.10.5: check the lease again just before the Pod create.
 	if !c.o.LeaseValid(leader.CreateMargin) {
+		c.revokeTokens(ctx, js) // Spec 5.2: revoke before the delete of the Secret
 		_ = c.deleteSecret(ctx, js.podName)
 		return c.releaseNotLeader(ctx, f, js)
+	}
+	// Spec 5.10.1: the last read of the cancel request before the Pod.
+	if stop, res, err := c.startStopped(ctx, f, js, log, true); stop {
+		return res, err
 	}
 	// Step 6: the Pod with its explicit name.
 	var created *corev1.Pod
@@ -246,6 +260,7 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 		created, err = c.o.Kube.CoreV1().Pods(c.o.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 		return err
 	}); err != nil {
+		c.revokeTokens(ctx, js) // Spec 5.2: revoke before the delete of the Secret
 		if derr := c.deleteSecret(ctx, js.podName); derr != nil {
 			log.Warn("lifecycle: delete of the Secret after a failed Pod create failed", "error", derr.Error())
 		}
@@ -258,10 +273,11 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 	}
 	c.track(js)
 	digest, version := imageParts(p.Image)
-	err = c.o.Queue.MarkStarting(ctx, f, queue.Starting{
+	st := queue.Starting{
 		JobID: js.id, Attempt: job.Attempt, PodName: js.podName, ImageDigest: digest,
 		RenovateVersion: version, TokenExpiresAt: tok.ExpiresAt, SizeClass: model.SizeClass(job.SizeClass),
-	})
+	}
+	err = c.o.Queue.MarkStarting(ctx, f, st)
 	switch {
 	case errors.Is(err, queue.ErrNotLeader):
 		// The Pod exists; the new leader adopts the claimed row with its Pod.
@@ -269,7 +285,14 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 	case errors.Is(err, queue.ErrStateChanged):
 		log.Warn("lifecycle: the job left the state claimed during the start")
 	case err != nil:
-		log.Warn("lifecycle: the write starting failed; the watch goes on", "error", err.Error())
+		// Spec 3.3.6: the row stays claimed; the supervisor writes starting
+		// again before the later state changes (see retryStarting).
+		log.Warn("lifecycle: the write starting failed; the watch writes it again", "error", err.Error())
+		js.mu.Lock()
+		js.pendingStarting = &st
+		js.mu.Unlock()
+		js.poke()
+		return dispatch.StartOK, nil
 	}
 	js.mu.Lock()
 	if js.state == model.JobClaimed {
@@ -278,6 +301,51 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 	js.mu.Unlock()
 	js.poke()
 	return dispatch.StartOK, nil
+}
+
+// retryStarting writes starting again after a failed write in launch
+// (Spec 3.3.6: claimed -> starting before running and finishing). An
+// answer ErrStateChanged can mean that the first write committed before
+// its answer was lost: a read of the row then gives the state. It returns
+// nil when nothing is pending or the state is known now.
+func (c *Controller) retryStarting(ctx context.Context, f queue.Fence, js *jobState) error {
+	js.mu.Lock()
+	st := js.pendingStarting
+	js.mu.Unlock()
+	if st == nil {
+		return nil
+	}
+	err := c.o.Queue.MarkStarting(ctx, f, *st)
+	state := model.JobStarting
+	switch {
+	case errors.Is(err, queue.ErrStateChanged):
+		a, gerr := c.o.Queue.GetActive(ctx, js.id)
+		switch {
+		case gerr != nil:
+			err = gerr
+		case a == nil:
+			// Another step ended the row; nothing is left to write.
+			state, err = model.JobClaimed, nil
+		case a.State == model.JobClaimed:
+			// Design choice: the row is claimed again although the write
+			// answered "state changed"; try again at the next tick.
+		default:
+			state, err = a.State, nil
+		}
+	}
+	if err != nil {
+		if !errors.Is(err, queue.ErrNotLeader) {
+			c.o.Log.Warn("lifecycle: the write starting failed again", "job", js.job.ID, "error", err.Error())
+		}
+		return err
+	}
+	js.mu.Lock()
+	js.pendingStarting = nil
+	if js.state == model.JobClaimed {
+		js.state = state
+	}
+	js.mu.Unlock()
+	return nil
 }
 
 // create runs one create. An answer 409 means that an old object of the job
@@ -290,15 +358,18 @@ func (c *Controller) create(ctx context.Context, resource string, js *jobState, 
 		return err
 	}
 	c.o.Log.Warn("lifecycle: an old object of the job exists; delete and wait", "job", js.job.ID, "resource", resource)
+	// The deletes of the old objects are direct calls, not deleteObjects:
+	// they are not a delete of the Pod of this attempt, so a later delete of
+	// the new Pod by another client stays rule 5 (Spec 5.9.3).
 	if resource == resPods {
 		// The Secret of this attempt exists already; only the old Pod goes.
 		if err := c.deletePod(ctx, js.podName, nil); err != nil {
 			return err
 		}
-	} else if err := c.deleteObjects(ctx, js, nil); err != nil {
+	} else if err := errors.Join(c.deletePod(ctx, js.podName, nil), c.deleteSecret(ctx, js.podName)); err != nil {
 		return err
 	}
-	if !c.waitGone(ctx, js, true, resource == resSecrets, c.t.DeleteWait) {
+	if !c.waitGone(ctx, js, true, resource == resSecrets, c.t.DeleteWait, nil) {
 		return fmt.Errorf("lifecycle: the old objects of the job are still there: %w", err)
 	}
 	err = do()
@@ -312,14 +383,14 @@ func (c *Controller) createFailed(ctx context.Context, f queue.Fence, js *jobSta
 	case createQuota:
 		c.revokeTokens(ctx, js)
 		if _, rerr := c.o.Queue.Release(ctx, f, js.id, true); rerr != nil {
-			return dispatch.StartFailed, rerr
+			return c.releaseCancelled(ctx, f, js, rerr)
 		}
 		log.Info("lifecycle: the ResourceQuota refused the create; released", "resource", resource)
 		return dispatch.StartReleasedQuota, nil
 	case createAPI:
 		c.revokeTokens(ctx, js)
 		if _, rerr := c.o.Queue.Release(ctx, f, js.id, false); rerr != nil {
-			return dispatch.StartFailed, rerr
+			return c.releaseCancelled(ctx, f, js, rerr)
 		}
 		log.Warn("lifecycle: the API server did not answer the create; released", "resource", resource, "error", err.Error())
 		return dispatch.StartReleasedAPI, nil
@@ -349,21 +420,76 @@ func (c *Controller) mintFailed(ctx context.Context, f queue.Fence, js *jobState
 }
 
 // startInfra ends a claimed job whose start failed before the creates with
-// infra-failure (rule 4): the input of the Pod is not valid.
-func (c *Controller) startInfra(ctx context.Context, f queue.Fence, js *jobState, log logger, what string, err error) (dispatch.StartResult, error) {
+// infra-failure (rule 4). res is StartFailed only when an object of the job
+// is not valid (the create-failed of Spec 10.4.5, a Plumbline bug); a step
+// that failed for another cause (a GitHub or database error, an unreadable
+// file) is StartEnded, with no dispatch count and no gate effect.
+func (c *Controller) startInfra(ctx context.Context, f queue.Fence, js *jobState, log logger, what string, err error,
+	res dispatch.StartResult) (dispatch.StartResult, error) {
 	log.Error("lifecycle: the start failed", "step", what, "error", err.Error())
 	_, ferr := c.conclude(ctx, f, js, ending{pod: jobpod.PodFacts{NeverStarted: jobpod.NeverStartedCreateRefused}})
-	return dispatch.StartFailed, ferr
+	return res, ferr
+}
+
+// startStopped reads the row again during the start steps (Spec 5.10.1:
+// "A cancel request for a claimed row stops the start steps"). stop is true
+// when the start must end: a cancel request (outcome cancelled) or a row
+// that is no longer claimed. The tokens are revoked before the delete of
+// the Secret (Spec 5.2); secret tells whether the Secret was created.
+//
+// Design choice: a failed read does not stop the start; the cancel scan
+// after the track covers a cancel that this read missed.
+func (c *Controller) startStopped(ctx context.Context, f queue.Fence, js *jobState, log logger, secret bool) (stop bool, res dispatch.StartResult, err error) {
+	a, err := c.o.Queue.GetActive(ctx, js.id)
+	if err != nil {
+		log.Warn("lifecycle: read of the cancel request during the start failed; the cancel scan covers it", "error", err.Error())
+		return false, dispatch.StartOK, nil
+	}
+	if a != nil && a.State == model.JobClaimed && a.Cancel == "" {
+		return false, dispatch.StartOK, nil
+	}
+	if a == nil || a.State != model.JobClaimed {
+		log.Warn("lifecycle: the job left the state claimed during the start")
+		c.revokeTokens(ctx, js)
+		if secret {
+			if derr := c.deleteSecret(ctx, js.podName); derr != nil {
+				log.Warn("lifecycle: delete of the Secret failed", "error", derr.Error())
+			}
+		}
+		return true, dispatch.StartEnded, nil
+	}
+	log.Info("lifecycle: a cancel request stops the start steps")
+	// conclude revokes, then deletes the Secret (Spec 5.1.5 steps 12 and 14).
+	_, err = c.conclude(ctx, f, js, ending{ctrl: cancelFacts(a.Cancel, "")})
+	return true, dispatch.StartEnded, err
 }
 
 // releaseNotLeader: the lease is about to end. The controller releases the
 // claim (Spec 3.3.14) and reports the fence error, so the dispatch stops.
 func (c *Controller) releaseNotLeader(ctx context.Context, f queue.Fence, js *jobState) (dispatch.StartResult, error) {
 	c.revokeTokens(ctx, js)
-	if _, err := c.o.Queue.Release(ctx, f, js.id, false); err != nil && !errors.Is(err, queue.ErrNotLeader) {
+	_, err := c.o.Queue.Release(ctx, f, js.id, false)
+	if _, ok := queue.CancelRequestOf(err); ok {
+		_, err = c.releaseCancelled(ctx, f, js, err)
+	}
+	if err != nil && !errors.Is(err, queue.ErrNotLeader) {
 		c.o.Log.Warn("lifecycle: release at the lease end failed", "job", js.job.ID, "error", err.Error())
 	}
 	return dispatch.StartEnded, queue.ErrNotLeader
+}
+
+// releaseCancelled handles an error of a release. A release of a job with a
+// cancel request changes nothing (queue.ErrCancelRequested): the job ends
+// with cancelled, rule 1 or 2 of Spec 5.9.3, and no retry (Spec 3.3.9,
+// Spec 5.10.1: "A cancel request for a claimed row ends the job with
+// cancelled before the Pod create"). Any other error is returned.
+func (c *Controller) releaseCancelled(ctx context.Context, f queue.Fence, js *jobState, err error) (dispatch.StartResult, error) {
+	req, ok := queue.CancelRequestOf(err)
+	if !ok {
+		return dispatch.StartFailed, err
+	}
+	_, ferr := c.conclude(ctx, f, js, ending{ctrl: cancelFacts(req, "")})
+	return dispatch.StartEnded, ferr
 }
 
 // buildFiles makes the keys of the job Secret (Spec 5.2.5, Spec 5.4). The

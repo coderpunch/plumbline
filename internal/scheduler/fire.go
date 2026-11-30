@@ -197,9 +197,9 @@ func AlwaysReason(cfg *config.Config, res rules.Resolved, st model.RepoStatus) (
 // job of the repository ends, the controller looks at the new status of
 // the repository; if an always scheduler selects it, it enqueues the
 // repository again with not_before = max(now, startedAt +
-// schedulers.alwaysMinInterval). The enqueue is the normal upsert, so the
-// rule adds at most one entry. The finalize path calls it after the
-// finalize transaction committed. It returns the reason, or "" if no
+// schedulers.alwaysMinInterval); a zero startedAt counts as now. The
+// enqueue is the normal upsert, so the rule adds at most one entry. The
+// finalize path calls it after the finalize transaction committed. It returns the reason, or "" if no
 // scheduler applies.
 func (s *Scheduler) AfterJobEnd(ctx context.Context, f leader.Fence, repoID int64, startedAt time.Time) (model.Reason, error) {
 	var reason model.Reason
@@ -221,7 +221,14 @@ func (s *Scheduler) AfterJobEnd(ctx context.Context, f leader.Fence, repoID int6
 		if !ok {
 			return nil
 		}
-		delay := max(startedAt.Add(s.o.Config.Schedulers.AlwaysMinInterval).Sub(s.o.Now()), 0)
+		// U-05: an attempt that never reached Running has no started_at
+		// (zero). Design choice: its start counts as now, so the repository
+		// still waits alwaysMinInterval and does not run again at once.
+		base := startedAt
+		if base.IsZero() {
+			base = s.o.Now()
+		}
+		delay := max(base.Add(s.o.Config.Schedulers.AlwaysMinInterval).Sub(s.o.Now()), 0)
 		if _, err := s.o.Queue.Enqueue(ctx, tx, queue.EnqueueRequest{
 			RepoID: repoID, Reason: string(r),
 			Priority: rules.Priority(s.o.Config, r, res.PriorityOffset, vulnerable),

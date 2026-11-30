@@ -72,6 +72,74 @@ func (v pemValue) read() ([]byte, error) {
 	return os.ReadFile(v.file)
 }
 
+// caPool is the certificate pool of a ca value (Spec 11.8.2, Spec 11.8.3).
+// A file value is read again when it changes (Spec 11.8.5 rule 3), at most
+// once each reloadCheckEvery; a failed read keeps the last good pool.
+// withSystem starts the pool from the system roots (ClientHttpsOptions
+// without replaceSystemCAs).
+type caPool struct {
+	v          pemValue
+	withSystem bool
+
+	mu        sync.Mutex
+	pool      *x509.CertPool
+	stamp     fileStamp
+	lastCheck time.Time
+}
+
+// newCAPool reads the value once; an error stops the start.
+func newCAPool(value string, withSystem bool) (*caPool, error) {
+	v, err := parsePEMValue(value)
+	if err != nil {
+		return nil, err
+	}
+	c := &caPool{v: v, withSystem: withSystem}
+	if err := c.load(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// load reads the value when its file changed. The caller holds c.mu or
+// owns c alone.
+func (c *caPool) load() error {
+	c.lastCheck = time.Now()
+	st, err := c.v.stamp()
+	if err != nil {
+		return err
+	}
+	if c.pool != nil && st == c.stamp {
+		return nil
+	}
+	data, err := c.v.read()
+	if err != nil {
+		return err
+	}
+	pool := x509.NewCertPool()
+	if c.withSystem {
+		sys, err := x509.SystemCertPool()
+		if err != nil {
+			return fmt.Errorf("reading the system CAs: %w", err)
+		}
+		pool = sys
+	}
+	if !pool.AppendCertsFromPEM(bytes.TrimSpace(data)) {
+		return errors.New("no certificate in the value")
+	}
+	c.pool, c.stamp = pool, st
+	return nil
+}
+
+// current returns the pool after a reload check.
+func (c *caPool) current() *x509.CertPool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.v.file != "" && time.Since(c.lastCheck) >= reloadCheckEvery {
+		_ = c.load() // a failed read keeps the last good pool
+	}
+	return c.pool
+}
+
 // CertSource holds one certificate and its key and loads them again when a
 // file changes (Spec 11.8.5 rule 3): a cert-manager renewal needs no
 // restart. A source whose load failed keeps the last good certificate and
@@ -224,51 +292,46 @@ type HTTPS struct {
 }
 
 // ServerHTTPS builds the TLS of a ServerHttpsConfig (Spec 11.8.2):
-// baseConfig for clients without SNI or for all clients without SNIConfig;
-// SNIConfig by server name, and a handshake with an unknown name fails when
-// there is no baseConfig, as in EE. requestCert with rejectUnauthorized
-// needs a client certificate; requestCert alone verifies an optional one.
-// The default minimum is TLS 1.2 (design decision of Spec 11.8.2).
+// baseConfig serves the clients without SNI, or all clients when there is no
+// SNIConfig. With SNIConfig, a name of SNIConfig gets its options and the
+// listener refuses a handshake with an unknown name, as in EE (also when
+// baseConfig exists). requestCert with rejectUnauthorized needs a client
+// certificate; requestCert alone verifies an optional one. The client CA
+// (ca) is read again when its file changes (Spec 11.8.5 rule 3). The
+// default minimum is TLS 1.2 (design decision of Spec 11.8.2).
 func ServerHTTPS(c *config.ServerHTTPSConfig) (*HTTPS, error) {
 	if c == nil || (c.BaseConfig == nil && len(c.SNIConfig) == 0) {
 		return nil, errors.New("server: the HTTPS configuration needs baseConfig or SNIConfig")
 	}
 	out := &HTTPS{}
-	build := func(name string, o config.TLSServerOptions) (*tls.Config, error) {
+	build := func(name string, o config.TLSServerOptions) (*serverOptions, error) {
 		src, err := newCertSource(o.Cert, o.Key)
 		if err != nil {
 			return nil, fmt.Errorf("%s.%w", name, err)
 		}
 		out.Sources = append(out.Sources, src)
-		tc := &tls.Config{
+		so := &serverOptions{tc: &tls.Config{
 			GetCertificate: src.Certificate,
 			MinVersion:     tlsVersion(o.MinVersion, tls.VersionTLS12),
 			MaxVersion:     tlsVersion(o.MaxVersion, 0),
-		}
+		}}
 		if o.CA != "" {
-			v, err := parsePEMValue(o.CA)
+			ca, err := newCAPool(o.CA, false)
 			if err != nil {
 				return nil, fmt.Errorf("%s.ca: %w", name, err)
 			}
-			pemCA, err := v.read()
-			if err != nil {
-				return nil, fmt.Errorf("%s.ca: %w", name, err)
-			}
-			pool := x509.NewCertPool()
-			if !pool.AppendCertsFromPEM(pemCA) {
-				return nil, fmt.Errorf("%s.ca: no certificate in the value", name)
-			}
-			tc.ClientCAs = pool
+			so.ca = ca
+			so.tc.ClientCAs = ca.current()
 		}
 		switch {
 		case o.RequestCert && o.RejectUnauthorized:
-			tc.ClientAuth = tls.RequireAndVerifyClientCert
+			so.tc.ClientAuth = tls.RequireAndVerifyClientCert
 		case o.RequestCert:
-			tc.ClientAuth = tls.VerifyClientCertIfGiven
+			so.tc.ClientAuth = tls.VerifyClientCertIfGiven
 		}
-		return tc, nil
+		return so, nil
 	}
-	var base *tls.Config
+	var base *serverOptions
 	if c.BaseConfig != nil {
 		b, err := build("baseConfig", *c.BaseConfig)
 		if err != nil {
@@ -276,27 +339,54 @@ func ServerHTTPS(c *config.ServerHTTPSConfig) (*HTTPS, error) {
 		}
 		base = b
 	}
-	sni := map[string]*tls.Config{}
+	sni := map[string]*serverOptions{}
 	for name, o := range c.SNIConfig {
-		tc, err := build("SNIConfig."+name, o)
+		so, err := build("SNIConfig."+name, o)
 		if err != nil {
 			return nil, err
 		}
-		sni[strings.ToLower(name)] = tc
+		sni[strings.ToLower(name)] = so
 	}
 	out.Config = &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
-			if tc, ok := sni[strings.ToLower(h.ServerName)]; ok {
-				return tc, nil
+			var so *serverOptions
+			switch {
+			case h.ServerName == "":
+				so = base
+			case sni[strings.ToLower(h.ServerName)] != nil:
+				so = sni[strings.ToLower(h.ServerName)]
+			case len(sni) == 0:
+				so = base
 			}
-			if base != nil {
-				return base, nil
+			if so == nil {
+				if h.ServerName == "" {
+					return nil, errors.New("server: a client without SNI and no baseConfig")
+				}
+				return nil, fmt.Errorf("server: unknown server name %q", h.ServerName)
 			}
-			return nil, fmt.Errorf("server: unknown server name %q", h.ServerName)
+			return so.config(), nil
 		},
 	}
 	return out, nil
+}
+
+// serverOptions is one entry of a ServerHttpsConfig: its TLS and its
+// client CA pool, if any.
+type serverOptions struct {
+	tc *tls.Config
+	ca *caPool
+}
+
+// config returns the TLS of the handshake: with a ca value a copy with the
+// current client CA pool.
+func (s *serverOptions) config() *tls.Config {
+	if s.ca == nil {
+		return s.tc
+	}
+	tc := s.tc.Clone()
+	tc.ClientCAs = s.ca.current()
+	return tc
 }
 
 // ClientTLS builds the TLS of the outbound HTTPS of a role from
@@ -305,43 +395,36 @@ func ServerHTTPS(c *config.ServerHTTPSConfig) (*HTTPS, error) {
 // client certificate. Verification is always on (EE-235). nil gives the
 // system roots.
 func ClientTLS(c *config.ClientHTTPSConfig) (*tls.Config, error) {
+	tc, _, err := clientTLS(c)
+	return tc, err
+}
+
+// clientTLS is ClientTLS; it also returns the ca pool, or nil without ca.
+func clientTLS(c *config.ClientHTTPSConfig) (*tls.Config, *caPool, error) {
 	tc := &tls.Config{MinVersion: tls.VersionTLS12}
 	if c == nil {
-		return tc, nil
+		return tc, nil, nil
 	}
+	var ca *caPool
 	if c.CA != "" {
-		pool := x509.NewCertPool()
-		if !c.ReplaceSystemCAs {
-			sys, err := x509.SystemCertPool()
-			if err != nil {
-				return nil, fmt.Errorf("server: reading the system CAs: %w", err)
-			}
-			pool = sys
-		}
-		v, err := parsePEMValue(c.CA)
+		p, err := newCAPool(c.CA, !c.ReplaceSystemCAs)
 		if err != nil {
-			return nil, fmt.Errorf("ca: %w", err)
+			return nil, nil, fmt.Errorf("ca: %w", err)
 		}
-		data, err := v.read()
-		if err != nil {
-			return nil, fmt.Errorf("ca: %w", err)
-		}
-		if !pool.AppendCertsFromPEM(bytes.TrimSpace(data)) {
-			return nil, errors.New("ca: no certificate in the value")
-		}
-		tc.RootCAs = pool
+		ca = p
+		tc.RootCAs = p.current()
 	}
 	if c.Cert != "" {
 		src, err := newCertSource(c.Cert, c.Key)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := src.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		tc.GetClientCertificate = src.ClientCertificate
 	}
-	return tc, nil
+	return tc, ca, nil
 }
 
 // ClientTimeout bounds one outbound call of a role.
@@ -353,12 +436,59 @@ const ClientTimeout = 30 * time.Second
 // HTTPClient returns the outbound client of a role with the TLS of
 // ClientTLS. The proxy variables HTTP_PROXY, HTTPS_PROXY and NO_PROXY apply
 // (Spec 9.3, EE-012).
+//
+// A ca file value is read again when it changes (Spec 11.8.5 rule 3): Go has
+// no per-handshake hook for the roots of a client, so the client then uses a
+// transport that it builds again with the new roots.
 func HTTPClient(c *config.ClientHTTPSConfig) (*http.Client, error) {
-	tc, err := ClientTLS(c)
+	tc, ca, err := clientTLS(c)
 	if err != nil {
 		return nil, err
 	}
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.TLSClientConfig = tc
-	return &http.Client{Transport: t, Timeout: ClientTimeout}, nil
+	if ca == nil || ca.v.file == "" {
+		return &http.Client{Transport: t, Timeout: ClientTimeout}, nil
+	}
+	return &http.Client{Transport: &reloadTransport{ca: ca, cur: t, roots: tc.RootCAs}, Timeout: ClientTimeout}, nil
+}
+
+// reloadTransport is the transport of a client whose ca is a file: it
+// builds a new transport with the current roots when the file changed, and
+// closes the idle connections of the old one. Verification stays on
+// (EE-235).
+type reloadTransport struct {
+	ca *caPool
+
+	mu    sync.Mutex
+	cur   *http.Transport
+	roots *x509.CertPool
+}
+
+func (r *reloadTransport) transport() *http.Transport {
+	roots := r.ca.current()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if roots != r.roots {
+		old := r.cur
+		t := old.Clone()
+		t.TLSClientConfig = old.TLSClientConfig.Clone()
+		t.TLSClientConfig.RootCAs = roots
+		r.cur, r.roots = t, roots
+		old.CloseIdleConnections()
+	}
+	return r.cur
+}
+
+// RoundTrip implements http.RoundTripper.
+func (r *reloadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return r.transport().RoundTrip(req)
+}
+
+// CloseIdleConnections lets http.Client.CloseIdleConnections reach the
+// current transport.
+func (r *reloadTransport) CloseIdleConnections() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cur.CloseIdleConnections()
 }

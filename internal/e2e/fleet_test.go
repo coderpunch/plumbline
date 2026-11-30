@@ -303,7 +303,7 @@ func (f *fleet) start(name string, role config.Role, mod func(*roles.Deps)) *run
 	conn := dbtest.URLAs(f.t, f.db, dbRole[role])
 	var mu sync.Mutex
 	d := roles.Deps{
-		Config: cfg, Log: log, Version: "1.0.0-e2e", Replica: name, Registry: r.registry, ConfigSHA256: "e2e",
+		Config: cfg, Log: log, Redactor: out, Version: "1.0.0-e2e", Replica: name, Registry: r.registry, ConfigSHA256: "e2e",
 		OpenPool: func(ctx context.Context) (*pgxpool.Pool, error) {
 			return store.Open(ctx, store.Options{ConnString: conn, MaxConns: 8, StartRetry: time.Second})
 		},

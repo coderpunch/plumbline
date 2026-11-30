@@ -2,6 +2,7 @@ package github
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/coderpunch/plumbline/internal/model"
@@ -358,6 +359,12 @@ func TestEventMapPreRules(t *testing.T) {
 		{"disabled minimal: row 18 ignored", ev(EventPush, "", push("refs/heads/main", human, files("go.mod"))), disabled, cfg,
 			ign(RuleDisabledMinimal)},
 		{"disabled minimal: fail open maps", ev(EventPush, "", push("refs/heads/main", human, platform.Commit{})), disabled, cfg,
+			enq(model.ReasonMainCommit, RulePushFailOpen)},
+		// Spec 4.5.7 rule 7: a base-branch push without a complete file list
+		// maps (fail open), also when a listed commit touches a package file.
+		{"disabled minimal: fail open with a package file maps", ev(EventPush, "", push("refs/heads/main", human, files("go.mod"), platform.Commit{})), disabled, cfg,
+			enq(model.ReasonMainCommit, RulePushFailOpen)},
+		{"disabled minimal: 2048 commits with a package file maps", ev(EventPush, "", push("refs/heads/main", human, slices.Repeat([]platform.Commit{files("go.mod")}, maxPushCommits)...)), disabled, cfg,
 			enq(model.ReasonMainCommit, RulePushFailOpen)},
 		{"disabled minimal: pr ignored", ev(EventPullRequest, "synchronize", pr(human, botA, "renovate/x", "open", nil)), disabled, cfg,
 			ign(RuleDisabledMinimal)},

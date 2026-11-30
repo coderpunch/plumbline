@@ -1,6 +1,7 @@
 package jobconfig
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -707,5 +708,20 @@ func TestWrapperIsTheSpecScript(t *testing.T) {
 	}
 	if string(script) != string(m[1]) {
 		t.Error("images/job/plumbline-job.sh differs from the script of Spec 5.3.4")
+	}
+}
+
+// TestCATwoCertificates (UT-06, Spec 5.2.5): the key ca.crt holds the PEM
+// text of the internal CA file byte for byte, also with two certificates
+// (the old and the new CA during a rotation).
+func TestCATwoCertificates(t *testing.T) {
+	files := baseFiles()
+	b := load(t, baseYAML, files)
+	j := testJob(t, b, files)
+	j.CA = []byte("-----BEGIN CERTIFICATE-----\nMIIBold\n-----END CERTIFICATE-----\n" +
+		"-----BEGIN CERTIFICATE-----\nMIIBnew\n-----END CERTIFICATE-----\n")
+	f, _ := build(t, b, j)
+	if got := f.SecretData()[KeyCA]; !bytes.Equal(got, j.CA) {
+		t.Fatalf("ca.crt =\n%s\nwant\n%s", got, j.CA)
 	}
 }

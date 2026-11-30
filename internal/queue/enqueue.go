@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -65,8 +66,12 @@ func enqueue(ctx context.Context, tx pgx.Tx, r EnqueueRequest) (EnqueueResult, e
 		res               EnqueueResult
 		inserted, changed bool
 	)
-	err := tx.QueryRow(ctx, enqueueSQL, uuid.New(), r.RepoID, r.Reason, r.Priority,
-		textArray(r.CheckedBranches), seconds(r.Delay), nullText(r.RequestedBy), nullText(r.TriggerRef),
+	branches, err := sortedBranches(ctx, tx, r.CheckedBranches)
+	if err != nil {
+		return EnqueueResult{}, err
+	}
+	err = tx.QueryRow(ctx, enqueueSQL, uuid.New(), r.RepoID, r.Reason, r.Priority,
+		branches, seconds(r.Delay), nullText(r.RequestedBy), nullText(r.TriggerRef),
 	).Scan(&res.JobID, &inserted, &changed)
 	if err != nil {
 		return EnqueueResult{}, err
@@ -85,6 +90,31 @@ func enqueue(ctx context.Context, tx pgx.Tx, r EnqueueRequest) (EnqueueResult, e
 		return EnqueueResult{}, err
 	}
 	return res, nil
+}
+
+// sortBranchesSQL sorts a list and drops its duplicates with the same
+// expression as the update path of enqueueSQL, so the order follows the
+// collation of the database in both paths.
+const sortBranchesSQL = `SELECT ARRAY(SELECT DISTINCT b FROM unnest($1::text[]) AS b ORDER BY b)`
+
+// sortedBranches is $5 of the enqueue: the list sorted and without
+// duplicates, and an empty array for none. Spec 3.3.2: "The checkedBranches
+// lists merge into one sorted list without duplicates". The update path of
+// the statement writes this form; the insert stores $5 as it is. Thus,
+// without this step, the next equal request reports a change.
+//
+// Design choice: the sort runs in the database (one more statement, only
+// for a list of two or more), because the order of ORDER BY depends on the
+// collation of the database and a Go sort uses the byte order.
+func sortedBranches(ctx context.Context, tx pgx.Tx, b []string) ([]string, error) {
+	if len(b) < 2 {
+		return slices.Clone(textArray(b)), nil
+	}
+	var out []string
+	if err := tx.QueryRow(ctx, sortBranchesSQL, b).Scan(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ActiveCounts implements Queue (Spec 3.3.5). A nil tx reads from the pool.

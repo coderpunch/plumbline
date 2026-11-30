@@ -149,6 +149,15 @@ func TestDecodeStrict(t *testing.T) {
 		{"not json", `repository=a`, 0, CodeInvalidBody},
 		{"wrong type", `{"repository":1}`, 0, CodeInvalidBody},
 		{"too large", `{"repository":"a/b"}`, 5, CodeBodyTooLarge},
+		// Spec 7.2 "Extension fields": the keys of a strict schema are
+		// case-sensitive (JSON Schema); encoding/json alone is not.
+		{"key differs in case", `{"Repository":"a/b"}`, 0, CodeInvalidBody},
+		{"key in upper case", `{"REPOSITORY":"a/b"}`, 0, CodeInvalidBody},
+		// Spec 7.5, Spec 7.3.4: a body that is not an object is refused.
+		{"null", `null`, 0, CodeInvalidBody},
+		{"null with space", ` null `, 0, CodeInvalidBody},
+		{"array", `[]`, 0, CodeInvalidBody},
+		{"string", `"a/b"`, 0, CodeInvalidBody},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -165,6 +174,48 @@ func TestDecodeStrict(t *testing.T) {
 				t.Fatalf("err %v, want %s", err, c.code)
 			}
 		})
+	}
+}
+
+// TestDecodeStrictNested checks the case-sensitive keys of Spec 7.2 in a
+// nested object, a pointer to an object, a slice of objects, a field
+// without a tag, an embedded struct and a field with the tag "-".
+func TestDecodeStrictNested(t *testing.T) {
+	type disk struct {
+		Source string `json:"source"`
+	}
+	type Base struct {
+		Kind string `json:"kind"`
+	}
+	type body struct {
+		Base
+		Plain  string
+		Disks  []disk `json:"disks"`
+		One    *disk  `json:"one,omitempty"`
+		Hidden string `json:"-"`
+	}
+	for _, c := range []struct {
+		body string
+		ok   bool
+	}{
+		{`{"kind":"a","Plain":"p","disks":[{"source":"/dev/vda"}],"one":{"source":"x"}}`, true},
+		{`{"disks":null,"one":null}`, true},
+		{`{"Kind":"a"}`, false},
+		{`{"plain":"p"}`, false},
+		{`{"disks":[{"Source":"/dev/vda"}]}`, false},
+		{`{"disks":[null]}`, false},
+		{`{"disks":[{"source":"a"},{"SOURCE":"b"}]}`, false},
+		{`{"one":{"Source":"x"}}`, false},
+		{`{"Hidden":"h"}`, false},
+		{`{"-":"h"}`, false},
+		{`{"Base":{"kind":"a"}}`, false},
+	} {
+		var v body
+		err := DecodeStrictBytes([]byte(c.body), &v)
+		var e *Error
+		if c.ok != (err == nil) || (err != nil && (!errors.As(err, &e) || e.Code != CodeInvalidBody)) {
+			t.Errorf("%s: err %v", c.body, err)
+		}
 	}
 }
 

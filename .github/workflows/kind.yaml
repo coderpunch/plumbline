@@ -1,5 +1,6 @@
-# The kind tests of Plumbline spec Section 13.2: KT-01, KT-03, KT-04, KT-07
-# and ST-07 on a kind cluster (test/kind/README.md). Each action is pinned by
+# The kind tests of Plumbline spec Section 13.2: KT-01 to KT-04, KT-07, ST-07
+# and SP-16 on one kind cluster with one control-plane node and three worker
+# nodes for jobs (Section 13.1.2; test/kind/README.md). Each action is pinned by
 # its commit SHA; the comment names the version tag. Each tool has an exact
 # version and a SHA-256 check (Section 11.10.2).
 #
@@ -36,7 +37,7 @@ env:
 
 jobs:
   kind:
-    name: kind tests (KT-01, KT-03, KT-04, KT-07, ST-07)
+    name: kind tests (KT-01 to KT-04, KT-07, ST-07, SP-16)
     # A GitHub-hosted runner: kind needs a Docker daemon that can run
     # privileged nested containers, which the ARC Kata runners do not offer.
     runs-on: ubuntu-24.04
@@ -67,6 +68,11 @@ jobs:
           echo "${KUBECTL_SHA256}  $RUNNER_TEMP/kubectl" | sha256sum -c -
           install -m 0755 "$RUNNER_TEMP/kubectl" "$bin/kubectl"
           echo "$bin" >> "$GITHUB_PATH"
+      - name: Raise the inotify limits for four kind nodes
+        # Each kind node runs systemd, the kubelet and containerd, which use
+        # inotify instances; the runner default of 128 is too low for four
+        # nodes (kind known issue "Pod errors due to too many open files").
+        run: sudo sysctl -w fs.inotify.max_user_instances=512 fs.inotify.max_user_watches=524288
       - name: Create the cluster and install Plumbline
         run: test/kind/setup.sh
       - name: Compile the kind tests
@@ -77,6 +83,7 @@ jobs:
         if: failure()
         run: |
           ctx=kind-plumbline-kt
+          kubectl --context "$ctx" get nodes -o wide || true
           kubectl --context "$ctx" get pods -A -o wide || true
           kubectl --context "$ctx" -n plumbline-jobs get events --sort-by=.lastTimestamp || true
           kubectl --context "$ctx" -n plumbline-system logs -l app.kubernetes.io/name=plumbline-controller --tail=400 --prefix || true
