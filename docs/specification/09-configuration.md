@@ -159,7 +159,7 @@ retention: {}
 | `server.requestLogger` | `bool` | `false` | `PLUMBLINE_REQUEST_LOGGER_ENABLED` | Each inbound API request at level `debug`, without credentials (EE-101) |
 | `server.leaderLease.ttl` | `duration` | `15s` (initial) | `PLUMBLINE_SERVER_LEADER_LEASE_TTL` | ADR-005, U-18 |
 | `server.leaderLease.renewEvery` | `duration` | `5s` (initial) | `PLUMBLINE_SERVER_LEADER_LEASE_RENEW_EVERY` | Must be less than half of `ttl` |
-| `server.shutdownGrace` | `duration` | `20s` (initial) | `PLUMBLINE_SERVER_SHUTDOWN_GRACE` | Time to finish open HTTP requests after `SIGTERM`. Job Pods do not depend on it (U-15). |
+| `server.shutdownGrace` | `duration` | `20s` (initial) | `PLUMBLINE_SERVER_SHUTDOWN_GRACE` | Time to finish open HTTP requests after `SIGTERM`. It includes the drain delay of Section 10.1.4. Job Pods do not depend on it (U-15). |
 
 ### `database`
 
@@ -269,7 +269,7 @@ Plumbline refuses the names `RENOVATE_X_EXEC_GPID_HANDLE` and `RENOVATE_X_MERGE_
 
 The wrapper sets five names for the internal CA at run time: `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS` (ADR-027, [Section 5.3](05-execution.md)). They are fixed names of the wrapper. They are not on the allowlist, so `env` and `tenants[].jobEnvFile` cannot set them.
 
-Plumbline also refuses, in `env` and in `tenants[].jobEnvFile`, each `RENOVATE_X_*` name that the pinned CLI converts to a configuration option. In the current CLI, these names are `RENOVATE_X_AUTODISCOVER_REPO_SORT`, `RENOVATE_X_AUTODISCOVER_REPO_ORDER`, `RENOVATE_X_DOCKER_MAX_PAGES`, `RENOVATE_X_DELETE_CONFIG_FILE`, `RENOVATE_X_S3_ENDPOINT`, `RENOVATE_X_S3_PATH_STYLE`, `RENOVATE_X_MERGE_CONFIDENCE_API_BASE_URL`, `RENOVATE_X_MERGE_CONFIDENCE_SUPPORTED_DATASOURCES` and `RENOVATE_X_REPO_CACHE_FORCE_LOCAL` (renovate/lib/workers/global/config/parse/env.ts:L159-L189). The reason: the CLI merges the environment configuration over the file configuration (renovate/lib/workers/global/config/parse/index.ts:L109-L123). Thus, such a name can change a key of `config.json` that Section 5.4 fixes. Set such an option in `pools[].renovateConfig` instead, if Section 9.5 allows it. The CI test of Section 9.5 checks the list at each CLI update.
+Plumbline also refuses, in `env` and in `tenants[].jobEnvFile`, each `RENOVATE_X_*` name that the pinned CLI converts to a configuration option. In the current CLI, these names are `RENOVATE_X_AUTODISCOVER_REPO_SORT`, `RENOVATE_X_AUTODISCOVER_REPO_ORDER`, `RENOVATE_X_DOCKER_MAX_PAGES`, `RENOVATE_X_DELETE_CONFIG_FILE`, `RENOVATE_X_S3_ENDPOINT`, `RENOVATE_X_S3_PATH_STYLE`, `RENOVATE_X_MERGE_CONFIDENCE_API_BASE_URL`, `RENOVATE_X_MERGE_CONFIDENCE_SUPPORTED_DATASOURCES` and `RENOVATE_X_REPO_CACHE_FORCE_LOCAL` (renovate/lib/workers/global/config/parse/env.ts:L159-L189). The reason: the CLI merges the environment configuration over the file configuration (renovate/lib/workers/global/config/parse/index.ts:L109-L123). Thus, such a name can change a key of `config.json` that Section 5.4 fixes. Set such an option in `pools[].renovateConfig` instead, if Section 9.5 allows it. `tools/renovate-schema` reads these names from `dist/workers/global/config/parse/env.js` of the pinned CLI image into `internal/config/renovate/cli-names-extract.json`. CI makes the file again and fails on a difference, and a test fails when the refused list does not match it.
 
 ### `queues`
 
@@ -344,8 +344,8 @@ Rules change settings for a set of repositories (ADR-016). For each field, the r
 | `depot.http.forwardProxy.enabled` | `bool` | `false` | — | Phase 2 only ([Section 6.11](06-depot.md)) |
 | `depot.state.enabled` | `bool` | `true` | `PLUMBLINE_DEPOT_STATE_ENABLED` | L3 repository cache |
 | `depot.state.maxBytes` | `quantity` | `32Mi` (initial) | `PLUMBLINE_DEPOT_STATE_MAX_BYTES` | Body cap of `PUT /job/v1/repo-cache` (Section 7.5) |
-| `depot.state.restoreTimeout` | `duration` | `30s` (initial) | `PLUMBLINE_DEPOT_STATE_RESTORE_TIMEOUT` | Section 6.2 |
-| `depot.state.uploadAttempts` | `int` | `3` (initial) | `PLUMBLINE_DEPOT_STATE_UPLOAD_ATTEMPTS` | Section 6.2 |
+| `depot.state.restoreTimeout` | `duration` | `30s` (initial) | `PLUMBLINE_DEPOT_STATE_RESTORE_TIMEOUT` | Section 6.2. The job gets it as `PLUMBLINE_CACHE_RESTORE_TIMEOUT` ([Section 5.3](05-execution.md)). |
+| `depot.state.uploadAttempts` | `int` | `3` (initial) | `PLUMBLINE_DEPOT_STATE_UPLOAD_ATTEMPTS` | Section 6.2. The job gets it as `PLUMBLINE_CACHE_UPLOAD_ATTEMPTS` ([Section 5.3](05-execution.md)). |
 | `depot.mergeConfidence.enabled` | `bool` | `false` | `PLUMBLINE_DEPOT_MERGE_CONFIDENCE_ENABLED` | Global switch of the pass-through to Mend (OD-4, ADR-024). Off unless set (U-50). |
 | `depot.mergeConfidence.upstream` | `url` | `https://developer.mend.io/` | `PLUMBLINE_MERGE_CONFIDENCE_ENDPOINT` | The CLI default endpoint (renovate/lib/config/options/index.ts:L163-L170) |
 | `depot.mergeConfidence.keyFile` | `path` | `/etc/plumbline/mc/key` | `PLUMBLINE_MC_KEY_FILE` | The Mend key of the owner. Only `depot-http` mounts it. It never enters a job VM (OD-4). |
@@ -916,10 +916,14 @@ The configuration in the repository (for example `renovate.json`) applies after 
 | --- | --- | --- |
 | A fixed key of Section 5.4 | Refused in every layer | design.md Part C.6 |
 | `redisUrl`, `autodiscoverFilter`, `containerbaseDir`, `dryRun`, `writeDiscoveredRepos`, `dockerSidecarImage` | Refused in every layer | Section 5.4 |
+| `globalExtends` | Refused in every layer. The CLI reads its presets as global configuration, so the content of the preset repository could set exec options and internal-host grants past the pool-only rule (Section 11.2.1, TM-23). | Design decision |
+| `inheritConfigTrusted` | Refused in every layer. The host rules of the inherited configuration repository could then grant internal hosts against the fixed key `internalHostAccess: block` (Section 5.4.4, ADR-010). | Design decision |
 | `allowedCommands`, `allowShellExecutorForPostUpgradeCommands`, `allowScripts`, `allowPlugins`, `allowedUnsafeExecutions`, `exposeAllEnv`, `allowedEnv`, `customEnvVariables`, `detectHostRulesFromEnv`, `allowCustomCrateGitRegistries`, `allowCustomJuliaRegistries` | Pool layer only (exec options) | ADR-016; Section 5.4 |
-| `token`, `password` or `username` in a `hostRules` entry | Refused in every layer. Credentials come from the files of Section 9.3. | Section 5.4 |
-| `secrets`, `privateKey`, `privateKeyOld`, `npmToken`, `npmrc` | Refused in every layer. Use the tenant files. | Design decision: the ConfigMap is not secret. |
+| `token`, `password`, `username` or `httpsPrivateKey` in a `hostRules` entry | Refused in every layer. Credentials come from the files of Section 9.3. | Section 5.4 |
+| `secrets`, `privateKey`, `privateKeyOld`, `npmToken`, `npmrc`, `gitPrivateKey`, `gitPrivateKeyPassphrase` | Refused in every layer. Use the tenant files. | Design decision: the ConfigMap is not secret. |
 | `binarySource` | Fixed by the pool image: `install`, or `global` for `imageVariant: full` | Section 5.4 |
+
+No tenant file holds `gitPrivateKey` in version 1, so commit signing is not available in version 1. A later version can add a tenant file for it with its own design. (Design decision.)
 
 A pool with `allowedCommands` or `allowedUnsafeExecutions` that is not empty, or with `allowScripts: true` or `allowPlugins: true`, is an exec pool. It must set `depot.kv` to `ro` or `off` (ADR-009, Q6, Section 5.4).
 
@@ -927,7 +931,7 @@ A CI test of the Plumbline repository compares the list of exec options with the
 
 ### Checks
 
-1. **Structure.** Plumbline checks each `renovateConfig` against `renovate-global-schema.json` of the CLI version of the release. Renovate generates this file (renovate/tools/generate-schema.ts:L24-L27). Plumbline uses it as data (ADR-018). The check covers the top-level options, their types and their enums, and the keys inside `force`. It refuses an unknown option, because the root of the schema has no `additionalProperties: false`. The server embeds only a derived extract of the file. The extract has the JSON types and the enum of each top-level option. It also marks each option whose value is a whole configuration (`force`). A script in `tools/` makes the extract from the pinned job base image, and CI fails on a difference ([Section 5.3.6](05-execution.md)). (Design decision.)
+1. **Structure.** Plumbline checks each `renovateConfig` against `renovate-global-schema.json` of the CLI version of the release. Renovate generates this file (renovate/tools/generate-schema.ts:L24-L27). Plumbline uses it as data (ADR-018). The check covers the top-level options, their types and their enums, and the keys inside `force`. It refuses an unknown option, because the root of the schema has no `additionalProperties: false`. The server embeds only a derived extract of the file. The extract has the JSON types and the enum of each top-level option. It also marks each option whose value is a whole configuration (`force`). A script in `tools/` makes the extract from the pinned job base image, and CI fails on a difference ([Section 5.3.6](05-execution.md)). The same script also writes `cli-names-extract.json`, which holds the datasource names (keys of `dist/modules/datasource/api.js`) and the converted `RENOVATE_X_*` names. (Design decision.)
 2. **Policy.** Plumbline applies the table above.
 3. **Meaning.** The configuration check job of [Section 5.16](05-execution.md) runs `renovate-config-validator` for each pool (ADR-025, ADR-002). Section 5.16 owns the check configuration, the pool checksum, the states and the retries. This part does not copy them. The gate `config-check` holds a pool until the check of its current checksum has the state `passed`. The states `failed` and `error` raise the alert `PlumblineConfigCheckFailed` ([Section 10.5](10-operations.md)).
 

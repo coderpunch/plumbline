@@ -421,8 +421,11 @@ func TestZeroInitFromRoleStart(t *testing.T) {
 			{"plumbline_events_dropped_total", map[string]string{"stream": "raw", "sink": "kafka"}, 1, 0},
 			{"plumbline_events_dropped_total", map[string]string{"stream": "typed"}, 0, 0},
 			{"plumbline_events_published_total", nil, 2 * 2, 0},
-			{"plumbline_tasks_total", map[string]string{"result": "retried"}, 2, 0},
-			{"plumbline_tasks_total", nil, 2 * 4, 0},
+			// D-12: type x action of the executor api x result.
+			{"plumbline_tasks_total", map[string]string{"result": "retried"}, 2 * 6, 0},
+			{"plumbline_tasks_total", map[string]string{"type": "internal", "action": "ingest", "result": "failed"}, 1, 0},
+			{"plumbline_tasks_total", map[string]string{"action": "app-sync"}, 0, 0},
+			{"plumbline_tasks_total", nil, 2 * 6 * 4, 0},
 			{"plumbline_ingest_total", nil, 4 * 7, 0},
 			{"plumbline_ingest_bytes_total", nil, 4, 0},
 			{"plumbline_repo_cache_requests_total", nil, 2, 0},
@@ -525,8 +528,11 @@ func TestControllerLease(t *testing.T) {
 		{"plumbline_jobs_active", nil, 1, 3},
 		// D-2 and D-3 (Spec 10.4.5): the task results of the controller and
 		// the counter of the alert PlumblineWrapperInputRefused (Spec 10.5.2).
-		{"plumbline_tasks_total", map[string]string{"result": "retried"}, 2, 0},
-		{"plumbline_tasks_total", nil, 2 * 4, 0},
+		// D-12: type x action of the executor controller x result.
+		{"plumbline_tasks_total", map[string]string{"result": "retried"}, 2 * 6, 0},
+		{"plumbline_tasks_total", map[string]string{"type": "internal", "action": "retention", "result": "failed"}, 1, 0},
+		{"plumbline_tasks_total", map[string]string{"action": "ingest"}, 0, 0},
+		{"plumbline_tasks_total", nil, 2 * 6 * 4, 0},
 		{"plumbline_job_wrapper_input_refused_total", nil, nPools, 0},
 		{"plumbline_job_wrapper_input_refused_total", map[string]string{"pool": "untrusted"}, 1, 0},
 	})

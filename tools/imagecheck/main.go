@@ -8,7 +8,7 @@
 //
 // Usage:
 //
-//	imagecheck -layout DIR [-platforms linux/amd64,linux/arm64] [-label key=value ...]
+//	imagecheck -layout DIR [-platforms linux/amd64,linux/arm64] [-label key=value ...] [-require-index]
 //
 // On success it prints the digest of the single entry of index.json on stdout,
 // the digest that crane push gives for the same layout. Exit codes: 0 accepted,
@@ -105,6 +105,11 @@ type Options struct {
 	Platforms []string
 	// Labels must be present with these values in each image.
 	Labels map[string]string
+	// RequireIndex refuses a layout whose single entry is not an image
+	// index. The job images are pinned by an index digest, and the
+	// controller reads the OCI index, the linux/amd64 manifest and the image
+	// configuration (Spec 5.3.2 step 1, Spec 9.2, Spec 10.9.1, Spec 12.10).
+	RequireIndex bool
 }
 
 // Check reads the OCI layout in dir and applies the stub rule and opts. It
@@ -131,6 +136,11 @@ func Check(dir string, opts Options) (string, error) {
 		return "", fmt.Errorf("the layout has no image")
 	}
 	var problems []string
+	if mt := top.Manifests[0].MediaType; opts.RequireIndex && mt != mediaOCIIndex && mt != mediaDockerList {
+		problems = append(problems, fmt.Sprintf(
+			"the entry %s of index.json has the media type %q: it is not an image index, and the image must be pinned by an index digest (Spec 5.3.2)",
+			top.Manifests[0].Digest, mt))
+	}
 	for _, img := range images {
 		// Spec 5.3.6: the release workflow refuses to push an image with the
 		// label plumbline.h3x.cat/stub="true". Design choice: any value of the
@@ -278,14 +288,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	platforms := fs.String("platforms", "", "exact comma-separated platform set, for example linux/amd64,linux/arm64")
 	labels := labelFlags{}
 	fs.Var(labels, "label", "required label key=value (repeatable)")
+	requireIndex := fs.Bool("require-index", false, "refuse a layout whose entry is not an image index")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *layout == "" || fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: imagecheck -layout DIR [-platforms LIST] [-label key=value ...]")
+		fmt.Fprintln(stderr, "usage: imagecheck -layout DIR [-platforms LIST] [-label key=value ...] [-require-index]")
 		return 2
 	}
-	opts := Options{Labels: labels}
+	opts := Options{Labels: labels, RequireIndex: *requireIndex}
 	if *platforms != "" {
 		opts.Platforms = strings.Split(*platforms, ",")
 	}

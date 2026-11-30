@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -729,5 +730,47 @@ func TestChartValuesDocumented(t *testing.T) {
 		if len(keys) < 10 {
 			t.Errorf("%s: only %d keys", chart, len(keys))
 		}
+	}
+}
+
+// TestCIRequiredValuesStep runs the run script of the CI step "The chart
+// plumbline refuses a render without the required values" (job charts of
+// .github/workflows/ci.yml) as CI runs it. The step must pass with the chart
+// as it is, so that a change of the chart defaults cannot break the merge
+// gate ci-ok unnoticed (Spec 13.1.5, Spec 10.9.4).
+func TestCIRequiredValuesStep(t *testing.T) {
+	helm := helmBinary(t)
+	const stepName = "The chart plumbline refuses a render without the required values"
+	raw, err := os.ReadFile("../.github/workflows/ci.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wf struct {
+		Env  map[string]string `json:"env"`
+		Jobs map[string]struct {
+			Steps []struct {
+				Name string `json:"name"`
+				Run  string `json:"run"`
+			} `json:"steps"`
+		} `json:"jobs"`
+	}
+	if err := yaml.Unmarshal(raw, &wf); err != nil {
+		t.Fatal(err)
+	}
+	script := ""
+	for _, s := range wf.Jobs["charts"].Steps {
+		if s.Name == stepName {
+			script = s.Run
+		}
+	}
+	if script == "" || wf.Env["TEST_IMAGE_TAG"] == "" {
+		t.Fatalf("job charts has no step %q, or the workflow has no TEST_IMAGE_TAG", stepName)
+	}
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Dir = ".."
+	cmd.Env = append(os.Environ(), "TEST_IMAGE_TAG="+wf.Env["TEST_IMAGE_TAG"],
+		"PATH="+filepath.Dir(helm)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("the CI step %q fails: %v\n%s", stepName, err, out)
 	}
 }

@@ -45,13 +45,37 @@ env:
   JOB_IMAGE: ghcr.io/coderpunch/plumbline-job
 
 jobs:
+  # Section 11.10.1 Build, Section 12.8.4 (ADR-007): the release builds and
+  # attests the images on the ARC Kata runners only. Without the repository
+  # variable CI_RUNNER this job fails, so the job release never starts and
+  # nothing is built or pushed (fail closed). Design choice: the check runs on
+  # a pinned GitHub-hosted runner with no permissions and no checkout; it only
+  # reads the variable, so no release artifact comes from that runner.
+  runner-check:
+    name: the release runner variable CI_RUNNER is set
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Refuse a release without the ARC Kata runner group
+        env:
+          CI_RUNNER: ${{ vars.CI_RUNNER }}
+        run: |
+          if [ -z "$CI_RUNNER" ]; then
+            echo "::error::the repository variable CI_RUNNER is not set; the release runs only on the ARC Kata runners (Section 12.8.4, ADR-007)"
+            exit 1
+          fi
+          echo "release runner: $CI_RUNNER"
+
   release:
     name: build, check, push and attest the images and the charts
     # Only a tag push; never a pull request (Section 13.1.5).
     if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: runner-check
     # The ARC Kata runners of the runner group h3xinfra (Section 12.8.4,
-    # ADR-007), or a GitHub-hosted runner when the variable is not set.
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    # ADR-007). No GitHub-hosted fallback: runner-check fails without the variable.
+    runs-on: ${{ vars.CI_RUNNER }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -144,7 +168,9 @@ jobs:
           FULL_FROM: ${{ steps.v.outputs.full_from }}
         run: .github/scripts/build-job-image.sh "$RUNNER_TEMP/job-full" "$VERSION" "$FULL_FROM"
       # All layouts pass the guard before the first push, so a refusal leaves
-      # no half release. publish-image.sh checks each layout again.
+      # no half release. publish-image.sh checks each layout again. The job
+      # layouts must be an image index (-require-index): the job images are
+      # pinned by an index digest (Section 5.3.2, Section 9.2, Section 12.10).
       - name: Check the layouts (refuses the stub job image)
         env:
           VERSION: ${{ steps.v.outputs.version }}
@@ -156,7 +182,7 @@ jobs:
             -label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -label org.opencontainers.image.licenses=MIT
           for layout in job job-full; do
-            imagecheck -layout "$RUNNER_TEMP/$layout" -platforms linux/amd64 \
+            imagecheck -layout "$RUNNER_TEMP/$layout" -platforms linux/amd64 -require-index \
               -label "plumbline.h3x.cat/renovate-version=$RENOVATE" \
               -label "org.opencontainers.image.version=$RENOVATE" \
               -label plumbline.h3x.cat/job-protocol=1 \
@@ -187,7 +213,7 @@ jobs:
         run: |
           set -euo pipefail
           ref="$(.github/scripts/publish-image.sh "$RUNNER_TEMP/job" "$JOB_IMAGE:$RENOVATE" \
-            -platforms linux/amd64 \
+            -platforms linux/amd64 -require-index \
             -label "plumbline.h3x.cat/renovate-version=$RENOVATE" \
             -label "org.opencontainers.image.version=$RENOVATE" \
             -label plumbline.h3x.cat/job-protocol=1 \
@@ -202,7 +228,7 @@ jobs:
         run: |
           set -euo pipefail
           ref="$(.github/scripts/publish-image.sh "$RUNNER_TEMP/job-full" "$JOB_IMAGE:$RENOVATE-full" \
-            -platforms linux/amd64 \
+            -platforms linux/amd64 -require-index \
             -label "plumbline.h3x.cat/renovate-version=$RENOVATE" \
             -label "org.opencontainers.image.version=$RENOVATE" \
             -label plumbline.h3x.cat/job-protocol=1 \

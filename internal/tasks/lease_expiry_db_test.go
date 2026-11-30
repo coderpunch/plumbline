@@ -58,7 +58,7 @@ func TestRunnerLeaseExpiresEachAttempt(t *testing.T) {
 	if n := e.Int(`SELECT count(*) FROM plumbline.task WHERE id = $1`, id); n != 0 {
 		t.Fatal("the task is still in the queue")
 	}
-	if got := counter(t, results, string(model.TaskInternal), string(model.TaskFailed)); got != 1 {
-		t.Errorf("plumbline_tasks_total{result=failed} = %v, want 1", got)
+	if got := counter(t, results, string(model.TaskInternal), string(model.TaskIngest), string(model.TaskFailed)); got != 1 {
+		t.Errorf("plumbline_tasks_total{type=internal,action=ingest,result=failed} = %v, want 1", got)
 	}
 }

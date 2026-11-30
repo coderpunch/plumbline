@@ -30,6 +30,7 @@ spec:
       serviceAccountName: {{ include "plumbline.fullname" (list $ $comp) }}
       automountServiceAccountToken: true
       {{- include "plumbline.podCommon" (list $ $comp) | nindent 6 }}
+      terminationGracePeriodSeconds: {{ include "plumbline.terminationGrace" (list $ $comp) }}
       {{- include "plumbline.podSecurityContext" . | nindent 6 }}
       containers:
         - name: controller

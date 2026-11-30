@@ -159,6 +159,14 @@ func (q *PG) CancelPending(ctx context.Context, id uuid.UUID, actor string) (boo
 	return n > 0, err
 }
 
+// jobRowSQL finds the row of a job, in any state (RequestCancel).
+const jobRowSQL = `SELECT 1 FROM plumbline.job WHERE id = $1`
+
+// ErrNoJobRow is the error of RequestCancel for a job that has no row in
+// plumbline.job: it ended (or never existed) after the caller read its
+// state. No request row is inserted. The caller reads the state again.
+var ErrNoJobRow = errors.New("queue: the job has no row in plumbline.job")
+
 // RequestCancel implements Queue (Spec 3.3.9, Spec 5.10.1): a cancel request
 // with the reason user for an active job, and a wake-up of the controller.
 func (q *PG) RequestCancel(ctx context.Context, id uuid.UUID, actor string) error {
@@ -168,6 +176,24 @@ func (q *PG) RequestCancel(ctx context.Context, id uuid.UUID, actor string) erro
 	return inTx(ctx, q.pool, WriteTimeout, func(ctx context.Context, tx pgx.Tx) error {
 		// The job lock waits for a repository cache upload in its write (Spec 7.5).
 		if err := LockJob(ctx, tx, id); err != nil {
+			return err
+		}
+		// Spec 7.4 "Cancel", Spec 3.6: a finished job gets no request
+		// row; finalize deletes the request rows of the job.
+		//
+		// Design choice: a check of the job row after the job lock and
+		// before the verbatim insert of Spec 3.3.9. Finalize takes the job
+		// lock too, so a finalize that came first has committed and left
+		// no row (ErrNoJobRow), and a later finalize waits for this commit,
+		// and its delete of job_cancel then sees the new row. (FOR SHARE is
+		// not possible: the row-level security of Spec 3.2.12 lets
+		// plumbline_api lock only pending rows.)
+		var one int
+		err := tx.QueryRow(ctx, jobRowSQL, id).Scan(&one)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNoJobRow
+		}
+		if err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, requestCancelSQL, id, actor); err != nil {

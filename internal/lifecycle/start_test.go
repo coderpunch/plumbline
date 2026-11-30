@@ -148,7 +148,63 @@ func TestMintFailure(t *testing.T) {
 			t.Fatalf("revoked %v, want the job token", got)
 		}
 	})
+	// Spec 5.5.2 ("If a check fails, the controller revokes the token") and
+	// Spec 5.5.3: a token that failed a check and whose revoke in the adapter
+	// failed comes back in the error. The controller revokes it with the
+	// back-off until expires_at; each failed try counts
+	// plumbline_token_operations_total{op="revoke",result="error"} (alert
+	// PlumblineTokenRevokeFailed).
+	for _, preset := range []bool{false, true} {
+		name := "check failed, adapter revoke failed, job token"
+		if preset {
+			name = "check failed, adapter revoke failed, preset token"
+		}
+		t.Run(name, func(t *testing.T) {
+			rec := &redactRecorder{}
+			h := newHarness(t, func(o *Options) { o.Redact = rec.add })
+			failed := checkFailedErr{tok: platform.JobToken{Value: "ghs_checkfailed", ExpiresAt: time.Now().Add(time.Hour)}}
+			if preset {
+				h.iss.presetErr = failed
+			} else {
+				h.iss.mintErr = failed
+			}
+			h.iss.revokeErrs = []error{retryableErr{true}, retryableErr{true}}
+			cl := h.claim("app", 1)
+			if res := h.start(cl); res != dispatch.StartEnded {
+				t.Fatalf("Start = %v", res)
+			}
+			if s := h.q.snapshot(); len(s.retries) != 1 || s.retries[0].Final.Outcome != model.OutcomeAccessTokenError {
+				t.Fatalf("retries %+v", s.retries)
+			}
+			if !slices.Contains(rec.all(), "ghs_checkfailed") {
+				t.Error("Redact did not get the token of the failed check")
+			}
+			oks := 1.0
+			if preset {
+				oks = 2 // the job token too (Spec 5.5.8)
+			}
+			h.eventually("the background revoke passes", func() bool {
+				tries := 0
+				for _, v := range h.iss.revokedTokens() {
+					if v == "ghs_checkfailed" {
+						tries++
+					}
+				}
+				return tries >= 2 && h.counter("plumbline_token_operations_total", map[string]string{"op": "revoke", "result": "ok"}) == oks
+			})
+			if v := h.counter("plumbline_token_operations_total", map[string]string{"op": "revoke", "result": "error"}); v != 2 {
+				t.Fatalf("revoke error = %v, want 2", v)
+			}
+		})
+	}
 }
+
+// checkFailedErr is the error of an adapter whose minted token failed a
+// check of Spec 5.5.2 and whose own revoke failed (github.TokenCheckError).
+type checkFailedErr struct{ tok platform.JobToken }
+
+func (e checkFailedErr) Error() string                  { return "the minted token failed a check" }
+func (e checkFailedErr) MintedToken() platform.JobToken { return e.tok }
 
 // TestStaleEpochWritesNothing (Spec 5.10.5, ADR-005): a start with the fence
 // of an old term writes nothing: the job_token insert fails the fence, no
@@ -480,5 +536,44 @@ func TestLeaseMarginAfterConflictWait(t *testing.T) {
 	}
 	if s := h.q.snapshot(); !slices.Equal(s.releases, []bool{false}) || len(s.retries)+len(s.finals) != 0 {
 		t.Fatalf("releases %v, retries %d, finals %d; want one release and no outcome", s.releases, len(s.retries), len(s.finals))
+	}
+}
+
+// TestStartPodChangeBeforeTrack (Spec 5.1.5 steps 7 and 12, Spec 5.5.3): a
+// Pod change that the watch delivers after the Pod create and before Start
+// tracks the job (here during the owner patch of step 7) is not lost. The
+// container end finalizes the job and revokes its job token at once.
+func TestStartPodChangeBeforeTrack(t *testing.T) {
+	h := newHarness(t, nil)
+	cl := h.claim("app", 1)
+	h.q.setResult(cl.JobID, &queue.JobResultRow{JobID: cl.JobID, Attempt: 1, CLIStatus: "activated", CLIResult: "done", ReportPresent: true})
+	podsGVR := corev1.SchemeGroupVersion.WithResource("pods")
+	var once atomic.Bool
+	h.kube.PrependReactor("patch", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if !once.Swap(true) {
+			obj, err := h.kube.Tracker().Get(podsGVR, jobpod.Namespace, podName(cl.JobID))
+			if err != nil {
+				t.Error(err)
+				return false, nil, nil
+			}
+			p := obj.(*corev1.Pod).DeepCopy()
+			ended(corev1.PodSucceeded, 0, "Completed")(p)
+			if err := h.kube.Tracker().Update(podsGVR, p, p.Namespace); err != nil {
+				t.Error(err)
+			}
+			time.Sleep(200 * time.Millisecond) // the informer delivers the change
+		}
+		return false, nil, nil
+	})
+	h.run()
+	if res := h.start(cl); res != dispatch.StartOK {
+		t.Fatalf("Start = %v", res)
+	}
+	fin, retry := h.waitEnd(cl.JobID)
+	if fin == nil || fin.Outcome != model.OutcomeSuccess {
+		t.Fatalf("final %+v, retry %+v", fin, retry)
+	}
+	if revoked := h.iss.revokedTokens(); !slices.Contains(revoked, "ghs_jobtoken0001") {
+		t.Fatalf("job token not revoked; revoked %v", revoked)
 	}
 }

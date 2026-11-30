@@ -1,7 +1,9 @@
 package config
 
 import (
+	"math"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -105,7 +107,9 @@ func TestEnvWinsOverFile(t *testing.T) {
 
 // TestEnvBadValues: a malformed value of a variable stops the start; the
 // problem names the variable (the strict parse of the prototype,
-// TestMalformedIntegersFailFast; Spec 9.8 booleans).
+// TestMalformedIntegersFailFast; Spec 9.8 booleans). Spec 9.1 strict
+// numbers: NaN and the infinities are not decimal numbers on the environment
+// path either (the YAML decoder refuses them too).
 func TestEnvBadValues(t *testing.T) {
 	cases := []struct{ name, value, text string }{
 		{"PLUMBLINE_SERVER_PORT", "eighty", "integer"},
@@ -121,6 +125,10 @@ func TestEnvBadValues(t *testing.T) {
 		{"PLUMBLINE_DEV_MODE", "on", "true or false"},
 		{"PLUMBLINE_LOG_LEVEL", "trace", "debug, info, warn or error"},
 		{"PLUMBLINE_LOG_FORMAT", "pretty", "json or text"},
+		{"PLUMBLINE_DEPOT_KV_DOWN_TENANT_CAP_FACTOR", "NaN", "decimal number"},
+		{"PLUMBLINE_DEPOT_KV_DOWN_TENANT_CAP_FACTOR", "Inf", "decimal number"},
+		{"PLUMBLINE_DEPOT_KV_DOWN_TENANT_CAP_FACTOR", "-Inf", "decimal number"},
+		{"PLUMBLINE_DEPOT_KV_DOWN_TENANT_CAP_FACTOR", "nan", "decimal number"},
 	}
 	for _, c := range cases {
 		t.Run(c.name+"="+c.value, func(t *testing.T) {
@@ -263,5 +271,32 @@ func TestLoadReadsProcessEnvironment(t *testing.T) {
 	t.Setenv("PLUMBLINE_NO_SUCH_NAME", "x")
 	if _, problems := Load(path, os.Getenv, RoleCheck); Err(problems) == nil {
 		t.Error("an unknown PLUMBLINE_* name must stop the start")
+	}
+}
+
+// TestRangeRefusesNaN: Spec 9.1 strict numbers. A NaN that reaches the range
+// check (min/max tags) is refused; x < min and x > max are both false for NaN.
+func TestRangeRefusesNaN(t *testing.T) {
+	cases := []struct {
+		name string
+		tag  reflect.StructTag
+		x    float64
+		want bool
+	}{
+		{"NaN with min and max", `min:"0" max:"1"`, math.NaN(), true},
+		{"NaN with max only", `max:"1"`, math.NaN(), true},
+		{"in range", `min:"0" max:"1"`, 0.5, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := &tagWalker{}
+			w.checkRange("depot.kv.downTenantCapFactor", c.tag, c.x, false)
+			if got := len(w.problems) > 0; got != c.want {
+				t.Fatalf("problems = %v, want a problem: %v", w.problems, c.want)
+			}
+			if c.want && !strings.Contains(w.problems[0].Message, "decimal number") {
+				t.Errorf("message = %q, want 'decimal number'", w.problems[0].Message)
+			}
+		})
 	}
 }

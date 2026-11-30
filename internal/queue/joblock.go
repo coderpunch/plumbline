@@ -17,6 +17,13 @@ import (
 // cancel then commits either before the check of the upload (409) or
 // after the commit of the upload.
 //
+// Finalize (and case B of Retry, which finalizes) takes the same lock
+// before its first row lock, so that a cancel request of plumbline-api
+// for a job that ends at the same time commits either before the finalize,
+// which then deletes the request (Spec 3.6), or after it, when the job has
+// no row and RequestCancel inserts nothing (Spec 7.4 "Cancel": a finished
+// job gets 409).
+//
 // Design choice: the two-key form pg_advisory_xact_lock(int4, int4), with
 // the first key 1886153315 (the bytes "pljc") and the second the first 32
 // bits of the job UUID. PostgreSQL keeps the two-key locks apart from the

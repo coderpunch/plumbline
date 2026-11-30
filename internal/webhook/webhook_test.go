@@ -165,6 +165,9 @@ func (e *env) rows(t *testing.T) int {
 func TestIntake(t *testing.T) {
 	e := newEnv(t)
 	push := []byte(`{"action":null,"ref":"refs/heads/main","repository":{"id":1}}`)
+	// The boundary bodies come from the spec value, not from MaxBodyBytes,
+	// so that a wrong constant or a reader without the constant fails.
+	const specCap = 25 << 20 // 25 MiB, Spec 4.5.1 step 1
 
 	cases := []struct {
 		name       string
@@ -181,14 +184,14 @@ func TestIntake(t *testing.T) {
 		{"absent event header", delivery{id: "guid-5", body: push}, 400, ResultBadRequest, false},
 		{"absent delivery header", delivery{event: "push", body: push}, 400, ResultBadRequest, false},
 		{"delivery header above 128 characters", delivery{id: strings.Repeat("a", 129), event: "push", body: push}, 400, ResultBadRequest, false},
-		{"body above 25 MiB", delivery{id: "guid-6", event: "push", body: bytes.Repeat([]byte("a"), MaxBodyBytes+1)}, 413, ResultTooLarge, false},
+		{"body above 25 MiB", delivery{id: "guid-6", event: "push", body: bytes.Repeat([]byte("a"), specCap+1)}, 413, ResultTooLarge, false},
 		// ADR-029: the role does not parse the body; a NUL byte and the JSON
 		// escape \u0000 are stored as they came (a jsonb column refuses \u0000).
 		{"body with a NUL byte", delivery{id: "guid-7", event: "issues", body: []byte("{\"a\":\"x\x00y\"}")}, 202, ResultAccepted, true},
 		{`body with \u0000`, delivery{id: "guid-8", event: "issues", body: []byte(`{"title":"a\u0000b"}`)}, 202, ResultAccepted, true},
 		{"body that is not JSON", delivery{id: "guid-9", event: "push", body: []byte("not json")}, 202, ResultAccepted, true},
 		{"unknown event", delivery{id: "guid-10", event: "fancy_new_event", body: []byte(`{}`)}, 202, ResultAccepted, true},
-		{"body of exactly 25 MiB", delivery{id: "guid-11", event: "push", body: bytes.Repeat([]byte(" "), MaxBodyBytes)}, 202, ResultAccepted, true},
+		{"body of exactly 25 MiB", delivery{id: "guid-11", event: "push", body: bytes.Repeat([]byte(" "), specCap)}, 202, ResultAccepted, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

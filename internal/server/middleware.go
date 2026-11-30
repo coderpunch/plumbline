@@ -69,13 +69,14 @@ func Instrument(listener string, m *metrics.Common, log *slog.Logger, requestLog
 		rt := route(r)
 		d := time.Since(start)
 		if m != nil && rt != RouteSkip {
-			m.HTTPRequests.WithLabelValues(listener, rt, r.Method, strconv.Itoa(code)).Inc()
-			m.HTTPRequestDuration.WithLabelValues(listener, rt, r.Method).Observe(d.Seconds())
+			method := metrics.MethodLabel(r.Method)
+			m.HTTPRequests.WithLabelValues(listener, rt, method, strconv.Itoa(code)).Inc()
+			m.HTTPRequestDuration.WithLabelValues(listener, rt, method).Observe(d.Seconds())
 		}
 		// A RouteSkip handler writes its own request line (Spec 10.6 rule 3:
 		// one line for each request).
 		if requestLog && log != nil && rt != RouteSkip {
-			log.Debug("http request", "method", r.Method, "route", rt, "status", code,
+			log.Debug("http request", "method", metrics.MethodLabel(r.Method), "route", rt, "status", code,
 				"duration_ms", d.Milliseconds(), "caller", listener)
 		}
 	})

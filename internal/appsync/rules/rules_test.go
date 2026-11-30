@@ -95,16 +95,38 @@ func TestAutodiscoverFilter(t *testing.T) {
 
 func boolp(b bool) *bool { return &b }
 
+func intp(i int) *int { return &i }
+
+// TestResolverPriorityOffsetZero: Spec 9.2 repositoryRules: "For each field,
+// the rule that wins among the rules that match and set the field gives the
+// value." An exact rule that sets priorityOffset: 0 wins over a glob rule
+// with 20; an exact rule without the key keeps the 20 of the glob rule.
+func TestResolverPriorityOffsetZero(t *testing.T) {
+	r, err := NewResolver([]config.RepositoryRule{
+		{Match: []string{"coderpunch/*"}, PriorityOffset: intp(20)},
+		{Match: []string{"coderpunch/warren"}, PriorityOffset: intp(0)},
+		{Match: []string{"coderpunch/burrow"}, Enabled: boolp(true)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for repo, want := range map[string]int{"coderpunch/warren": 0, "coderpunch/burrow": 20, "coderpunch/other": 20, "x/y": 0} {
+		if got := r.Resolve(repo).PriorityOffset; got != want {
+			t.Errorf("%s: priorityOffset %d, want %d", repo, got, want)
+		}
+	}
+}
+
 // TestResolverPrecedence: Spec 9.2 repositoryRules: exact rules win over
 // glob rules; within the same kind, higher precedence wins, then the later
 // rule in the file.
 func TestResolverPrecedence(t *testing.T) {
 	rs := []config.RepositoryRule{
-		{Name: "glob-high", Match: []string{"org/*"}, Precedence: 100, Enabled: boolp(false), PriorityOffset: 10,
+		{Name: "glob-high", Match: []string{"org/*"}, Precedence: 100, Enabled: boolp(false), PriorityOffset: intp(10),
 			Schedule: &config.RuleSchedule{Cold: "35 * * * *"}},
 		{Name: "exact", Match: []string{"org/app"}, Enabled: boolp(true),
 			Schedule: &config.RuleSchedule{All: "off"}},
-		{Name: "glob-late", Match: []string{"org/a*"}, Precedence: 100, PriorityOffset: -5,
+		{Name: "glob-late", Match: []string{"org/a*"}, Precedence: 100, PriorityOffset: intp(-5),
 			Schedule: &config.RuleSchedule{Cold: "always"}},
 	}
 	r, err := NewResolver(rs)

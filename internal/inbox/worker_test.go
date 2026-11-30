@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
+	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/dbtest"
 	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/platform"
@@ -390,6 +391,27 @@ func TestActionKinds(t *testing.T) {
 				t.Errorf("second ProcessOne: %v %v, want no row", ok, err)
 			}
 		})
+	}
+}
+
+// TestSecurityAdvisoryM1: row 43 of Spec 4.5.4 with the 12.10 file
+// (schedulers.remediate.enabled: true) gives no remediate-scan task in M1,
+// because no executor has a handler for that action before M5 (Spec 13.4.3,
+// Spec 13.4.7, Spec 4.10.2). The delivery is ignored with the rule of the
+// scheduler that is off.
+func TestSecurityAdvisoryM1(t *testing.T) {
+	cfg := &config.Config{Tenants: []config.Tenant{{ID: "core", Orgs: []string{"coderpunch"}}}}
+	cfg.Schedulers.Remediate.Enabled = true
+	e := newTEnv(t, func(o *Options) { o.Settings = SettingsFrom(cfg) })
+	e.deliver("d", "security_advisory", payload(t, map[string]any{"action": "published",
+		"installation": installationJSON(instKnown, "coderpunch"), "sender": human}), time.Second)
+	e.process()
+	s := e.state("d")
+	if str(s.result) != string(model.InboxIgnored) || str(s.errText) != github.RuleSecurityAdvisoryOff {
+		t.Errorf("row: result %s, error %s; want ignored, %s", str(s.result), str(s.errText), github.RuleSecurityAdvisoryOff)
+	}
+	if len(e.tasks.tasks)+len(e.jobs.reqs) != 0 {
+		t.Errorf("work for a security_advisory delivery in M1: tasks %+v, jobs %+v", e.tasks.tasks, e.jobs.reqs)
 	}
 }
 

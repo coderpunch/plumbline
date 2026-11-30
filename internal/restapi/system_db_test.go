@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -99,7 +100,12 @@ func TestEnqueueRepoJob(t *testing.T) {
 		// false, and JSON Schema keys are case-sensitive.
 		{"key case", `{"REPOSITORY":"coderpunch/h3xinfra","checkedbranches":["renovate/x"]}`, 400, "invalid-body", ""},
 		{"null", `null`, 400, "invalid-body", ""},
-		{"one segment", `{"repository":"coderpunch"}`, 400, "invalid-org-repo", ""},
+		// Spec 7.3.2 rules 1 and 2: 400 is only for an absent repository or a
+		// bad checkedBranches list. A name that no row can have (Spec 3.2.4)
+		// is a repository that is not in the database.
+		{"one segment", `{"repository":"coderpunch"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
+		{"empty segment", `{"repository":"a//b"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
+		{"dash segment", `{"repository":"a/-"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
 		{"unknown", `{"repository":"coderpunch/nothing"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
 		{"removed", `{"repository":"gone/repo"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
 		{"suspended", `{"repository":"susp/repo"}`, 404, "installation-suspended", MessageRepoNotInstalled},
@@ -174,8 +180,18 @@ func TestEnqueueRepoJob(t *testing.T) {
   FROM plumbline.job WHERE id = $1 AND repo_id = $2 AND state = 'pending'`, jobID, repoID).Scan(&prio, &reason, &by, &branches); err != nil {
 		t.Fatal(err)
 	}
-	if prio != 130 || reason != "api-request" || by != "server-secret" || len(branches) != 2+MaxCheckedBranches {
-		t.Fatalf("job row: %d %s %s %v", prio, reason, by, branches)
+	if prio != 130 || reason != "api-request" || by != "server-secret" {
+		t.Fatalf("job row: %d %s %s", prio, reason, by)
+	}
+	// Spec 3.3.2 merge rules: the stored list keeps the first 100 items of
+	// the sorted union of the 102 branches ("renovate/b-099" and
+	// "renovate/lodash-4.x" sort last and are dropped).
+	wantBranches := []string{strings.Repeat("b", MaxBranchBytes)}
+	for i := range MaxCheckedBranches - 1 {
+		wantBranches = append(wantBranches, fmt.Sprintf("renovate/b-%03d", i))
+	}
+	if !slices.Equal(branches, wantBranches) {
+		t.Fatalf("job row: %d branches %v, want %v", len(branches), branches, wantBranches)
 	}
 
 	// Spec 3.3.2 / ADR-004: a running job and no pending entry give a new

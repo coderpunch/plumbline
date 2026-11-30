@@ -87,6 +87,10 @@ jobs:
           fi
       - name: go vet
         run: go vet ./...
+      # Compile only: the h3x tests never run in the CI of a pull request
+      # (Section 13.1.5).
+      - name: go vet, h3x tests (tag cluster)
+        run: go vet -tags cluster ./test/cluster/
       # The tag integration selects the level pg; this job has the
       # PostgreSQL service, so it runs the go and the pg tests (Section 13.1.5).
       - name: go test -race (levels go and pg)
@@ -107,6 +111,13 @@ jobs:
           python-version: "3.13"
       - name: tools/spec_check.py
         run: python3 tools/spec_check.py
+      # Section 13.3.3 checks 1, 3, 4, 5, 7 and 8 (Section 13.4.2): the
+      # requirement matrix against the catalogue, with the tests of the script.
+      - name: tools/coverage.py
+        run: |
+          set -euo pipefail
+          python3 -I tools/coverage_test.py
+          python3 -I tools/coverage.py
 
   charts:
     name: helm lint and helm template
@@ -125,10 +136,8 @@ jobs:
           echo "${HELM_SHA256}  $dir/helm.tgz" | sha256sum -c -
           tar -xzf "$dir/helm.tgz" -C "$dir" linux-amd64/helm
           echo "$dir/linux-amd64" >> "$GITHUB_PATH"
-      # The chart plumbline has two required values (Section 10.9.4): the
-      # defaults render with only those and the depot turned off
-      # (ci/minimal-values.yaml; the depot components need more required
-      # values). The files of ci/ also hold the values of Section 12.2.8 and
+      # The files of ci/ hold the values of Section 10.9.4 (ci/minimal-values.yaml:
+      # the two required values with the depot turned off), Section 12.2.8 and
       # Section 12.4.2.
       - name: helm lint and helm template, chart plumbline
         run: |
@@ -139,6 +148,12 @@ jobs:
             helm template plumbline charts/plumbline -f "$values" --namespace plumbline > /dev/null
             echo "::endgroup::"
           done
+      # The chart plumbline has two required values (Section 10.9.4): image.tag
+      # and caConfigMap. The depot components are on by default and have
+      # required values of their own (depotKv.image.tag, depotKv.aclSecret,
+      # depotKv.tlsSecret, depotHttp.egressHosts), so the render with only the
+      # two values turns the depot off, as the M1 releases do (Section 13.4.3).
+      # charts/chart_test.go (TestCIRequiredValuesStep) runs this step.
       - name: The chart plumbline refuses a render without the required values
         run: |
           set -euo pipefail
@@ -147,7 +162,8 @@ jobs:
             exit 1
           fi
           helm template plumbline charts/plumbline \
-            --set image.tag="$TEST_IMAGE_TAG" --set caConfigMap=plumbline-ca > /dev/null
+            --set image.tag="$TEST_IMAGE_TAG" --set caConfigMap=plumbline-ca \
+            --set depotKv.enabled=false --set depotHttp.enabled=false > /dev/null
       - name: helm lint and helm template, chart plumbline-job-namespace
         run: |
           set -euo pipefail

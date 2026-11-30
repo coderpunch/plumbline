@@ -412,6 +412,40 @@ func TestMintChecks(t *testing.T) {
 	}
 }
 
+// TestMintCheckRevokeFails (Spec 5.5.2, Spec 5.5.3): a token that fails a
+// check and whose revoke gets a 5xx comes back in a *TokenCheckError, so the
+// controller revokes it with the back-off of Spec 5.5.3 until expires_at.
+// The error text never holds the token. A token whose revoke passed is not
+// in the error.
+func TestMintCheckRevokeFails(t *testing.T) {
+	f := newFake(t, fakegh.Config{})
+	f.MintHook = func(r *fakegh.MintResponse) { r.RepositorySelection = "all" } // check 1
+	cl := newTestClient(t, f, nil)
+	f.FailNext("DELETE /installation/token", http.StatusBadGateway, http.StatusBadGateway, http.StatusBadGateway)
+	_, err := cl.MintJobToken(context.Background(), platform.InstallationRef{ID: 101}, platform.Repository{FullName: "acme/repo-001"}, "j")
+	var tce *TokenCheckError
+	if !errors.Is(err, ErrTokenCheck) || !errors.As(err, &tce) {
+		t.Fatalf("err = %v, want a *TokenCheckError", err)
+	}
+	m := f.Mints()
+	if len(m) != 1 || tce.Token.Value != m[0].Token || tce.Token.ExpiresAt.IsZero() || tce.MintedToken() != tce.Token {
+		t.Fatalf("the error must carry the minted token and its expires_at")
+	}
+	if !f.TokenValid(m[0].Token) {
+		t.Fatal("the fake must still hold the token valid after the failed revoke")
+	}
+	for _, s := range []string{err.Error(), fmt.Sprintf("%v", err), fmt.Sprintf("%+v", err), fmt.Sprintf("%#v", err)} {
+		if strings.Contains(s, m[0].Token) {
+			t.Fatalf("the error text holds the token: %s", s)
+		}
+	}
+	// The revoke passes: the error carries no token.
+	_, err = cl.MintJobToken(context.Background(), platform.InstallationRef{ID: 101}, platform.Repository{FullName: "acme/repo-001"}, "j")
+	if !errors.As(err, &tce) || tce.Token.Value != "" {
+		t.Fatalf("err = %v; a revoked token must not be in the error", err)
+	}
+}
+
 // TestRevokeJobToken: DELETE /installation/token with the token itself; 204
 // and 401 are done; a 5xx is a retryable error (Spec 5.5.3).
 func TestRevokeJobToken(t *testing.T) {

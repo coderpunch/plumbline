@@ -190,6 +190,39 @@ priorityClassName: {{ . }}
 {{- end -}}
 
 {{/*
+terminationGracePeriodSeconds of the Pods of webhook, api and controller
+(Spec 9.2 server.shutdownGrace, Spec 10.1): the kubelet must not kill a
+role before its drain ends. <component>.terminationGracePeriodSeconds wins
+(for config.existingConfigMap, whose file the chart cannot read); else
+ceil(config.server.shutdownGrace) + 10 s for Close and the lease release,
+at least 30 s (the Kubernetes default). Helm has no duration parser: the
+helper reads the Go duration units h, m, s, ms, us, µs and ns.
+Design choice: a margin of 10 s.
+*/}}
+{{- define "plumbline.terminationGrace" -}}
+{{- $root := index . 0 -}}
+{{- $comp := index . 1 -}}
+{{- $vals := index $root.Values $comp -}}
+{{- if $vals.terminationGracePeriodSeconds -}}
+{{- $vals.terminationGracePeriodSeconds | int -}}
+{{- else -}}
+{{- $g := ((($root.Values.config).server).shutdownGrace) | default "20s" | toString -}}
+{{- $unit := "([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(h|ms|us|µs|ns|m|s)" -}}
+{{- if and (ne $g "0") (not (regexMatch (printf "^(%s)+$" $unit) $g)) -}}
+{{- fail (printf "config.server.shutdownGrace %q is not a Go duration, for example 20s (Spec 9.2)" $g) -}}
+{{- end -}}
+{{- $scale := dict "h" 3600.0 "m" 60.0 "s" 1.0 "ms" 0.001 "us" 0.000001 "µs" 0.000001 "ns" 0.000000001 -}}
+{{- $secs := 0.0 -}}
+{{- range regexFindAll $unit $g -1 -}}
+{{- $num := regexFind "^([0-9]+(\\.[0-9]*)?|\\.[0-9]+)" . -}}
+{{- $u := trimPrefix $num . -}}
+{{- $secs = addf $secs (mulf (float64 $num) (get $scale $u)) -}}
+{{- end -}}
+{{- max 30 (add (int (ceil $secs)) 10) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Topology spread of a role with two replicas: spread over the nodes
 (Spec 12.4.3). Design choice: ScheduleAnyway, so a node loss does not
 block a replica.
@@ -282,6 +315,19 @@ Call: include "plumbline.env" (list $ "api" "plumbline_api")
 {{- end }}
 {{- if has $k (list "PLUMBLINE_SERVER_PORT" "PLUMBLINE_SERVER_HTTPS_PORT" "PLUMBLINE_SERVER_METRICS_PORT" "PLUMBLINE_SERVER_JOB_API_PORT" "PLUMBLINE_HTTP_SERVER_DISABLED") }}
 {{- fail (printf "%s.env must not set %s: the chart takes the ports, the probes and the network policy from config.server; set the key there (Spec 9.2, Spec 10.1.4)" $comp $k) }}
+{{- end }}
+{{- /* An environment value wins over the YAML file (Spec 9.1); the chart
+derives the log-store volume and the replica rule (Spec 3.5, Spec 9.2
+logStore.sharedVolume), the depot-http replicas (ADR-027) and the Pod grace
+(server.shutdownGrace) from these keys, so it refuses them in env. */}}
+{{- if has $k (list "PLUMBLINE_LOG_STORE" "PLUMBLINE_LOG_HISTORY_DIR" "PLUMBLINE_LOG_STORE_SHARED_VOLUME") }}
+{{- fail (printf "%s.env must not set %s: the chart takes the log-store volume and the replica rule from config.logStore; set the key there (Spec 3.5, Spec 9.2)" $comp $k) }}
+{{- end }}
+{{- if eq $k "PLUMBLINE_DEPOT_HTTP_REPLICAS" }}
+{{- fail (printf "%s.env must not set %s: the chart sets depot.http.replicas from depotHttp.replicas; set depotHttp.replicas (Spec 10.9.4, ADR-027)" $comp $k) }}
+{{- end }}
+{{- if eq $k "PLUMBLINE_SERVER_SHUTDOWN_GRACE" }}
+{{- fail (printf "%s.env must not set %s: the chart takes terminationGracePeriodSeconds from config.server.shutdownGrace; set the key there (Spec 9.2)" $comp $k) }}
 {{- end }}
 - name: {{ $k }}
   value: {{ $v | toString | quote }}

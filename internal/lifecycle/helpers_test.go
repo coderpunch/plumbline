@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -420,9 +421,14 @@ func (i *fakeIssuer) MintPresetToken(_ context.Context, _ platform.InstallationR
 	return platform.JobToken{Value: fmt.Sprintf("ghs_preset%04d", i.n), ExpiresAt: time.Now().Add(time.Hour)}, nil
 }
 
-func (i *fakeIssuer) RevokeJobToken(_ context.Context, _ platform.Repository, _ string, t platform.JobToken) error {
+func (i *fakeIssuer) RevokeJobToken(ctx context.Context, _ platform.Repository, _ string, t platform.JobToken) error {
 	if i.onRevoke != nil {
 		i.onRevoke(t.Value)
+	}
+	// As the HTTP client: a request with an ended context does not reach
+	// GitHub.
+	if err := ctx.Err(); err != nil {
+		return &url.Error{Op: "Delete", URL: "https://api.github.com/installation/token", Err: err}
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()

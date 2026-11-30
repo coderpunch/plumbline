@@ -56,17 +56,21 @@ func Permanent(err error) error {
 // values of Spec 4.10.3 (queue.TaskLease, queue.TaskRenewEvery,
 // queue.TaskMaxAttempts) and the 5 s poll of I-06.
 type Config struct {
-	Executor    model.TaskExecutor
-	Holder      string // the claimed_by value: the holder of the process
+	Executor model.TaskExecutor
+	// Holder is the holder of the process. Each worker claims with its own
+	// claimed_by value, Holder + "/w<n>" (see Runner.worker).
+	Holder      string
 	Lease       time.Duration
 	RenewEvery  time.Duration
 	MaxAttempts int
 	Poll        time.Duration
 	Workers     int
 	Log         *slog.Logger
-	// Results counts the ends: plumbline_tasks_total{type, result} (Spec
-	// 10.4.4 for the api runner, Spec 10.4.5 for the controller runner).
-	// Duration observes plumbline_task_duration_seconds{type}. Both are
+	// Results counts the ends: plumbline_tasks_total{type, action, result}
+	// (Spec 10.4.4 for the api runner, Spec 10.4.5 for the controller
+	// runner, D-12). Duration observes
+	// plumbline_task_duration_seconds{type, action}. type is task.type and
+	// action is task.action (the closed set model.TaskActions). Both are
 	// optional.
 	Results  *prometheus.CounterVec
 	Duration *prometheus.HistogramVec
@@ -167,11 +171,11 @@ func (r *Runner) run(ctx context.Context, q queue.Tasks, f *queue.Fence) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	var wg sync.WaitGroup
-	for range r.cfg.Workers {
+	for n := range r.cfg.Workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := r.worker(ctx, q, f); err != nil {
+			if err := r.worker(ctx, q, f, fmt.Sprintf("%s/w%d", r.cfg.Holder, n)); err != nil {
 				cancel(err)
 			}
 		}()
@@ -183,11 +187,18 @@ func (r *Runner) run(ctx context.Context, q queue.Tasks, f *queue.Fence) error {
 	return nil
 }
 
-func (r *Runner) worker(ctx context.Context, q queue.Tasks, f *queue.Fence) error {
+// worker claims and runs tasks one at a time with its own claimed_by value.
+//
+// Design choice (Spec 3.3.10: "No row: another worker took it"): each worker
+// of a process has its own holder, so the claimed_by guard of renew, fail
+// and complete also tells apart two workers of one process. A worker whose
+// lease expired and whose task another worker of the same process claimed
+// again then finds no row at its next renew and stops its handler (errLost).
+func (r *Runner) worker(ctx context.Context, q queue.Tasks, f *queue.Fence, holder string) error {
 	timer := time.NewTimer(r.cfg.Poll)
 	defer timer.Stop()
 	for {
-		ran, err := r.RunOnce(ctx, q, f)
+		ran, err := r.runOnce(ctx, q, f, holder)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -210,17 +221,22 @@ func (r *Runner) worker(ctx context.Context, q queue.Tasks, f *queue.Fence) erro
 	}
 }
 
-// RunOnce claims one task and runs it. ran is false if no task waited. q is
-// the fenced queue for a controller runner; f is then its fence.
+// RunOnce claims one task with the holder of the configuration and runs it.
+// ran is false if no task waited. q is the fenced queue for a controller
+// runner; f is then its fence.
 func (r *Runner) RunOnce(ctx context.Context, q queue.Tasks, f *queue.Fence) (ran bool, err error) {
-	t, err := q.Claim(ctx, string(r.cfg.Executor), r.cfg.Holder, r.cfg.Lease)
+	return r.runOnce(ctx, q, f, r.cfg.Holder)
+}
+
+func (r *Runner) runOnce(ctx context.Context, q queue.Tasks, f *queue.Fence, holder string) (ran bool, err error) {
+	t, err := q.Claim(ctx, string(r.cfg.Executor), holder, r.cfg.Lease)
 	if err != nil || t == nil {
 		return false, err
 	}
-	return true, r.execute(ctx, q, f, t)
+	return true, r.execute(ctx, q, f, t, holder)
 }
 
-func (r *Runner) execute(ctx context.Context, q queue.Tasks, f *queue.Fence, t *queue.Task) error {
+func (r *Runner) execute(ctx context.Context, q queue.Tasks, f *queue.Fence, t *queue.Task, holder string) error {
 	log := r.cfg.Log.With("task_id", t.ID, "action", t.Action, "attempt", t.Attempts)
 	if t.Attempts > r.cfg.MaxAttempts {
 		// Spec 4.10.3: "After 3 failed attempts (initial), the task moves to
@@ -229,7 +245,7 @@ func (r *Runner) execute(ctx context.Context, q queue.Tasks, f *queue.Fence, t *
 		// ended without a result: the worker died and the lease expired.
 		// The handler does not run again.
 		text := fmt.Sprintf("the task ended without a result in %d attempts (lease expired)", t.Attempts-1)
-		if err := q.Complete(context.WithoutCancel(ctx), t.ID, r.cfg.Holder, string(model.TaskFailed), text); err != nil {
+		if err := q.Complete(context.WithoutCancel(ctx), t.ID, holder, string(model.TaskFailed), text); err != nil {
 			return r.writeErr(log, err)
 		}
 		log.Error("tasks: task failed; its lease expired after the last attempt")
@@ -242,7 +258,7 @@ func (r *Runner) execute(ctx context.Context, q queue.Tasks, f *queue.Fence, t *
 
 	start := time.Now()
 	hctx, cancel := context.WithCancelCause(ctx)
-	stopRenew := r.renew(hctx, cancel, q, t.ID)
+	stopRenew := r.renew(hctx, cancel, q, t.ID, holder)
 	var herr error
 	if h == nil {
 		herr = fmt.Errorf("tasks: no handler for action %q on %s", t.Action, r.cfg.Executor)
@@ -253,7 +269,7 @@ func (r *Runner) execute(ctx context.Context, q queue.Tasks, f *queue.Fence, t *
 	cause := context.Cause(hctx)
 	cancel(nil)
 	if r.cfg.Duration != nil {
-		r.cfg.Duration.WithLabelValues(string(t.Type)).Observe(time.Since(start).Seconds())
+		r.cfg.Duration.WithLabelValues(string(t.Type), string(t.Action)).Observe(time.Since(start).Seconds())
 	}
 
 	switch {
@@ -270,7 +286,7 @@ func (r *Runner) execute(ctx context.Context, q queue.Tasks, f *queue.Fence, t *
 	// The result writes must not fail because the handler used up its context.
 	wctx := context.WithoutCancel(ctx)
 	if herr == nil {
-		if err := q.Complete(wctx, t.ID, r.cfg.Holder, string(model.TaskSuccess), ""); err != nil {
+		if err := q.Complete(wctx, t.ID, holder, string(model.TaskSuccess), ""); err != nil {
 			return r.writeErr(log, err)
 		}
 		r.count(t, string(model.TaskSuccess))
@@ -279,14 +295,14 @@ func (r *Runner) execute(ctx context.Context, q queue.Tasks, f *queue.Fence, t *
 	text := truncate(herr.Error(), 1024)
 	var p permanent
 	if errors.As(herr, &p) {
-		if err := q.Complete(wctx, t.ID, r.cfg.Holder, string(model.TaskFailed), text); err != nil {
+		if err := q.Complete(wctx, t.ID, holder, string(model.TaskFailed), text); err != nil {
 			return r.writeErr(log, err)
 		}
 		log.Error("tasks: task failed without a retry", "error", herr)
 		r.count(t, string(model.TaskFailed))
 		return nil
 	}
-	final, err := q.Fail(wctx, t.ID, r.cfg.Holder, text, r.cfg.MaxAttempts)
+	final, err := q.Fail(wctx, t.ID, holder, text, r.cfg.MaxAttempts)
 	if err != nil {
 		return r.writeErr(log, err)
 	}
@@ -314,13 +330,13 @@ func (r *Runner) writeErr(log *slog.Logger, err error) error {
 
 func (r *Runner) count(t *queue.Task, result string) {
 	if r.cfg.Results != nil {
-		r.cfg.Results.WithLabelValues(string(t.Type), result).Inc()
+		r.cfg.Results.WithLabelValues(string(t.Type), string(t.Action), result).Inc()
 	}
 }
 
 // renew renews the lease each RenewEvery (Spec 4.10.3) until the returned
 // stop function runs. A lost lease or a failed fence cancels ctx.
-func (r *Runner) renew(ctx context.Context, cancel context.CancelCauseFunc, q queue.Tasks, id string) (stop func()) {
+func (r *Runner) renew(ctx context.Context, cancel context.CancelCauseFunc, q queue.Tasks, id, holder string) (stop func()) {
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -336,7 +352,7 @@ func (r *Runner) renew(ctx context.Context, cancel context.CancelCauseFunc, q qu
 				return
 			case <-tick.C:
 			}
-			ok, err := q.Renew(ctx, id, r.cfg.Holder, r.cfg.Lease)
+			ok, err := q.Renew(ctx, id, holder, r.cfg.Lease)
 			switch {
 			case errors.Is(err, leader.ErrNotLeader):
 				cancel(leader.ErrNotLeader)

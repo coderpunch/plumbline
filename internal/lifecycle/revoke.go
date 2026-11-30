@@ -17,6 +17,14 @@ const (
 	resultError   = "error"
 )
 
+// revokeCallTimeout bounds the first try of a revoke, which does not end
+// with the caller's context.
+//
+// Design choice: 10 s. A revoke is one small DELETE call; a try that does
+// not answer in 10 s goes on in the background (a timeout is a network
+// error, Spec 5.5.3).
+const revokeCallTimeout = 10 * time.Second
+
 // revokeTokens revokes the job token and the preset token of the job (Spec
 // 5.5.3, Spec 5.5.8): at the container end, on cancel, after maxPending, on
 // node loss, before every retry and before every release. Each token is
@@ -39,7 +47,14 @@ func (c *Controller) revoke(ctx context.Context, repo platform.Repository, jobID
 	if t.Value == "" {
 		return
 	}
-	err := c.o.Issuer.RevokeJobToken(ctx, repo, jobID, t)
+	// The first try does not end with the caller's context: at the term end
+	// (a rollout, a step-down) that context is cancelled, and a cancelled
+	// try would neither revoke the token nor be a GitHub failure (Spec 5.5.3:
+	// result="error" counts the failed revokes). On the start path, no
+	// Secret holds the token yet, so no later adoption can revoke it.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeCallTimeout)
+	defer cancel()
+	err := c.o.Issuer.RevokeJobToken(rctx, repo, jobID, t)
 	if err == nil {
 		c.o.Metrics.TokenOperations.WithLabelValues(opRevoke, resultOK).Inc()
 		return

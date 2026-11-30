@@ -968,7 +968,7 @@ Sources: ADR-006, ADR-010, ADR-020, ADR-025, ADR-027; Q7, Q16, Q18; Section 5.16
 
 | Item | Owner | Content |
 | --- | --- | --- |
-| ServiceMonitor `plumbline` | Controller release (layer 35) | Namespaces `plumbline-system` and `plumbline`. Selector `app.kubernetes.io/part-of: plumbline`. Endpoint port `metrics` (9090), interval 30 s. It covers the four roles with a metrics port: `plumbline-webhook`, `plumbline-api`, `plumbline-controller` and `depot-http` ([Section 10.4](10-operations.md)). |
+| ServiceMonitor `plumbline` | Controller release (layer 35) | Namespaces `plumbline-system` and `plumbline`. Selector `app.kubernetes.io/part-of: plumbline`. Endpoint port `metrics` (9090), interval 30 s. The metric label `endpoint` of Section 10.4.2 has the same collision: the Prometheus Operator sets the target label `endpoint` to the port name `metrics`. The ServiceMonitor `plumbline` therefore has two `metricRelabelings`. The first copies `exported_endpoint` into `endpoint` (regex `(.+)`); the second drops `exported_endpoint`. A series without the label keeps the target value. It covers the four roles with a metrics port: `plumbline-webhook`, `plumbline-api`, `plumbline-controller` and `depot-http` ([Section 10.4](10-operations.md)). |
 | PrometheusRule `plumbline` in the namespace `monitoring` | Controller release (layer 35) | The alerts of [Section 10.5](10-operations.md) (Section 10.5.2) and the rule groups `plumbline-depot` and `plumbline-job-resources`. The alerts include `PlumblineSuspectPush`. It reports only a direct push of the bot to a default branch, not the pull request path of TM-28 ([Section 11.5](11-security.md)). Labels `app.kubernetes.io/part-of: kube-prometheus-stack` and `release: h3xinfra-monitoring-main`. |
 | PrometheusRule `plumbline-ee-metric-names` in the namespace `monitoring` | Controller release (layer 35) | The EE metric names of [Section 10.4.8](10-operations.md). Same labels. |
 | CNPG PodMonitor | Layer 22 | Add `plumbline-system` to `namespaceSelector.matchNames` of the PodMonitor `h3xinfra-monitoring-cnpg` (terraform/layers/22-monitoring/cnpg-monitoring.tf:L16; the list is `["keycloak", "openwebui"]` today). Then the CNPG replication alerts cover `plumbline-pg`. |
@@ -1110,6 +1110,8 @@ CI builds and attests the job image on the ARC Kata runners (ADR-007). The runne
 1. The owner adds `coderpunch/plumbline` to the runner group `h3xinfra` in the organization settings.
 2. Update the README of layer 34 with the new repository.
 3. The runner group does not allow public repositories. If the owner makes the repository public later (Q12), its CI must move to GitHub-hosted runners.
+
+Without the repository variable `CI_RUNNER`, the release workflow stops before the build. A check job on a GitHub-hosted runner reads the variable and builds nothing. (Design decision.)
 
 The nodes pull the private image `ghcr.io/coderpunch/plumbline` with the credentials of the k3s `registries.yaml` (h3xinfra@d70d0fb:playbooks/01-k3s/registries.yml:L1-L31). No Pod has a pull Secret (check-apps.py rule 6). The job image `ghcr.io/coderpunch/plumbline-job` must be public, because the image check of the controller reads it without credentials ([Section 5.3](05-execution.md), ADR-035).
 

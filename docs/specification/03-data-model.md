@@ -216,6 +216,7 @@ CREATE TABLE org (
     enabled              boolean     NOT NULL DEFAULT true,
     suspended            boolean     NOT NULL DEFAULT false,
     installed_at         timestamptz,
+    repos_listed_at      timestamptz,                    -- end of the last complete repository list (Section 4.2.4)
     removed_at           timestamptz,
     rate_hold_until      timestamptz,
     last_dispatch_at     timestamptz,
@@ -1032,7 +1033,7 @@ ON CONFLICT (repo_id) WHERE state = 'pending' DO UPDATE
                                THEN EXCLUDED.reason ELSE j.reason END,
        checked_branches = ARRAY(SELECT DISTINCT b
                                   FROM unnest(j.checked_branches || EXCLUDED.checked_branches) AS b
-                                 ORDER BY b),
+                                 ORDER BY b LIMIT 100),
        not_before       = LEAST(j.not_before, EXCLUDED.not_before)
 RETURNING new.id,
           old.id IS NULL AS inserted,
@@ -1048,7 +1049,7 @@ SELECT pg_notify('plumbline_jobs', 'enqueue');
 | `$1` | A new random UUID. It becomes the job ID only if the statement inserts a row. |
 | `$2` | Repository ID. The caller checks first that the repository is `installed` and `enabled` ([Section 4.7](04-discovery-scheduling.md)). |
 | `$3`, `$4` | Reason and priority (ADR-021). |
-| `$5` | `checkedBranches` (EE-047); empty array if none. |
+| `$5` | `checkedBranches` (EE-047); empty array if none. The caller gives at most 100 items, each in the bounds of [Section 7.3.2](07-api-reporting-events.md). |
 | `$6` | Delay in seconds from the database clock (Section 3.3.3). |
 | `$7`, `$8` | Actor and trigger reference, for audit. |
 
@@ -1056,7 +1057,7 @@ Merge rules (ADR-004, EE-045, EE-047):
 
 - The higher priority wins. The reason of the higher priority wins. With equal priorities, the old reason stays.
 - The earlier `not_before` wins.
-- The `checkedBranches` lists merge into one sorted list without duplicates.
+- The `checkedBranches` lists merge into one sorted list without duplicates. The stored list has the bound of the API input ([Section 7.3.2](07-api-reporting-events.md)): at most 100 items. If the merged list has more than 100 items, the statement keeps the first 100 items in the sorted order (`ORDER BY b LIMIT 100`) and drops the rest. Thus, the result is the same for each order of the requests. (Design decision.)
 
 | Result of the statement | EE `change` | HTTP status (EE-045) | EE `status` |
 | --- | --- | --- | --- |
@@ -1312,12 +1313,13 @@ UPDATE plumbline.job p
    SET priority         = GREATEST(p.priority, $2),
        reason           = CASE WHEN $2 > p.priority THEN $3 ELSE p.reason END,
        checked_branches = ARRAY(SELECT DISTINCT b
-                                  FROM unnest(p.checked_branches || $4::text[]) AS b ORDER BY b)
+                                  FROM unnest(p.checked_branches || $4::text[]) AS b
+                                 ORDER BY b LIMIT 100)
  WHERE p.repo_id = $1 AND p.state = 'pending'
 RETURNING p.id;
 ```
 
-The merge keeps the higher priority, as the prototype does for a job that a shutdown stopped (`TestRequeueEscalatesParkedBatchRow`, `prototype:internal/store/store_test.go:L404`).
+The merge keeps the higher priority, as the prototype does for a job that a shutdown stopped (`TestRequeueEscalatesParkedBatchRow`, `prototype:internal/store/store_test.go:L404`). The `checkedBranches` lists merge with the bound of Section 3.3.2: the first 100 items of the sorted union stay. (Design decision.)
 
 ### 3.3.9 Cancel and purge
 
@@ -1781,7 +1783,7 @@ The setting `logStore.type` (environment `PLUMBLINE_LOG_STORE`) selects the stor
 | `filesystem` | `PLUMBLINE_LOG_HISTORY_DIR` (default `/var/lib/plumbline/logs`) | Plain text file at the key of Section 3.5.3, under the directory | EE-098: partial |
 
 - The variable names follow the rule "`MEND_RNV_<SUFFIX>` becomes `PLUMBLINE_<SUFFIX>`" (ADR-016). [Section 9.3](09-configuration.md) gives the full list.
-- EE-098 is partial, because `plumbline-api` has two replicas (ADR-020). The `filesystem` type thus needs one replica or a ReadWriteMany volume. Plumbline refuses to start with this type and more than one replica, unless `logStore.sharedVolume: true` states a ReadWriteMany volume. (Design decision.)
+- EE-098 is partial, because `plumbline-api` has two replicas (ADR-020). The `filesystem` type thus needs one replica or a ReadWriteMany volume. Plumbline refuses to start with this type and more than one replica, unless `logStore.sharedVolume: true` states a ReadWriteMany volume. (Design decision.) With the type `filesystem`, `plumbline-api` checks at start that it can write a file in `logStore.filesystem.dir`. Else the start stops with a clear error.
 - The type applies to new uploads. A change of the type does not move old logs. `job_artifact.store` records the store of each log. The read path uses that store, while its settings stay.
 
 ### 3.5.3 Key layout (EE-097, U-26, U-27)
@@ -2051,7 +2053,7 @@ The EE Server image contains Drizzle migration directories, but the sources do n
 
 ### 3.7.2 Runner steps
 
-Each `plumbline-controller` replica runs these steps at start, before it competes for the lease. The command `plumbline migrate` runs the same steps by hand.
+Each `plumbline-controller` replica runs these steps at start, before it competes for the lease. The command `plumbline migrate` runs the same steps by hand. It applies the connection rules of CHK-17 first: `PGPASSWORD` stops it, and `PGSSLMODE` must be `verify-full` or `verify-ca`, except with `PLUMBLINE_DEV_MODE=true`.
 
 1. Open one connection as `plumbline_migrate`, outside the pool.
 2. Run `SELECT pg_advisory_lock(8100978942395902311)`. The key is the ASCII text `plumbmig`. The other replica waits here.

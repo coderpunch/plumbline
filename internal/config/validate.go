@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"path"
 	"reflect"
 	"regexp"
@@ -137,6 +138,12 @@ func (w *tagWalker) checkRange(p string, tag reflect.StructTag, x float64, isDur
 			panic("config: bad range tag " + s)
 		}
 		return f
+	}
+	// Spec 9.1 strict numbers: both comparisons below are false for NaN, so
+	// NaN is refused here explicitly (defence in depth; the decoders refuse it).
+	if math.IsNaN(x) && (tag.Get("min") != "" || tag.Get("max") != "") {
+		w.fail(p, "must be a decimal number, got NaN")
+		return
 	}
 	if lo := tag.Get("min"); lo != "" && x < parse(lo) {
 		w.fail(p, "must be %s or more, got %s", lo, formatNumber(x, isDuration))

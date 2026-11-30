@@ -411,7 +411,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	c := &call{w: sw, r: r, rt: rt, params: params, mode: mode}
 	defer func() {
-		h.observe(listenerOf(r), label, r.Method, sw.code(), start)
+		h.observe(listenerOf(r), label, metrics.MethodLabel(r.Method), sw.code(), start)
 		if h.cfg.Server.RequestLogger {
 			// Spec 10.6 rule 3: the one debug line of the request. The
 			// listener middleware writes no line for these paths

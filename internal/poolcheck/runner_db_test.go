@@ -274,13 +274,16 @@ func TestCheckErrorRetries(t *testing.T) {
 
 // TestStandbyTakeIsNoStart (Spec 5.16.6: "A leader change is not a start.
 // The new leader reads the rows and continues the retries of an error row
-// from its attempts value"): a replica that started before the row went to
-// error and then takes the lease keeps the row error with its attempts.
+// from its attempts value"; "A replica counts as started at its process
+// start"): a replica that started before the row went to error and then
+// takes the lease keeps the row error with its attempts. As in the
+// controller, the standby makes its Runner (New) only at its first lease
+// take, after the error; its process start is earlier.
 func TestStandbyTakeIsNoStart(t *testing.T) {
 	v := newEnv(t)
 	tm := testTimings()
-	tm.Retries = []time.Duration{}            // no retry: the error row stays
-	standby := v.runner(t, baseYAML, tm, nil) // started first, waits for the lease
+	tm.Retries = []time.Duration{} // no retry: the error row stays
+	processStart := time.Now()     // the standby process starts and waits for the lease
 	leaderRunner := v.runner(t, baseYAML, tm, nil)
 	sum, name := sumOf(t, leaderRunner, "default")
 	stop := run(t, leaderRunner, v.fence)
@@ -292,7 +295,14 @@ func TestStandbyTakeIsNoStart(t *testing.T) {
 	if err := stop(); err != nil {
 		t.Fatal(err)
 	}
-	// The leader ends; the standby takes the lease. Its first term is no start.
+	// The leader ends; the standby takes the lease and makes its Runner
+	// now. Its first term is no start.
+	cfg, b := loadConfig(t, baseYAML, baseFiles())
+	standby, err := New(Options{Config: cfg, Builder: b, Platform: checkPlatform(), Client: v.client, Fencer: v.fencer,
+		Images: images(nil), Log: quiet(), Timings: tm, ProcessStart: processStart})
+	if err != nil {
+		t.Fatal(err)
+	}
 	run(t, standby, v.newLease(t))
 	stays(t, 300*time.Millisecond, "the error row after the take of the standby", func() bool {
 		_, exists := v.pod(name)

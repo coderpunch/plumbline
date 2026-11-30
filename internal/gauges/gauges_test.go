@@ -304,6 +304,63 @@ func TestRateRefresh(t *testing.T) {
 	}
 }
 
+// TestRateRefreshNewTerm (Spec 6.7 "the last snapshot stays", Spec 10.4.5
+// "Last GET /rate_limit value"): after a lease handover back to this
+// replica, a failed first refresh exports the snapshot that is stored in
+// rate_limit_snapshot (written by the other leader in the meantime), never
+// the value that this process kept from its earlier term.
+func TestRateRefreshNewTerm(t *testing.T) {
+	e := queuetest.New(t)
+	ctrl := e.Pool(dbtest.RoleController)
+	fencer := leader.PoolFencer{Pool: ctrl}
+	acme, beta := e.Org("default", "acme"), e.Org("default", "beta")
+	instOf := func(id int64) int64 { return e.Int(`SELECT installation_id FROM plumbline.org WHERE id = $1`, id) }
+	reg := prometheus.NewPedanticRegistry()
+	m, err := metrics.NewController(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := gauges.NewController(m)
+	lim := &fakeLimiter{snap: map[int64]platform.RateLimitSnapshot{instOf(acme): snapshot(4000), instOf(beta): snapshot(3000)}}
+	rr := gauges.RateRefresh{DB: ctrl, Fencer: fencer, Limiter: lim, Gauges: g}
+
+	// Term 1 of this replica.
+	f1 := e.Lease(ctrl, leader.LeaseController)
+	m.TakeLease(f1.Epoch, metrics.LeaderSets{})
+	if err := rr.Run(ctx, f1); err != nil {
+		t.Fatal(err)
+	}
+	m.LoseLease()
+	g.Reset()
+
+	// The other leader stores newer snapshots of acme; beta has no newer
+	// row from it, and its stored row is removed (a new installation).
+	e.ExpireLease(leader.LeaseController)
+	other := e.Lease(ctrl, leader.LeaseController)
+	otherRR := gauges.RateRefresh{DB: ctrl, Fencer: fencer, Limiter: &fakeLimiter{snap: map[int64]platform.RateLimitSnapshot{instOf(acme): snapshot(50), instOf(beta): snapshot(3000)}}, Gauges: gauges.NewController(m)}
+	if err := otherRR.Run(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	m.LoseLease()
+	e.Exec(`DELETE FROM plumbline.rate_limit_snapshot WHERE org_id = $1`, beta)
+
+	// Term 2 of this replica: the first refresh of both fails.
+	e.ExpireLease(leader.LeaseController)
+	f2 := e.Lease(ctrl, leader.LeaseController)
+	m.TakeLease(f2.Epoch, metrics.LeaderSets{})
+	lim.fail = map[int64]error{instOf(acme): errors.New("HTTP 502"), instOf(beta): errors.New("HTTP 502")}
+	if err := rr.Run(ctx, f2); err == nil {
+		t.Fatal("Run: no error, want the errors of acme and beta")
+	}
+	check(t, reg, []gaugeCase{
+		{"plumbline_github_rate_remaining", map[string]string{"org": "acme", "resource": "core"}, 50},
+		{"plumbline_github_rate_limit", map[string]string{"org": "acme", "resource": "core"}, 5000},
+	})
+	if v, ok := value(t, reg, "plumbline_github_rate_remaining", map[string]string{"org": "beta", "resource": "core"}); ok {
+		t.Errorf("beta exports %v from the earlier term of this process, want no series (no stored snapshot)", v)
+	}
+}
+
 // TestWorkerQueuePoolsAll: Spec 9.2 pools[].queues ("all for every queue",
 // EE-055), Spec 9.6 and Spec 10.4.4 plumbline_worker_queue_pools ("Number of
 // pools that list the queue. 0 means that no pool serves it"): a pool with

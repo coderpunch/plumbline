@@ -60,7 +60,7 @@ func TestNewInstallation(t *testing.T) {
 	cfg.Sync.AutodiscoverFilter = []string{"acme/*", "!acme/excluded"}
 	cfg.RepositoryRules = []config.RepositoryRule{
 		{Match: []string{"acme/ruled-off"}, Enabled: boolp(false)},
-		{Match: []string{"acme/app"}, PriorityOffset: 5},
+		{Match: []string{"acme/app"}, PriorityOffset: new(5)},
 	}
 	app := repo(1, "acme/app")
 	public := repo(2, "acme/public")

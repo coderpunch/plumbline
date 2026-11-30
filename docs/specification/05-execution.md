@@ -149,7 +149,7 @@ A retry puts the same row, with the same job ID, back to `pending`. The next cla
 5. It creates the Secret `plumbline-job-<J>` (Section 5.2).
 6. It creates the Pod `plumbline-job-<J>` with an explicit name. The admission policy then can compare the Secret name with the Pod name (Section 5.8).
 7. It patches the Secret with an ownerReference to the Pod. Kubernetes then deletes the Secret with the Pod. The state becomes `starting`.
-8. If the Pod is not `Running` within `maxPending`, the controller stops the job as an infrastructure failure (Section 5.9).
+8. If the Pod is not `Running` within `maxPending`, the controller stops the job as an infrastructure failure (Section 5.9). Before this stop, the controller reads the Pod from the API. It stops the job only when the API confirms that the container did not start. A failed read or a closed gate `kube-api` moves the stop to the next check ([Section 10.1.2](10-operations.md)).
 9. While the Pod runs, the controller follows the container log and writes chunks within approximately 1 s (Section 5.11). The state is `running`.
 10. The wrapper uploads the disk data, the debug log, the report and the repository cache to the job API. `plumbline-api` checks them and writes the scalar results into `job_result` (ADR-013).
 11. When the container ends, the controller reads the final Pod status. The state becomes `finishing`.
@@ -478,7 +478,7 @@ This table is the list of the job-internal `PLUMBLINE_*` names. The controller w
 | `PLUMBLINE_REPORT_MAX_BYTES` | Cap of `PUT /job/v1/report`, initial `16777216` | `limits.uploads.reportMaxBytes` |
 | `PLUMBLINE_CACHE_MAX_BYTES` | Cap of `PUT /job/v1/repo-cache`, initial `33554432` | `depot.state.maxBytes` |
 | `PLUMBLINE_CACHE_RESTORE_TIMEOUT` | Time limit in seconds of `GET /job/v1/repo-cache`, initial `30`. The controller writes it with `PLUMBLINE_REPO_CACHE_FILE`. | `depot.state.restoreTimeout` |
-| `PLUMBLINE_CACHE_UPLOAD_ATTEMPTS` | Tries of `PUT /job/v1/repo-cache`, initial `3`. The controller writes it with `PLUMBLINE_REPO_CACHE_FILE`. | `depot.state.uploadAttempts` |
+| `PLUMBLINE_CACHE_UPLOAD_ATTEMPTS` | The most tries of `PUT /job/v1/repo-cache` before the upload deadline of Section 5.3.3, initial `3`. The controller writes it with `PLUMBLINE_REPO_CACHE_FILE`. | `depot.state.uploadAttempts` |
 | `PLUMBLINE_DISK_FILTERS` | The disk filter, entries separated by spaces | `limits.diskUsage.filter` |
 | `PLUMBLINE_DISK_WARN_THRESHOLD` | The warning threshold in percent | `limits.diskUsage.warnThresholdPercent` |
 | `PLUMBLINE_RELEASE` | The Plumbline release. It is a build argument of the job image, not a line of the `env` key. It sets the label `plumbline.h3x.cat/release` (Section 5.3.1). | CI of the job image |
@@ -569,7 +569,7 @@ The wrapper is a bash script of approximately 200 lines. It has two modes. The P
 7. It uploads, in this order, each with a size cap: the disk data, the debug log, the report, and the repository cache. Before the upload of the debug log and the report, it replaces each value of the Secret key `redact` with `**redacted**`. If this step fails, that file does not go up. A report that is larger than its cap after this step does not go up. The cache goes up only after exit code 0 or a `Repository finished` line, and never after SIGTERM (P3 §5.5). An unchanged cache does not go up.
 8. It exits with the exit code of the CLI, or with 143 after SIGTERM.
 
-Each upload has the header `Plumbline-Content-SHA256` with the SHA-256 of the decoded body. The job API checks it for the repository cache (Section 6.2). Each upload has at most 3 tries. The job API answers `400` with the code `invalid-body` for a report or a repository cache whose format it cannot read. It answers `422` only for a `Plumbline-Content-SHA256` value that does not match ([Section 7.5](07-api-reporting-events.md)). The wrapper logs each answer that is not `2xx` and continues.
+Each upload has the header `Plumbline-Content-SHA256` with the SHA-256 of the decoded body. The job API checks it for the repository cache (Section 6.2). The four uploads share one deadline: 300 s after the start of step 7. After SIGTERM, the deadline is 20 s after the wrapper got the signal, if that is earlier. Each try of an upload ends at the deadline. After a timeout, a connection error, `408`, `429` or a `5xx` answer, the wrapper tries the upload again after 2 s, 4 s, 8 s, then each 15 s, until the deadline. The repository cache has at most `PLUMBLINE_CACHE_UPLOAD_ATTEMPTS` tries in this time. Other answers get no new try. The job API answers `400` with the code `invalid-body` for a report or a repository cache whose format it cannot read. It answers `422` only for a `Plumbline-Content-SHA256` value that does not match ([Section 7.5](07-api-reporting-events.md)). The wrapper logs each answer that is not `2xx` and continues.
 
 The allowlist of exported names is the I-01 list (design Part C.1):
 
@@ -621,9 +621,9 @@ readonly SETTING_RE='^PLUMBLINE_(JOB_ID|REPO_CACHE_FILE|REPORT_FILE|LOG_MAX_BYTE
 # One JSON line on stdout in the bunyan shape of the CLI (30 info, 40 warn, 50 error).
 say() { printf '{"name":"plumbline-job","level":%d,"msg":"%s","time":"%s"}\n' "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"; }
 
-# dumb-init sends SIGTERM to the process group. The trap only records it, at every step.
-term=0
-trap 'term=1' TERM
+# dumb-init sends SIGTERM to the process group. The trap only records it and its time, at every step.
+term=0 term_at=0
+trap 'if [ "$term" -eq 0 ]; then term_at=$SECONDS; fi; term=1' TERM
 
 # 0. HOME on the writable work disk (the root file system is read-only). Then the mode.
 export HOME=/tmp/home
@@ -758,8 +758,14 @@ done < <(df --output=source,target,size,used,pcent -B1 /tmp /opt/containerbase |
 sig=false; [ "$term" -eq 1 ] && sig=true
 printf '{"exitCode":%d,"sigterm":%s,"disks":[%s]}\n' "$rc" "$sig" "$disks" > "$WORK/stats.json"
 
-# 7. Upload the results with size caps, at most 3 tries each (the repository cache: PLUMBLINE_CACHE_UPLOAD_ATTEMPTS).
-#    The job API applies the same caps.
+# 7. Upload the results with size caps. The job API applies the same caps. The uploads share one
+#    deadline: 300 s after the start of this step, or 20 s after SIGTERM if that is earlier.
+readonly UPLOAD_END=$((SECONDS + 300))
+upload_left() { # the seconds until the shared deadline of the uploads
+  local end="$UPLOAD_END"
+  if [ "$term" -eq 1 ] && [ $((term_at + 20)) -lt "$end" ]; then end=$((term_at + 20)); fi
+  echo $((end - SECONDS))
+}
 # redact replaces each line of the Secret key redact with **redacted**, the text of the CLI.
 # Node.js is the runtime of the CLI in the image (renovate/tools/docker/Dockerfile:L99-L102).
 redact() { # $1 file, changed in place
@@ -774,8 +780,9 @@ redact() { # $1 file, changed in place
     fs.writeFileSync(process.argv[2], text);' "$JOB_DIR/redact" "$1"
 }
 put() { # $1 API path, $2 file, $3 cap in bytes, $4 options: "tail" keeps the end of a large file, "redact",
-         # $5 tries (default 3); curl repeats only a timeout, a refused connection or 408/429/5xx
-  local path="$1" file="$2" cap="$3" opts=" ${4:-} " tries="${5:-3}" size sha extra=()
+         # $5 tries (default 0: no limit but the deadline). Only a timeout, a connection error
+         # and 408/429/5xx get a new try, after 2 s, 4 s, 8 s, then each 15 s.
+  local path="$1" file="$2" cap="$3" opts=" ${4:-} " tries="${5:-0}" size sha left try=0 pause=2 code=000 extra=()
   [ -s "$file" ] || return 0
   size="$(stat -c %s "$file")"
   # A cut can fall inside a line and inside a redact value. No value holds a line feed,
@@ -801,12 +808,19 @@ put() { # $1 API path, $2 file, $3 cap in bytes, $4 options: "tail" keeps the en
   fi
   sha="$(sha256sum "$WORK/put.raw" | cut -d' ' -f1)"
   gzip -c "$WORK/put.raw" > "$WORK/put.gz"
-  code="$(curl -sS --proto '=https' --max-time 300 --retry "$((tries - 1))" --retry-connrefused \
-    -H @<(auth) -H 'Content-Type: application/octet-stream' -H 'Content-Encoding: gzip' \
-    -H "Plumbline-Content-SHA256: $sha" "${extra[@]}" \
-    -T "$WORK/put.gz" -o /dev/null -w '%{http_code}' "$JOB_API$path")" || code=000
+  while left="$(upload_left)"; [ "$left" -gt 0 ]; do
+    try=$((try + 1))
+    code="$(curl -sS --proto '=https' --max-time "$left" \
+      -H @<(auth) -H 'Content-Type: application/octet-stream' -H 'Content-Encoding: gzip' \
+      -H "Plumbline-Content-SHA256: $sha" "${extra[@]}" \
+      -T "$WORK/put.gz" -o /dev/null -w '%{http_code}' "$JOB_API$path")" || code=000
+    case "$code" in 2??) break ;; 000|408|429|5??) ;; *) break ;; esac
+    { [ "$tries" -eq 0 ] || [ "$try" -lt "$tries" ]; } && [ "$(upload_left)" -gt "$pause" ] || break
+    sleep "$pause"
+    pause=$((pause < 8 ? pause * 2 : 15))
+  done
   rm -f "$WORK/put.raw" "$WORK/put.gz"
-  case "$code" in 2??) ;; *) say 40 "upload $path failed with HTTP $code" ;; esac
+  case "$code" in 2??) ;; *) say 40 "upload $path failed with HTTP $code after $try tries" ;; esac
 }
 put /job/v1/stats "$WORK/stats.json" 65536
 put /job/v1/log "$LOG_FILE" "$PLUMBLINE_LOG_MAX_BYTES" "tail redact"
@@ -860,7 +874,7 @@ The wrapper measures the disks after the CLI ends. At the end of a run, the CLI 
 - Renovate never automerges the job image digest. A canary pool with one repository gets a new digest first ([Section 10.7](10-operations.md); P1 §13.1 R-7).
 - The Renovate rule that updates the base digest also updates the label `plumbline.h3x.cat/renovate-version` and the tag.
 - The server image `ghcr.io/coderpunch/plumbline` is a different image. The job image contains no Plumbline server code.
-- The server embeds only a derived extract of `renovate-global-schema.json` of the pinned CLI, not the full file. The script `tools/renovate-schema` reads the file from the pinned base image and writes `internal/config/renovate/global-schema-extract.json`. CI makes the extract again from the pinned image and fails on a difference. The same pull request that updates the base digest thus also updates the extract ([Section 9.5](09-configuration.md), ADR-018). (Design decision.)
+- The server embeds only a derived extract of `renovate-global-schema.json` of the pinned CLI, not the full file. The script `tools/renovate-schema` reads the file from the pinned base image and writes `internal/config/renovate/global-schema-extract.json`. It also writes `internal/config/renovate/cli-names-extract.json`, which holds the datasource names (the keys of `dist/modules/datasource/api.js`) and the converted `RENOVATE_X_*` names (`dist/workers/global/config/parse/env.js`) of the pinned CLI. CI makes the two files again from the pinned image and fails on a difference. The same pull request that updates the base digest thus also updates the extracts ([Section 9.5](09-configuration.md), ADR-018). (Design decision.)
 - The release workflow refuses to push an image with the label `plumbline.h3x.cat/stub="true"`. Only the stub job image of the tests has this label. CI and `kind` load the stub into the nodes. No workflow pushes it to a registry ([Section 13.1](13-testing-milestones.md), ADR-035).
 
 Sources: ADR-006, ADR-007, ADR-018, ADR-025, ADR-027, ADR-033, ADR-035; EE-061, EE-068, EE-071, EE-072, EE-073; U-38, U-52; r2 §8.8; r3 §2.3, §5.3, §5.4; P2 §5.4; P3 §5.5; P1 §13.1; Renovate spec Sections 2.7, 2.25, 5.1, 5.7, 5.8, 5.9, 5.13, 7.17, 10.4; renovate/tools/docker/Dockerfile:L87-L121; renovate/tools/docker/bin/renovate:L13; renovate/lib/util/exec/common.ts:L261-L268; renovate/lib/logger/bunyan.ts:L51-L84; renovate/lib/workers/repository/index.ts:L204-L240; renovate/lib/config/options/index.ts:L1256-L1262; renovate/lib/proxy.ts:L7-L40; renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate-ce-ee/docs/tls.md:L293-L298; tests/tool-versions.env:L28; design Part C.1; context.md.
@@ -883,7 +897,7 @@ The controller writes these keys. No configuration layer can set them (design Pa
 | `repositories` | `["<org>/<repo>"]` | One repository for each run. |
 | `autodiscover` | `false` | EE-232. |
 | `forkProcessing` | The effective value of `sync.forkProcessing` for the installation of the repository: `enabled` if the setting is empty | EE-022, [Section 4.3](04-discovery-scheduling.md). App Sync does not filter forks. The CLI decides about a fork. |
-| `checkedBranches` | The merged list of the job | EE-047. A global-only, experimental option (renovate/lib/config/options/index.ts:L3901-L3910). |
+| `checkedBranches` | The merged list of the job, in the bounds below | EE-047. A global-only, experimental option (renovate/lib/config/options/index.ts:L3901-L3910). |
 | `baseDir`, `cacheDir` | `/tmp/renovate`, `/tmp/renovate/cache` | The defaults (Renovate spec Section 5.2), pinned so that the cache path of the wrapper stays correct. |
 | `binarySource` | `install`, or `global` for a full-image pool | EE-071; ADR-007. The pool image decides it. No layer sets it. |
 | `internalHostAccess` | `block` | ADR-010. |
@@ -899,9 +913,16 @@ The controller writes these keys. No configuration layer can set them (design Pa
 | `mergeConfidenceEndpoint` | `https://depot-http.plumbline.svc:8443/mc/`, the proxy in `depot-http`. Only when Merge Confidence is on for the tenant and the pool (`tenants[].mergeConfidence`, `pools[].depot.mergeConfidence`, [Section 9.2](09-configuration.md)). | OD-4, ADR-024; [Section 7.8](07-api-reporting-events.md). The Mend key never enters a VM. |
 | Fixed host rules | Section 5.4.4 | ADR-009, ADR-010; OD-4. |
 
-The configuration load also refuses these keys and options in every `renovateConfig` layer: `redisUrl`, `autodiscoverFilter`, `containerbaseDir`, `dryRun`, `writeDiscoveredRepos`, `dockerSidecarImage`. Only the pool key `pools[].dryRun` gives `dryRun` (table above). They break the one-repository model or the trust split. `privateKey` and `secrets` come only from a tenant Secret (Section 5.5).
+The configuration load also refuses these keys and options in every `renovateConfig` layer: `redisUrl`, `autodiscoverFilter`, `containerbaseDir`, `dryRun`, `writeDiscoveredRepos`, `dockerSidecarImage`, `globalExtends`, `inheritConfigTrusted`. Only the pool key `pools[].dryRun` gives `dryRun` (table above). They break the one-repository model or the trust split. `privateKey` and `secrets` come only from a tenant Secret (Section 5.5).
 
 These keys have a default that only a pool can change, through the policy of Section 5.4.5: `allowScripts: false`, `allowedCommands: []`, `allowedUnsafeExecutions: []`.
+
+The controller does not trust the list `job.checked_branches` (TM-22). It writes `checkedBranches` with these rules. An item out of bounds does not fail the job. (Design decision.)
+
+1. Read the items in the stored order.
+2. Drop an item that is empty, that is longer than 255 bytes, or that has a control character (U+0000 to U+001F or U+007F to U+009F). These are the item bounds of [Section 7.3.2](07-api-reporting-events.md).
+3. Keep the first 100 of the remaining items and drop the rest. 100 is the list bound of Section 7.3.2 and [Section 3.3.2](03-data-model.md).
+4. Write the result in the same order. An empty result is `[]`.
 
 ### 5.4.2 Merge order
 
@@ -1216,7 +1237,7 @@ Rules:
 - `matchHost` is the `endpoint` of the job, then `repos/<owner>/<repo>/`. The `/` at the end stops a match of a repository whose name starts with the same text.
 - The CLI reads a `github>` preset and a `local>` preset through the contents API below this prefix. (Inference: the rule has a longer `matchHost` than the platform rule, so it wins for these paths, Renovate spec Section 5.4. Test T13 checks it.)
 - The preset token is in the job Secret only, in `config.json`. It is a line of the Secret key `redact` and a value of the stdout redaction (Section 5.11).
-- The controller revokes it at each point where it revokes the job token (Section 5.5.3). Adoption reads both tokens from `config.json`: the key `token` and each host rule whose `matchHost` has this form (Section 5.10).
+- The controller revokes it at each point where it revokes the job token (Section 5.5.3). Adoption reads both tokens from `config.json` (Section 5.10). The job token is the key `token`. The preset token is the `token` of a `github` host rule whose `matchHost` is the endpoint of the job, then `repos/<owner>/<repo>/`, for a name of the preset list of the job (the row "Scope"). The match ignores the case. A tenant host rule can have the same form, so adoption never takes a rule for another name. For a Pod or a Secret without a job row, the label `plumbline.h3x.cat/tenant` gives the tenant, and the key `repositories` of `config.json` gives the repository. If a configuration change removed all names of the list, adoption finds no preset token. The token then expires within 1 hour, as after a lost revoke (Section 5.5.2). (Design decision.)
 - A network error after the mint has the same accepted risk as for the job token (Section 5.5.2).
 - The preset token gives read access to the full content of the listed repositories. Job code can read it, as it can read the job token. Thus, the list must hold only repositories that each repository of the tenant can read.
 - If test T13 fails, the configuration load refuses the key at start, and a new ADR decides ([Section 13.2](13-testing-milestones.md)).
@@ -1923,7 +1944,7 @@ Rules (ADR-022; U-14):
 
 ### 5.10.3 Node drain and controller updates
 
-- **Drain.** kured drains a node before a reboot. The bare job Pod gets SIGTERM. In a kured drain, the grace period is 180 s, not the 30 s of the Pod spec. The kured flag `--drain-grace-period` replaces the grace of the Pod (`drain_grace_period: "180"`, h3xinfra@d70d0fb:inventory/production/host_vars/k8s/kured.yml:L22; [Section 10.1.2](10-operations.md)). Other deletes, for example a cancel, use the 30 s of `limits.jobTerminationGrace`. The wrapper needs no more than 30 s, so both values are sufficient. The wrapper uploads the partial log and exits with 143. Rules 5 and 9 give `infra-failure`, and the job goes back to the queue with its old priority (ADR-022; U-15). The ARC runners have the same rule: "kured drains and node faults stop the jobs on that node" (h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L297).
+- **Drain.** kured drains a node before a reboot. The bare job Pod gets SIGTERM. In a kured drain, the grace period is 180 s, not the 30 s of the Pod spec. The kured flag `--drain-grace-period` replaces the grace of the Pod (`drain_grace_period: "180"`, h3xinfra@d70d0fb:inventory/production/host_vars/k8s/kured.yml:L22; [Section 10.1.2](10-operations.md)). Other deletes, for example a cancel, use the 30 s of `limits.jobTerminationGrace`. The wrapper ends its uploads 20 s after SIGTERM (Section 5.3.3). Thus it needs no more than 30 s, and both values are sufficient. The wrapper uploads the partial log and exits with 143. Rules 5 and 9 give `infra-failure`, and the job goes back to the queue with its old priority (ADR-022; U-15). The ARC runners have the same rule: "kured drains and node faults stop the jobs on that node" (h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L297).
 - **No PodDisruptionBudget.** A job never blocks a drain (ADR-020).
 - **Controller update.** Job Pods do not depend on the controller process. A rolling update of `plumbline-controller` does not stop them. The new leader adopts them (U-15). This replaces the EE graceful stop on SIGINT (EE-069).
 
@@ -1986,7 +2007,7 @@ Sources: ADR-005, ADR-008, ADR-020, ADR-022, ADR-025, ADR-026; U-14, U-15, U-17;
 - The controller follows `pods/log` of the container `renovate` with `follow=true` and `timestamps=true` from the Pod start (ADR-023).
 - It cuts the stream at line ends into chunks of at most 1 s or 256 KiB (initial). The controller cuts a line longer than 1 MiB (initial).
 - The controller flushes the stdout of one job at most one time each second (initial). One flush stores all chunks that wait ([Section 3.3](03-data-model.md)).
-- Before it stores a chunk, it replaces the exact bytes of the secrets that it knows with `**redacted**`. These are the job token, the preset token, the Valkey password, the job API token and the tenant secrets of the job. The tenant secrets are each host-rule `token`, `password` and `httpsPrivateKey`, and each value of `renovateSecretsFile` and `jobEnvFile`. This is a byte replace, not a parse (ADR-013, ADR-023).
+- Before it stores a chunk, it replaces the exact bytes of the secrets that it knows with `**redacted**`. These are the job token, the preset token, the Valkey password, the job API token and the tenant secrets of the job. The tenant secrets are each host-rule `token`, `password` and `httpsPrivateKey`, and each value of `renovateSecretsFile` and `jobEnvFile`. This is a byte replace, not a parse (ADR-013, ADR-023). The controller replaces each run of overlapping secret values with one `**redacted**`; the order of the list does not matter.
 - It stores each chunk as opaque zstd bytes in PostgreSQL within approximately 1 s ([Section 3.5](03-data-model.md)). The chunks feed the live view of the UI, the EE raw event stream ([Section 7.9](07-api-reporting-events.md)) and the fallback log.
 - After a leader change, the new leader follows the log again with `sinceTime`. It drops the lines whose timestamp is not later than the last stored line.
 
@@ -2242,7 +2263,7 @@ The pool checksum is the SHA-256, in lower-case hex, of these bytes: the pool na
 
 - Canonical JSON has the object keys in byte order and no white space (RFC 8785). (Design decision.)
 - For the checksum, each secret value is replaced by the name of its source: the file path of the setting, then `#`, then the key or the index of the value. Thus, a new secret value does not change the checksum, and a new source does.
-- The controller computes the checksum of each pool at each start. It computes them again in the same epoch of the lease `controller` when App Sync stores a new bot user ID or bot login. The fixed keys `username` and `gitAuthor` contain these values (Section 5.4.1). The gate `config-check` of each pool then waits for a check of the new checksum. (Design decision.) Plumbline has no load of a changed configuration in a process that runs. A new configuration needs a restart of the controller (Section 9.5).
+- The controller computes the checksum of each pool at each start. It computes them again in the same epoch of the lease `controller` when App Sync stores a new bot user ID or bot login. At each later lease take of a process, the controller reads the bot identity again and computes the checksums again with it, so the checksums of a term use the bot identity that the jobs of that term get. The fixed keys `username` and `gitAuthor` contain these values (Section 5.4.1). The gate `config-check` of each pool then waits for a check of the new checksum. (Design decision.) Plumbline has no load of a changed configuration in a process that runs. A new configuration needs a restart of the controller (Section 9.5).
 - A pool whose image does not pass the check of Section 5.3.2 gets no configuration check. The gate `job-image` holds it.
 
 ### 5.16.3 Table `pool_check` and states

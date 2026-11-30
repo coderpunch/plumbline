@@ -11,9 +11,9 @@ readonly SETTING_RE='^PLUMBLINE_(JOB_ID|REPO_CACHE_FILE|REPORT_FILE|LOG_MAX_BYTE
 # One JSON line on stdout in the bunyan shape of the CLI (30 info, 40 warn, 50 error).
 say() { printf '{"name":"plumbline-job","level":%d,"msg":"%s","time":"%s"}\n' "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"; }
 
-# dumb-init sends SIGTERM to the process group. The trap only records it, at every step.
-term=0
-trap 'term=1' TERM
+# dumb-init sends SIGTERM to the process group. The trap only records it and its time, at every step.
+term=0 term_at=0
+trap 'if [ "$term" -eq 0 ]; then term_at=$SECONDS; fi; term=1' TERM
 
 # 0. HOME on the writable work disk (the root file system is read-only). Then the mode.
 export HOME=/tmp/home
@@ -148,8 +148,14 @@ done < <(df --output=source,target,size,used,pcent -B1 /tmp /opt/containerbase |
 sig=false; [ "$term" -eq 1 ] && sig=true
 printf '{"exitCode":%d,"sigterm":%s,"disks":[%s]}\n' "$rc" "$sig" "$disks" > "$WORK/stats.json"
 
-# 7. Upload the results with size caps, at most 3 tries each (the repository cache: PLUMBLINE_CACHE_UPLOAD_ATTEMPTS).
-#    The job API applies the same caps.
+# 7. Upload the results with size caps. The job API applies the same caps. The uploads share one
+#    deadline: 300 s after the start of this step, or 20 s after SIGTERM if that is earlier.
+readonly UPLOAD_END=$((SECONDS + 300))
+upload_left() { # the seconds until the shared deadline of the uploads
+  local end="$UPLOAD_END"
+  if [ "$term" -eq 1 ] && [ $((term_at + 20)) -lt "$end" ]; then end=$((term_at + 20)); fi
+  echo $((end - SECONDS))
+}
 # redact replaces each line of the Secret key redact with **redacted**, the text of the CLI.
 # Node.js is the runtime of the CLI in the image (renovate/tools/docker/Dockerfile:L99-L102).
 redact() { # $1 file, changed in place
@@ -164,8 +170,9 @@ redact() { # $1 file, changed in place
     fs.writeFileSync(process.argv[2], text);' "$JOB_DIR/redact" "$1"
 }
 put() { # $1 API path, $2 file, $3 cap in bytes, $4 options: "tail" keeps the end of a large file, "redact",
-         # $5 tries (default 3); curl repeats only a timeout, a refused connection or 408/429/5xx
-  local path="$1" file="$2" cap="$3" opts=" ${4:-} " tries="${5:-3}" size sha extra=()
+         # $5 tries (default 0: no limit but the deadline). Only a timeout, a connection error
+         # and 408/429/5xx get a new try, after 2 s, 4 s, 8 s, then each 15 s.
+  local path="$1" file="$2" cap="$3" opts=" ${4:-} " tries="${5:-0}" size sha left try=0 pause=2 code=000 extra=()
   [ -s "$file" ] || return 0
   size="$(stat -c %s "$file")"
   # A cut can fall inside a line and inside a redact value. No value holds a line feed,
@@ -191,12 +198,19 @@ put() { # $1 API path, $2 file, $3 cap in bytes, $4 options: "tail" keeps the en
   fi
   sha="$(sha256sum "$WORK/put.raw" | cut -d' ' -f1)"
   gzip -c "$WORK/put.raw" > "$WORK/put.gz"
-  code="$(curl -sS --proto '=https' --max-time 300 --retry "$((tries - 1))" --retry-connrefused \
-    -H @<(auth) -H 'Content-Type: application/octet-stream' -H 'Content-Encoding: gzip' \
-    -H "Plumbline-Content-SHA256: $sha" "${extra[@]}" \
-    -T "$WORK/put.gz" -o /dev/null -w '%{http_code}' "$JOB_API$path")" || code=000
+  while left="$(upload_left)"; [ "$left" -gt 0 ]; do
+    try=$((try + 1))
+    code="$(curl -sS --proto '=https' --max-time "$left" \
+      -H @<(auth) -H 'Content-Type: application/octet-stream' -H 'Content-Encoding: gzip' \
+      -H "Plumbline-Content-SHA256: $sha" "${extra[@]}" \
+      -T "$WORK/put.gz" -o /dev/null -w '%{http_code}' "$JOB_API$path")" || code=000
+    case "$code" in 2??) break ;; 000|408|429|5??) ;; *) break ;; esac
+    { [ "$tries" -eq 0 ] || [ "$try" -lt "$tries" ]; } && [ "$(upload_left)" -gt "$pause" ] || break
+    sleep "$pause"
+    pause=$((pause < 8 ? pause * 2 : 15))
+  done
   rm -f "$WORK/put.raw" "$WORK/put.gz"
-  case "$code" in 2??) ;; *) say 40 "upload $path failed with HTTP $code" ;; esac
+  case "$code" in 2??) ;; *) say 40 "upload $path failed with HTTP $code after $try tries" ;; esac
 }
 put /job/v1/stats "$WORK/stats.json" 65536
 put /job/v1/log "$LOG_FILE" "$PLUMBLINE_LOG_MAX_BYTES" "tail redact"

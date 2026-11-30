@@ -564,7 +564,7 @@ sequenceDiagram
 | `plumbline-webhook` | `/readyz` fails. Inserts fail. GitHub gets `503`. | The controller redelivers the failed deliveries. |
 | `plumbline-api` | API calls and uploads get `503`. | Uploads arrive on retry. |
 | `plumbline-controller` | Lease renewal fails. Leader work stops after the TTL. No dispatch. | It reconnects, takes the lease, adopts the Pods and continues. |
-| Job VMs | The runs continue. The wrapper retries uploads with back-off within the grace period. | The uploads succeed. |
+| Job VMs | The runs continue. The wrapper retries uploads with back-off until its upload deadline (Section 5.3.3). | The uploads succeed. |
 | `depot-kv`, `depot-http` | No effect. | — |
 
 - Liveness never touches the database. Thus a failover does not restart the Pods. Readiness checks the database (U-44; prototype:internal/httpserver/httpserver.go:L68-L86).

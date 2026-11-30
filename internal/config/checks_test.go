@@ -91,11 +91,11 @@ func TestCHK03(t *testing.T) {
 			missing(RoleController, "/etc/plumbline/secrets/depot-kv/admin-password"), "depot.kv.adminPasswordFile", "needs this secret file"},
 		{"depot-http token", newFixture(RoleDepotHTTP, minimalYAML), missing(RoleDepotHTTP, "/etc/plumbline/secrets/depot-http/admin-token"), "depot.http.adminTokenFile", "needs this secret file"},
 		{"depot-http token short", nil, with(newFixture(RoleAPI, minimalYAML), func(f *fixture) {
-			f.files["/etc/plumbline/secrets/depot-http/admin-token"] = secret32 + "\nshort"
+			f.files["/etc/plumbline/secrets/depot-http/admin-token"] = secret40 + "\nshort"
 		}), "depot.http.adminTokenFile", "line 2 has 5 bytes"},
 		// One fault: the secret key file is there, the access key file is not.
 		{"s3 keys", nil, with(newFixture(RoleAPI, minimalYAML+"logStore: {type: s3, s3: {url: \"s3://bucket/logs\"}}\n"), func(f *fixture) {
-			f.files["/etc/plumbline/secrets/s3/secret-access-key"] = secret32 + "\n"
+			f.files["/etc/plumbline/secrets/s3/secret-access-key"] = secret40 + "\n"
 		}), "logStore.s3.accessKeyIdFile", "needs this secret file"},
 		{"tenant host rules", newFixture(RoleController, minimalYAML+"tenants: [{id: t, orgs: [o]}]\n"),
 			newFixture(RoleController, minimalYAML+"tenants: [{id: t, orgs: [o], hostRulesFile: /run/t/host-rules.json}]\n"), "tenants[0].hostRulesFile", "cannot read"},
@@ -130,30 +130,38 @@ func TestCHK04(t *testing.T) {
 		})
 	}
 	runChk(t, "CHK-04", []chkCase{
-		{"short", file(secret32 + "\n" + secret32 + "x\n"), file("too-short\n"), "api.serverSecretFile", "32 bytes or more"},
+		{"short", file(secret40 + "\n" + secret40 + "x\n"), file("too-short\n"), "api.serverSecretFile", "32 bytes or more"},
 		{"renovate", nil, file("renovate"), "api.serverSecretFile", "known default"},
-		{"abc123", nil, file(secret32 + "\nabc123"), "api.serverSecretFile", "line 2 is a known default"},
-		{"three lines", nil, file(secret32 + "\n" + secret32 + "\n" + secret32), "api.serverSecretFile", "at most 2"},
+		{"abc123", nil, file(secret40 + "\nabc123"), "api.serverSecretFile", "line 2 is a known default"},
+		{"three lines", nil, file(secret40 + "\n" + secret40 + "\n" + secret40), "api.serverSecretFile", "at most 2"},
 	})
-	cfg := file(secret32 + "\n" + secret32 + "x\n").mustLoad(t)
-	if got := cfg.Secrets.APIServerSecret.Lines(); len(got) != 2 || got[1] != secret32+"x" {
+	cfg := file(secret40 + "\n" + secret40 + "x\n").mustLoad(t)
+	if got := cfg.Secrets.APIServerSecret.Lines(); len(got) != 2 || got[1] != secret40+"x" {
 		t.Errorf("lines = %d", len(got))
 	}
 }
 
-// TestCHK05: webhook.secretFile: 32 bytes or more; not renovate.
+// TestCHK05: webhook.secretFile: 32 bytes or more; not renovate (Spec 4.5.1
+// settings table, ST-04). The boundary: 32 bytes load, 31 bytes do not, and
+// the line break at the end of the file is not counted.
 func TestCHK05(t *testing.T) {
 	file := func(content string) *fixture {
 		return with(newFixture(RoleWebhook, minimalYAML), func(f *fixture) {
 			f.files["/etc/plumbline/secrets/webhook/secret"] = content
 		})
 	}
+	s31, s32 := strings.Repeat("s", 31), strings.Repeat("s", 32)
 	runChk(t, "CHK-05", []chkCase{
-		{"short", file(secret32), file("shhh"), "webhook.secretFile", "32 bytes or more"},
+		{"short", file(secret40), file("shhh"), "webhook.secretFile", "32 bytes or more"},
+		{"boundary 31 bytes", file(s32), file(s31), "webhook.secretFile", "has 31 bytes; the webhook secret needs 32 bytes or more"},
+		{"boundary 31 bytes and a line break", file(s32 + "\n"), file(s31 + "\n"), "webhook.secretFile", "has 31 bytes"},
 		{"renovate", nil, file("renovate\n"), "webhook.secretFile", "renovate"},
 	})
-	if got := file(secret32 + "\n").mustLoad(t).Secrets.WebhookSecret.Value(); got != secret32 {
+	if got := file(secret40 + "\n").mustLoad(t).Secrets.WebhookSecret.Value(); got != secret40 {
 		t.Error("webhook secret not loaded")
+	}
+	if got := file(s32 + "\n").mustLoad(t).Secrets.WebhookSecret.Value(); got != s32 {
+		t.Errorf("32-byte webhook secret loaded as %d bytes, want 32 (the line break is not counted)", len(got))
 	}
 }
 
@@ -262,6 +270,9 @@ func TestCHK09(t *testing.T) {
 		// inheritConfigTrusted is refused in every layer (Spec 5.4.5, Spec 9.5).
 		{"processEnv in tenant", newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {processEnv: {A: b}}\n")), tenant("      processEnv: {A: b}\n"), "tenants[0].renovateConfig.processEnv", "only the pool layer"},
 		{"inheritConfigTrusted", nil, newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {inheritConfigTrusted: true}\n")), "pools[0].renovateConfig.inheritConfigTrusted", "refused in every layer"},
+		// globalExtends presets become global configuration in the CLI
+		// (Spec 5.4.1, Spec 9.5, Spec 11.2.1, TM-23).
+		{"globalExtends", nil, tenant("      globalExtends: [\"github>coderpunch/renovate-config\"]\n"), "tenants[0].renovateConfig.globalExtends", "refused in every layer"},
 		{"shell needs commands", newFixture(RoleController, minimalYAML+poolYAML("    depot: {kv: ro}\n    queues: [q]\n    renovateConfig: {allowedCommands: [\"^x$\"], allowShellExecutorForPostUpgradeCommands: true}\nqueues: [{name: q}]\n")),
 			newFixture(RoleController, minimalYAML+poolYAML("    renovateConfig: {allowShellExecutorForPostUpgradeCommands: true}\n")), "pools[0].renovateConfig.allowShellExecutorForPostUpgradeCommands", "needs allowedCommands"},
 	})
@@ -338,8 +349,8 @@ func TestCHK11(t *testing.T) {
 	// UT-01: each bad case has one fault, so the oidc and github cases get
 	// the client secret file and only one key is missing.
 	clientSecrets := func(f *fixture) *fixture {
-		f.files["/etc/plumbline/secrets/oidc/client-secret"] = secret32 + "\n"
-		f.files["/etc/plumbline/secrets/github-oauth/client-secret"] = secret32 + "\n"
+		f.files["/etc/plumbline/secrets/oidc/client-secret"] = secret40 + "\n"
+		f.files["/etc/plumbline/secrets/github-oauth/client-secret"] = secret40 + "\n"
 		return f
 	}
 	oidc := "  oidc: {issuerUrl: \"https://auth.example.com/realms/x\", clientId: plumbline}\n"
@@ -424,7 +435,7 @@ func TestCHK15(t *testing.T) {
 	kafka := "events:\n  sinks: [kafka]\n  kafka:\n    producerGlobalConfig:\n"
 	api := func(yaml string) *fixture {
 		return with(newFixture(RoleAPI, minimalYAML+yaml), func(f *fixture) {
-			f.files["/etc/plumbline/secrets/events/http-hmac"] = secret32
+			f.files["/etc/plumbline/secrets/events/http-hmac"] = secret40
 			f.files["/run/kafka/password"] = "pw"
 		})
 	}
@@ -523,7 +534,7 @@ func TestCHK20(t *testing.T) {
 func TestOneLineForOneFault(t *testing.T) {
 	api := func(yaml string) *fixture {
 		return with(newFixture(RoleAPI, minimalYAML+yaml), func(f *fixture) {
-			f.files["/etc/plumbline/secrets/events/http-hmac"] = secret32
+			f.files["/etc/plumbline/secrets/events/http-hmac"] = secret40
 		})
 	}
 	api("events: {sinks: [http], http: {url: \"http://x/\"}}\n").wantOneProblem(t, "events.http.url", "must use https://")
@@ -660,7 +671,7 @@ func TestExampleFiles(t *testing.T) {
 				f.files["/etc/plumbline/secrets/tenants/coderpunch/host-rules.json"] = `[{"matchHost": "ghcr.io", "username": "owner", "password": "ghp_readonly_token"}]`
 				f.files["/etc/plumbline/secrets/ui/session-key"] = hexKey
 				f.files["/etc/plumbline/secrets/ui/encryption-key"] = hexKey
-				f.files["/etc/plumbline/secrets/api/server-secret"] = secret32
+				f.files["/etc/plumbline/secrets/api/server-secret"] = secret40
 				cfg := f.mustLoad(t)
 				if cfg.SchemaVersion != 1 || cfg.Tenants[0].ID != "coderpunch" {
 					t.Errorf("%s: file not read", role)

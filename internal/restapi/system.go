@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -95,9 +94,9 @@ func (h *Handler) enqueueRepoJob(c *call) error {
 	if req.Repository == nil || *req.Repository == "" {
 		return apierr.New(apierr.CodeInvalidBody, MessageMissingRepository)
 	}
-	if err := CheckOrgRepo(*req.Repository); err != nil {
-		return err
-	}
+	// Spec 7.3.2 rules 1 and 2: a name that no row can have (Spec 3.2.4),
+	// for example one segment, is a repository that is not in the
+	// database, so it gets the 404 of rule 2 from the lookup, not a 400.
 	return h.enqueue(c, *req.Repository, req.CheckedBranches)
 }
 
@@ -189,20 +188,18 @@ func lookupRepo(ctx context.Context, q pgx.Tx, name string) (*repoRef, error) {
 // priority of Spec 4.6 (130, ADR-021) and not_before now(). The answer
 // always names the pending entry. The audit row job.enqueue of the System
 // operation commits with the upsert (Spec 8.3).
-// The bounds of checkedBranches (Spec 7.3.2, Spec 11.5.5 TM-22).
-//
-// Design choice: the OA schema (AddJobRequest, EnqueueJobOptions) and the
-// spec give no bounds. 100 items of at most 255 bytes keep one request
-// far below the 1 MiB of a job Secret (Spec 5.4); a branch name is a git
-// ref name, which has no control character and is not empty.
+// The bounds of checkedBranches (Spec 7.3.2 rule 1, Spec 7.3.4, Spec
+// 11.5.5 TM-22). They are the bounds of the stored list (Spec 3.3.2) and of
+// config.json of the job (Spec 5.4.1), so they live in internal/model.
 const (
-	MaxCheckedBranches = 100
-	MaxBranchBytes     = 255
+	MaxCheckedBranches = model.MaxCheckedBranches
+	MaxBranchBytes     = model.MaxBranchBytes
 )
 
 // checkBranches refuses a checkedBranches list outside the bounds with 400
-// invalid-body, before the enqueue: PostgreSQL text refuses a NUL byte, and
-// the controller copies the list into config.json of the job.
+// invalid-body, before the enqueue (Spec 7.3.2 rule 1): PostgreSQL text
+// refuses a NUL byte, and the controller copies the list into config.json
+// of the job.
 func checkBranches(branches []string) error {
 	if len(branches) > MaxCheckedBranches {
 		return apierr.Newf(apierr.CodeInvalidBody, "checkedBranches has more than %d items", MaxCheckedBranches)
@@ -213,7 +210,7 @@ func checkBranches(branches []string) error {
 			return apierr.Newf(apierr.CodeInvalidBody, "checkedBranches[%d] is empty", i)
 		case len(b) > MaxBranchBytes:
 			return apierr.Newf(apierr.CodeInvalidBody, "checkedBranches[%d] is longer than %d bytes", i, MaxBranchBytes)
-		case strings.ContainsFunc(b, unicode.IsControl):
+		case !model.ValidCheckedBranch(b):
 			return apierr.Newf(apierr.CodeInvalidBody, "checkedBranches[%d] has a control character", i)
 		}
 	}

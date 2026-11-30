@@ -64,17 +64,6 @@ func TestSplitOrgRepo(t *testing.T) {
 	}
 }
 
-// UT-10, Spec 7.2 rule 5 for a decoded value (AddJobRequest.repository).
-func TestCheckOrgRepo(t *testing.T) {
-	for v, ok := range map[string]bool{
-		"coderpunch/h3xinfra": true, "a/b/c": true, "a": false, "a/": false, "/a": false, "a/-": false, "a//b": false,
-	} {
-		if err := CheckOrgRepo(v); (err == nil) != ok {
-			t.Errorf("CheckOrgRepo(%q) = %v, want ok %v", v, err, ok)
-		}
-	}
-}
-
 // UT-10, Spec 7.2 "Pagination": the cursor format, and the refusal of a
 // cursor that does not decode, of another op, of other filters, of another
 // version, of another length and above 1024 bytes.
@@ -299,6 +288,21 @@ func TestMetricsEndpoint(t *testing.T) {
 		!strings.Contains(body, `plumbline_http_requests_total{code="401",listener="api",method="GET",role="api",route="/system/v1/status"} 1`) ||
 		!strings.Contains(body, `plumbline_auth_requests_total{result="invalid",scheme="server-secret"} 1`) {
 		t.Fatalf("metrics: %d\n%s", w.Code, body)
+	}
+}
+
+// TestMetricsMethodLabel: Spec 10.4.1, the label method has a fixed set; a
+// method outside it counts as other, so a client cannot add series.
+func TestMetricsMethodLabel(t *testing.T) {
+	h := noDBHandler(t, testConfig("strict"))
+	do(h, "M123", "/system/v1/status", "", "")
+	do(h, "M124", "/no/such/path", "", "")
+	body := do(h, "GET", "/metrics", "", "").Body.String()
+	if strings.Contains(body, `method="M123"`) || strings.Contains(body, `method="M124"`) {
+		t.Fatalf("a series has the method of the client:\n%s", body)
+	}
+	if !strings.Contains(body, `method="other"`) {
+		t.Fatalf("no series with method=\"other\":\n%s", body)
 	}
 }
 

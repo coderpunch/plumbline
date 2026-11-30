@@ -31,9 +31,32 @@ var JobPermissions = Permissions{
 var PresetPermissions = Permissions{"contents": "read", "metadata": "read"}
 
 // ErrTokenCheck is the error of a minted token that fails a check of
-// Spec 5.5.2. The client has revoked the token. The outcome of the job is
-// access-token-error (Spec 5.5.2, Spec 5.9).
+// Spec 5.5.2. The outcome of the job is access-token-error (Spec 5.5.2,
+// Spec 5.9). The error is a *TokenCheckError.
 var ErrTokenCheck = errors.New("github: the minted token failed a check")
+
+// TokenCheckError is the error of a minted token that fails a check of Spec
+// 5.5.2. The client tries one revoke. If that revoke fails, Token holds the
+// minted token, so that the controller revokes it with the back-off of Spec
+// 5.5.3 until expires_at (counter plumbline_token_operations_total{op=
+// "revoke",result="error"}, alert PlumblineTokenRevokeFailed). If the revoke
+// passed, Token is empty. Error never holds the token value.
+type TokenCheckError struct {
+	Token  platform.JobToken
+	Reason string // the failed check; never holds the token
+}
+
+func (e *TokenCheckError) Error() string { return ErrTokenCheck.Error() + ": " + e.Reason }
+
+// GoString keeps the token out of %#v.
+func (e *TokenCheckError) GoString() string { return e.Error() }
+
+// Unwrap makes errors.Is(err, ErrTokenCheck) true.
+func (e *TokenCheckError) Unwrap() error { return ErrTokenCheck }
+
+// MintedToken gives Token to a caller that does not import this package
+// (the lifecycle finds it with errors.As on this method).
+func (e *TokenCheckError) MintedToken() platform.JobToken { return e.Token }
 
 // mintBody is the request body of POST /app/installations/{id}/access_tokens.
 // A job token always sends both fields (Spec 5.5.2, ADR-008).
@@ -72,7 +95,8 @@ func (c *Client) mint(ctx context.Context, installationID int64, body mintBody) 
 // MintJobToken mints the token of one job: repositories [<repo>] and
 // JobPermissions (Spec 5.5.2, ADR-008). It checks the answer with the checks
 // 1 to 4 of Spec 5.5.2 and never caches the token (Spec 5.5.4). A token that
-// fails a check is revoked; the error then matches ErrTokenCheck.
+// fails a check is revoked; the error then is a *TokenCheckError (it matches
+// ErrTokenCheck) that holds the token if that revoke failed.
 // jobID is not used on GitHub (Spec 4.1.1).
 func (c *Client) MintJobToken(ctx context.Context, inst platform.InstallationRef, repo platform.Repository, _ string) (platform.JobToken, error) {
 	_, name, ok := strings.Cut(repo.FullName, "/")
@@ -109,10 +133,14 @@ func (c *Client) mintChecked(ctx context.Context, installationID int64, fullName
 	}
 	t := platform.JobToken{Value: res.Token, ExpiresAt: res.ExpiresAt}
 	if reason := c.checkMint(res, fullNames, p); reason != "" {
+		// Spec 5.5.2: the token is revoked. A failed revoke gives the token
+		// to the caller, which retries with the back-off of Spec 5.5.3.
+		e := &TokenCheckError{Reason: reason}
 		if rerr := c.revoke(ctx, t.Value); rerr != nil {
-			c.log.Warn("github: revoke of a token that failed a check failed", "error", rerr.Error())
+			c.log.Warn("github: revoke of a token that failed a check failed; the caller retries", "error", rerr.Error())
+			e.Token = t
 		}
-		return platform.JobToken{}, fmt.Errorf("%w: %s", ErrTokenCheck, reason)
+		return platform.JobToken{}, e
 	}
 	return t, nil
 }

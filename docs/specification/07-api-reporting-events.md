@@ -50,7 +50,7 @@ These rules apply to the table:
 
 - A handler sets its write deadline through `http.ResponseController`. (Design decision.)
 - "For each write" means that the handler moves the deadline forward before each write. No deadline runs before the first write.
-- The handler of each `PUT` route of the job API sets a read deadline of 300 s (initial) for the request body. The wrapper waits up to 300 s for one upload ([Section 5.3](05-execution.md)). The handler sets its write deadline of 30 s after it read the body. The body limits of Section 7.5 apply.
+- The handler of each `PUT` route of the job API sets a read deadline of 300 s (initial) for the request body. One try of an upload lasts at most until the upload deadline of the wrapper, 300 s after the start of the uploads ([Section 5.3](05-execution.md)). The handler sets its write deadline of 30 s after it read the body. The body limits of Section 7.5 apply.
 - All other routes of `plumbline-api` keep the `ReadTimeout` of 60 s.
 - `depot-http` has no server limit for the time before the first write. Its request rules bound that time: the budget queue wait and the upstream timeouts (Section 6.6, [Section 6.8](06-depot.md)). Thus a queue wait and a long body are legal.
 - The values of `plumbline-controller` are a design decision. Its port 9090 has only short responses, thus it keeps the prototype values.
@@ -426,7 +426,7 @@ The milestones come from the parity map ([Appendix A](appendix-a-ee-parity.md)).
 
 **`enqueueRepoJob` (EE-116).** The body is `AddJobRequest` with `repository` and the optional `checkedBranches` (OA:L2310-L2336). The API applies these rules:
 
-1. If `repository` is absent, the response is `400` with the message `Request body is missing a required field: repository` (OA:L198-L208).
+1. If `repository` is absent, the response is `400` with the message `Request body is missing a required field: repository` (OA:L198-L208). Each `checkedBranches` item is a non-empty string of at most 255 bytes without a control character (U+0000 to U+001F or U+007F to U+009F), and the list has at most 100 items; else `400` `invalid-body`. (Design decision.)
 2. If the repository is not in the database or its row has a `removed_at` time, the response is `404` with the message `installation does not include the given repository` (OA:L214-L224).
 3. If the installation of the organization is suspended, the response is `404` with the same message and `plumblineCode: installation-suspended`. (Design decision; a suspended installation cannot mint tokens.)
 4. Else the API runs the enqueue upsert of [Section 3.3](03-data-model.md) with reason `api-request`, priority 130 (ADR-021) and `not_before = now()`.
@@ -474,7 +474,7 @@ OA documents no `409` for `updateWorkerQueue`, `assignOrgQueue`, `clearOrgQueue`
 
 ### 7.3.4 Repository job operations
 
-**`enqueueRepoJobPublic` (EE-131).** The path gives the repository. The body is optional. It is empty, `{}`, or `EnqueueJobOptions` with `checkedBranches` (OA:L2296-L2309). The enqueue rules and responses are the same as for `enqueueRepoJob`. The reason is `api-request`. The Web UI uses the reason `web-ui` through its own call path ([Section 8.6](08-auth-rbac-ui.md)).
+**`enqueueRepoJobPublic` (EE-131).** The path gives the repository. The body is optional. It is empty, `{}`, or `EnqueueJobOptions` with `checkedBranches` (OA:L2296-L2309). The enqueue rules and responses are the same as for `enqueueRepoJob`. Each `checkedBranches` item is a non-empty string of at most 255 bytes without a control character (U+0000 to U+001F or U+007F to U+009F), and the list has at most 100 items; else `400` `invalid-body`. (Design decision.) The reason is `api-request`. The Web UI uses the reason `web-ui` through its own call path ([Section 8.6](08-auth-rbac-ui.md)).
 
 **Log content (EE-100).** The two log operations return JSON Lines as `text/plain` (OA:L2148-L2160). The API selects the source in this order:
 
@@ -928,7 +928,7 @@ The job Secret has the files `job-api` and `job-token` (I-01, [Section 5.2](05-e
 | `PUT /job/v1/report` | The CLI report of `reportType: file` | `limits.uploads.reportMaxBytes`, 16 MiB (initial) | `204` | `400`, `401`, `409`, `413`, `415` |
 | `PUT /job/v1/repo-cache` | The repository cache file of the `local` type | `depot.state.maxBytes` of [Section 6.2](06-depot.md), 32 MiB (initial) | `204` | `400`, `401`, `409`, `413`, `415`, `422` |
 
-The wrapper of [Section 5.3](05-execution.md) sends the uploads in the order of the table. It waits up to 300 s for each upload. Thus the handler of each `PUT` route sets a read deadline of 300 s (initial) for the body, in place of the `ReadTimeout` of 60 s (Section 7.1, ADR-030). It sends each body with `Content-Type: application/octet-stream` and `Content-Encoding: gzip`. The API also accepts `identity`. It answers `415` with `plumblineCode: unsupported-encoding` for other values of `Content-Encoding`. The limit applies to the decoded size, also as a guard against a compression bomb. A body above the limit gets `413` with `plumblineCode: upload-too-large`, except the debug log ("Upload rules"). A body that does not have the necessary format gets `400` with `plumblineCode: invalid-body`.
+The wrapper of [Section 5.3](05-execution.md) sends the uploads in the order of the table. One try of an upload lasts at most until its upload deadline, 300 s after the start of the uploads (Section 5.3.3). Thus the handler of each `PUT` route sets a read deadline of 300 s (initial) for the body, in place of the `ReadTimeout` of 60 s (Section 7.1, ADR-030). It sends each body with `Content-Type: application/octet-stream` and `Content-Encoding: gzip`. The API also accepts `identity`. It answers `415` with `plumblineCode: unsupported-encoding` for other values of `Content-Encoding`. The limit applies to the decoded size, also as a guard against a compression bomb. A body above the limit gets `413` with `plumblineCode: upload-too-large`, except the debug log ("Upload rules"). A body that does not have the necessary format gets `400` with `plumblineCode: invalid-body`.
 
 The limits of this table are the job API limits of Plumbline ([Section 9.2](09-configuration.md) uses the same values). The controller writes the same values into the job `env` file as `PLUMBLINE_LOG_MAX_BYTES=134217728`, `PLUMBLINE_REPORT_MAX_BYTES=16777216` and `PLUMBLINE_CACHE_MAX_BYTES=33554432` ([Section 5.2](05-execution.md)). Thus the wrapper and the API apply the same caps. The three values are initial. No source gives the sizes (not measured). Test T10 (r3 §7) measures the sizes of logs and reports in M0. The pilot runs record the repository cache sizes (Section 6.2). The owner sets the final limits from these measurements ([Section 13.3](13-testing-milestones.md)).
 
@@ -956,6 +956,8 @@ Each `PUT` has the header `Plumbline-Content-SHA256` with the lowercase hex SHA-
 
   Check 1 is a second guard after a retry. The retry revokes the token of the old attempt ([Section 3.3](03-data-model.md)), but an upload can start before the revoke. [Section 6.2](06-depot.md) gives the two generations of `depot-state` (EE-233). After a stored upload, the API sets `job_result.repo_cache_stored`.
 
+A `plumbline-api` replica holds the upload bodies of at most 512 MiB in memory at one time. An upload reserves the limit of its kind (two times the limit for a repository cache) before it reads its body, and waits while the budget is used. (Design decision.)
+
 ### Cancel and the job API
 
 [Section 5.10](05-execution.md) gives the cancel of an active job. The job API takes part in it like this:
@@ -965,6 +967,8 @@ Each `PUT` has the header `Plumbline-Content-SHA256` with the lowercase hex SHA-
 3. The controller revokes the GitHub token, deletes the Valkey user and deletes the Pod with its grace period of 30 s (`limits.jobTerminationGrace`).
 4. The Pod end sets `job_token.expires_at` to now plus `limits.jobTokenGrace` (initial 60 s). Until then, the wrapper can send `PUT /job/v1/stats`, `PUT /job/v1/log` and `PUT /job/v1/report`. The stats have `sigterm: true`, and the log is partial.
 5. After `expires_at`, each call gets `401`. Finalize deletes the `job_cancel` row ([Section 3.3](03-data-model.md)).
+
+The cancel request (user and system) and the write transaction of a repository cache upload take the same transaction advisory lock of the job, `pg_advisory_xact_lock(1886153315, <first 32 bits of the job ID>)`; the upload takes it before its second check of checks 1 and 2. A cancel then commits before that check (the upload gets 409) or after the commit of the upload. Finalize and case B of a retry ([Section 3.3](03-data-model.md)) take the same lock first in their fenced transaction. After the lock, a cancel request that finds no job row inserts no `job_cancel` row, and the response is `409` `job-finished`. Thus no `job_cancel` row stays after a finalize. (Design decision.)
 
 ### Ingest task
 
@@ -1079,7 +1083,7 @@ The ingest writes these columns of `job_result` ([Section 3.2](03-data-model.md)
 | `content_created` | The count of the lines `PR created`, `Comment added` and `Issue created` ([Section 6.7](06-depot.md)) | Integer from 0 to 10000000 |
 | `artifact_errors` | The `artifactErrors` lines (next table) | Redacted, at most 64 KiB for each `stderr` (initial) |
 
-The ingest also updates three counters of [Section 10.4](10-operations.md) ([Section 6.10](06-depot.md)). The line `HTTP cache statistics` feeds `plumbline_job_http_revalidated_total`. The line `Datasource cache statistics` feeds `plumbline_job_datasource_cache_total`. The value `http_requests` feeds `plumbline_job_upstream_requests_total`. These counters have no repository label.
+The ingest also updates three counters of [Section 10.4](10-operations.md) ([Section 6.10](06-depot.md)). The line `HTTP cache statistics` feeds `plumbline_job_http_revalidated_total`. The line `Datasource cache statistics` feeds `plumbline_job_datasource_cache_total`. The value `http_requests` feeds `plumbline_job_upstream_requests_total`. These counters have no repository label. The ingest counts the statistics of an attempt once: only in the transaction that first writes `content_created` of the attempt (the first ingest with the debug log). A later ingest of the same attempt, a later upload or the ingest of a retry does not count it again. (Design decision.)
 
 A value that fails its check becomes `null`, and the ingest writes a warning to its log. The `JobResult` of [Section 5.9](05-execution.md) reads these columns: `FinishedLine` is true if `cli_result` has a value. The controller maps the final status from the Pod status and these columns only (ADR-013, ADR-022). The depot measurement of [Section 6.10](06-depot.md) uses `http_requests`.
 

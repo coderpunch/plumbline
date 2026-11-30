@@ -29,7 +29,7 @@ func generateKeyPEM() string {
 }
 
 var (
-	secret32 = strings.Repeat("s", 40)
+	secret40 = strings.Repeat("s", 40)
 	hexKey   = strings.Repeat("ab", 32)
 )
 
@@ -51,13 +51,13 @@ func newFixture(role Role, yaml string) *fixture {
 	switch role {
 	case RoleController:
 		f.files["/etc/plumbline/secrets/github-app/private-key.pem"] = testKeyPEM
-		f.files["/etc/plumbline/secrets/depot-kv/admin-password"] = secret32 + "\n"
+		f.files["/etc/plumbline/secrets/depot-kv/admin-password"] = secret40 + "\n"
 	case RoleWebhook:
-		f.files["/etc/plumbline/secrets/webhook/secret"] = secret32 + "\n"
+		f.files["/etc/plumbline/secrets/webhook/secret"] = secret40 + "\n"
 	case RoleAPI:
-		f.files["/etc/plumbline/secrets/depot-http/admin-token"] = secret32 + "\n"
+		f.files["/etc/plumbline/secrets/depot-http/admin-token"] = secret40 + "\n"
 	case RoleDepotHTTP:
-		f.files["/etc/plumbline/secrets/depot-http/admin-token"] = secret32 + "\n"
+		f.files["/etc/plumbline/secrets/depot-http/admin-token"] = secret40 + "\n"
 	}
 	return f
 }

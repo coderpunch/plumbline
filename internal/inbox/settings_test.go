@@ -36,7 +36,7 @@ func TestSettingsFrom(t *testing.T) {
 	want := platform.MapConfig{
 		BaseBranches: []string{"master", "main", "develop", "release"}, BranchPrefixes: []string{"renovate/", "deps/"},
 		ConfigFileNames: []string{"ci/renovate.json", "x.json"}, PushTrigger: "any", PushExtraPatterns: []string{"*.nix"},
-		CheckTrigger: "off", DisabledReposHandling: "full", RemediateEnabled: true,
+		CheckTrigger: "off", DisabledReposHandling: "full",
 		TenantOrgs: []string{"coderpunch", "h3x", "lab"},
 	}
 	if fmt.Sprint(s.Map) != fmt.Sprint(want) {
@@ -50,6 +50,38 @@ func TestSettingsFrom(t *testing.T) {
 	}
 }
 
+// TestSettingsFromRemediateM1: Spec 13.4.3 and Spec 13.4.7 put the OSV
+// remediate scheduler in M5, and in M1 no executor has a handler for the
+// action remediate-scan (Spec 4.10.2). Thus in M1 the map never gets
+// RemediateEnabled, whatever schedulers.remediate.enabled and the tenant
+// remediate.enabled values are: row 43 of Spec 4.5.4 then gives no task.
+func TestSettingsFromRemediateM1(t *testing.T) {
+	on, off := true, false
+	cases := []struct {
+		name      string
+		scheduler bool
+		tenant    *bool
+	}{
+		{"all off", false, nil},
+		{"scheduler on", true, nil},
+		{"tenant on", false, &on},
+		{"scheduler on, tenant off", true, &off},
+		{"scheduler and tenant on", true, &on},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := &config.Config{Tenants: []config.Tenant{{ID: "core", Orgs: []string{"coderpunch"}}}}
+			cfg.Schedulers.Remediate.Enabled = c.scheduler
+			if c.tenant != nil {
+				cfg.Tenants[0].Remediate = &config.TenantRemediate{Enabled: c.tenant}
+			}
+			if SettingsFrom(cfg).Map.RemediateEnabled {
+				t.Error("RemediateEnabled in M1, want false (no remediate-scan handler before M5)")
+			}
+		})
+	}
+}
+
 // TestPriorityFrom: the effective priority of a webhook job (Spec 4.6) is
 // the base (limits.jobPriorities or the table) plus the priorityOffset of
 // the winning repository rule (Spec 4.3.2), never below 0.
@@ -57,8 +89,8 @@ func TestPriorityFrom(t *testing.T) {
 	cfg := &config.Config{
 		Limits: config.Limits{JobPriorities: map[string]int{"automerge": 95}},
 		RepositoryRules: []config.RepositoryRule{
-			{Match: []string{"acme/*"}, PriorityOffset: 7},
-			{Match: []string{"acme/low"}, PriorityOffset: -50},
+			{Match: []string{"acme/*"}, PriorityOffset: new(7)},
+			{Match: []string{"acme/low"}, PriorityOffset: new(-50)},
 		},
 	}
 	prio, err := PriorityFrom(cfg)

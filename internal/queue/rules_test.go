@@ -356,3 +356,104 @@ func TestActiveCounts(t *testing.T) {
 		}
 	}
 }
+
+// branchNames returns n branch names with the prefix p, in sorted order.
+func branchNames(p string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("%s-%03d", p, i)
+	}
+	return out
+}
+
+// TestEnqueueBranchBound: Spec 3.3.2 merge rules. The stored list has at
+// most 100 items: a merged list of more than 100 items keeps the first 100
+// items in the sorted order, so the result is the same for each order of
+// the requests. The caller gives at most 100 items, each in the bounds of
+// Spec 7.3.2; else the enqueue is refused before the statement.
+func TestEnqueueBranchBound(t *testing.T) {
+	s := setup(t)
+	a, b := branchNames("a", 60), branchNames("b", 60)
+	want := append(slices.Clone(a), b[:40]...)
+	for _, tc := range []struct {
+		name  string
+		order [][]string
+	}{
+		{"a then b", [][]string{a, b}},
+		{"b then a", [][]string{b, a}},
+		{"a b a again", [][]string{a, b, a}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := s.repo("bound-" + strings.ReplaceAll(tc.name, " ", "-"))
+			var id uuid.UUID
+			for _, br := range tc.order {
+				r, err := s.aq.Enqueue(ctx, nil, queue.EnqueueRequest{RepoID: repo, Reason: string(model.ReasonAPIRequest),
+					Priority: 10, CheckedBranches: br})
+				if err != nil {
+					t.Fatal(err)
+				}
+				id = r.JobID
+			}
+			var got []string
+			s.Scan(`SELECT checked_branches FROM plumbline.job WHERE id = $1`, []any{id}, &got)
+			if !slices.Equal(got, want) {
+				t.Errorf("checked_branches has %d items %v, want the first %d of the sorted union", len(got), got, model.MaxCheckedBranches)
+			}
+		})
+	}
+
+	repo := s.repo("bound-refused")
+	for _, tc := range []struct {
+		name     string
+		branches []string
+	}{
+		{"101 items", branchNames("c", model.MaxCheckedBranches+1)},
+		{"empty item", []string{"main", ""}},
+		{"long item", []string{strings.Repeat("b", model.MaxBranchBytes+1)}},
+		{"control character", []string{"a\nb"}},
+	} {
+		_, err := s.aq.Enqueue(ctx, nil, queue.EnqueueRequest{RepoID: repo, Reason: string(model.ReasonAPIRequest),
+			Priority: 10, CheckedBranches: tc.branches})
+		if !errors.Is(err, queue.ErrInvalid) {
+			t.Errorf("%s: Enqueue = %v, want ErrInvalid", tc.name, err)
+		}
+	}
+	if n := s.Int(`SELECT count(*) FROM plumbline.job WHERE repo_id = $1`, repo); n != 0 {
+		t.Errorf("a refused enqueue wrote %d rows", n)
+	}
+	r, err := s.aq.Enqueue(ctx, nil, queue.EnqueueRequest{RepoID: repo, Reason: string(model.ReasonAPIRequest),
+		Priority: 10, CheckedBranches: branchNames("c", model.MaxCheckedBranches)})
+	if err != nil || r.Change != queue.ChangeInserted {
+		t.Fatalf("enqueue of 100 items: %+v, %v", r, err)
+	}
+}
+
+// TestRetryMergeBranchBound: the merge of case B (Spec 3.3.8) has the bound
+// of Spec 3.3.2: the first 100 items of the sorted union stay.
+func TestRetryMergeBranchBound(t *testing.T) {
+	s := setup(t)
+	repo := s.repo("retry-bound")
+	if _, err := s.aq.Enqueue(ctx, nil, queue.EnqueueRequest{RepoID: repo, Reason: string(model.ReasonMainCommit),
+		Priority: 20, CheckedBranches: branchNames("b", 60)}); err != nil {
+		t.Fatal(err)
+	}
+	c := s.mustClaim(t, repo)
+	parked, err := s.aq.Enqueue(ctx, nil, queue.EnqueueRequest{RepoID: repo, Reason: string(model.ReasonScheduleCold),
+		Priority: 1, CheckedBranches: branchNames("a", 60)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := model.OutcomeInfraFailure
+	follow, err := s.q.Retry(ctx, s.f, queue.RetryRequest{
+		Final:  queue.Final{JobID: c.JobID, Outcome: o, Termination: o.Termination(), ErrName: o.ErrName()},
+		RepoID: repo, Attempt: 1, Priority: c.Priority, Reason: c.Reason, CheckedBranches: c.CheckedBranches,
+	})
+	if err != nil || follow == nil || *follow != parked.JobID {
+		t.Fatalf("case B: %v, %v; want %s", follow, err, parked.JobID)
+	}
+	var got []string
+	s.Scan(`SELECT checked_branches FROM plumbline.job WHERE id = $1`, []any{parked.JobID}, &got)
+	if want := append(branchNames("a", 60), branchNames("b", 40)...); !slices.Equal(got, want) {
+		t.Errorf("merged follow-up has %d items %v, want the first %d of the sorted union", len(got), got, model.MaxCheckedBranches)
+	}
+}

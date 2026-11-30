@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -16,14 +17,16 @@ type workflow struct {
 	Permissions any            `json:"permissions"`
 	Jobs        map[string]struct {
 		If          string `json:"if"`
+		RunsOn      any    `json:"runs-on"`
 		Needs       any    `json:"needs"`
 		Permissions any    `json:"permissions"`
 		Steps       []struct {
-			Name string         `json:"name"`
-			ID   string         `json:"id"`
-			Uses string         `json:"uses"`
-			Run  string         `json:"run"`
-			With map[string]any `json:"with"`
+			Name string            `json:"name"`
+			ID   string            `json:"id"`
+			Uses string            `json:"uses"`
+			Run  string            `json:"run"`
+			Env  map[string]string `json:"env"`
+			With map[string]any    `json:"with"`
 		} `json:"steps"`
 	} `json:"jobs"`
 }
@@ -273,6 +276,102 @@ func TestActionsPinned(t *testing.T) {
 					t.Errorf("%s job %s: %q is not pinned by a commit SHA", e.Name(), jname, s.Uses)
 				}
 			}
+		}
+	}
+}
+
+// TestReleaseRunnerFailsClosed: Spec 11.10.1 Build, Spec 5.3.1 and Spec
+// 12.8.4 (ADR-007): the release builds, pushes and attests the images on the
+// ARC Kata runners. The job release runs only on the runner of the variable
+// CI_RUNNER, with no GitHub-hosted fallback, and it needs the job
+// runner-check, which fails when the variable is not set. The test runs the
+// script of that check with and without the variable.
+func TestReleaseRunnerFailsClosed(t *testing.T) {
+	w := readWorkflow(t, "release.yaml")
+	release, ok := w.Jobs["release"]
+	if !ok {
+		t.Fatal("release.yaml has no job release")
+	}
+	if release.RunsOn != "${{ vars.CI_RUNNER }}" {
+		t.Errorf("job release: runs-on %v, want ${{ vars.CI_RUNNER }} with no fallback", release.RunsOn)
+	}
+	needs := map[string]bool{}
+	switch n := release.Needs.(type) {
+	case string:
+		needs[n] = true
+	case []any:
+		for _, v := range n {
+			needs[v.(string)] = true
+		}
+	}
+	if !needs["runner-check"] {
+		t.Fatalf("job release needs %v, want runner-check", release.Needs)
+	}
+	check := w.Jobs["runner-check"]
+	if len(check.Steps) != 1 || check.Steps[0].Env["CI_RUNNER"] != "${{ vars.CI_RUNNER }}" || check.Steps[0].Uses != "" {
+		t.Fatalf("job runner-check: want one run step with CI_RUNNER: ${{ vars.CI_RUNNER }}, got %+v", check.Steps)
+	}
+	for _, tc := range []struct {
+		value string
+		fail  bool
+	}{{"", true}, {"arc-kata-h3xinfra", false}} {
+		cmd := exec.Command("bash", "-c", check.Steps[0].Run)
+		cmd.Env = append(os.Environ(), "CI_RUNNER="+tc.value)
+		out, err := cmd.CombinedOutput()
+		if (err != nil) != tc.fail {
+			t.Errorf("runner-check with CI_RUNNER=%q: error %v, want failure %v\n%s", tc.value, err, tc.fail, out)
+		}
+	}
+}
+
+// TestReleaseJobImagesAreIndexes: Spec 5.3.2 step 1 (the controller reads
+// the OCI index, the linux/amd64 manifest and the image configuration) and
+// the job image pins of Spec 5.2, 9.2, 10.9.1 and 12.10 (an index digest).
+// build-job-image.sh adds a provenance attestation, so BuildKit writes an
+// image index for the one platform, and the release checks and pushes each
+// job layout with -require-index.
+func TestReleaseJobImagesAreIndexes(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", ".github", "scripts", "build-job-image.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "--provenance=mode=min") || strings.Contains(string(raw), "--provenance=false") {
+		t.Error("build-job-image.sh must build with --provenance=mode=min, so that the job layout is an image index")
+	}
+	w := readWorkflow(t, "release.yaml")
+	checks := 0
+	for _, s := range w.Jobs["release"].Steps {
+		for _, cmd := range strings.Split(strings.ReplaceAll(s.Run, "\\\n", " "), "\n") {
+			job := strings.Contains(cmd, `"$RUNNER_TEMP/job"`) || strings.Contains(cmd, `"$RUNNER_TEMP/job-full"`) ||
+				strings.Contains(cmd, `"$RUNNER_TEMP/$layout"`)
+			if !job || !(strings.Contains(cmd, "imagecheck -layout") || strings.Contains(cmd, "publish-image.sh")) {
+				continue
+			}
+			checks++
+			if !strings.Contains(cmd, "-require-index") {
+				t.Errorf("step %q checks or pushes a job layout without -require-index: %s", s.Name, strings.TrimSpace(cmd))
+			}
+		}
+	}
+	if checks != 3 {
+		t.Errorf("release.yaml has %d checks or pushes of the job layouts, want 3 (the check loop and the two pushes)", checks)
+	}
+}
+
+// TestCISpecJobRunsCoverage: Spec 13.3.3 and Spec 13.4.2: the CI job spec
+// runs tools/spec_check.py and tools/coverage.py (checks 1, 3, 4, 5, 7 and 8
+// of Section 13.3.3) with the tests of coverage.py, so ci-ok fails on a
+// matrix that differs from the catalogue.
+func TestCISpecJobRunsCoverage(t *testing.T) {
+	w := readWorkflow(t, "ci.yml")
+	var run []string
+	for _, s := range w.Jobs["spec"].Steps {
+		run = append(run, s.Run)
+	}
+	all := strings.Join(run, "\n")
+	for _, want := range []string{"python3 tools/spec_check.py", "python3 -I tools/coverage_test.py", "python3 -I tools/coverage.py"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("the job spec of ci.yml does not run %q", want)
 		}
 	}
 }

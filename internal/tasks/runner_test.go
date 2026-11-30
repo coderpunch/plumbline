@@ -99,7 +99,7 @@ func newRunner(t *testing.T, ex model.TaskExecutor, results *prometheus.CounterV
 }
 
 func resultsVec() *prometheus.CounterVec {
-	return prometheus.NewCounterVec(prometheus.CounterOpts{Name: "plumbline_tasks_total"}, []string{"type", "result"})
+	return prometheus.NewCounterVec(prometheus.CounterOpts{Name: "plumbline_tasks_total"}, []string{"type", "action", "result"})
 }
 
 // TestRunnerCompleteAndFail: Spec 4.10.3: success moves the task to
@@ -108,7 +108,9 @@ func resultsVec() *prometheus.CounterVec {
 func TestRunnerCompleteAndFail(t *testing.T) {
 	ctx := context.Background()
 	results := resultsVec()
+	durations := prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "plumbline_task_duration_seconds"}, []string{"type", "action"})
 	r := newRunner(t, model.ExecutorAPI, results)
+	r.cfg.Duration = durations
 	calls := 0
 	if err := r.Register(model.TaskPurge, HandlerFunc(func(context.Context, Run) error { calls++; return nil })); err != nil {
 		t.Fatal(err)
@@ -148,14 +150,29 @@ func TestRunnerCompleteAndFail(t *testing.T) {
 	if ran, err := r.RunOnce(ctx, q, nil); ran || err != nil {
 		t.Errorf("empty queue: %v, %v", ran, err)
 	}
-	// Spec 10.4.4: success, failed and retried.
+	// Spec 10.4.4 and D-12: success, failed and retried, by task type and
+	// task action.
 	for _, c := range []struct {
+		action model.TaskAction
 		result string
 		want   float64
-	}{{"success", 1}, {"failed", 2}, {"retried", 2}} {
-		if got := counter(t, results, "internal", c.result); got != c.want {
-			t.Errorf("tasks_total{result=%s} = %v, want %v", c.result, got, c.want)
+	}{
+		{model.TaskPurge, "success", 1}, {model.TaskPurge, "failed", 0},
+		{model.TaskLogExpire, "failed", 1}, {model.TaskLogExpire, "retried", 2}, {model.TaskLogExpire, "success", 0},
+		{model.TaskSessionExpire, "failed", 1}, {model.TaskSessionExpire, "retried", 0},
+	} {
+		if got := counter(t, results, "internal", string(c.action), c.result); got != c.want {
+			t.Errorf("tasks_total{type=internal,action=%s,result=%s} = %v, want %v", c.action, c.result, got, c.want)
 		}
+	}
+	// plumbline_task_duration_seconds{type, action}: one observation for
+	// each run of a handler (Spec 10.4.4, D-12).
+	var m dto.Metric
+	if err := durations.WithLabelValues("internal", string(model.TaskLogExpire)).(prometheus.Histogram).Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.GetHistogram().GetSampleCount(); got != 3 {
+		t.Errorf("task_duration_seconds_count{type=internal,action=log-expire} = %d, want 3", got)
 	}
 }
 

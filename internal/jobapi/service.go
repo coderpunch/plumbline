@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/ingest"
@@ -103,6 +104,9 @@ type Service struct {
 
 	mu      sync.Mutex
 	running map[uploadKey]struct{} // the uploads of this process that run
+
+	uploadMem     *semaphore.Weighted // the upload memory budget (reserveMemory)
+	uploadMemSize int64
 }
 
 var _ JobAPI = (*Service)(nil)
@@ -115,7 +119,19 @@ type Options struct {
 	Limits    Limits
 	Metrics   *metrics.API // nil: no metrics
 	Log       *slog.Logger
+	// UploadMemoryBytes is the upload memory budget of the process
+	// (reserveMemory); 0 gives DefaultUploadMemoryBytes.
+	UploadMemoryBytes int64
 }
+
+// DefaultUploadMemoryBytes is the upload memory budget of one process: the
+// sum of the upload bodies that it holds in memory at one time.
+//
+// Design choice: the spec gives no bound on the uploads that one replica
+// holds at the same time. The chart limit of plumbline-api is 1 GiB; half
+// of it is for the upload bodies, the rest for the REST API, the api task
+// workers (an ingest decodes a report of up to 16 MiB) and the Go heap.
+const DefaultUploadMemoryBytes = 512 << 20
 
 // NewService returns the job API service.
 func NewService(o Options) (*Service, error) {
@@ -138,8 +154,32 @@ func NewService(o Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	if o.UploadMemoryBytes <= 0 {
+		o.UploadMemoryBytes = DefaultUploadMemoryBytes
+	}
 	return &Service{pool: o.Pool, artifacts: o.Artifacts, tasks: o.Tasks, limits: o.Limits, filters: filters,
-		metrics: o.Metrics, log: o.Log, zenc: enc, zdec: dec, running: map[uploadKey]struct{}{}}, nil
+		metrics: o.Metrics, log: o.Log, zenc: enc, zdec: dec, running: map[uploadKey]struct{}{},
+		uploadMem: semaphore.NewWeighted(o.UploadMemoryBytes), uploadMemSize: o.UploadMemoryBytes}, nil
+}
+
+// reserveMemory reserves n bytes of the upload memory budget before the
+// body read of an upload. n is the worst case of the kind: logMaxBytes for
+// the debug log (the spool, Spec 7.5), reportMaxBytes for the report, and
+// two times the cache limit for the repository cache (the body and its
+// compressed copy). The call waits while the budget is used, in the order
+// of the calls, until ctx ends (the upload deadline of Spec 7.1). A
+// reservation above the budget is cut to the budget: that upload then
+// runs alone. release ends the reservation.
+//
+// Design choice: the upload waits and gets no new answer of the job API
+// (Spec 7.5 has no 503); the reservation is the worst case, taken in one
+// step, so two waiting uploads never hold parts of the budget each.
+func (s *Service) reserveMemory(ctx context.Context, n int64) (release func(), err error) {
+	n = min(max(n, 1), s.uploadMemSize)
+	if err := s.uploadMem.Acquire(ctx, n); err != nil {
+		return nil, err
+	}
+	return func() { s.uploadMem.Release(n) }, nil
 }
 
 // Limits returns the caps of the service.
@@ -525,6 +565,11 @@ func (s *Service) PutLog(ctx context.Context, job JobIdentity, body io.Reader, c
 		return err
 	}
 	defer release()
+	free, err := s.reserveMemory(ctx, s.limits.LogMaxBytes)
+	if err != nil {
+		return err
+	}
+	defer free()
 	sp, err := spoolBody(body, s.limits.LogMaxBytes)
 	if err != nil {
 		return err
@@ -550,6 +595,11 @@ func (s *Service) PutReport(ctx context.Context, job JobIdentity, body io.Reader
 		return err
 	}
 	defer release()
+	free, err := s.reserveMemory(ctx, s.limits.ReportMaxBytes)
+	if err != nil {
+		return err
+	}
+	defer free()
 	data, err := io.ReadAll(io.LimitReader(body, s.limits.ReportMaxBytes+1))
 	if err != nil {
 		return err
@@ -655,6 +705,11 @@ func (s *Service) putRepoCache(ctx context.Context, job JobIdentity, body io.Rea
 		return false, err
 	}
 	defer release()
+	free, err := s.reserveMemory(ctx, 2*s.limits.CacheMaxBytes)
+	if err != nil {
+		return false, err
+	}
+	defer free()
 	// Check 4: the encoding and the size (the reader of the handler).
 	data, err := io.ReadAll(io.LimitReader(body, s.limits.CacheMaxBytes+1))
 	if err != nil {

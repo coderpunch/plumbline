@@ -455,6 +455,9 @@ func (w *Worker) apply(ctx context.Context, tx pgx.Tx, r row, ev platform.Event,
 		return true, "", nil
 
 	case platform.ActionRemediateScan:
+		// Spec 13.4.3 / M5 seam: SettingsFrom keeps RemediateEnabled false in
+		// M1, so the map gives this action only from M5, when the api has the
+		// remediate-scan handler.
 		n, _ := tasks.Fixed(model.TaskRemediateScan, model.TaskReasonWebhook) // Spec 4.10.2
 		if _, _, err := w.o.Tasks.Add(ctx, tx, n); err != nil {
 			return false, "", fmt.Errorf("remediate-scan task: %w", err)

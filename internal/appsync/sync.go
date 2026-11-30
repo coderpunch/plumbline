@@ -513,7 +513,7 @@ func (r *syncRun) upsertOrg(in platform.Installation, tenant string, cur *orgRow
 	}
 	if isNew {
 		r.res.NewOrgs++
-		r.log.Info("appsync: new installation", "installation", in.Ref.ID, "account", in.Ref.Account, "tenant", tenant)
+		r.log.Info("appsync: new installation", "installation", in.Ref.ID, "org", in.Ref.Account, "tenant", tenant)
 	}
 	return o, isNew, nil
 }
@@ -537,7 +537,7 @@ func (r *syncRun) removeOrg(o *orgRow) error {
 		return fmt.Errorf("appsync: removal of org %s: %w", o.name, err)
 	}
 	r.res.RemovedOrgs++
-	r.log.Info("appsync: installation removed", "installation", o.installationID, "account", o.name)
+	r.log.Info("appsync: installation removed", "installation", o.installationID, "org", o.name)
 	return nil
 }
 
@@ -621,7 +621,7 @@ func (r *syncRun) enqueue(ctx context.Context, tx pgx.Tx, repoID int64, fullName
 
 // installation runs steps 4 to 8 for one installation.
 func (r *syncRun) installation(in platform.Installation, o *orgRow, isNew bool) error {
-	log := r.log.With("installation", in.Ref.ID, "account", in.Ref.Account)
+	log := r.log.With("installation", in.Ref.ID, "org", in.Ref.Account)
 	// Step 4: suspend (Spec 4.3.4). No token is minted.
 	if in.SuspendedAt != nil {
 		var changed bool

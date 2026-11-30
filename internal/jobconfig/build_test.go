@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"reflect"
 	"regexp"
@@ -746,5 +747,58 @@ func TestDepotStateSettings(t *testing.T) {
 	if env["PLUMBLINE_CACHE_RESTORE_TIMEOUT"] != "1.5" || env["PLUMBLINE_CACHE_UPLOAD_ATTEMPTS"] != "5" {
 		t.Fatalf("restore timeout %q, upload attempts %q; want 1.5 and 5",
 			env["PLUMBLINE_CACHE_RESTORE_TIMEOUT"], env["PLUMBLINE_CACHE_UPLOAD_ATTEMPTS"])
+	}
+}
+
+// TestCheckedBranchesBounds: the job config builder rules of Spec 5.4.1
+// (TM-22). The controller does not trust job.checked_branches: it keeps the
+// stored order, drops an item that is empty, longer than 255 bytes or has a
+// control character (the item bounds of Spec 7.3.2), keeps the first 100 of
+// the remaining items, and writes [] for an empty result. An item out of
+// bounds does not fail the job.
+func TestCheckedBranchesBounds(t *testing.T) {
+	files := baseFiles()
+	b := load(t, baseYAML, files)
+	names := func(n int) []any {
+		out := make([]any, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("renovate/b-%03d", i)
+		}
+		return out
+	}
+	strs := func(l []any) []string {
+		out := make([]string, len(l))
+		for i, v := range l {
+			out[i] = v.(string)
+		}
+		return out
+	}
+	long := strings.Repeat("b", model.MaxBranchBytes)
+	for _, tc := range []struct {
+		name string
+		in   []string
+		want []any
+	}{
+		{"none", nil, []any{}},
+		{"stored order", []string{"z", "main", "a"}, []any{"z", "main", "a"}},
+		{"255 bytes", []string{long}, []any{long}},
+		{"empty item", []string{"main", ""}, []any{"main"}},
+		{"256 bytes", []string{long + "b", "main"}, []any{"main"}},
+		{"control characters", []string{"a\x00", "b\n", "c\x7f", "d\u0085", "e\u009f", "f"}, []any{"f"}},
+		{"all dropped", []string{"", "\x01"}, []any{}},
+		{"first 100", strs(names(150)), names(100)},
+		{"drop before the cut", append([]string{"", "x\x02"}, strs(names(101))...), names(100)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := testJob(t, b, files)
+			j.CheckedBranches = tc.in
+			f, cfg := build(t, b, j)
+			if got := cfg["checkedBranches"]; !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("checkedBranches = %q, want %q", got, tc.want)
+			}
+			if len(tc.want) == 0 && !strings.Contains(string(f.ConfigJSON), `"checkedBranches":[]`) {
+				t.Errorf("an empty result is not []: %s", f.ConfigJSON)
+			}
+		})
 	}
 }

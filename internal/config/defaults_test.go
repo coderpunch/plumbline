@@ -357,6 +357,8 @@ queues:
   - name: canary
 repositoryRules:
   - match: ["coderpunch/warren"]
+  - match: ["coderpunch/burrow"]
+    priorityOffset: 0
 `
 	cfg := newFixture(RoleController, yaml).mustLoad(t)
 	want := map[string]string{
@@ -367,7 +369,7 @@ repositoryRules:
 		"queues[0].description":             "",
 		"queues[0].locked":                  "true",
 		"repositoryRules[0].precedence":     "0",
-		"repositoryRules[0].priorityOffset": "0",
+		"repositoryRules[1].priorityOffset": "0",
 	}
 	for p, w := range want {
 		if got := valueAt(t, cfg, p); got != w && !(w == "[]" && got == "[]") {
@@ -375,8 +377,14 @@ repositoryRules:
 		}
 	}
 	r := cfg.RepositoryRules[0]
-	if r.Enabled != nil || r.JobTimeoutMinutes != nil || r.Schedule != nil || r.Class != "" || r.Trust != "" {
+	// Spec 9.2: priorityOffset keeps its presence, so that an explicit 0
+	// wins over the value of a weaker rule; without a rule that sets it, the
+	// effective value is the default 0 (rules.Resolver).
+	if r.Enabled != nil || r.JobTimeoutMinutes != nil || r.Schedule != nil || r.Class != "" || r.Trust != "" || r.PriorityOffset != nil {
 		t.Errorf("rule fields must be not set: %+v", r)
+	}
+	if p := cfg.RepositoryRules[1].PriorityOffset; p == nil || *p != 0 {
+		t.Errorf("an explicit priorityOffset: 0 must be set")
 	}
 	if cfg.Tenants[0].Remediate != nil {
 		t.Errorf("tenants[0].remediate must be not set")

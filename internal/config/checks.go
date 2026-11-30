@@ -776,14 +776,44 @@ func chk16(in *checkInput) []Problem {
 // CHK-17: PGSSLMODE is verify-full or verify-ca (other values only with
 // PLUMBLINE_DEV_MODE=true). The environment has no PGPASSWORD.
 func chk17(in *checkInput) []Problem {
+	return databaseEnvProblems(in.env, in.role.HasDatabase(), in.devMode())
+}
+
+// CheckDatabaseEnv applies the rule of CHK-17 to a process that connects to
+// PostgreSQL without a role configuration: the command plumbline migrate
+// (Spec 3.7.2 runs the same steps; Spec 3.1.1 and Spec 9.3: PGSSLMODE
+// verify-full or verify-ca, except with PLUMBLINE_DEV_MODE=true; no
+// PGPASSWORD). A value of PLUMBLINE_DEV_MODE other than true or false is a
+// problem too (Spec 9.8 booleans).
+func CheckDatabaseEnv(getenv func(string) string, environ []string) []Problem {
+	e := newEnv(getenv, environ)
 	var out []Problem
-	if _, ok := in.env.lookup(envPGPassword); ok {
+	dev := false
+	if raw, ok := e.lookup(EnvDevMode); ok {
+		b, err := parseStrictBool(raw)
+		if err != nil {
+			out = append(out, problem(EnvDevMode, "%v", err))
+		}
+		dev = b
+	}
+	for _, p := range databaseEnvProblems(e, true, dev) {
+		p.Message = "CHK-17: " + p.Message // the message of the role start
+		out = append(out, p)
+	}
+	return out
+}
+
+// databaseEnvProblems is the one copy of the CHK-17 rule. checkSSL is false
+// for a role without a database connection.
+func databaseEnvProblems(e env, checkSSL, devMode bool) []Problem {
+	var out []Problem
+	if _, ok := e.lookup(envPGPassword); ok {
 		out = append(out, problem(envPGPassword, "PGPASSWORD holds a secret and stops the start; use PGPASSFILE (Spec 9.3)"))
 	}
-	if !in.role.HasDatabase() || in.devMode() {
+	if !checkSSL || devMode {
 		return out
 	}
-	mode, _ := in.env.lookup(envPGSSLMode)
+	mode, _ := e.lookup(envPGSSLMode)
 	if mode != "verify-full" && mode != "verify-ca" {
 		out = append(out, problem(envPGSSLMode, "must be verify-full or verify-ca, got %q (Spec 9.2 database)", mode))
 	}

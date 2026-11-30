@@ -102,11 +102,9 @@ func (r Resolved) RunValues(p config.Pool, defaultClass string) (class string, t
 	return class, timeoutMinutes
 }
 
-// Resolve returns the rule values for the repository fullName.
-//
-// Design choice: priorityOffset has no "not set" form in the configuration
-// types (an int with the default 0), so a rule sets the field only with a
-// value other than 0.
+// Resolve returns the rule values for the repository fullName. A rule sets
+// a field when the key is in the file; an explicit priorityOffset: 0 also
+// sets it (Spec 9.2). Without a rule that sets it, priorityOffset is 0.
 func (r *Resolver) Resolve(fullName string) Resolved {
 	out := Resolved{}
 	if r == nil {
@@ -129,7 +127,7 @@ func (r *Resolver) Resolve(fullName string) Resolved {
 		if c.rule.Enabled != nil {
 			pick(&enabled, c)
 		}
-		if c.rule.PriorityOffset != 0 {
+		if c.rule.PriorityOffset != nil {
 			pick(&offset, c)
 		}
 		if c.rule.Class != "" {
@@ -159,7 +157,7 @@ func (r *Resolver) Resolve(fullName string) Resolved {
 		out.Enabled = &v
 	}
 	if offset != nil {
-		out.PriorityOffset = offset.rule.PriorityOffset
+		out.PriorityOffset = *offset.rule.PriorityOffset
 	}
 	if class != nil {
 		out.Class = class.rule.Class

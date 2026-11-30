@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,6 +42,41 @@ import (
 // values without a database read in the scrape.
 const GaugeEvery = 15 * time.Second
 
+// checkLogStoreDir stops the start when the type filesystem has no
+// writable directory (Spec 3.5, Spec 9.2 logStore.filesystem.dir): it makes
+// the directory and writes and removes one file. The chart checks the
+// replica rule and mounts the volume only for the configuration it can
+// read; an environment value or config.existingConfigMap hides the store
+// from it (Spec 9.1, Spec 12.2.6), so the role checks the directory itself.
+//
+// Design choice: the check runs at the start only; a later write error is
+// an error of the store.
+func checkLogStoreDir(ls config.LogStore) error {
+	if ls.Type != logstore.TypeFilesystem {
+		return nil
+	}
+	dir := string(ls.Filesystem.Dir)
+	if dir == "" {
+		dir = logstore.DefaultFilesystemDir
+	}
+	fail := func(err error) error {
+		return fmt.Errorf("logStore.filesystem.dir %s is not a writable directory: %w; mount a volume there, for example with the chart value api.logStoreClaim (Spec 3.5)", dir, err)
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return fail(err)
+	}
+	f, err := os.CreateTemp(dir, ".plumbline-write-check-*")
+	if err != nil {
+		return fail(err)
+	}
+	name := f.Name()
+	cerr := f.Close()
+	if err := errors.Join(cerr, os.Remove(name)); err != nil {
+		return fail(err)
+	}
+	return nil
+}
+
 // Run runs plumbline-api until ctx ends, then runs the stop order. The role
 // never migrates (Spec 3.7.2).
 func Run(ctx context.Context, d rolebase.Deps) error {
@@ -52,6 +88,9 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 	defer p.Shutdown()
 	cfg := d.Config
 	boot := d.Now()
+	if err := checkLogStoreDir(cfg.LogStore); err != nil {
+		return err
+	}
 
 	am, err := metrics.NewAPI(d.Registry, metrics.APISets{Sinks: cfg.Events.Sinks})
 	if err != nil {
@@ -197,7 +236,9 @@ const apiTaskWorkers = 4
 
 // newTaskRunner registers the handlers of the api actions of M1 (Spec 4.10.2):
 // ingest, purge, log-expire and session-expire. A missing handler stops the
-// start.
+// start. Each of the apiTaskWorkers workers claims with its own claimed_by
+// value (holder/w<n>, tasks.Runner), so the claimed_by guard of Spec 3.3.10
+// also tells apart two workers of this replica.
 func newTaskRunner(d *rolebase.Deps, pool *pgxpool.Pool, stores *logstore.Stores, reader *logstore.Reader,
 	jobs queue.Queue, am *metrics.API) (*tasks.Runner, error) {
 	holder, err := leader.NewHolder(d.Replica)

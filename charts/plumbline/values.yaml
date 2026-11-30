@@ -102,6 +102,10 @@ controller:
     # <tenant id>: <Secret name>; mounted at /etc/plumbline/secrets/tenants/<tenant id>/
     tenants: {}
   extraSecretMounts: []
+  # terminationGracePeriodSeconds of the Pods; 0 derives it from
+  # config.server.shutdownGrace (ceil + 10 s, at least 30). Set it with
+  # config.existingConfigMap and a shutdownGrace above 20s (Spec 9.2).
+  terminationGracePeriodSeconds: 0
   # PLUMBLINE_DISPATCH_ENABLED (Spec 9.3, Spec 10.8.2).
   dispatchEnabled: true
   # The Deployment strategy of the controller. {}: the Kubernetes default
@@ -130,9 +134,16 @@ api:
     s3: ""
     eventsHttp: ""
   extraSecretMounts: []
+  # terminationGracePeriodSeconds of the Pods; 0 derives it from
+  # config.server.shutdownGrace (ceil + 10 s, at least 30). Set it with
+  # config.existingConfigMap and a shutdownGrace above 20s (Spec 9.2).
+  terminationGracePeriodSeconds: 0
   # An existing PersistentVolumeClaim for config.logStore.filesystem.dir
   # with config.logStore.type: filesystem (Spec 3.5); required then. The
-  # chart creates no claim (EE-240).
+  # chart creates no claim (EE-240). With config.existingConfigMap the chart
+  # cannot read logStore: it mounts this claim at /var/lib/plumbline/logs
+  # (keep that directory), and the operator keeps the replica rule (more
+  # than one replica needs logStore.sharedVolume: true and ReadWriteMany).
   logStoreClaim: ""
 
 webhook:
@@ -151,6 +162,10 @@ webhook:
     pgpass: ""
     webhookSecret: ""
   extraSecretMounts: []
+  # terminationGracePeriodSeconds of the Pods; 0 derives it from
+  # config.server.shutdownGrace (ceil + 10 s, at least 30). Set it with
+  # config.existingConfigMap and a shutdownGrace above 20s (Spec 9.2).
+  terminationGracePeriodSeconds: 0
 
 # Spec 10.9.4: each component is on by default. The M1 releases turn the
 # depot off with explicit values (Spec 13.4.3, Spec 12.2).

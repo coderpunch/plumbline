@@ -280,17 +280,21 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 		return c.createFailed(ctx, f, js, log, resPods, err)
 	}
 	js.createdAt = time.Now()
+	js.podUID = created.UID // before the track: onPod reads it (ofAttempt)
 	// Step 7: the owner patch. A failure is repaired by adoption (Spec 5.1.5).
 	if err := c.patchOwner(ctx, created); err != nil {
 		log.Warn("lifecycle: owner patch of the Secret failed; adoption repairs it", "error", err.Error())
 	}
-	if c.track(js) == nil {
+	tt := c.track(js)
+	if tt == nil {
 		// Spec 5.10.5: the term of this start ended during the creates. The
 		// Pod and the Secret exist; the adoption of the next term takes the
 		// row with them and the tokens from the Secret (Spec 5.10.6).
 		log.Warn("lifecycle: the term ended during the start; the next leader adopts the job")
 		return dispatch.StartEnded, queue.ErrNotLeader
 	}
+	// The watch events of the Pod before the track reached no tracked job.
+	c.refreshPod(ctx, tt, js, false)
 	digest, version := imageParts(p.Image)
 	st := queue.Starting{
 		JobID: js.id, Attempt: job.Attempt, PodName: js.podName, ImageDigest: digest,
@@ -528,9 +532,19 @@ type logger interface {
 }
 
 // mintFailed: rule 3 of Spec 5.9.3, outcome access-token-error with one
-// retry after 60 s (Spec 5.10.2). The tokens minted so far are revoked.
+// retry after 60 s (Spec 5.10.2). The tokens minted so far are revoked. A
+// token that failed a check of Spec 5.5.2 and whose revoke in the adapter
+// failed comes in the error (MintedToken, github.TokenCheckError); it is
+// revoked with the others, with the back-off of Spec 5.5.3.
 func (c *Controller) mintFailed(ctx context.Context, f queue.Fence, js *jobState, log logger, err error) (dispatch.StartResult, error) {
 	c.o.Metrics.TokenOperations.WithLabelValues(opMint, resultError).Inc()
+	var checked interface{ MintedToken() platform.JobToken }
+	if errors.As(err, &checked) {
+		if t := checked.MintedToken(); t.Value != "" {
+			c.o.Redact([]byte(t.Value))
+			js.tokens = append(js.tokens, t)
+		}
+	}
 	log.Error("lifecycle: the token mint failed", "error", err.Error())
 	_, ferr := c.conclude(ctx, f, js, ending{ctrl: jobpod.ControllerFacts{MintFailed: true}})
 	return dispatch.StartEnded, ferr

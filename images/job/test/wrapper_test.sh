@@ -79,6 +79,11 @@ else
   if [ -f /work/cache.response ]; then cp /work/cache.response "$out"; code=200; fi
 fi
 [ -f "/work/code$key" ] && code="$(cat "/work/code$key")"
+# /work/codes<key>: one answer per PUT, the last line repeats.
+if [ "$method" = PUT ] && [ -f "/work/codes$key" ]; then
+  code="$(head -n 1 "/work/codes$key")"
+  [ "$(wc -l < "/work/codes$key")" -gt 1 ] && sed -i 1d "/work/codes$key"
+fi
 printf '%s' "$code"
 FAKE
 
@@ -222,12 +227,11 @@ order="$(put_order)"
 [ "$order" = "/job/v1/repo-cache /job/v1/stats /job/v1/log /job/v1/report /job/v1/repo-cache" ] || fail "call order: $order"
 for ((i = 1; i < $(ncalls); i++)); do
   c="$(call "$i")"
-  grep -q '^maxtime=300$' <<< "$c" || fail "upload $i has no --max-time 300"
-  # Section 6.2 step 6: the repository cache upload tries depot.state.uploadAttempts
-  # times at most (5 here); the other uploads 3 times (Section 5.3.4 step 7).
-  want_retry=2
-  grep -q '^url=.*/job/v1/repo-cache$' <<< "$c" && want_retry=4
-  grep -q "^retry=$want_retry\$" <<< "$c" || fail "upload $i has not --retry $want_retry"
+  # Section 5.3.3: each try ends at the shared upload deadline, 300 s after the start of step 7.
+  mt="$(sed -n 's/^maxtime=//p' <<< "$c")"
+  { [ -n "$mt" ] && [ "$mt" -le 300 ] && [ "$mt" -ge 290 ]; } || fail "upload $i has --max-time '$mt', not the time to the deadline"
+  # The wrapper makes the new tries itself (Section 5.3.3), not curl.
+  grep -q '^retry=$' <<< "$c" || fail "upload $i uses the curl --retry"
   grep -q '^header=Content-Encoding: gzip$' <<< "$c" || fail "upload $i has no gzip encoding"
   grep -q "^header=Authorization: Bearer $API_TOKEN\$" <<< "$c" || fail "upload $i has no token"
 done
@@ -273,11 +277,33 @@ run_wrapper
 expect_rc 137
 
 reset "job mode: a failed upload is logged and the run continues"
-echo 500 > "$WORK/code_job_v1_log"
+echo 400 > "$WORK/code_job_v1_log"
 run_wrapper
 expect_rc 0
-check "the failure is logged" grep -q 'upload /job/v1/log failed with HTTP 500' "$WORK/stdout"
+check "the failure is logged" grep -q 'upload /job/v1/log failed with HTTP 400 after 1 tries' "$WORK/stdout"
 check "the report still goes up" uploaded report
+[ "$(put_order | grep -o /job/v1/log | wc -l)" -eq 1 ] || fail "a 400 answer got a new try"
+
+reset "job mode: 5xx, 429 and 408 get a new try after 2 s, 4 s and 8 s (Section 5.3.3)"
+printf '503\n429\n408\n204\n' > "$WORK/codes_job_v1_log"
+t0="$(date +%s)"
+run_wrapper
+expect_rc 0
+[ "$(put_order | grep -o /job/v1/log | wc -l)" -eq 4 ] || fail "the log upload has not 4 tries: $(put_order)"
+[ $(($(date +%s) - t0)) -ge 14 ] || fail "the pauses are shorter than 2 + 4 + 8 s"
+grep -q 'upload /job/v1/log failed' "$WORK/stdout" && fail "a failure is logged after a good try"
+
+reset "job mode: the repository cache has at most PLUMBLINE_CACHE_UPLOAD_ATTEMPTS tries (Section 6.2 step 6)"
+sed -i 's/^PLUMBLINE_CACHE_UPLOAD_ATTEMPTS=.*/PLUMBLINE_CACHE_UPLOAD_ATTEMPTS=2/' "$JOB/env"
+echo "FAKE_CACHE=change" > "$WORK/behavior"
+echo 503 > "$WORK/codes_job_v1_repo-cache"
+run_wrapper
+expect_rc 0
+[ "$(put_order | grep -o '/job/v1/repo-cache' | wc -l)" -eq 3 ] || fail "not 1 GET and 2 cache uploads: $(put_order)"
+check "the failure is logged" grep -q 'upload /job/v1/repo-cache failed with HTTP 503 after 2 tries' "$WORK/stdout"
+
+reset "job mode: the upload deadline (Section 5.3.3, fake clock)"
+if out="$(bash /src/job/test/upload_test.sh "$WRAPPER" 2>&1)"; then :; else fail "upload_test.sh: $out"; fi
 
 reset "job mode: size caps"
 sed -i 's/^PLUMBLINE_LOG_MAX_BYTES=.*/PLUMBLINE_LOG_MAX_BYTES=1000/; s/^PLUMBLINE_REPORT_MAX_BYTES=.*/PLUMBLINE_REPORT_MAX_BYTES=1000/' "$JOB/env"

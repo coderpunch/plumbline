@@ -425,8 +425,13 @@ func (b *Builder) fixedKeys(in fixedInput) (map[string]any, error) {
 	if in.pool.ImageVariant == "full" {
 		binarySource = "global" // EE-071, ADR-007
 	}
-	branches := make([]any, 0, len(in.checkedBranches))
-	for _, br := range in.checkedBranches {
+	// Spec 5.4.1: the controller does not trust job.checked_branches
+	// (TM-22). It keeps the stored order, drops the items out of the bounds
+	// of Spec 7.3.2 and keeps the first 100; an item out of bounds does not
+	// fail the job, and an empty result is [].
+	bounded := model.BoundCheckedBranches(in.checkedBranches)
+	branches := make([]any, 0, len(bounded))
+	for _, br := range bounded {
 		branches = append(branches, br)
 	}
 	f := map[string]any{

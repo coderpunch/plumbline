@@ -63,7 +63,7 @@ gitPrivateKey other
 gitPrivateKeyPassphrase other
 gitTimeout other
 gitUrl other
-globalExtends other
+globalExtends refused  # reviewed 2026-11-30: the CLI resolves the presets as administrator (global) configuration and merges config.json over them (dist/workers/global/config/parse/index.js:L62-L88); preset repository content could set the exec options that config.json does not set (allowPlugins, exposeAllEnv, allowedEnv, customEnvVariables, detectHostRulesFromEnv, ...) and hostRules with allowInternal, past the pool-only rule and the exec-pool classification (Spec 5.4.1, Spec 5.4.5, Spec 9.5, Spec 11.2.1, TM-23)
 goEnvFromHostRules other  # reviewed 2026-11-30: experimental; GOPROXY, GONOPROXY and GONOSUMDB from the administrator host rules for the go commands; no code run and no more of the VM (Spec 5.4.5)
 httpCacheTtlDays other
 ignorePrAuthor other

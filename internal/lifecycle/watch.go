@@ -30,8 +30,23 @@ var jobSelector = labels.SelectorFromSet(labels.Set{jobpod.LabelName: jobpod.Nam
 // when ctx ends, and queue.ErrNotLeader when a fenced write failed; each
 // job then stays for the adoption of the next leader.
 func (c *Controller) Run(ctx context.Context, f queue.Fence) error {
+	podFactory := informers.NewSharedInformerFactoryWithOptions(c.o.Kube, 0, informers.WithNamespace(c.o.Namespace),
+		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = jobSelector.String() }))
+	nodeFactory := informers.NewSharedInformerFactoryWithOptions(c.o.Kube, 0,
+		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = dispatch.KataLabel + "=true" }))
+	podInf := podFactory.Core().V1().Pods()
+	nodeInf := nodeFactory.Core().V1().Nodes()
+	if _, err := podInf.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { c.onPod(obj, false) },
+		UpdateFunc: func(_, obj any) { c.onPod(obj, false) },
+		DeleteFunc: func(obj any) { c.onPod(obj, true) },
+	}); err != nil {
+		return err
+	}
 	tctx, cancel := context.WithCancelCause(ctx)
-	t := &term{ctx: tctx, cancel: cancel, f: f}
+	// The lister is set before the term is published: Start reads it from
+	// another goroutine (refreshPod).
+	t := &term{ctx: tctx, cancel: cancel, f: f, pods: podInf.Lister()}
 	c.mu.Lock()
 	c.term = t
 	c.bot = nil // read the bot again in each term
@@ -65,19 +80,6 @@ func (c *Controller) Run(ctx context.Context, f queue.Fence) error {
 		c.mu.Unlock()
 	}()
 
-	podFactory := informers.NewSharedInformerFactoryWithOptions(c.o.Kube, 0, informers.WithNamespace(c.o.Namespace),
-		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = jobSelector.String() }))
-	nodeFactory := informers.NewSharedInformerFactoryWithOptions(c.o.Kube, 0,
-		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = dispatch.KataLabel + "=true" }))
-	podInf := podFactory.Core().V1().Pods()
-	nodeInf := nodeFactory.Core().V1().Nodes()
-	if _, err := podInf.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(obj any) { c.onPod(obj, false) },
-		UpdateFunc: func(_, obj any) { c.onPod(obj, false) },
-		DeleteFunc: func(obj any) { c.onPod(obj, true) },
-	}); err != nil {
-		return err
-	}
 	nodes := nodeInf.Lister()
 	podFactory.Start(tctx.Done())
 	nodeFactory.Start(tctx.Done())
@@ -161,7 +163,8 @@ func (c *Controller) listenLoop(ctx context.Context, cancels chan<- struct{}) {
 
 // onPod is the event handler of the Pod watch: it stores the newest Pod in
 // the state of its job and wakes the supervisor. A Pod of no tracked job is
-// left to the resync (Spec 5.10.6).
+// left to the resync (Spec 5.10.6). A Pod of another attempt of the job
+// (the same name, Spec 5.10.2), and its delete, are dropped (ofAttempt).
 func (c *Controller) onPod(obj any, deleted bool) {
 	if tomb, ok := obj.(cache.DeletedFinalStateUnknown); ok {
 		obj = tomb.Obj
@@ -175,10 +178,11 @@ func (c *Controller) onPod(obj any, deleted bool) {
 		return
 	}
 	js := c.tracked(id.UUID())
-	if js == nil || pod.Name != js.podName {
+	if js == nil || pod.Name != js.podName || !js.ofAttempt(pod) {
 		return
 	}
 	js.mu.Lock()
+	js.watched = true
 	if deleted {
 		js.gone = true
 	} else {
@@ -188,6 +192,58 @@ func (c *Controller) onPod(obj any, deleted bool) {
 	js.mu.Unlock()
 	js.poke()
 }
+
+// refreshPod reads the Pod of a job that just became tracked from the
+// informer store. onPod drops each event of a job that is not tracked yet,
+// so a change between the Pod List of the adoption (or the Pod create of
+// Start) and the track is otherwise lost: a terminal Pod gets no more
+// events (Spec 5.10.6 table row 3, Spec 5.5.3: revoke at the container
+// end). The informer updates its store before it calls the handlers, so the
+// store is at least as new as each dropped event. An event that onPod
+// stored after the track wins: it is at least as new as the store read.
+//
+// confirmGone is true at adoption: a Pod that the store does not have is
+// read from the API (the store can be behind the direct List), and a Pod
+// that the API does not have either is gone (rule 5 if no container end was
+// seen). Start passes false: its Pod is new, and the store can still be
+// without it, or still hold the Pod of the earlier attempt (Spec 5.10.2);
+// its add event then comes to onPod. A Pod of another attempt counts as
+// not in the store.
+func (c *Controller) refreshPod(ctx context.Context, t *term, js *jobState, confirmGone bool) {
+	pod, err := t.pods.Pods(c.o.Namespace).Get(js.podName)
+	if err == nil && !js.ofAttempt(pod) {
+		err = errOtherAttempt
+	}
+	gone := false
+	if err != nil {
+		if !confirmGone {
+			return
+		}
+		if pod, err = c.getPod(ctx, js.podName); err != nil {
+			c.o.Log.Warn("lifecycle: read of the Pod after the track failed; the watch goes on", "job_id", js.job.ID, "error", err.Error())
+			return
+		}
+		if pod != nil && !js.ofAttempt(pod) {
+			// Design choice: the API has a Pod of the job name from another
+			// attempt; the watch decides (its add or delete event).
+			return
+		}
+		gone = pod == nil
+	}
+	js.mu.Lock()
+	if !js.watched {
+		if gone {
+			js.gone = true
+		} else {
+			js.pod = pod.DeepCopy()
+		}
+	}
+	js.mu.Unlock()
+	js.poke()
+}
+
+// errOtherAttempt marks a store Pod of another attempt (refreshPod).
+var errOtherAttempt = errors.New("lifecycle: the Pod is of another attempt")
 
 // cancelScan reads the cancel requests (Spec 5.10.1) and hands each one of
 // a tracked job to its supervisor. It first ends the pending rows with a
@@ -366,10 +422,7 @@ func (c *Controller) step(t *term, js *jobState) (done bool, err error) {
 		c.startCapture(t, js)
 	case !running && !created.IsZero() && time.Since(created) > c.o.Config.Limits.MaxPending:
 		// Spec 5.1.5 step 8: not Running within maxPending.
-		js.mu.Lock()
-		js.stop = CancelMaxPending
-		js.mu.Unlock()
-		js.poke()
+		c.maxPending(ctx, js, pod)
 	case running && c.pastDeadline(js):
 		js.mu.Lock()
 		js.stop = deadlineBackstop
@@ -381,6 +434,45 @@ func (c *Controller) step(t *term, js *jobState) (done bool, err error) {
 		c.startCapture(t, js)
 	}
 	return false, nil
+}
+
+// maxPending stops a job whose Pod is not Running within maxPending (Spec
+// 5.1.5 step 8). The watch can be stale: while the API server is down, the
+// informer keeps the last Pod it saw, and Job Pods continue on their nodes
+// (Spec 10.1.2). So only a Pod that the API confirms as not started gets the
+// stop, which revokes the tokens first. With the gate kube-api closed or a
+// failed read, the next tick tries again. A read that shows the container
+// started or the Pod gone hands the newest Pod to the next step (mark
+// running, or rule 5). seen is the Pod of the watch that step saw.
+//
+// Design choice: Spec 5.1.5 step 8 does not say where "not Running" comes
+// from; the API read before the stop keeps Spec 10.1.2 true for a Pod that
+// started during an API outage.
+func (c *Controller) maxPending(ctx context.Context, js *jobState, seen *corev1.Pod) {
+	if !c.o.KubeAPI.Open() {
+		return
+	}
+	live, err := c.getPod(ctx, js.podName)
+	if err != nil {
+		// Debug: during an API outage this repeats at each tick of each
+		// pending job; the gate kube-api reports the outage.
+		c.o.Log.Debug("lifecycle: read of the Pod after maxPending failed; the stop waits", "job_id", js.job.ID, "error", err.Error())
+		return
+	}
+	js.mu.Lock()
+	defer js.poke()
+	defer js.mu.Unlock()
+	if js.pod != seen || js.gone || js.stop != "" {
+		return // the watch delivered a change after the read of step; step looks again
+	}
+	switch {
+	case live == nil:
+		js.gone = true
+	case js.ofAttempt(live) && (viewOf(live).started || viewOf(live).ended):
+		js.pod = live
+	default:
+		js.stop = CancelMaxPending
+	}
 }
 
 func ignoreStateChanged(err error) error {

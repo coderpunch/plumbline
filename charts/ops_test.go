@@ -593,3 +593,93 @@ func TestServiceMonitorTargetLabelCollision(t *testing.T) {
 		t.Errorf("ServiceMonitor metricRelabelings\n got %v\nwant %v", got, want)
 	}
 }
+
+// TestChartRefusalsDerivedEnv: the chart derives the log-store volume and
+// the replica rule (Spec 3.5, Spec 9.2 logStore.sharedVolume, Spec 10.9.4
+// api.logStoreClaim), the depot-http replicas (ADR-027) and the Pod grace
+// (Spec 9.2 server.shutdownGrace) from config. An environment value wins
+// over the YAML file in the process (Spec 9.1), so <component>.env must not
+// set these names: the chart checks and mounts would not follow.
+func TestChartRefusalsDerivedEnv(t *testing.T) {
+	for _, c := range []struct{ name, value, key string }{
+		{"PLUMBLINE_LOG_STORE", "filesystem", "config.logStore"},
+		{"PLUMBLINE_LOG_HISTORY_DIR", "/data/logs", "config.logStore"},
+		{"PLUMBLINE_LOG_STORE_SHARED_VOLUME", "true", "config.logStore"},
+		{"PLUMBLINE_DEPOT_HTTP_REPLICAS", "3", "depotHttp.replicas"},
+		{"PLUMBLINE_SERVER_SHUTDOWN_GRACE", "60s", "config.server.shutdownGrace"},
+	} {
+		for _, comp := range []string{"webhook", "api", "controller"} {
+			set := comp + ".env." + c.name + "=" + c.value
+			_, err := render(t, mainChart, "-f", minimalVal, "--set-string", set)
+			if err == nil || !strings.Contains(err.Error(), c.name) || !strings.Contains(err.Error(), c.key) {
+				t.Errorf("render with %s: error %v, want one that names %s and %s", set, err, c.name, c.key)
+			}
+		}
+	}
+}
+
+// TestTerminationGrace: Spec 9.2 server.shutdownGrace ("Time to finish open
+// HTTP requests after SIGTERM") and Spec 10.1: the kubelet must not kill a
+// role before the drain ends. The Pods of webhook, api and controller get
+// terminationGracePeriodSeconds = ceil(shutdownGrace) + 10 s for Close and
+// the lease release, at least 30 (the Kubernetes default). With
+// config.existingConfigMap the chart cannot read the key, so
+// <component>.terminationGracePeriodSeconds sets the value.
+func TestTerminationGrace(t *testing.T) {
+	grace := func(t *testing.T, docs []object, name string) any {
+		t.Helper()
+		return get(find(t, docs, "Deployment", name), "spec", "template", "spec", "terminationGracePeriodSeconds")
+	}
+	for _, c := range []struct {
+		value string // config.server.shutdownGrace; "" keeps the default 20s
+		want  float64
+	}{
+		{"", 30}, {"0s", 30}, {"500ms", 30}, {"25s", 35}, {"60s", 70}, {"1m30s", 100}, {"20.5s", 31}, {"1h", 3610},
+	} {
+		args := []string{"-f", minimalVal}
+		if c.value != "" {
+			args = append(args, "--set-string", "config.server.shutdownGrace="+c.value)
+		}
+		docs := mustRender(t, mainChart, args...)
+		for _, name := range []string{"plumbline-webhook", "plumbline-api", "plumbline-controller"} {
+			if got := grace(t, docs, name); got != c.want {
+				t.Errorf("shutdownGrace %q: %s terminationGracePeriodSeconds %v, want %v", c.value, name, got, c.want)
+			}
+		}
+	}
+	if _, err := render(t, mainChart, "-f", minimalVal, "--set-string", "config.server.shutdownGrace=ten seconds"); err == nil ||
+		!strings.Contains(err.Error(), "shutdownGrace") {
+		t.Errorf("render with a bad duration: %v, want an error that names shutdownGrace", err)
+	}
+	docs := mustRender(t, mainChart, "-f", minimalVal, "--set", "api.terminationGracePeriodSeconds=120")
+	if got := grace(t, docs, "plumbline-api"); got != float64(120) {
+		t.Errorf("api.terminationGracePeriodSeconds 120: got %v", got)
+	}
+	if got := grace(t, docs, "plumbline-webhook"); got != float64(30) {
+		t.Errorf("webhook without its own value: got %v, want 30", got)
+	}
+}
+
+// TestLogStoreClaimExistingConfigMap: Spec 3.5 and Spec 10.9.4
+// api.logStoreClaim ("The chart mounts it at logStore.filesystem.dir").
+// With config.existingConfigMap the chart cannot read logStore, so it mounts
+// a given api.logStoreClaim at the default directory
+// /var/lib/plumbline/logs; the api role checks at start that the directory
+// is writable. Without a claim nothing is mounted.
+func TestLogStoreClaimExistingConfigMap(t *testing.T) {
+	base := []string{"-f", minimalVal, "--set", "config.existingConfigMap=my-config,config.checksum=" + strings.Repeat("a", 64)}
+	api := find(t, mustRender(t, mainChart, append(base, "--set", "api.logStoreClaim=logs")...), "Deployment", "plumbline-api")
+	if claim := get(volumes(api)["log-store"], "persistentVolumeClaim", "claimName"); claim != "logs" {
+		t.Errorf("log-store claim %v, want logs", claim)
+	}
+	found := false
+	for _, m := range get(container(t, api), "volumeMounts").([]any) {
+		found = found || (get(m, "name") == "log-store" && get(m, "mountPath") == "/var/lib/plumbline/logs")
+	}
+	if !found {
+		t.Error("no log-store mount at /var/lib/plumbline/logs")
+	}
+	if api := find(t, mustRender(t, mainChart, base...), "Deployment", "plumbline-api"); volumes(api)["log-store"] != nil {
+		t.Error("a log-store volume without api.logStoreClaim")
+	}
+}

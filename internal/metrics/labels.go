@@ -1,5 +1,11 @@
 package metrics
 
+import (
+	"net/http"
+
+	"github.com/coderpunch/plumbline/internal/model"
+)
+
 // Fixed label values that the catalogue of Spec 10.4 gives. ZeroInit makes
 // the counter series of these sets at the start of a role or at a lease take
 // (Spec 10.4.1). The sets that the code or the YAML file gives (pools, sinks,
@@ -47,3 +53,36 @@ var (
 	// Spec 10.4.6.
 	purgeScopes = []string{"url", "host"}
 )
+
+// taskActions are the values of the label action of plumbline_tasks_total
+// for one executor: the actions of model.TaskActions that the executor runs
+// (Spec 4.10.2, D-12).
+func taskActions(e model.TaskExecutor) []string {
+	var out []string
+	for _, a := range model.TaskActions {
+		if a.Executor() == e {
+			out = append(out, string(a))
+		}
+	}
+	return out
+}
+
+// MethodOther is the value of the label method of the HTTP metrics for a
+// method outside the standard set.
+const MethodOther = "other"
+
+// MethodLabel returns the value of the label method of
+// plumbline_http_requests_total and plumbline_http_request_duration_seconds:
+// the method for GET, HEAD, POST, PUT, DELETE, PATCH and OPTIONS, and other
+// for every other method. net/http accepts any token as a method, and the
+// listeners count a request before its authentication, so the raw method
+// would let a client (a job on port 8444, Spec 10.10.14) add series without
+// bound (Spec 10.4.1: a fixed set; a job cannot add label values).
+func MethodLabel(m string) string {
+	switch m {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodDelete, http.MethodPatch, http.MethodOptions:
+		return m
+	}
+	return MethodOther
+}

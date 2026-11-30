@@ -49,13 +49,26 @@ func ReadTableBytes(ctx context.Context, q Querier) (map[string]float64, error) 
 }
 
 // Controller sets the gauges of the controller leader. One value lives for
-// the process: metrics.Controller.LoseLease clears the vectors, and the
-// first apply of the next term sets them again.
+// the process: metrics.Controller.LoseLease clears the vectors and Reset
+// clears the series of the last apply; the first apply of the next term sets
+// them again.
 type Controller struct {
 	m      *metrics.Controller
 	tables series
 	rate   [3]series // remaining, limit, reset
 	hold   series
+}
+
+// Reset forgets the series of the last apply. The controller role calls it
+// at the end of each term, next to metrics.Controller.LoseLease: a later
+// term of this process must not export values that it kept from an earlier
+// term (the other leader may have stored newer snapshots in between).
+func (c *Controller) Reset() {
+	c.tables.prev = nil
+	c.hold.prev = nil
+	for i := range c.rate {
+		c.rate[i].prev = nil
+	}
 }
 
 // NewController returns the setter of the leader gauges of m.
@@ -149,23 +162,13 @@ func (r RateRefresh) Run(ctx context.Context, f leader.Fence) error {
 			if first == nil {
 				first = fmt.Errorf("rate limit of %s: %w", o.Name, err)
 			}
-			keepLast(g, values, o.Name)
 			if ctx.Err() != nil || isNotLeader(err) {
 				return err
 			}
+			r.keepLast(ctx, values, o)
 			continue
 		}
-		for _, res := range RateResources {
-			rr, ok := s.Resources[res]
-			if !ok {
-				continue
-			}
-			k := o.Name + "\x00" + res
-			lv := []string{o.Name, res}
-			values[0][k] = labeled{values: lv, v: float64(rr.Remaining)}
-			values[1][k] = labeled{values: lv, v: float64(rr.Limit)}
-			values[2][k] = labeled{values: lv, v: float64(rr.Reset)}
-		}
+		setSnapshot(values, o.Name, s)
 	}
 	for i := range g.rate {
 		g.rate[i].apply(values[i])
@@ -174,15 +177,55 @@ func (r RateRefresh) Run(ctx context.Context, f leader.Fence) error {
 	return first
 }
 
-// keepLast copies the last values of the organization into values, so that
-// the apply keeps them after a failed refresh.
-func keepLast(g *Controller, values [3]map[string]labeled, org string) {
-	for i := range g.rate {
-		for k, l := range g.rate[i].prev {
-			if l.values[0] == org {
-				values[i][k] = l
+// storedSnapshotSQL reads the stored snapshot of one organization and its
+// installation.
+const storedSnapshotSQL = `SELECT snapshot FROM plumbline.rate_limit_snapshot
+ WHERE org_id = $1 AND installation_id = $2`
+
+// keepLast puts the last snapshot of the organization into values after a
+// failed refresh, so that the apply keeps it (Spec 6.7: "the last snapshot
+// stays"). The last snapshot is the stored row: each successful refresh of
+// any leader stores it before the gauges change, so it is never older than
+// the values of this process. When the row cannot be read, the values of
+// the last apply of this term stay; Controller.Reset clears them at each
+// term end. Without a stored row the organization has no series.
+func (r RateRefresh) keepLast(ctx context.Context, values [3]map[string]labeled, o RateOrg) {
+	var body []byte
+	err := scan(ctx, r.DB, storedSnapshotSQL, func(rows pgx.Rows) error { return rows.Scan(&body) }, o.ID, o.InstallationID)
+	var s platform.RateLimitSnapshot
+	if err == nil && body != nil {
+		err = json.Unmarshal(body, &s)
+	}
+	switch {
+	case err == nil && body == nil:
+		return
+	case err != nil:
+		g := r.Gauges
+		for i := range g.rate {
+			for k, l := range g.rate[i].prev {
+				if l.values[0] == o.Name {
+					values[i][k] = l
+				}
 			}
 		}
+		return
+	}
+	setSnapshot(values, o.Name, s)
+}
+
+// setSnapshot puts the gauge values of the resources core and graphql of s
+// into values.
+func setSnapshot(values [3]map[string]labeled, org string, s platform.RateLimitSnapshot) {
+	for _, res := range RateResources {
+		rr, ok := s.Resources[res]
+		if !ok {
+			continue
+		}
+		k := org + "\x00" + res
+		lv := []string{org, res}
+		values[0][k] = labeled{values: lv, v: float64(rr.Remaining)}
+		values[1][k] = labeled{values: lv, v: float64(rr.Limit)}
+		values[2][k] = labeled{values: lv, v: float64(rr.Reset)}
 	}
 }
 

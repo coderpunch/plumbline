@@ -11,7 +11,9 @@ import (
 	"github.com/coderpunch/plumbline/internal/model"
 )
 
-// enqueueSQL is the upsert of Spec 3.3.2, verbatim.
+// enqueueSQL is the upsert of Spec 3.3.2, verbatim. The merged
+// checkedBranches list keeps the first model.MaxCheckedBranches items of
+// the sorted union (ORDER BY b LIMIT 100).
 const enqueueSQL = `INSERT INTO plumbline.job AS j
        (id, repo_id, reason, priority, checked_branches, not_before, requested_by, trigger_ref)
 VALUES ($1, $2, $3, $4, $5::text[], now() + make_interval(secs => $6), $7, $8)
@@ -21,7 +23,7 @@ ON CONFLICT (repo_id) WHERE state = 'pending' DO UPDATE
                                THEN EXCLUDED.reason ELSE j.reason END,
        checked_branches = ARRAY(SELECT DISTINCT b
                                   FROM unnest(j.checked_branches || EXCLUDED.checked_branches) AS b
-                                 ORDER BY b),
+                                 ORDER BY b LIMIT 100),
        not_before       = LEAST(j.not_before, EXCLUDED.not_before)
 RETURNING new.id,
           old.id IS NULL AS inserted,
@@ -48,6 +50,14 @@ func (q *PG) Enqueue(ctx context.Context, tx pgx.Tx, r EnqueueRequest) (EnqueueR
 	if !model.Reason(r.Reason).Valid() || r.Priority < 0 || r.Delay < 0 || r.RepoID <= 0 {
 		return EnqueueResult{}, fmt.Errorf("%w: enqueue of repository %d with reason %q, priority %d, delay %s",
 			ErrInvalid, r.RepoID, r.Reason, r.Priority, r.Delay)
+	}
+	// Spec 3.3.2 $5: the caller gives at most 100 items, each in the bounds
+	// of Spec 7.3.2. The insert stores $5 without a LIMIT, so a list out of
+	// bounds is refused here.
+	if len(r.CheckedBranches) > model.MaxCheckedBranches ||
+		slices.ContainsFunc(r.CheckedBranches, func(b string) bool { return !model.ValidCheckedBranch(b) }) {
+		return EnqueueResult{}, fmt.Errorf("%w: enqueue of repository %d with %d checked branches out of the bounds of Spec 7.3.2",
+			ErrInvalid, r.RepoID, len(r.CheckedBranches))
 	}
 	if tx == nil {
 		var res EnqueueResult

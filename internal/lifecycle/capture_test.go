@@ -6,6 +6,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,7 +17,9 @@ import (
 	"github.com/klauspost/compress/zstd"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/plumbline/internal/jobconfig"
 	"github.com/coderpunch/plumbline/internal/jobpod"
@@ -391,4 +395,51 @@ func (h *harness) endContainer(id uuid.UUID) {
 	js := h.c.tracked(id)
 	h.setStatus(id, ended(corev1.PodSucceeded, 0, "Completed"))
 	h.eventually("the controller sees the end", func() bool { return h.c.containerEnded(js) })
+}
+
+// TestRevokeAfterContextEnd (Spec 5.5.3: revoke on cancel and before every
+// release; result="error" counts only failed revokes): a revoke whose
+// caller context ended (the term ended at a rollout or a step-down) still
+// reaches GitHub, and counts no error (alert PlumblineTokenRevokeFailed).
+// The cases: revokeTokens with an ended context, and a Start whose Secret
+// create fails because the term context ends during it (Spec 5.1.5 failure
+// table, step 5).
+func TestRevokeAfterContextEnd(t *testing.T) {
+	errorCount := map[string]string{"op": "revoke", "result": "error"}
+	okCount := map[string]string{"op": "revoke", "result": "ok"}
+	t.Run("revokeTokens", func(t *testing.T) {
+		h := newHarness(t, nil)
+		js := newJobState(ClaimedJob{ID: "j", Repository: "coderpunch/app"}, uuid.New())
+		js.tokens = []platform.JobToken{{Value: "ghs_a", ExpiresAt: time.Now().Add(time.Hour)}, {Value: "ghs_b"}}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		h.c.revokeTokens(ctx, js)
+		if got := h.iss.revokedTokens(); !slices.Equal(got, []string{"ghs_a", "ghs_b"}) {
+			t.Fatalf("revoked %v, want both tokens", got)
+		}
+		if v := h.counter("plumbline_token_operations_total", errorCount); v != 0 {
+			t.Fatalf("revoke error = %v, want 0", v)
+		}
+		if v := h.counter("plumbline_token_operations_total", okCount); v != 2 {
+			t.Fatalf("revoke ok = %v, want 2", v)
+		}
+	})
+	t.Run("Secret create at the term end", func(t *testing.T) {
+		h := newHarness(t, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		h.kube.PrependReactor("create", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			cancel()
+			return true, nil, &url.Error{Op: "Post", URL: "https://kube/api/v1/secrets", Err: context.Canceled}
+		})
+		h.run()
+		cl := h.claim("app", 1)
+		_, _ = h.c.Start(ctx, h.f, cl, "default")
+		if got := h.iss.revokedTokens(); len(got) != 2 {
+			t.Fatalf("revoked %v, want both tokens", got)
+		}
+		if v := h.counter("plumbline_token_operations_total", errorCount); v != 0 {
+			t.Fatalf("revoke error = %v, want 0", v)
+		}
+	})
 }

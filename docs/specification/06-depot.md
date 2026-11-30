@@ -177,12 +177,12 @@ Placement waits for the L1 memory measurement (ADR-009). `depot-kv` and `depot-h
 
 The wrapper ([Section 5.3](05-execution.md)) does these steps:
 
-1. Before Renovate starts, send `GET /job/v1/repo-cache` to `plumbline-api:8444` (I-02). Use a timeout of 30 s (initial).
+1. Before Renovate starts, send `GET /job/v1/repo-cache` to `plumbline-api:8444` (I-02). Use a timeout of 30 s (initial, `depot.state.restoreTimeout`). The job gets it as `PLUMBLINE_CACHE_RESTORE_TIMEOUT` ([Section 5.3](05-execution.md)).
 2. If the answer is `200`, write the body to the file path above. If the answer is `404`, a timeout or an error, start without a file. Renovate then runs with a cold repository cache.
 3. Run Renovate.
 4. Upload the file only after exit code 0 or a `Repository finished` line, and only without `SIGTERM` (ADR-006; P3 §5.5).
 5. Do not upload the file if its SHA-256 equals the SHA-256 of the restored copy. Renovate does not write the cache when its hash did not change (Renovate spec Section 5.7; `renovate/lib/util/cache/repository/impl/base.ts:L80-L86`).
-6. Send `PUT /job/v1/repo-cache` with the file and the header `Plumbline-Content-SHA256` (the SHA-256 of the file before gzip, [Section 5.3](05-execution.md)). Try 3 times at most (initial). After the third failure, log one warning and continue.
+6. Send `PUT /job/v1/repo-cache` with the file and the header `Plumbline-Content-SHA256` (the SHA-256 of the file before gzip, [Section 5.3](05-execution.md)). Try 3 times at most (initial, `depot.state.uploadAttempts`), before the shared upload deadline of [Section 5.3](05-execution.md). The job gets it as `PLUMBLINE_CACHE_UPLOAD_ATTEMPTS`. After the last failure, log one warning and continue.
 
 In a dry run, Renovate does not save the repository cache. It logs `DRY-RUN: Would save repository cache.` instead (`renovate/lib/util/cache/repository/index.ts:L23-L29`). Thus a dry-run job does not change the file, and step 5 skips the upload.
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/apierr"
 	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/queue"
 	"github.com/coderpunch/plumbline/internal/restapi/auth"
 )
 
@@ -385,7 +386,8 @@ SELECT 'finished', r.full_name FROM plumbline.job_history h JOIN plumbline.repo 
 LIMIT 1`
 
 // cancelRounds bounds the retries of a cancel whose job changed its state
-// between the read and the write (a claim of a pending job).
+// between the read and the write (a claim of a pending job, or a finalize
+// of an active job).
 const cancelRounds = 3
 
 // cancelJob is POST /plumbline/v1/jobs/{jobId}/cancel (Spec 7.4 "Cancel",
@@ -431,7 +433,11 @@ func (h *Handler) cancelJob(c *call) error {
 			apierr.WriteJSON(c.w, http.StatusOK, CancelResponse{JobID: id.String(), State: CancelStateCancelled})
 			return nil
 		default:
-			if err := h.queue.RequestCancel(ctx, id, c.p.Subject); err != nil {
+			err := h.queue.RequestCancel(ctx, id, c.p.Subject)
+			if errors.Is(err, queue.ErrNoJobRow) {
+				continue // finalized since the read: the next read gives 409 (Spec 7.4)
+			}
+			if err != nil {
 				return err
 			}
 			apierr.WriteJSON(c.w, http.StatusAccepted, CancelResponse{JobID: id.String(), State: CancelStateRequested})

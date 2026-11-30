@@ -1,6 +1,8 @@
 package restapi
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"sort"
 	"strings"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/logstore/logstoretest"
+	"github.com/coderpunch/plumbline/internal/queue"
 )
 
 // storeLines stores lines as the stdout chunks of attempt 1 of the job,
@@ -93,6 +96,10 @@ func TestDownloadJobLogs(t *testing.T) {
 			// LogsNotFound (OA:L2198-L2203), also for an unknown repository.
 			{"unknown repository with latest", "/system/v1/jobs/logs/latest?repository=coderpunch/none", "00000000-0000-0000-0000-000000000000", "log not found", "repo-not-installed", false},
 			{"unknown repository with a UUID", "/system/v1/jobs/logs/" + done.ID.String() + "?repository=coderpunch/none", done.ID.String(), "log not found", "repo-not-installed", false},
+			// Spec 7.3.4: a name that no row can have (Spec 3.2.4) is an
+			// unknown repository too, not a 400 invalid-org-repo.
+			{"malformed repository with latest", "/system/v1/jobs/logs/latest?repository=x", "00000000-0000-0000-0000-000000000000", "log not found", "repo-not-installed", false},
+			{"malformed repository with a UUID", "/system/v1/jobs/logs/" + done.ID.String() + "?repository=a//b", done.ID.String(), "log not found", "repo-not-installed", false},
 		} {
 			w := do(h, "GET", tc.path, "", authPlain)
 			if w.Code != 404 || w.Header().Get("Content-Type") != "application/json; charset=utf-8" {
@@ -116,7 +123,6 @@ func TestDownloadJobLogs(t *testing.T) {
 		wantError(t, do(h, "GET", "/system/v1/jobs/logs/not-a-uuid", "", authBearer), 400, "invalid-parameter")
 		// Spec 7.3.4: the path is checked before the repository.
 		wantError(t, do(h, "GET", "/system/v1/jobs/logs/not-a-uuid?repository=coderpunch/none", "", authBearer), 400, "invalid-parameter")
-		wantError(t, do(h, "GET", "/system/v1/jobs/logs/latest?repository=x", "", authBearer), 400, "invalid-org-repo")
 		if w := do(h, "GET", "/system/v1/jobs/logs/"+done.ID.String(), "", authBad); w.Code != 401 || w.Body.Len() != 0 {
 			t.Fatalf("%s: bad secret %d", mode, w.Code)
 		}
@@ -328,6 +334,55 @@ func TestCancelJob(t *testing.T) {
 	m := decode[map[string]any](t, do(e.strict, "GET", "/plumbline/v1/jobs/"+run.ID.String(), "", authBearer))
 	if m["cancelRequested"] != true {
 		t.Fatalf("cancelRequested %v", m["cancelRequested"])
+	}
+}
+
+// finishingQueue is the queue of the handler with a finalize of the job
+// between the state read of cancelJob and its cancel request: the race of
+// a job in state finishing whose finalize commits first.
+type finishingQueue struct {
+	queue.Queue
+	t   *testing.T
+	env *env
+	job logstoretest.Job
+}
+
+func (q finishingQueue) RequestCancel(ctx context.Context, id uuid.UUID, actor string) error {
+	q.env.Finish(q.t, q.job, 0)
+	return q.Queue.RequestCancel(ctx, id, actor)
+}
+
+// Spec 7.4 "Cancel" (a finished job gets 409 job-finished) and Spec 3.6
+// (job_cancel rows are deleted at finalize): a cancel request for a job
+// whose row is gone inserts no job_cancel row, and the handler then
+// answers from the new state.
+func TestCancelJobFinalizedDuringCancel(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	// The queue alone: no row in plumbline.job, no request row.
+	done := e.ActiveJob(t, "coderpunch/done")
+	e.Finish(t, done, time.Minute)
+	if err := queue.New(e.API, nil).RequestCancel(ctx, done.ID, "user:bob"); !errors.Is(err, queue.ErrNoJobRow) {
+		t.Fatalf("RequestCancel of a finished job = %v, want ErrNoJobRow", err)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.job_cancel WHERE job_id = $1`, done.ID); n != 0 {
+		t.Fatalf("%d cancel rows for a finished job", n)
+	}
+
+	// The handler: the finalize commits between the read and the request.
+	for _, mode := range []string{"strict", "ee"} {
+		j := e.ActiveJob(t, "coderpunch/finishing-"+mode)
+		e.Exec(t, `UPDATE plumbline.job SET state = 'finishing', finishing_at = now() WHERE id = $1`, j.ID)
+		o := testOptions(e.API, testConfig(mode))
+		o.Queue = finishingQueue{Queue: o.Queue, t: t, env: e, job: j}
+		b := wantError(t, do(New(o), "POST", "/plumbline/v1/jobs/"+j.ID.String()+"/cancel", "", authBearer), 409, "job-finished")
+		if b.Reason != "job-finished" {
+			t.Fatalf("%s: 409 reason %q", mode, b.Reason)
+		}
+		if n := e.Int(t, `SELECT count(*) FROM plumbline.job_cancel WHERE job_id = $1`, j.ID); n != 0 {
+			t.Fatalf("%s: %d cancel rows for a finalized job", mode, n)
+		}
 	}
 }
 

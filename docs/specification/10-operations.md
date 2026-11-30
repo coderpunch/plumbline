@@ -65,7 +65,7 @@ Failover targets (no measurement exists; [Section 13](13-testing-milestones.md) 
 | --- | --- | --- | --- | --- |
 | One webhook or API replica stops | None | The Service uses the other replica. | Kubernetes restarts the Pod. | `KubePodNotReady` (chart rule) |
 | Both webhook replicas stop, or the Gateway is down | GitHub deliveries fail. | No intake. Schedules continue. | App Sync lists the failed deliveries and asks GitHub to send them again (I-10, P1 §4.1). The next schedule fire covers the rest. | `PlumblineNoValidWebhook` |
-| Both API replicas stop | No UI, no API, no job API. | The job wrapper retries its uploads with back-off until the grace period of [Section 5.10](05-execution.md) ends. After 60 s without ingest, the controller maps the status from Kubernetes data and the exit code (ADR-013). | Kubernetes restarts the Pods. The stored repository cache of those jobs stays at the old copy (r2 §7.6). | `KubeDeploymentReplicasMismatch` (chart rule) |
+| Both API replicas stop | No UI, no API, no job API. | The job wrapper retries its uploads with back-off until the upload deadline of [Section 5.3](05-execution.md) (300 s, or 20 s after SIGTERM). After 60 s without ingest, the controller maps the status from Kubernetes data and the exit code (ADR-013). | Kubernetes restarts the Pods. The stored repository cache of those jobs stays at the old copy (r2 §7.6). | `KubeDeploymentReplicasMismatch` (chart rule) |
 | The controller leader stops | No dispatch and no fires for at most the lease TTL | The standby takes the lease (Section 10.1.1). | Automatic. | `PlumblineNoLeader` after 2 min |
 | Both controller replicas stop | No dispatch, no fires, no token revoke | Job VMs continue until they end or reach their deadline. Their tokens expire within 1 h (ADR-008). | At start, the new leader adopts the Pods. It revokes the tokens of Pods that ended (r3 §5.13). | `PlumblineNoLeader` |
 | The PostgreSQL primary fails | Writes fail until CNPG promotes the replica. | `/readyz` fails on all roles. Envoy Gateway then returns `503` to GitHub. The leader stops (rule 3). Job VMs continue. | CNPG promotes the replica. The roles connect again. | CNPG alerts of `22-monitoring` (Section 10.5) |
@@ -153,6 +153,8 @@ Probe periods of the chart (initial; [Section 7.10](07-api-reporting-events.md) 
 With `server.httpDisabled: true`, the probes of `plumbline-webhook` and `plumbline-api` use the port `https` with the scheme `HTTPS`. An HTTPS configuration adds the port `https` to the container, the Service and the network policy ([Section 9.2](09-configuration.md)). (Design decision.)
 
 The readiness timeout is longer than the 2 s database ping, so a slow database gives `503` and not a probe timeout. The HTTP server of each role starts before the migrations of the controller. Thus `/livez` answers during the migrations, and `/readyz` fails until they end. (Design decision.)
+
+After `SIGTERM`, readiness goes off. The webhook and api roles keep accepting new connections for the drain delay, min(5 s, `server.shutdownGrace`/4), so the endpoint removal reaches kube-proxy or Cilium and the gateway. Then the listeners drain the open requests until `server.shutdownGrace` after `SIGTERM`. The controller has no drain delay. (Design decision.)
 
 Sources: ADR-003, ADR-004, ADR-005, ADR-006, ADR-008, ADR-009, ADR-013, ADR-015, ADR-016, ADR-020, ADR-021, ADR-022, ADR-023, ADR-025, ADR-026, ADR-027, ADR-033; OD-1; Q5; r1 EE-010, EE-015, EE-016, EE-019, EE-024 to EE-027, EE-085 to EE-089, EE-102, EE-103, EE-111, U-14, U-15, U-18, U-19, U-26, U-44, U-49; r2 §7.6; r3 §5.13; P1 §4.1, §8.1; P2 §3.4, §3.5, §8.1; P3 §8.1; Renovate spec Sections 5.12, 7.6; Sections 3.6.4, 3.9.2, 5.10, 6.9, 7.10; `renovate-ce-ee/docs/high-server-availability.md:L26-L27`; `renovate-ce-ee/docs/configuration-options.md:L286`, `:L298`; prototype:internal/httpserver/httpserver.go:L68-L86; prototype:internal/app/app.go:L193-L203; `h3xinfra/inventory/production/host_vars/k8s/kured.yml:L22`; h3xinfra@d70d0fb:playbooks/10-kured/standup.yml:L81; kured flag `--drain-grace-period` (https://kured.dev/docs/configuration/, accessed 2026-11-28); r4 §5 (LAN outages of 2026-09-09 and 2026-11-17); I-03, I-07, I-10 (Section 2.5).
 
@@ -298,7 +300,7 @@ Sources: ADR-005; r3 §4.4, §7; P1 §4.3, §8.3; P2 §8.3; P3 §8.3; Section 13
 - No metric has a repository label. Only `plumbline_job_info` has a job label. It has one series for each active job (Section 10.4.5). Logs carry these values (Section 10.6). Plumbline allows the `org` label, because the number of installations is small.
 - Each counter whose label values are a fixed set exists with the value 0 for each label set. A role makes these series at its start. The controller makes its leader series at each lease take. Thus `increase()` sees the first event. (Design decision.)
 - A fixed set is a set that the code or the YAML file gives: for example `op` and `result`, the pool names and the configured sinks. A label such as `code` or `host` is an open set. An alert on such a counter uses the first-event form of Section 10.5.2.
-- A `host` or `registry_host` label has only the hosts of the `depot-http` allowlist, `api.github.com` and `github.com`. All other hosts become `other`. A `datasource` label has only the datasource names of the pinned CLI. Thus a job cannot add label values.
+- A `host` or `registry_host` label has only the hosts of the `depot-http` allowlist, `api.github.com` and `github.com`. All other hosts become `other`. A `datasource` label has only the datasource names of the pinned CLI. The datasource names of the pinned CLI come from the extract `internal/config/renovate/cli-names-extract.json` ([Section 5.3.6](05-execution.md)). Thus a job cannot add label values.
 - Durations are in seconds. Sizes are in bytes. The five EE metrics keep the EE base names with the `plumbline_` prefix ([Appendix A](appendix-a-ee-parity.md)).
 
 ### 10.4.2 Metrics of all roles
@@ -307,7 +309,7 @@ Sources: ADR-005; r3 §4.4, §7; P1 §4.3, §8.3; P2 §8.3; P3 §8.3; Section 13
 | --- | --- | --- | --- |
 | `plumbline_build_info` | gauge (1) | `role`, `version`, `revision`, `go_version` | Version of the binary |
 | `plumbline_config_info` | gauge (1) | `role`, `config_sha256` | SHA-256 of the configuration file that the role read at start. All roles must show the same value ([Section 12.2.6](12-h3xinfra-deployment.md)). |
-| `plumbline_http_requests_total` | counter | `role`, `listener`, `route`, `method`, `code` | HTTP requests. `route` is the route template, not the path. |
+| `plumbline_http_requests_total` | counter | `role`, `listener`, `route`, `method`, `code` | HTTP requests. `route` is the route template, not the path. `method` is `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS` or `other`; a client cannot add a value (Section 10.4.1). |
 | `plumbline_http_request_duration_seconds` | histogram | `role`, `listener`, `route`, `method` | HTTP request time |
 | `plumbline_db_pool_connections` | gauge | `role`, `state` | Database connections (`idle`, `used`) |
 | `plumbline_db_errors_total` | counter | `role`, `kind` | Database errors (`connect`, `query`, `serialization`) |
@@ -342,8 +344,8 @@ The API replicas compute the queue gauges from the database at each scrape, with
 | `plumbline_webhook_inbox_backlog` | gauge | — | Inbox rows without `processed_at` | EE-037 |
 | `plumbline_webhook_inbox_oldest_seconds` | gauge | — | Age of the oldest inbox row without `processed_at` | EE-037 |
 | `plumbline_task_queue_size` | gauge | `type`, `executor` | Tasks that wait | EE-048 |
-| `plumbline_tasks_total` | counter | `type`, `result` | Tasks by result: `success`, `failed` and `cancelled` as in `task_history.result` ([Section 3.2](03-data-model.md)), and `retried` for a failure that is not final | EE-048 |
-| `plumbline_task_duration_seconds` | histogram | `type` | Task run time | — |
+| `plumbline_tasks_total` | counter | `type`, `action`, `result` | Tasks by result: `success`, `failed` and `cancelled` as in `task_history.result` ([Section 3.2](03-data-model.md)), and `retried` for a failure that is not final. `type` is `task.type` and `action` is `task.action` ([Section 4.10](04-discovery-scheduling.md)) | EE-048 |
+| `plumbline_task_duration_seconds` | histogram | `type`, `action` | Task run time | — |
 | `plumbline_ingest_total` | counter | `kind`, `result` | Job uploads. `kind`: `log`, `report`, `repo-cache`, `stats`. `result`: `stored`, `kept-old`, `too-large` (`413` `upload-too-large`), `invalid` (`400` `invalid-body`, `415`, and `422` `content-sha256-mismatch`), `unauthorized` (`401`), `conflict` (`409`, for example `attempt-not-active`), `error`. [Section 7.5](07-api-reporting-events.md) gives the codes. | EE-063 |
 | `plumbline_ingest_bytes_total` | counter | `kind` | Bytes of the accepted uploads | — |
 | `plumbline_repo_cache_requests_total` | counter | `result` | Repository cache reads of jobs (`hit`, `miss`) | EE-233 |
@@ -420,8 +422,8 @@ The leader exports the job and dispatch metrics. A standby exports only the metr
 | `plumbline_depot_kv_acl_operations_total` | counter | `op`, `result` | ACL operations (`create`, `delete`, `recreate`) | ADR-009 |
 | `plumbline_retention_deleted_total` | counter | `target` | Rows or log objects that a cleanup deleted | EE-102, EE-103 |
 | `plumbline_retention_last_success_timestamp_seconds` | gauge | `task` | End of the last cleanup without errors | EE-102, EE-103 |
-| `plumbline_tasks_total` | counter | `type`, `result` | Tasks of the executor `controller` by result, for example `app-sync`, `schedule-fire` and `retention` ([Section 4.10](04-discovery-scheduling.md)). The names, the labels and the values are those of Section 10.4.4. | EE-048 |
-| `plumbline_task_duration_seconds` | histogram | `type` | Run time of the tasks of the executor `controller`, as in Section 10.4.4 | — |
+| `plumbline_tasks_total` | counter | `type`, `action`, `result` | Tasks of the executor `controller` by action and result. Examples of `action` are `app-sync`, `schedule-fire` and `retention` ([Section 4.10](04-discovery-scheduling.md)). The names, the labels and the values are those of Section 10.4.4. | EE-048 |
+| `plumbline_task_duration_seconds` | histogram | `type`, `action` | Run time of the tasks of the executor `controller`, as in Section 10.4.4 | — |
 | `plumbline_events_dropped_total` | counter | `stream`, `sink` | Lost events of the typed stream: `event_outbox` rows that the history cleanup deleted while they still named the sink in `pending_sinks` (`stream="typed"`, [Section 3.6](03-data-model.md)) | ADR-015 |
 | `plumbline_db_table_bytes` | gauge | `table` | `pg_total_relation_size` of each table of the schema `plumbline`, read each 10 min (initial) with the query of [Section 3.9.2](03-data-model.md) | EE-092 |
 
@@ -528,6 +530,7 @@ Plumbline gives the resource use of each job from three sources (design decision
 - The values come from the node, not from the job VM. A job cannot change them.
 - `plumbline_job_info` gives the job ID and the size class of each Pod (Section 10.4.5). Its label for the Pod name is `job_pod`, not `pod`.
 - The reason: Prometheus sets the target label `pod` to the controller Pod. With `honorLabels: false`, a metric label `pod` becomes `exported_pod`, and a join on `pod` matches nothing.
+- The metric label `endpoint` of Section 10.4.2 has the same collision: the Prometheus Operator sets the target label `endpoint` to the port name `metrics`. The ServiceMonitor `plumbline` therefore has two `metricRelabelings`. The first copies `exported_endpoint` into `endpoint` (regex `(.+)`); the second drops `exported_endpoint`. A series without the label keeps the target value.
 - The rules copy `job_pod` into `pod` with `label_replace`. Then they join the two series by the label `pod`.
 - `job_history.peak_memory_bytes` stays `NULL` in version 1 ([Section 3.2.6](03-data-model.md)). Prometheus holds the history of the series.
 - Each job adds one series to each of the first three rules. Not measured: the series count at the design ceiling of Section 10.2.3.
@@ -879,7 +882,7 @@ Rules (design decision):
 2. Each line has these fields: `time` (UTC), `level`, `msg`, `role`, `version`, `replica`. A line for one object adds the applicable fields: `job_id`, `repo`, `org`, `tenant`, `pool`, `delivery_id`, `task_id`, `lease_epoch`, `error`.
 3. The request logger writes one `debug` line for each request: method, route template, status, duration and the kind of caller. It never writes header values, query values or bodies.
 4. At start, each role logs the SHA-256 of its configuration file and the paths of the secret files that it read. It also exports the SHA-256 in `plumbline_config_info` (Section 10.4.2). It never logs a secret value or the full configuration.
-5. A log handler replaces the exact bytes of each known secret with `**redacted**`, the text that the CLI and the stdout capture use ([Section 5.11](05-execution.md)). Known secrets are the secret files of the role and the job secrets that the controller made (ADR-023).
+5. A log handler replaces the exact bytes of each known secret with `**redacted**`, the text that the CLI and the stdout capture use ([Section 5.11](05-execution.md)). Known secrets are the secret files of the role and the job secrets that the controller made (ADR-023). The controller adds each line of the redact key of a job to this handler at each start and at each adoption, so a tenant value that the operator rotated after the process start is redacted too (Section 9.3).
 6. A role logs a database error. It never sends the error text in an HTTP answer, because driver errors can contain the host, the user and the database name (prototype:internal/httpserver/httpserver.go:L88-L89).
 
 Job logs have two streams (ADR-023):
@@ -1147,11 +1150,12 @@ Values of each component:
 | `<component>.priorityClassName` | `string` | The value of `priorityClassName` | PriorityClass of the Pods |
 | `<component>.caConfigMap` | `string` | The value of `caConfigMap` | For a release that sets the CA only for one component, as the controller release of Section 12.2 does |
 | `<component>.podAnnotations` | `map<string,string>` | `{}` | More Pod annotations, for example the checksum of a Secret |
-| `<component>.env` | `map<string,string>` | `{}` | More variables of [Section 9.3](09-configuration.md) for the component, for example `PLUMBLINE_GITHUB_APP_ID`. No secret value. Not for `depotKv`. |
+| `<component>.env` | `map<string,string>` | `{}` | More variables of [Section 9.3](09-configuration.md) for the component, for example `PLUMBLINE_GITHUB_APP_ID`. No secret value. Not for `depotKv`. The render fails for the names that the chart sets or derives from `config`: the port names, `PLUMBLINE_HTTP_SERVER_DISABLED`, `PLUMBLINE_LOG_STORE`, `PLUMBLINE_LOG_HISTORY_DIR`, `PLUMBLINE_LOG_STORE_SHARED_VOLUME`, `PLUMBLINE_DEPOT_HTTP_REPLICAS` and `PLUMBLINE_SERVER_SHUTDOWN_GRACE`. |
 | `<component>.secretMounts.<key>` | `string` | `""` | Name of a Secret that exists. The next table gives the keys. The chart renders no Secret (EE-242). |
 | `<component>.extraSecretMounts` | `list<object>` | `[]` | Entries `{secret, mountPath}` for files that the next table does not name, for example the Kafka files and the M7 platform tokens. |
+| `<component>.terminationGracePeriodSeconds` | `integer` | `0` | For `controller`, `api` and `webhook`. `0`: the chart sets ceil(`server.shutdownGrace`) + 10 s, at least 30 s. Set it with `config.existingConfigMap` and a `server.shutdownGrace` above `20s`. (Design decision.) |
 | `controller.dispatchEnabled` | `bool` | `true` | `PLUMBLINE_DISPATCH_ENABLED` (Section 9.3, Section 10.8.2) |
-| `api.logStoreClaim` | `string` | `""` | A PersistentVolumeClaim that exists. The chart mounts it at `logStore.filesystem.dir`. Required with `logStore.type: filesystem`. The api render also fails for this type with more than one replica and no `logStore.sharedVolume: true` ([Section 3.5](03-data-model.md)). (Design decision.) |
+| `api.logStoreClaim` | `string` | `""` | A PersistentVolumeClaim that exists. The chart mounts it at `logStore.filesystem.dir`. Required with `logStore.type: filesystem`. The api render also fails for this type with more than one replica and no `logStore.sharedVolume: true` ([Section 3.5](03-data-model.md)). With `config.existingConfigMap` the chart mounts a given claim at `/var/lib/plumbline/logs`, and the operator keeps the replica rule. (Design decision.) |
 | `controller.strategy` | `object` | `{}` (the Kubernetes default rolling update) | The Deployment `strategy` of the controller. A deployment with a required anti-affinity and only as many controller nodes as replicas must set `rollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1` (Section 10.7.1). |
 | `depotKv.image.repository` | `string` | `docker.io/valkey/valkey` | Valkey image |
 | `depotKv.image.tag` | `string` | Required with `depotKv.enabled` | `<tag>@sha256:<index digest>` |
@@ -1161,7 +1165,7 @@ Values of each component:
 | `depotKv.restartOnCertificateChange` | `bool` | `true` | The liveness check of Section 10.1.4 that restarts `depot-kv` after a certificate renewal |
 | `depotHttp.storage.storageClass` | `string` | `""` (the default class of the cluster) | Storage class of the cache volume of each replica |
 | `depotHttp.storage.size` | `quantity` | `20Gi` (initial) | Size of that volume. It must be larger than `depot.http.cacheMaxBytes`. |
-| `depotHttp.egressHosts` | `list<string>` | `[]` | Host names of the egress rule of the `depot-http` network policy. The list must cover `depot.http.hosts` and the Merge Confidence upstream. |
+| `depotHttp.egressHosts` | `list<string>` | `[]` | Host names of the egress rule of the `depot-http` network policy. The list must cover `depot.http.hosts` and the Merge Confidence upstream. Required with `depotHttp.enabled` and `networkPolicies.enabled`. |
 
 Secret mounts. The chart mounts each key of a Secret at the default path of its configuration key in Section 9.2. Thus the configuration needs no path keys.
 

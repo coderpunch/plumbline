@@ -92,7 +92,7 @@ func NewAPI(reg prometheus.Registerer, sets APISets) (*API, error) {
 		return nil, err
 	}
 	classes := strs(model.SizeClasses)
-	ZeroInit(m.Tasks, strs(model.TaskTypes), append(strs(model.TaskResults), taskRetried))
+	ZeroInit(m.Tasks, strs(model.TaskTypes), taskActions(model.ExecutorAPI), append(strs(model.TaskResults), taskRetried))
 	ZeroInit(m.Ingest, ingestKinds, ingestResults)
 	ZeroInit(m.IngestBytes, ingestKinds)
 	ZeroInit(m.RepoCacheRequests, hitMiss)

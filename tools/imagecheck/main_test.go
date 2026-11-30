@@ -183,6 +183,26 @@ func TestCheck(t *testing.T) {
 			wantErr: `label org.opencontainers.image.version is "45.3.1", want "45.3.2"`,
 		},
 		{
+			// Spec 5.3.2 step 1 and the job image pins of Spec 5.2, 9.2, 10.9.1
+			// and 12.10 (an index digest): -require-index refuses a layout
+			// whose single entry is a plain image manifest.
+			name:    "plain manifest refused with -require-index",
+			build:   func(b *layoutBuilder) string { return b.top(b.image("amd64", jobLabels(nil))) },
+			opts:    Options{Platforms: []string{"linux/amd64"}, Labels: jobReq, RequireIndex: true},
+			want:    1,
+			wantErr: "not an image index",
+		},
+		{
+			name: "job image index with an attestation manifest accepted with -require-index",
+			build: func(b *layoutBuilder) string {
+				att := b.image("unknown", nil)
+				att.Annotations = map[string]string{annotationRefType: attestationRefType}
+				return b.top(b.index(withPlatform(b.image("amd64", jobLabels(nil)), "amd64"), att))
+			},
+			opts: Options{Platforms: []string{"linux/amd64"}, Labels: jobReq, RequireIndex: true},
+			want: 0,
+		},
+		{
 			name:    "two entries in index.json is a read error",
 			build:   func(b *layoutBuilder) string { return b.top(b.image("amd64", nil), b.image("arm64", nil)) },
 			want:    2,
@@ -220,6 +240,9 @@ func TestCheck(t *testing.T) {
 			}
 			for k, v := range tc.opts.Labels {
 				args = append(args, "-label", k+"="+v)
+			}
+			if tc.opts.RequireIndex {
+				args = append(args, "-require-index")
 			}
 			var stdout, stderr bytes.Buffer
 			got := run(args, &stdout, &stderr)

@@ -53,6 +53,12 @@ type tenv struct {
 // test also checks the grants of the role.
 func newEnv(t *testing.T, lim Limits) *tenv {
 	t.Helper()
+	return newEnvMemory(t, lim, 0)
+}
+
+// newEnvMemory is newEnv with the upload memory budget mem (0: the default).
+func newEnvMemory(t *testing.T, lim Limits, mem int64) *tenv {
+	t.Helper()
 	env := logstoretest.New(t)
 	stores, err := logstore.NewStores(config.LogStore{}, env.API)
 	if err != nil {
@@ -68,7 +74,7 @@ func newEnv(t *testing.T, lim Limits) *tenv {
 		lim.DiskFilters = []string{"/dev/**"}
 	}
 	svc, err := NewService(Options{Pool: env.API, Artifacts: logstore.NewArtifacts(stores, 30, log),
-		Tasks: queue.NewTasks(env.API, nil), Limits: lim, Metrics: m, Log: log})
+		Tasks: queue.NewTasks(env.API, nil), Limits: lim, Metrics: m, Log: log, UploadMemoryBytes: mem})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -881,6 +887,117 @@ func TestUploadReadHoldsNoConnection(t *testing.T) {
 				t.Fatalf("upload after the first: %v", err)
 			}
 		})
+	}
+}
+
+// TestUploadMemoryBudget checks the bound of the upload bodies that one
+// process holds in memory (Spec 7.5 upload limits, the memory limit of
+// plumbline-api in the chart): an upload reserves the worst case of its
+// kind before the body read (log: logMaxBytes, report: reportMaxBytes,
+// repository cache: 2 x the cache limit) and waits while the budget is
+// used; the reservation ends with the upload.
+func TestUploadMemoryBudget(t *testing.T) {
+	const max = 1000
+	e := newEnvMemory(t, Limits{LogMaxBytes: max, ReportMaxBytes: max, CacheMaxBytes: max}, 2*max)
+	ctx := context.Background()
+	logData := []byte(`{"level":30,"msg":"x"}` + "\n")
+	type upload struct {
+		g    *gatedReader
+		done chan error
+	}
+	start := func(kind string, i int) upload {
+		j := e.ActiveJob(t, fmt.Sprintf("coderpunch/mem-%s-%d", kind, i))
+		job := JobIdentity{JobID: j.ID.String(), Attempt: j.Attempt, RepoID: j.RepoID, FullName: j.FullName}
+		u := upload{done: make(chan error, 1)}
+		switch kind {
+		case KindLog:
+			u.g = newGatedReader(logData)
+			go func() { u.done <- e.svc.PutLog(ctx, job, u.g, sha(logData), false) }()
+		case KindReport:
+			data := []byte(`{"repositories":{}}`)
+			u.g = newGatedReader(data)
+			go func() { u.done <- e.svc.PutReport(ctx, job, u.g, sha(data)) }()
+		default:
+			data := cacheFile(j.FullName, 1, "p")
+			u.g = newGatedReader(data)
+			go func() { u.done <- e.svc.PutRepoCache(ctx, job, u.g, sha(data)) }()
+		}
+		return u
+	}
+	reading := func(u upload) bool {
+		select {
+		case <-u.g.reading:
+			return true
+		case <-time.After(200 * time.Millisecond):
+			return false
+		}
+	}
+	finish := func(u upload) {
+		t.Helper()
+		close(u.g.release)
+		if err := <-u.done; err != nil {
+			t.Fatalf("upload: %v", err)
+		}
+	}
+
+	// Two log uploads use the budget: a third upload and a report wait.
+	a, b := start(KindLog, 1), start(KindLog, 2)
+	if !reading(a) || !reading(b) {
+		t.Fatal("the uploads within the budget do not read their bodies")
+	}
+	c, r := start(KindLog, 3), start(KindReport, 1)
+	if reading(c) || reading(r) {
+		t.Fatal("an upload above the budget reads its body")
+	}
+	finish(a)
+	// The budget is FIFO: c gets the freed reservation, r still waits.
+	if !reading(c) {
+		t.Fatal("the waiting upload does not start after a release")
+	}
+	if reading(r) {
+		t.Fatal("the report reads its body above the budget")
+	}
+	finish(b)
+	if !reading(r) {
+		t.Fatal("the report does not start after a release")
+	}
+	finish(c)
+	finish(r)
+
+	// A repository cache reserves 2 x the cache limit, the full budget.
+	l := start(KindLog, 4)
+	if !reading(l) {
+		t.Fatal("a log upload does not start with a free budget")
+	}
+	rc := start(KindRepoCache, 1)
+	if reading(rc) {
+		t.Fatal("the repository cache reads its body above the budget")
+	}
+	finish(l)
+	if !reading(rc) {
+		t.Fatal("the repository cache does not start after a release")
+	}
+
+	// A wait ends with the context of the request, and keeps no reservation.
+	j := e.ActiveJob(t, "coderpunch/mem-timeout")
+	job := JobIdentity{JobID: j.ID.String(), Attempt: j.Attempt, RepoID: j.RepoID, FullName: j.FullName}
+	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if err := e.svc.PutLog(short, job, bytes.NewReader(logData), sha(logData), false); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("PutLog above the budget = %v, want DeadlineExceeded", err)
+	}
+	finish(rc)
+	if err := e.svc.PutLog(ctx, job, bytes.NewReader(logData), sha(logData), false); err != nil {
+		t.Fatalf("PutLog after the wait: %v", err)
+	}
+
+	// A limit above the budget is clamped to the budget: the upload runs
+	// alone and never waits for ever.
+	big := newEnvMemory(t, Limits{LogMaxBytes: 4 * max}, max)
+	bj := big.ActiveJob(t, "coderpunch/mem-big")
+	bjob := JobIdentity{JobID: bj.ID.String(), Attempt: bj.Attempt, RepoID: bj.RepoID, FullName: bj.FullName}
+	if err := big.svc.PutLog(ctx, bjob, bytes.NewReader(logData), sha(logData), false); err != nil {
+		t.Fatalf("PutLog with a limit above the budget: %v", err)
 	}
 }
 

@@ -332,7 +332,7 @@ type RepositoryRule struct {
 	JobTimeoutMinutes *int           `yaml:"jobTimeoutMinutes"`
 	Trust             string         `yaml:"trust" enum:"untrusted" optional:"true"`
 	Schedule          *RuleSchedule  `yaml:"schedule"`
-	PriorityOffset    int            `yaml:"priorityOffset" min:"-50" max:"50"`
+	PriorityOffset    *int           `yaml:"priorityOffset" min:"-50" max:"50"`
 	RenovateConfig    RenovateConfig `yaml:"renovateConfig"`
 	HostRulesFiles    []Path         `yaml:"hostRulesFiles"`
 }

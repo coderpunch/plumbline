@@ -210,7 +210,7 @@ Settings of the GitHub connection ([Section 9.2](09-configuration.md) gives the 
 | `github.botUserId` | `PLUMBLINE_GITHUB_BOT_USER_ID` | `0` (resolve) | EE-005 |
 | `webhook.secretFile` | `PLUMBLINE_WEBHOOK_SECRET_FILE` | none | Only the webhook role mounts the file (Section 4.5.1) |
 
-At start, the controller leader must do these checks. If a check fails, the process stops with a clear error:
+At start, the controller leader must do these checks. If a check fails with a configuration error, the process stops with a clear error. A configuration error is an App key that the process cannot read or parse, or the answer 401 or 404 to `GET /app`. For another error (a network error, the answer 429 or 5xx, an error of the bot lookup or a database error), the leader keeps its term. The job lifecycle (adoption, finalize, cancel and node loss) runs, and the leader does the checks again after 5 s, then after a doubled wait, at most 60 s. The start-up tasks, the schedulers, the dispatcher and the configuration checks start only after the checks pass. A failed fence ends the term ([Section 3.4](03-data-model.md)). (Design decision.)
 
 1. Read and parse the App key (PKCS#1 or PKCS#8).
 2. Call `GET /app` with the App JWT. The prototype does the same check at start (prototype:internal/app/app.go:L208-L211).
@@ -434,6 +434,8 @@ App Sync also writes `repo.private` from the platform field `private` at each ru
 | A periodic, start-up or API App Sync found a new repository in a known installation | `repositories-added-sync` | 60 |
 | The installation changed from suspended to not suspended | `unsuspend` (each enabled repository) | 50 |
 
+An installation is new to Plumbline while no complete repository list of the installation ended at or after `org.installed_at`. After a complete list in steps 6 and 7, step 8 of Section 4.2.2 sets `org.repos_listed_at`, also for a list without repositories. Thus, the first repository of a known installation without repositories gets `repositories-added` or `repositories-added-sync`. (Design decision.)
+
 A rename, a transfer or an unarchive is "new under its current name". Renovate links branches and pull requests to the repository name. Thus, a prompt run after a rename is useful. The prototype also starts a run for these actions (prototype:internal/hook/hook.go:L59-L69). (Design decision.)
 
 New repositories get `not_before = now + random(0, schedulers.spread)` (Section 4.4.5). This spreads the first runs of a large installation.
@@ -493,6 +495,8 @@ flowchart LR
 ```
 
 Step C writes the declared objects of Section 4.8.4. If the start-up App Sync fails, the leader logs the error and continues with step E. The task retries later (Section 4.10.3).
+
+The lifecycle controller (adoption, Pod watch, cancel scan, node watch) starts before step D and runs during the start-up tasks. The dispatcher waits for the first adoption. (Design decision.)
 
 A start-up App Sync without errors writes an `app-sync` row with result `success` into `task_history` ([Section 3.2](03-data-model.md)). At each lease take, the new leader sets `plumbline_app_sync_last_success_timestamp_seconds` from the newest such row ([Section 10.4](10-operations.md)). (Design decision.)
 

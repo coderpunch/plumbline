@@ -178,7 +178,7 @@ func TestSecretsAtStart(t *testing.T) {
 	}{
 		{config.RoleWebhook, "no webhook secret", "PLUMBLINE_WEBHOOK_SECRET_FILE", nil, "webhook.secretFile"},
 		{config.RoleWebhook, "empty webhook secret", "PLUMBLINE_WEBHOOK_SECRET_FILE", ptr(""), "webhook.secretFile"},
-		{config.RoleWebhook, "short webhook secret", "PLUMBLINE_WEBHOOK_SECRET_FILE", ptr("short-secret"), "32 bytes"},
+		{config.RoleWebhook, "short webhook secret", "PLUMBLINE_WEBHOOK_SECRET_FILE", ptr(strings.Repeat("w", 31)), "32 bytes"},
 		{config.RoleWebhook, "webhook secret renovate", "PLUMBLINE_WEBHOOK_SECRET_FILE", ptr("renovate"), "renovate"},
 		{config.RoleAPI, "empty server secret", "PLUMBLINE_API_SERVER_SECRET_FILE", ptr(""), "api.serverSecretFile"},
 		{config.RoleAPI, "short server secret", "PLUMBLINE_API_SERVER_SECRET_FILE", ptr("short-secret"), "api.serverSecretFile"},
@@ -239,8 +239,8 @@ func pgEnv(t *testing.T, dir, u, role string) {
 
 // TestDatabaseConnectionRules is IT-03 (Spec 3.1.1, Spec 9.3, CHK-17): each
 // role starts with good PG* values; PGPASSWORD and a PGSSLMODE without
-// verification stop the start of each role, and so do a database that does
-// not answer and a wrong password.
+// verification stop the start of each role and of plumbline migrate, and so
+// do a database that does not answer and a wrong password.
 func TestDatabaseConnectionRules(t *testing.T) {
 	u := dbtest.New(t)
 	prev := startRetry
@@ -269,6 +269,65 @@ func TestDatabaseConnectionRules(t *testing.T) {
 			})
 		}
 	}
+
+	// plumbline migrate connects as plumbline_migrate (Spec 3.1.1 table:
+	// PGUSER plumbline_migrate; Spec 3.7.2: the same steps as the
+	// controller), so the CHK-17 rule of Spec 9.3 applies to it too:
+	// PGSSLMODE verify-full or verify-ca, except with PLUMBLINE_DEV_MODE=true,
+	// and no PGPASSWORD, also when it is set but empty (IT-03).
+	migrate := func(t *testing.T, set map[string]string, unset ...string) (int, string, string) {
+		t.Helper()
+		clearEnv(t)
+		pgEnv(t, t.TempDir(), u, dbtest.RoleMigrate)
+		for k, v := range set {
+			t.Setenv(k, v)
+		}
+		for _, k := range unset {
+			_ = os.Unsetenv(k)
+		}
+		return runFor(t, 20*time.Second, "migrate")
+	}
+	for _, mode := range []string{"disable", "require", "prefer", ""} {
+		t.Run("migrate PGSSLMODE="+mode, func(t *testing.T) {
+			code, _, stderr := migrate(t, map[string]string{"PGSSLMODE": mode})
+			if code != exitFail || !strings.Contains(stderr, "CHK-17: must be verify-full or verify-ca") || !strings.Contains(stderr, "PGSSLMODE") {
+				t.Errorf("exit %d: %s", code, stderr)
+			}
+		})
+	}
+	t.Run("migrate PGSSLMODE unset", func(t *testing.T) {
+		code, _, stderr := migrate(t, nil, "PGSSLMODE")
+		if code != exitFail || !strings.Contains(stderr, "PGSSLMODE") {
+			t.Errorf("exit %d: %s", code, stderr)
+		}
+	})
+	t.Run("migrate PGPASSWORD set but empty", func(t *testing.T) {
+		code, _, stderr := migrate(t, map[string]string{"PGSSLMODE": "verify-full", "PGPASSWORD": ""})
+		if code != exitFail || !strings.Contains(stderr, "PGPASSWORD") {
+			t.Errorf("exit %d: %s", code, stderr)
+		}
+	})
+	t.Run("migrate PLUMBLINE_DEV_MODE not a boolean", func(t *testing.T) {
+		code, _, stderr := migrate(t, map[string]string{"PGSSLMODE": "disable", "PLUMBLINE_DEV_MODE": "yes"})
+		if code != exitFail || !strings.Contains(stderr, "PLUMBLINE_DEV_MODE") || !strings.Contains(stderr, "PGSSLMODE") {
+			t.Errorf("exit %d: %s", code, stderr)
+		}
+	})
+	// verify-full passes the check and reaches the connection step (the
+	// local test server has no certificate that verifies, so the
+	// connection itself may fail; the check must not be the cause).
+	t.Run("migrate PGSSLMODE=verify-full", func(t *testing.T) {
+		_, _, stderr := migrate(t, map[string]string{"PGSSLMODE": "verify-full"})
+		if strings.Contains(stderr, "invalid configuration") || strings.Contains(stderr, "CHK-17") {
+			t.Errorf("the check refused verify-full: %s", stderr)
+		}
+	})
+	t.Run("migrate dev mode", func(t *testing.T) {
+		code, stdout, stderr := migrate(t, map[string]string{"PGSSLMODE": "disable", "PLUMBLINE_DEV_MODE": "true"})
+		if code != exitOK || !strings.Contains(stdout, "schema version") {
+			t.Errorf("exit %d: %s %s", code, stdout, stderr)
+		}
+	})
 
 	// Bad values that pass the checks: the first connection fails for
 	// startRetry, then the process exits (Spec 3.1.1).

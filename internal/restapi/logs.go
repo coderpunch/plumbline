@@ -49,9 +49,9 @@ func (h *Handler) downloadJobLogs(c *call) error {
 	repoName := c.r.URL.Query().Get("repository")
 	var ref *repoRef
 	if repoName != "" {
-		if err := CheckOrgRepo(repoName); err != nil {
-			return err
-		}
+		// Spec 7.3.4: a name that no row can have (Spec 3.2.4) is an unknown
+		// repository, so the lookup finds no row and the answer is the 404
+		// below, not a 400 invalid-org-repo.
 		var err error
 		if err = h.readTx(ctx, func(tx pgx.Tx) error {
 			ref, err = lookupRepo(ctx, tx, repoName)

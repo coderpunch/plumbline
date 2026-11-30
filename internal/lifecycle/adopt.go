@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -93,7 +92,7 @@ func (c *Controller) adopt(ctx context.Context, f queue.Fence) error {
 		c.o.Log.Warn("lifecycle: Pod without an active job row", "event", "orphan-pod", "job_id", key, "pod", pod.Name)
 		js := newJobState(ClaimedJob{ID: key, Repository: pod.Annotations[jobpod.AnnotRepo]}, id.UUID())
 		if sec := secrets[key]; sec != nil {
-			js.tokens, _ = secretTokens(sec, nil, nil)
+			js.tokens, _ = c.jobSecretTokens(sec, nil, "", pod.Annotations[jobpod.AnnotRepo])
 		}
 		delete(secrets, key)
 		c.revokeTokens(ctx, js)
@@ -108,7 +107,7 @@ func (c *Controller) adopt(ctx context.Context, f queue.Fence) error {
 		}
 		// Secret without an owner and without a Pod: revoke, then delete.
 		js := newJobState(ClaimedJob{ID: key}, id.UUID())
-		js.tokens, _ = secretTokens(sec, nil, nil)
+		js.tokens, _ = c.jobSecretTokens(sec, nil, "", "")
 		c.revokeTokens(ctx, js)
 		if err := c.deleteSecret(ctx, sec.Name); err != nil {
 			c.o.Log.Warn("lifecycle: delete of an orphan Secret failed", "job_id", key, "error", err.Error())
@@ -125,16 +124,34 @@ func (c *Controller) adoptRow(ctx context.Context, t *term, seq0 uint64, a queue
 	f := t.f
 	job := c.rowJob(a, pod, f.Epoch)
 	js := newJobState(job, a.JobID)
+	// The fields come from the snapshot and are set before reserve: until
+	// reserve, no other goroutine (onPod, Cancel) sees js. After reserve,
+	// each write is under js.mu.
 	js.state, js.cancelReq = a.State, a.Cancel
+	if sec != nil {
+		js.tokens, js.secrets = c.jobSecretTokens(sec, a.TokenExpiresAt, a.TenantID, a.RepoFullName)
+	}
+	if a.StartedAt != nil {
+		js.startedAt = *a.StartedAt
+	}
+	js.running = a.State == model.JobRunning || (a.State == model.JobFinishing && a.StartedAt != nil)
+	if a.Cancel != "" {
+		js.stop = CancelByUser
+		if a.Cancel.System() {
+			js.stop = CancelSystem
+		}
+	}
+	if pod != nil {
+		js.pod = pod.DeepCopy()
+		js.createdAt = pod.CreationTimestamp.Time
+		js.podUID = pod.UID // the Pod of the row (Spec 5.10.6); onPod drops another (ofAttempt)
+	} else {
+		js.ending = true
+	}
 	if !c.reserve(t, js, seq0) {
 		return nil
 	}
 	if sec != nil {
-		var presets []string
-		if tn, _ := c.tenantOf(a.TenantID); tn != nil {
-			presets = jobconfig.PresetRepositories(*tn, a.RepoFullName)
-		}
-		js.tokens, js.secrets = secretTokens(sec, a.TokenExpiresAt, presets)
 		// D-8: another replica minted the tokens of an adopted job.
 		for _, tok := range js.tokens {
 			c.o.Redact([]byte(tok.Value))
@@ -148,16 +165,6 @@ func (c *Controller) adoptRow(ctx context.Context, t *term, seq0 uint64, a queue
 			c.o.Redact(v)
 		}
 	}
-	if a.StartedAt != nil {
-		js.startedAt = *a.StartedAt
-	}
-	js.running = a.State == model.JobRunning || (a.State == model.JobFinishing && a.StartedAt != nil)
-	if a.Cancel != "" {
-		js.stop = CancelByUser
-		if a.Cancel.System() {
-			js.stop = CancelSystem
-		}
-	}
 	log := c.o.Log.With("job_id", job.ID, "repo", job.Repository, "state", string(a.State))
 
 	if pod == nil {
@@ -165,7 +172,6 @@ func (c *Controller) adoptRow(ctx context.Context, t *term, seq0 uint64, a queue
 		// the Secret, map infra-failure (rule 5; rule 4 for a claimed row)
 		// and run the retry of Spec 5.10.2.
 		log.Warn("lifecycle: adoption found an active row without a Pod")
-		js.ending = true
 		c.runIn(t, js, func() {
 			_, err := c.conclude(t.ctx, f, js, ending{
 				pod: jobpod.PodFacts{ReachedRunning: a.State != model.JobClaimed, DeletedByOther: true},
@@ -174,8 +180,9 @@ func (c *Controller) adoptRow(ctx context.Context, t *term, seq0 uint64, a queue
 		})
 		return nil
 	}
-	js.pod = pod.DeepCopy()
-	js.createdAt = pod.CreationTimestamp.Time
+	// A Pod change between the Pod List above and reserve reached no
+	// tracked job (onPod); take the newest Pod now (Spec 5.10.6 row 3).
+	c.refreshPod(ctx, t, js, true)
 	if sec != nil && !hasOwner(sec, pod) {
 		if err := c.patchOwner(ctx, pod); err != nil {
 			log.Warn("lifecycle: owner patch at adoption failed", "error", err.Error())
@@ -194,7 +201,9 @@ func (c *Controller) adoptRow(ctx context.Context, t *term, seq0 uint64, a queue
 			c.untrack(js)
 			return err
 		}
+		js.mu.Lock()
 		js.state = model.JobStarting
+		js.mu.Unlock()
 	}
 	log.Info("lifecycle: adopted a job Pod")
 	c.runIn(t, js, func() { c.supervise(t, js) })
@@ -232,20 +241,51 @@ func containerImage(pod *corev1.Pod) string {
 	return ""
 }
 
-// presetHost is the matchHost form of a preset host rule (Spec 5.5.8):
-// the endpoint, then repos/<owner>/<repo>/.
-var presetHost = regexp.MustCompile(`^https?://.+/repos/[^/]+/[^/]+/$`)
+// jobSecretTokens reads the tokens of a job Secret (secretTokens) for the
+// tenant and the repository of the job. An orphan Pod or Secret has no row:
+// tenant and repo are then empty, and the Secret gives them (the tenant
+// label, Spec 5.2.1, and the key repositories of config.json, Spec 5.4).
+func (c *Controller) jobSecretTokens(s *corev1.Secret, expires *time.Time, tenant, repo string) ([]platform.JobToken, [][]byte) {
+	var cfg struct {
+		Endpoint     string   `json:"endpoint"`
+		Repositories []string `json:"repositories"`
+	}
+	_ = json.Unmarshal(s.Data[jobconfig.KeyConfig], &cfg) // secretTokens reports nothing for a bad key either
+	if tenant == "" {
+		tenant = s.Labels[jobpod.LabelTenant]
+	}
+	if repo == "" && len(cfg.Repositories) == 1 {
+		repo = cfg.Repositories[0]
+	}
+	endpoint := cfg.Endpoint
+	if endpoint == "" {
+		endpoint = string(c.o.Config.Platform.Endpoint)
+	}
+	var presets []string
+	if tn, _ := c.tenantOf(tenant); tn != nil && repo != "" {
+		presets = jobconfig.PresetRepositories(*tn, repo)
+	}
+	return secretTokens(s, expires, endpoint, presets)
+}
 
 // secretTokens reads the job token and the preset token from the key
-// config.json of a job Secret (Spec 5.5.8, Spec 5.10.6: the key token and
-// each host rule whose matchHost has the preset form), and the redact
-// lines. presets are the preset repositories of the tenant, when known: a
-// rule for one of them is the preset rule, so a tenant host rule of the same
-// form is not taken for the preset token. Without presets, or when no rule
-// names one of them (the configuration changed), each distinct token of a
-// rule of the preset form is returned: a token that is no installation token
-// gets a harmless 401 or 403 from the revoke.
-func secretTokens(s *corev1.Secret, expires *time.Time, presets []string) ([]platform.JobToken, [][]byte) {
+// config.json of a job Secret (Spec 5.5.8, Spec 5.10.6), and the redact
+// lines. The job token is the key token. The preset token is the token of a
+// github host rule whose matchHost is the endpoint of the job, then
+// repos/<owner>/<repo>/ for one of presets, the preset repositories of the
+// tenant for the job repository (Spec 5.5.8). The match ignores the case, as
+// the names of GitHub do.
+//
+// Design choice: a tenant host rule can have the same form (Spec 9.2 puts no
+// limit on matchHost), so only the names of presets count, and without
+// presets no rule is taken: a tenant credential never goes to the revoke of
+// the job endpoint (Spec 5.5.3 revokes the job token and the preset token
+// only). One preset token covers all names of the job, so one name that is
+// still configured finds it after a configuration change. If the change
+// removed all names of the job, the preset token is not found; it expires
+// within 1 hour (Spec 5.5.8), the accepted risk of a lost revoke (Spec
+// 5.5.2).
+func secretTokens(s *corev1.Secret, expires *time.Time, endpoint string, presets []string) ([]platform.JobToken, [][]byte) {
 	var cfg struct {
 		Token     string `json:"token"`
 		HostRules []struct {
@@ -258,30 +298,29 @@ func secretTokens(s *corev1.Secret, expires *time.Time, presets []string) ([]pla
 	if expires != nil {
 		exp = *expires
 	}
+	if endpoint != "" && !strings.HasSuffix(endpoint, "/") {
+		endpoint += "/" // as jobconfig presetRule
+	}
+	hosts := make([]string, 0, len(presets))
+	for _, p := range presets {
+		hosts = append(hosts, endpoint+"repos/"+p+"/")
+	}
 	var out []platform.JobToken
 	if err := json.Unmarshal(s.Data[jobconfig.KeyConfig], &cfg); err == nil {
 		if cfg.Token != "" {
 			out = append(out, platform.JobToken{Value: cfg.Token, ExpiresAt: exp})
 		}
-		var form, exact []string
+		var preset []string
 		for _, r := range cfg.HostRules {
-			if r.HostType != "github" || r.Token == "" || !presetHost.MatchString(r.MatchHost) {
+			if r.HostType != "github" || r.Token == "" || r.Token == cfg.Token || endpoint == "" {
 				continue
 			}
-			form = appendNew(form, r.Token)
-			for _, p := range presets {
-				if strings.HasSuffix(r.MatchHost, "/repos/"+p+"/") {
-					exact = appendNew(exact, r.Token)
-				}
+			if slices.ContainsFunc(hosts, func(h string) bool { return strings.EqualFold(h, r.MatchHost) }) {
+				preset = appendNew(preset, r.Token)
 			}
 		}
-		if len(exact) == 0 {
-			exact = form
-		}
-		for _, v := range exact {
-			if v != cfg.Token {
-				out = append(out, platform.JobToken{Value: v, ExpiresAt: exp})
-			}
+		for _, v := range preset {
+			out = append(out, platform.JobToken{Value: v, ExpiresAt: exp})
 		}
 	}
 	return out, redactLines(s.Data[jobconfig.KeyRedact])

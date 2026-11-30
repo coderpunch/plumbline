@@ -350,16 +350,17 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 		for _, want := range []string{`plumbline_build_info{`, `role="controller"`, `plumbline_leader_epoch{lease="controller"}`,
 			`plumbline_leader{lease="controller"} 1`,
 			`plumbline_dispatch_total{pool="default",result="claimed"} 0`, `plumbline_scheduler_fires_total`,
-			// D-2, D-3 and D-7 (Spec 10.4.2, Spec 10.4.5).
-			`plumbline_tasks_total{result="retried",type="internal"} 0`,
+			// D-2, D-3, D-7 and D-12 (Spec 10.4.2, Spec 10.4.5).
+			`plumbline_tasks_total{action="retention",result="retried",type="internal"} 0`,
 			`plumbline_job_wrapper_input_refused_total{pool="default"} 0`,
 			`plumbline_github_requests_total{code="200",endpoint="/app",role="controller"} 1`} {
 			if !strings.Contains(m, want) {
 				t.Errorf("metrics of the controller leader have no %s", want)
 			}
 		}
-		// D-2: a controller task counts in plumbline_tasks_total and
-		// plumbline_task_duration_seconds of the controller (Spec 10.4.5).
+		// D-2 and D-12: a controller task counts in plumbline_tasks_total and
+		// plumbline_task_duration_seconds of the controller with its type and
+		// its action (Spec 10.4.5).
 		admin := dbtest.Conn(t, u)
 		if _, err := admin.Exec(context.Background(), `INSERT INTO plumbline.task (executor, type, action, reason)
 VALUES ('controller', 'internal', 'retention', 'test')`); err != nil {
@@ -368,29 +369,79 @@ VALUES ('controller', 'internal', 'retention', 'test')`); err != nil {
 		if _, err := admin.Exec(context.Background(), `NOTIFY plumbline_tasks, 'controller'`); err != nil {
 			t.Fatal(err)
 		}
-		m = waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_tasks_total{result="success",type="internal"} 1`)
-		if !strings.Contains(m, `plumbline_task_duration_seconds_count{type="internal"} 1`) {
-			t.Error("metrics of the controller leader have no plumbline_task_duration_seconds_count{type=\"internal\"} 1")
+		m = waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_tasks_total{action="retention",result="success",type="internal"} 1`)
+		if !strings.Contains(m, `plumbline_task_duration_seconds_count{action="retention",type="internal"} 1`) {
+			t.Error("metrics of the controller leader have no plumbline_task_duration_seconds_count{action=\"retention\",type=\"internal\"} 1")
 		}
 	})
 }
 
-// TestControllerStartCheck: Spec 4.1.2: a failed GET /app at the first lease
-// take stops the process with a clear error.
-func TestControllerStartCheck(t *testing.T) {
+// TestControllerStartCheckOutage: Spec 4.1.2 (only a configuration error
+// stops the process), Spec 10.1.2 (GitHub API errors: "Recovery:
+// Automatic") and Spec 10.1.1 (failover target). GET /app answers 503 at the
+// first lease take, also after the retries of the adapter: the process does
+// not stop, it keeps the lease and runs the start checks again after a
+// wait; then the leader work starts.
+func TestControllerStartCheckOutage(t *testing.T) {
 	u := dbtest.New(t)
 	f := newFixture(t, "")
-	f.gh.FailNext("GET /app", 401, 401, 401, 401, 401, 401)
-	d := roles.Deps{
+	f.gh.FailNext("GET /app", 503, 503, 503)
+	r := start(t, config.RoleController, roles.Deps{
 		Config: f.load(t, config.RoleController), OpenPool: openAs(u, dbtest.RoleController, t),
 		MigrateConnString: dbtest.URLAs(t, u, dbtest.RoleMigrate), Kube: fake.NewClientset(), Images: alwaysRefused{},
-		Log: slog.New(slog.DiscardHandler), Addr: func(string, int) string { return "127.0.0.1:0" },
+	}, "metrics")
+	m := waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_github_requests_total{code="200",endpoint="/app",role="controller"} 1`)
+	for _, want := range []string{
+		`plumbline_github_requests_total{code="503",endpoint="/app",role="controller"} 3`,
+		`plumbline_leader{lease="controller"} 1`,
+	} {
+		if !strings.Contains(m, want) {
+			t.Errorf("metrics have no %s; series of the metric:\n%s", want, seriesOf(m, want))
+		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	err := roles.Run(ctx, config.RoleController, d)
-	if err == nil || !strings.Contains(err.Error(), "GET /app") {
-		t.Fatalf("Run: %v, want the start check error", err)
+	select {
+	case err := <-r.done:
+		t.Fatalf("the controller stopped after a GitHub outage: %v", err)
+		r.done <- err
+	default:
+	}
+	// The start checks passed after the wait: the platform row has the App.
+	admin := dbtest.Conn(t, u)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var slug *string
+		err := admin.QueryRow(context.Background(), `SELECT app_slug FROM plumbline.platform WHERE id = 1`).Scan(&slug)
+		if err == nil && slug != nil && *slug != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no platform row after the outage: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestControllerStartCheck: Spec 4.1.2: a failed GET /app at the first lease
+// take stops the process with a clear error when the error is a
+// configuration error (the answer 401 or 404).
+func TestControllerStartCheck(t *testing.T) {
+	for _, status := range []int{401, 404} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			u := dbtest.New(t)
+			f := newFixture(t, "")
+			f.gh.FailNext("GET /app", status, status, status, status, status, status)
+			d := roles.Deps{
+				Config: f.load(t, config.RoleController), OpenPool: openAs(u, dbtest.RoleController, t),
+				MigrateConnString: dbtest.URLAs(t, u, dbtest.RoleMigrate), Kube: fake.NewClientset(), Images: alwaysRefused{},
+				Log: slog.New(slog.DiscardHandler), Addr: func(string, int) string { return "127.0.0.1:0" },
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			err := roles.Run(ctx, config.RoleController, d)
+			if err == nil || !strings.Contains(err.Error(), "GET /app") {
+				t.Fatalf("Run: %v, want the start check error", err)
+			}
+		})
 	}
 }
 

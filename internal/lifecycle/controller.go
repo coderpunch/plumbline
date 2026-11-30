@@ -3,14 +3,18 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
+	corelisters "k8s.io/client-go/listers/core/v1"
 
 	"github.com/coderpunch/plumbline/internal/appsync/rules"
 	"github.com/coderpunch/plumbline/internal/dispatch"
+	"github.com/coderpunch/plumbline/internal/jobpod"
 	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/queue"
@@ -87,7 +91,9 @@ type term struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 	f      queue.Fence
-	wg     sync.WaitGroup
+	// pods is the store of the Pod watch of the term (refreshPod).
+	pods corelisters.PodLister
+	wg   sync.WaitGroup
 	// closed is set under Controller.mu when Run starts to end the term,
 	// before t.wg.Wait. Each t.wg.Go from outside the goroutines of the term
 	// (the dispatcher's Start, the adoption) runs under Controller.mu after a
@@ -127,6 +133,9 @@ type jobState struct {
 	job     ClaimedJob
 	id      uuid.UUID
 	podName string
+	// podUID is the UID of the Pod that Start created or that the adoption
+	// found; empty while not known. Set before the job is tracked.
+	podUID types.UID
 
 	mu      sync.Mutex
 	tokens  []platform.JobToken // the job token first, then the preset token
@@ -138,6 +147,7 @@ type jobState struct {
 	createdAt       time.Time   // Pod create, or the Pod creation time at adoption
 	pod             *corev1.Pod // the newest Pod of the watch
 	gone            bool        // the watch saw the delete of the Pod
+	watched         bool        // onPod stored an event of the Pod (refreshPod)
 	ourDelete       bool        // this controller deleted the Pod
 	running         bool        // MarkRunning done (or the row was running)
 	startedAt       time.Time
@@ -158,6 +168,20 @@ func newJobState(job ClaimedJob, id uuid.UUID) *jobState {
 		job: job, id: id, podName: "plumbline-job-" + job.ID,
 		kick: make(chan struct{}, 1), done: make(chan struct{}),
 	}
+}
+
+// ofAttempt reports whether pod is the Pod of the tracked attempt. The
+// next attempt uses the same Pod name (Spec 5.10.2), so a lagging watch can
+// still deliver the Pod of the earlier attempt, or its delete; only the
+// objects of the current attempt are handled (Spec 5.10.5). Each job Pod
+// has the annotation of its attempt (Spec 5.2.2); once the UID of the Pod
+// of this attempt is known, a Pod with another UID (an old object of the
+// job) is no match either.
+func (js *jobState) ofAttempt(pod *corev1.Pod) bool {
+	if pod.Annotations[jobpod.AnnotAttempt] != strconv.Itoa(js.job.Attempt) {
+		return false
+	}
+	return js.podUID == "" || pod.UID == js.podUID
 }
 
 func (js *jobState) poke() {
@@ -278,6 +302,11 @@ func (c *Controller) liveTermLocked(epoch int64) *term {
 	return t
 }
 
+// sameInfo reports whether js and o have the same series of plumbline_job_info.
+func (js *jobState) sameInfo(o *jobState) bool {
+	return js.podName == o.podName && js.job.ID == o.job.ID && js.job.SizeClass == o.job.SizeClass
+}
+
 // addLocked adds the job to the tracked jobs. c.mu is held.
 func (c *Controller) addLocked(js *jobState) {
 	c.jobs[js.id] = js
@@ -345,14 +374,23 @@ func (c *Controller) dropLocked(id uuid.UUID, js *jobState) {
 }
 
 // untrack removes the job at its end and ends its series of plumbline_job_info.
+//
+// Spec 10.4.5: the series ends when the job ends. A retry keeps the job ID
+// and the Pod name, and the dispatcher can start the next attempt while
+// the conclude of this one still runs (Spec 5.10.2). The next attempt is
+// then tracked in place of js, and its series can have the labels of js.
+// Thus, the series of js ends only if no tracked attempt has the same
+// labels. The check and the delete are under c.mu, as the set in addLocked.
 func (c *Controller) untrack(js *jobState) {
 	c.mu.Lock()
 	if c.jobs[js.id] == js {
 		delete(c.jobs, js.id)
 	}
 	c.touchLocked(js.id)
+	if cur := c.jobs[js.id]; cur == nil || !cur.sameInfo(js) {
+		c.o.Metrics.JobInfo.DeleteLabelValues(js.podName, js.job.ID, js.job.SizeClass)
+	}
 	c.mu.Unlock()
-	c.o.Metrics.JobInfo.DeleteLabelValues(js.podName, js.job.ID, js.job.SizeClass)
 	select {
 	case <-js.done:
 	default:

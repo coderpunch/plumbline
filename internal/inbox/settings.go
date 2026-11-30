@@ -47,13 +47,17 @@ func SettingsFrom(cfg *config.Config) Settings {
 		PushExtraPatterns:     append([]string(nil), w.PushExtraPatterns...),
 		CheckTrigger:          w.CheckTrigger,
 		DisabledReposHandling: w.DisabledReposHandling,
-		RemediateEnabled:      cfg.Schedulers.Remediate.Enabled,
+		// Spec 13.4.3 / M5 seam: the OSV remediate scheduler is an M5
+		// deliverable (Spec 13.4.7), and in M1 no executor has a handler for
+		// the action remediate-scan (Spec 4.10.2). Thus RemediateEnabled stays
+		// false in M1, whatever schedulers.remediate.enabled and the tenant
+		// remediate.enabled values are: row 43 of Spec 4.5.4 then maps to
+		// security-advisory-off and inserts no task that cannot run. M5 sets
+		// it from schedulers.remediate.enabled or any tenant remediate.enabled.
+		RemediateEnabled: false,
 	}
 	for _, t := range cfg.Tenants {
 		m.TenantOrgs = append(m.TenantOrgs, t.Orgs...)
-		if t.Remediate != nil && t.Remediate.Enabled != nil && *t.Remediate.Enabled {
-			m.RemediateEnabled = true
-		}
 	}
 	var onboarding, rebase []string
 	for _, p := range cfg.Pools {

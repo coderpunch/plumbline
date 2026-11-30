@@ -172,7 +172,7 @@ func TestFireSpreadPriorityAndRules(t *testing.T) {
 	cfg.Schedulers.Spread = 10 * time.Minute
 	cfg.Schedulers.Remediate.Enabled = true
 	cfg.RepositoryRules = []config.RepositoryRule{{Name: "apps-hourly", Match: []string{"acme/h3xinfra-apps"},
-		PriorityOffset: 7, Schedule: &config.RuleSchedule{Cold: "35 * * * *"}}}
+		PriorityOffset: new(7), Schedule: &config.RuleSchedule{Cold: "35 * * * *"}}}
 	s := d.scheduler(t, cfg, nil)
 	if _, err := s.Start(ctx, d.fence); err != nil {
 		t.Fatal(err)

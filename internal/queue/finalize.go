@@ -68,6 +68,11 @@ func (q *PG) Finalize(ctx context.Context, f Fence, r Final) error {
 	var err error
 	for attempt := 1; ; attempt++ {
 		err = q.fenced(ctx, FinalizeTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
+			// The job lock orders the finalize against a cancel request
+			// (RequestCancel), before any row lock.
+			if err := LockJob(ctx, tx, r.JobID); err != nil {
+				return err
+			}
 			return finalize(ctx, tx, r)
 		})
 		if errors.Is(err, ErrStateChanged) && attempt > 1 {
@@ -161,12 +166,15 @@ const (
  WHERE job_id = $1 AND attempt = $2 AND revoked_at IS NULL`
 )
 
-// mergeSQL is the merge of case B (Spec 3.3.8), verbatim.
+// mergeSQL is the merge of case B (Spec 3.3.8), verbatim. The merged
+// checkedBranches list has the bound of Spec 3.3.2: the first
+// model.MaxCheckedBranches items of the sorted union stay.
 const mergeSQL = `UPDATE plumbline.job p
    SET priority         = GREATEST(p.priority, $2),
        reason           = CASE WHEN $2 > p.priority THEN $3 ELSE p.reason END,
        checked_branches = ARRAY(SELECT DISTINCT b
-                                  FROM unnest(p.checked_branches || $4::text[]) AS b ORDER BY b)
+                                  FROM unnest(p.checked_branches || $4::text[]) AS b
+                                 ORDER BY b LIMIT 100)
  WHERE p.repo_id = $1 AND p.state = 'pending'
 RETURNING p.id`
 
@@ -255,7 +263,12 @@ func (q *PG) retryCaseB(ctx context.Context, f Fence, r RetryRequest) (*uuid.UUI
 	var follow uuid.UUID
 	err := q.fenced(ctx, FinalizeTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
 		// A cancel request that came after case A: the job ends with
-		// cancelled and does not merge (Spec 3.3.9).
+		// cancelled and does not merge (Spec 3.3.9). The job lock, before
+		// the row lock, makes a later request wait for this commit, as in
+		// Finalize.
+		if err := LockJob(ctx, tx, r.Final.JobID); err != nil {
+			return err
+		}
 		if err := lockActive(ctx, tx, r.Final.JobID); err != nil {
 			return err
 		}

@@ -100,6 +100,11 @@ type Options struct {
 	Metrics *metrics.Controller // nil gives metrics on a private registry
 	Log     *slog.Logger        // nil gives slog.Default()
 	Timings Timings
+	// ProcessStart is the start of the controller process (Spec 5.16.6: "A
+	// replica counts as started at its process start"). The controller
+	// makes the Runner at its first lease take, which for a standby is
+	// later than its process start. Zero gives the time of New.
+	ProcessStart time.Time
 }
 
 // Runner runs the configuration checks of the pools (Spec 5.16). New
@@ -130,7 +135,7 @@ type Runner struct {
 	// takes the lease continues the retries, Spec 5.16.6); a later gen (new
 	// checksums) resets each error row of the current checksums.
 	startedGen atomic.Int64
-	started    time.Time // the process start: the time of New
+	started    time.Time // the process start: Options.ProcessStart
 }
 
 // New checks the options and computes the checksum of each pool (Spec
@@ -147,7 +152,9 @@ func New(o Options) (*Runner, error) {
 		kube: o.KubeAPI, m: o.Metrics, log: o.Log, t: o.Timings, sums: &Checksums{}, wake: make(chan struct{}, 1),
 	}
 	r.startedGen.Store(-1)
-	r.started = time.Now()
+	if r.started = o.ProcessStart; r.started.IsZero() {
+		r.started = time.Now()
+	}
 	if r.log == nil {
 		r.log = slog.Default()
 	}

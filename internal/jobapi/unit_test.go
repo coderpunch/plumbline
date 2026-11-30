@@ -2,6 +2,7 @@ package jobapi
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -227,5 +228,58 @@ func TestMethodListExact(t *testing.T) {
 		if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != c.allow {
 			t.Errorf("%s %s: %d Allow %q, want 405 Allow %q", c.method, c.path, w.Code, w.Header().Get("Allow"), c.allow)
 		}
+	}
+}
+
+// TestSpoolMemory checks the spool of a debug log upload (Spec 7.5): the
+// round trip, the cut at max with the probe of one more byte, and that an
+// incompressible body holds at most its compressed size plus one chunk of
+// memory, the bound that reserveMemory (logMaxBytes) counts on.
+func TestSpoolMemory(t *testing.T) {
+	const max = 3*spoolChunk + 12345
+	raw := make([]byte, max+10)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		body      []byte
+		want      []byte
+		truncated bool
+	}{
+		{"empty", nil, nil, false},
+		{"small", []byte(`{"msg":"x"}` + "\n"), []byte(`{"msg":"x"}` + "\n"), false},
+		{"at the limit", raw[:max], raw[:max], false},
+		{"above the limit", raw, raw[:max], true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp, err := spoolBody(bytes.NewReader(tc.body), max)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sp.truncated != tc.truncated {
+				t.Errorf("truncated %v", sp.truncated)
+			}
+			var size, held int
+			for _, c := range sp.data.c {
+				size += len(c)
+				held += cap(c)
+			}
+			if held > size+spoolChunk {
+				t.Errorf("the spool holds %d bytes for %d bytes of data", held, size)
+			}
+			if size > len(tc.want)+len(tc.want)/100+1024 {
+				t.Errorf("the spool of %d incompressible bytes has %d bytes", len(tc.want), size)
+			}
+			r, err := sp.reader()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(r)
+			_ = r.Close()
+			if err != nil || !bytes.Equal(got, tc.want) {
+				t.Errorf("read back %d bytes, %v; want %d bytes", len(got), err, len(tc.want))
+			}
+		})
 	}
 }

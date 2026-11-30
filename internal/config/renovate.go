@@ -65,6 +65,18 @@ var refusedEverywhere = map[string]string{
 	// internalHostAccess: block; only the administrator host rules of
 	// Spec 5.4.4 grant them.
 	"inheritConfigTrusted": "the inherited configuration repository could then grant internal hosts against internalHostAccess: block (Spec 5.4.1, Spec 5.4.4, ADR-010)",
+	// Design choice (CT-07 review of the CLI 45.3.2, global-options.txt):
+	// the CLI resolves the presets of globalExtends as administrator
+	// (global) configuration and merges config.json over them
+	// (dist/workers/global/config/parse/index.js), so the content of the
+	// preset repository, which repository write users can change, could set
+	// the exec options that config.json does not set and internal-host
+	// grants (allowInternal). That bypasses the pool-only rule and the
+	// exec-pool classification. It is not an exec option of the pool layer
+	// either: in a pool the preset content would still bypass the YAML
+	// review and could grant internal hosts against internalHostAccess:
+	// block (Spec 5.4.1, Spec 5.4.5, Spec 9.5, Spec 11.2.1, TM-23).
+	"globalExtends": "its presets become global (administrator) configuration, so the preset repository could set exec options and internal-host grants that bypass the pool-only rule and the exec-pool classification (Spec 5.4.1, Spec 5.4.5, Spec 9.5, Spec 11.2.1, TM-23)",
 }
 
 // ExecOptions are the options that let job code run: pool layer only

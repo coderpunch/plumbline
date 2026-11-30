@@ -134,10 +134,11 @@ func configCheck(path string, stdout, stderr io.Writer) int {
 }
 
 // migrateCmd is `plumbline migrate`: the steps of Spec 3.7.2 on the PG*
-// variables. The operator sets PGUSER=plumbline_migrate.
+// variables. The operator sets PGUSER=plumbline_migrate. The connection
+// rules of CHK-17 apply before it connects (Spec 3.1.1, Spec 9.3).
 func migrateCmd(ctx context.Context, e env, stdout, stderr io.Writer) int {
-	if e.getenv("PGPASSWORD") != "" {
-		_, _ = fmt.Fprintln(stderr, "PGPASSWORD holds a secret and stops the start; use PGPASSFILE (Spec 9.3)")
+	if err := config.Err(config.CheckDatabaseEnv(e.getenv, e.environ)); err != nil {
+		_, _ = fmt.Fprintln(stderr, "migrate:", err)
 		return exitFail
 	}
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)

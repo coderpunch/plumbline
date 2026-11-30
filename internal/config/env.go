@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"sort"
 	"strconv"
@@ -266,7 +267,9 @@ func setFromEnv(f envField, raw string) error {
 		v.SetInt(int64(n))
 	case reflect.Float64:
 		x, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-		if err != nil {
+		// Spec 9.1 strict numbers: NaN and the infinities are refused, as the
+		// YAML decoder refuses them (decode.go).
+		if err != nil || math.IsNaN(x) || math.IsInf(x, 0) {
 			return fmt.Errorf("must be a decimal number, got %q", raw)
 		}
 		v.SetFloat(x)

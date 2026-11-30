@@ -172,7 +172,7 @@ func (m *Controller) TakeLease(epoch int64, sets LeaderSets) {
 	ZeroInit(m.DepotKVACLOperations, aclOps, aclResults)
 	ZeroInit(m.RetentionDeleted, sets.RetentionTargets)
 	ZeroInit(m.EventsDropped, []string{streamTyped}, sets.Sinks)
-	ZeroInit(m.Tasks, strs(model.TaskTypes), append(strs(model.TaskResults), taskRetried))
+	ZeroInit(m.Tasks, strs(model.TaskTypes), taskActions(model.ExecutorController), append(strs(model.TaskResults), taskRetried))
 	ZeroInit(m.WrapperInputRefused, pools)
 	m.LeaderEpoch.WithLabelValues(leaseController).Set(float64(epoch))
 	m.gate.on.Store(true)

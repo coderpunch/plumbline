@@ -288,6 +288,77 @@ func TestInstrument(t *testing.T) {
 	}
 }
 
+// TestInstrumentMethodLabel: the label method has a fixed set (Spec 10.4.1:
+// a client, for example a job, cannot add label values). net/http accepts
+// any token as a method; each method outside the standard set counts as
+// other.
+func TestInstrumentMethodLabel(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m, err := metrics.NewCommon(reg, metrics.Info{Role: "api", Version: "1", Revision: "r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /job/v1/stats", func(http.ResponseWriter, *http.Request) {})
+	srv := httptest.NewServer(Instrument(ListenerJobAPI, m, nil, false, nil, mux))
+	defer srv.Close()
+	for _, method := range []string{"M123", "M124", "X0", "get", "GET", "PATCH"} {
+		rq, err := http.NewRequest(method, srv.URL+"/job/v1/stats", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(rq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	methods := map[string]bool{}
+	for _, mf := range mfs {
+		if mf.GetName() != "plumbline_http_requests_total" && mf.GetName() != "plumbline_http_request_duration_seconds" {
+			continue
+		}
+		for _, mt := range mf.GetMetric() {
+			for _, l := range mt.GetLabel() {
+				if l.GetName() == "method" {
+					methods[l.GetValue()] = true
+				}
+			}
+		}
+	}
+	for _, bad := range []string{"M123", "M124", "X0", "get"} {
+		if methods[bad] {
+			t.Errorf("a series has method=%q", bad)
+		}
+	}
+	for _, want := range []string{"other", "GET", "PATCH"} {
+		if !methods[want] {
+			t.Errorf("no series with method=%q: %v", want, methods)
+		}
+	}
+	if v := counterValue(t, m.HTTPRequests.WithLabelValues(ListenerJobAPI, RouteOther, "other", "405")); v != 4 {
+		t.Errorf("other count %v, want 4", v)
+	}
+}
+
+// TestMethodLabel: the fixed set of the label method (Spec 10.4.1); the
+// helper lives in the package metrics, so that restapi uses it as well.
+func TestMethodLabel(t *testing.T) {
+	for in, want := range map[string]string{
+		"GET": "GET", "HEAD": "HEAD", "POST": "POST", "PUT": "PUT", "DELETE": "DELETE",
+		"PATCH": "PATCH", "OPTIONS": "OPTIONS", "CONNECT": "other", "TRACE": "other",
+		"get": "other", "M123": "other", "": "other",
+	} {
+		if got := metrics.MethodLabel(in); got != want {
+			t.Errorf("metrics.MethodLabel(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 // TestMetricsMux: port 9090 serves /metrics, and the probes only when asked
 // (Spec 7.1).
 func TestMetricsMux(t *testing.T) {

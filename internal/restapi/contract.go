@@ -86,24 +86,6 @@ func decodeOrgRepo(escaped []string) (string, error) {
 	return strings.Join(out, "/"), nil
 }
 
-// CheckOrgRepo applies rule 5 of Spec 7.2 to a decoded orgRepo value, for
-// example the field repository of AddJobRequest.
-//
-// Design choice: Spec 7.2 states rule 5 for the path parameter; the body
-// field names the same thing, so it gets the same check and code.
-func CheckOrgRepo(orgRepo string) error {
-	segs := strings.Split(orgRepo, "/")
-	if len(segs) < 2 {
-		return invalidOrgRepo()
-	}
-	for _, s := range segs {
-		if s == "" || s == "-" {
-			return invalidOrgRepo()
-		}
-	}
-	return nil
-}
-
 func invalidOrgRepo() *apierr.Error {
 	return apierr.New(apierr.CodeInvalidOrgRepo, "orgRepo must have two or more segments, and no segment may be empty or -")
 }

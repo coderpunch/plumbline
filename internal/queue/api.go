@@ -61,7 +61,7 @@ type EnqueueRequest struct {
 	RepoID          int64
 	Reason          string // a model.Reason value (Spec 4.6)
 	Priority        int
-	CheckedBranches []string
+	CheckedBranches []string // at most model.MaxCheckedBranches items, each model.ValidCheckedBranch (Spec 3.3.2 $5); else ErrInvalid
 	Delay           time.Duration
 	RequestedBy     string
 	TriggerRef      string

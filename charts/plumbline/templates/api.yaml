@@ -19,6 +19,11 @@ logStore.filesystem.dir (readOnlyRootFilesystem, Spec 11.4.3): api.logStoreClaim
 {{- if and $fsStore (not $vals.logStoreClaim) }}
 {{- fail "config.logStore.type filesystem needs api.logStoreClaim: a PersistentVolumeClaim for config.logStore.filesystem.dir (Spec 3.5)" }}
 {{- end }}
+{{- /* With config.existingConfigMap the chart cannot read logStore: a given
+api.logStoreClaim mounts at the default directory, and the operator keeps the
+replica rule of Spec 3.5. The api role checks at start that the directory of
+the type filesystem is writable. */}}
+{{- $logMount := or $fsStore (and ((.Values.config).existingConfigMap) $vals.logStoreClaim) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -41,6 +46,7 @@ spec:
       serviceAccountName: {{ include "plumbline.fullname" (list $ $comp) }}
       automountServiceAccountToken: false
       {{- include "plumbline.podCommon" (list $ $comp) | nindent 6 }}
+      terminationGracePeriodSeconds: {{ include "plumbline.terminationGrace" (list $ $comp) }}
       {{- include "plumbline.spread" (list $ $comp) | nindent 6 }}
       {{- include "plumbline.podSecurityContext" . | nindent 6 }}
       containers:
@@ -60,14 +66,14 @@ spec:
           volumeMounts:
             {{- include "plumbline.commonMounts" . | nindent 12 }}
             {{- with (include "plumbline.secretMounts" (list $ $comp) | trim) }}{{ . | nindent 12 }}{{ end }}
-            {{- if $fsStore }}
+            {{- if $logMount }}
             - name: log-store
               mountPath: {{ (($logStore.filesystem).dir) | default "/var/lib/plumbline/logs" }}
             {{- end }}
       volumes:
         {{- include "plumbline.commonVolumes" (list $ $comp) | nindent 8 }}
         {{- with (include "plumbline.secretVolumes" (list $ $comp) | trim) }}{{ . | nindent 8 }}{{ end }}
-        {{- if $fsStore }}
+        {{- if $logMount }}
         - name: log-store
           persistentVolumeClaim:
             claimName: {{ $vals.logStoreClaim }}

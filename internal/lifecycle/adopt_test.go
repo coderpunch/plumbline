@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/plumbline/internal/jobconfig"
 	"github.com/coderpunch/plumbline/internal/jobpod"
@@ -21,9 +24,11 @@ func oldSecret(id string, owner *corev1.Pod) *corev1.Secret {
 	s := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: jobpod.JobName(id), Namespace: jobpod.Namespace, Labels: map[string]string{
 			jobpod.LabelName: jobpod.NameValue, jobpod.LabelKind: jobpod.KindJob, jobpod.LabelJob: id,
+			jobpod.LabelTenant: "coderpunch", jobpod.LabelPool: "default",
 		}},
 		Data: map[string][]byte{
-			jobconfig.KeyConfig: []byte(`{"token":"ghs_old_` + id[:4] + `","hostRules":[` +
+			jobconfig.KeyConfig: []byte(`{"token":"ghs_old_` + id[:4] + `","endpoint":"https://api.github.com/",` +
+				`"repositories":["coderpunch/job"],"hostRules":[` +
 				`{"hostType":"github","matchHost":"https://api.github.com/repos/coderpunch/renovate-config/","token":"ghs_oldpreset_` + id[:4] + `"},` +
 				`{"matchHost":"ghcr.io","token":"not-a-github-token"}]}`),
 			jobconfig.KeyRedact: []byte("ghs_old_" + id[:4] + "\n"),
@@ -122,10 +127,12 @@ func TestAdoption(t *testing.T) {
 		_, err := h.kube.CoreV1().Pods(jobpod.Namespace).Get(context.Background(), orphan.Name, metav1.GetOptions{})
 		return err != nil
 	})
+	// The loose Secret goes in the last loop of adopt, after the orphan Pod.
 	for _, name := range []string{orphan.Name, jobpod.JobName(lost.JobID.String()), jobpod.JobName(loose)} {
-		if _, err := h.kube.CoreV1().Secrets(jobpod.Namespace).Get(context.Background(), name, metav1.GetOptions{}); err == nil {
-			t.Fatalf("Secret %s remains", name)
-		}
+		h.eventually("Secret "+name+" is gone", func() bool {
+			_, err := h.kube.CoreV1().Secrets(jobpod.Namespace).Get(context.Background(), name, metav1.GetOptions{})
+			return err != nil
+		})
 	}
 	if _, err := h.kube.CoreV1().Pods(jobpod.Namespace).Get(context.Background(), check.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("adoption touched a configuration check Pod")
@@ -248,29 +255,144 @@ func TestAdoptionPresetTokenAfterTenantRule(t *testing.T) {
 	}
 }
 
-// TestSecretTokensFallback (Spec 5.5.8): without the preset repositories of
-// the tenant (an orphan Secret), adoption revokes the token of each host
-// rule of the preset form, so the preset token is never skipped.
-func TestSecretTokensFallback(t *testing.T) {
+// TestSecretTokensPresetRules (Spec 5.5.8: "matchHost is the endpoint of
+// the job, then repos/<owner>/<repo>/"; Spec 5.10.6: "The tokens" are the job
+// token and the preset token): adoption takes for the preset token only a
+// github rule whose matchHost is the endpoint of the job, then
+// repos/<preset>/, for a preset repository of the tenant. A tenant host rule
+// of the same form, a rule for another host and, without preset
+// repositories, every rule are left out: a tenant credential never goes to
+// the revoke of the job endpoint.
+func TestSecretTokensPresetRules(t *testing.T) {
 	sec := &corev1.Secret{Data: map[string][]byte{jobconfig.KeyConfig: []byte(`{"token":"ghs_job","hostRules":[` +
-		`{"hostType":"github","matchHost":"https://api.github.com/repos/a/b/","token":"t1"},` +
-		`{"hostType":"github","matchHost":"https://api.github.com/repos/c/d/","token":"ghs_preset"},` +
+		`{"hostType":"github","matchHost":"https://api.github.com/repos/a/b/","token":"tenant-pat"},` +
+		`{"hostType":"github","matchHost":"https://ghes.example.com/api/v3/repos/c/d/","token":"ghes-pat"},` +
+		`{"hostType":"github","matchHost":"https://api.github.com/repos/C/D/","token":"ghs_preset"},` +
 		`{"hostType":"github","matchHost":"https://api.github.com/repos/e/f/","token":"ghs_preset"},` +
 		`{"matchHost":"ghcr.io","token":"x"}]}`)}}
-	var got []string
-	toks, _ := secretTokens(sec, nil, nil)
-	for _, tk := range toks {
-		got = append(got, tk.Value)
+	const endpoint = "https://api.github.com/"
+	cases := []struct {
+		name     string
+		endpoint string
+		presets  []string
+		want     []string
+	}{
+		{"no preset repositories", endpoint, nil, []string{"ghs_job"}},
+		{"preset repositories of the tenant", endpoint, []string{"c/d", "e/f"}, []string{"ghs_job", "ghs_preset"}},
+		{"one preset left after a configuration change", endpoint, []string{"e/f"}, []string{"ghs_job", "ghs_preset"}},
+		{"the tenant rule names no preset", endpoint, []string{"x/y"}, []string{"ghs_job"}},
+		{"endpoint without the slash", "https://api.github.com", []string{"c/d"}, []string{"ghs_job", "ghs_preset"}},
+		{"another endpoint", "https://ghes.example.com/api/v3/", []string{"c/d"}, []string{"ghs_job", "ghes-pat"}},
 	}
-	if want := []string{"ghs_job", "t1", "ghs_preset"}; !slices.Equal(got, want) {
-		t.Fatalf("tokens %v, want %v", got, want)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			toks, _ := secretTokens(sec, nil, tc.endpoint, tc.presets)
+			for _, tk := range toks {
+				got = append(got, tk.Value)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("tokens %v, want %v", got, tc.want)
+			}
+		})
 	}
-	got = nil
-	toks, _ = secretTokens(sec, nil, []string{"c/d", "e/f"})
-	for _, tk := range toks {
-		got = append(got, tk.Value)
+}
+
+// TestOrphanSecretTenantRule (Spec 5.5.8, Spec 5.10.6 orphan rows): an
+// orphan Pod and an orphan Secret have no row; the tenant comes from the
+// Secret label and the repository from config.json. The preset token is
+// revoked; a tenant credential of the preset form is not sent to the revoke.
+func TestOrphanSecretTenantRule(t *testing.T) {
+	h := newHarness(t, nil)
+	orphan := adoptablePod(t, h, queue.ActiveJob{JobID: [16]byte{7, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		TenantID: "coderpunch", Pool: "default", RepoFullName: "coderpunch/gone", Attempt: 1})
+	loose := "1f8fad5b-d9cb-469f-a165-70867728950e"
+	for _, sec := range []*corev1.Secret{oldSecret(orphan.Labels[jobpod.LabelJob], orphan), oldSecret(loose, nil)} {
+		sec.Data[jobconfig.KeyConfig] = []byte(`{"token":"ghs_job_` + sec.Labels[jobpod.LabelJob][:4] + `",` +
+			`"endpoint":"https://api.github.com/","repositories":["coderpunch/gone"],"hostRules":[` +
+			`{"hostType":"github","matchHost":"https://api.github.com/repos/coderpunch/tools/","token":"tenant-pat"},` +
+			`{"hostType":"github","matchHost":"https://api.github.com/repos/coderpunch/renovate-config/","token":"ghs_preset_` +
+			sec.Labels[jobpod.LabelJob][:4] + `"}]}`)
+		h.create(sec)
 	}
-	if want := []string{"ghs_job", "ghs_preset"}; !slices.Equal(got, want) {
-		t.Fatalf("tokens with the preset repositories %v, want %v", got, want)
+	h.create(orphan)
+	h.run()
+	for _, id := range []string{orphan.Labels[jobpod.LabelJob], loose} {
+		for _, tok := range []string{"ghs_job_" + id[:4], "ghs_preset_" + id[:4]} {
+			h.eventually("revoke of "+tok, func() bool { return slices.Contains(h.iss.revokedTokens(), tok) })
+		}
+	}
+	if slices.Contains(h.iss.revokedTokens(), "tenant-pat") {
+		t.Fatal("a tenant credential was sent to the revoke")
+	}
+}
+
+// TestAdoptionPodChangeBeforeReserve (Spec 5.10.6 table row 3, Spec 3.4.6,
+// Spec 5.5.3): a Pod change that the watch delivers after the Pod List of
+// the adoption and before the job is tracked is not lost. The container end
+// finalizes the job and revokes its tokens at once; a delete of the Pod by
+// another client ends the job with rule 5. The change lands while adopt
+// lists the Secrets, that is after its Pod List.
+func TestAdoptionPodChangeBeforeReserve(t *testing.T) {
+	podsGVR := corev1.SchemeGroupVersion.WithResource("pods")
+	cases := []struct {
+		name    string
+		change  func(h *harness, p *corev1.Pod) error
+		outcome model.Outcome
+	}{
+		{"container ended", func(h *harness, p *corev1.Pod) error {
+			p = p.DeepCopy()
+			ended(corev1.PodSucceeded, 0, "Completed")(p)
+			return h.kube.Tracker().Update(podsGVR, p, p.Namespace)
+		}, model.OutcomeSuccess},
+		{"Pod deleted by another client", func(h *harness, p *corev1.Pod) error {
+			return h.kube.Tracker().Delete(podsGVR, p.Namespace, p.Name)
+		}, model.OutcomeInfraFailure},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			a := h.addRow("b", model.JobRunning, 1)
+			started := time.Now().Add(-time.Minute)
+			h.q.mu.Lock()
+			h.q.rows[a.JobID].StartedAt = &started
+			h.q.mu.Unlock()
+			p := adoptablePod(t, h, a)
+			running(p)
+			h.create(p, oldSecret(a.JobID.String(), p))
+			h.q.setResult(a.JobID, &queue.JobResultRow{JobID: a.JobID, Attempt: 1, CLIStatus: "activated", CLIResult: "done", ReportPresent: true})
+
+			var once sync.Once
+			h.kube.PrependReactor("list", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+				once.Do(func() {
+					if err := tc.change(h, p); err != nil {
+						t.Error(err)
+					}
+					// The informer delivers the change while the job is not
+					// tracked yet.
+					time.Sleep(200 * time.Millisecond)
+				})
+				return false, nil, nil
+			})
+			h.run()
+
+			fin, retry := h.waitEnd(a.JobID)
+			got := model.Outcome("")
+			if fin != nil {
+				got = fin.Outcome
+			} else if retry != nil {
+				got = retry.Final.Outcome
+			}
+			if got != tc.outcome {
+				t.Fatalf("outcome %q, want %q (final %+v, retry %+v)", got, tc.outcome, fin, retry)
+			}
+			id := a.JobID.String()
+			revoked := h.iss.revokedTokens()
+			for _, tok := range []string{"ghs_old_" + id[:4], "ghs_oldpreset_" + id[:4]} {
+				if !slices.Contains(revoked, tok) {
+					t.Fatalf("token %s not revoked; revoked %v", tok, revoked)
+				}
+			}
+		})
 	}
 }

@@ -126,6 +126,14 @@ publish "$work/job" "$REG/coderpunch/plumbline-job:$version-x" "${job_flags[@]}"
 [ "$rc" -eq 1 ] || fail "exit $rc, want 1"
 crane digest "$REG/coderpunch/plumbline-job:$version-x" > /dev/null 2>&1 && fail "the tag $version-x was pushed"
 
+# 13. A job layout that is a single image manifest is refused with -require-index
+# (the layout of test 5, built without an attestation); nothing is pushed.
+start "plain manifest job layout refused"
+publish "$work/job" "$REG/coderpunch/plumbline-job:$version-plain" "${job_flags[@]}" -label plumbline.h3x.cat/release=9.9.9 -require-index
+[ "$rc" -eq 1 ] || fail "exit $rc, want 1"
+[[ "$err" == *"not an image index"* ]] || fail "stderr: $err"
+crane digest "$REG/coderpunch/plumbline-job:$version-plain" > /dev/null 2>&1 && fail "the tag $version-plain was pushed"
+
 # The full job image (Section 5.3.1, EE-071): .github/scripts/job-bases.sh reads
 # the two pins, and .github/scripts/build-job-image.sh builds images/job/Dockerfile
 # on the full base. The real full image is several GB, so tests 11 and 12 use a
@@ -162,7 +170,7 @@ crane push "$work/full-base" "$REG/renovatebot/renovate:$version-full" > /dev/nu
 full_digest="$(crane digest "$REG/renovatebot/renovate:$version-full")"
 (cd "$repo" && .github/scripts/build-job-image.sh "$work/job-full" 9.9.9 "$REG/renovatebot/renovate:$version-full@$full_digest") \
   > /dev/null 2>&1 || fail "build-job-image.sh with the full base failed"
-publish "$work/job-full" "$REG/coderpunch/plumbline-job:$version-full" "${job_flags[@]}" -label plumbline.h3x.cat/release=9.9.9
+publish "$work/job-full" "$REG/coderpunch/plumbline-job:$version-full" "${job_flags[@]}" -label plumbline.h3x.cat/release=9.9.9 -require-index
 [ "$rc" -eq 0 ] || fail "exit $rc: $err"
 labels="$(crane config "$REG/coderpunch/plumbline-job:$version-full" 2>/dev/null)"
 [[ "$labels" == *'"test.plumbline/base":"full"'* ]] || fail "the full job image is not built on the full base"
@@ -172,10 +180,16 @@ labels="$(crane config "$REG/coderpunch/plumbline-job:$version-full" 2>/dev/null
 # 12. Without a full base, build-job-image.sh builds the slim image of the FROM line.
 start "slim job image from build-job-image.sh"
 (cd "$repo" && .github/scripts/build-job-image.sh "$work/job-slim" 9.9.9) > /dev/null 2>&1 || fail "build-job-image.sh failed"
-imagecheck -layout "$work/job-slim" "${job_flags[@]}" -label plumbline.h3x.cat/release=9.9.9 > /dev/null ||
-  fail "the slim build has not the labels of the job image (base ${slim_pin#FROM })"
+imagecheck -layout "$work/job-slim" "${job_flags[@]}" -label plumbline.h3x.cat/release=9.9.9 -require-index > /dev/null ||
+  fail "the slim build is not an image index with the labels of the job image (base ${slim_pin#FROM })"
 cp -r "$work/job-slim" "$work/job-slim-check"
-publish "$work/job-slim-check" "$REG/coderpunch/plumbline-job:$version-slimcheck" "${job_flags[@]}" -label plumbline.h3x.cat/release=9.9.9
+publish "$work/job-slim-check" "$REG/coderpunch/plumbline-job:$version-slimcheck" "${job_flags[@]}" -label plumbline.h3x.cat/release=9.9.9 -require-index
+[ "$rc" -eq 0 ] || fail "exit $rc: $err"
+# Section 5.3.2 step 1, Section 9.2, Section 12.10: the tag resolves to an
+# image index (the job image is pinned by an index digest).
+slim_manifest="$(crane manifest "$REG/coderpunch/plumbline-job:$version-slimcheck" 2>/dev/null | tr -d ' \n')" || true
+[[ "$slim_manifest" == *'"mediaType":"application/vnd.oci.image.index.v1+json"'* ]] ||
+  fail "the pushed slim job image is not an image index"
 [[ "$(crane config "$REG/coderpunch/plumbline-job:$version-slimcheck" 2>/dev/null)" != *'test.plumbline/base'* ]] ||
   fail "the slim build has the full base"
 
