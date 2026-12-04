@@ -1,9 +1,11 @@
 package jobconfig
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -37,6 +39,56 @@ func DomainID(tenantID string, ruleFiles []config.Path) string {
 	sort.Strings(paths)
 	sum := sha256.Sum256([]byte(strings.Join(paths, ",")))
 	return tenantID + ".cs" + hex.EncodeToString(sum[:])[:12]
+}
+
+// DomainPattern is the form of a trust domain ID (Spec 6.3): a tenant ID
+// (^[a-z][a-z0-9-]{0,31}$, Spec 9.2), optionally with ".cs" and 12 hex
+// digits of a credential set. The API and the purge task check it before a
+// domain ID reaches a SCAN MATCH pattern (design choice: M2 Q-11).
+var DomainPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}(\.cs[0-9a-f]{12})?$`)
+
+// ValidDomainID reports whether s matches DomainPattern.
+func ValidDomainID(s string) bool { return DomainPattern.MatchString(s) }
+
+// KnownDomainIDs returns the known trust domains of the configuration
+// (Spec 7.4 POST /plumbline/v1/depot/kv/purge): each tenant ID, and
+// DomainID(tenant, files) for each tenant and each repositoryRules entry
+// with hostRulesFiles. Design choice: M2 Q-11 (the cross product of the
+// tenants and the rules, not only the pairs that a rule can match).
+func KnownDomainIDs(cfg *config.Config) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, t := range cfg.Tenants {
+		out[t.ID] = struct{}{}
+		for _, r := range cfg.RepositoryRules {
+			if len(r.HostRulesFiles) > 0 {
+				out[DomainID(t.ID, r.HostRulesFiles)] = struct{}{}
+			}
+		}
+	}
+	return out
+}
+
+// NewKVPassword returns a new password of a job ACL user: 32 random bytes as
+// 64 lowercase hex digits (Spec 6.3 "Per-job ACL user"). The controller
+// writes it only into the RENOVATE_REDIS_URL line of the job Secret and
+// gives Valkey its SHA-256 (M2 plan C-5: here, so that the lifecycle does
+// not import the depot-kv client).
+func NewKVPassword() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("jobconfig: Valkey password: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// HostRuleValue is one computed host-rule value of a job (Spec 6.7): the
+// matchHost and the option of the rule and the value that config.json gets.
+// The controller sets plumbline_host_rule_value from it after each build
+// (Spec 10.4.5; Files.HostRuleValues).
+type HostRuleValue struct {
+	Host   string // matchHost, for example api.github.com or https://crates.io/api/
+	Option string // concurrentRequestLimit or maxRequestsPerSecond
+	Value  float64
 }
 
 // remediateLayers returns layer 5 for a job of the organization org

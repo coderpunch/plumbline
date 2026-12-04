@@ -182,18 +182,30 @@ func (s *fakeStarter) Start(ctx context.Context, _ queue.Fence, job *queue.Claim
 	return r, nil
 }
 
+// fakeState returns state; with q set, ActiveTenantPool comes from the
+// active jobs of the fake queue, as the state read of PGState gives it.
 type fakeState struct {
 	mu    sync.Mutex
 	state State
 	err   error
 	sums  map[string]string
+	q     *fakeQueue
 }
 
 func (s *fakeState) Read(_ context.Context, checksums map[string]string) (State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sums = checksums
-	return s.state, s.err
+	st := s.state
+	if s.q != nil {
+		s.q.mu.Lock()
+		st.ActiveTenantPool = map[TenantPool]int{}
+		for _, j := range s.q.active {
+			st.ActiveTenantPool[TenantPool{Tenant: j.tenant, Pool: j.pool}]++
+		}
+		s.q.mu.Unlock()
+	}
+	return st, s.err
 }
 
 type fakeCluster struct {
@@ -258,7 +270,7 @@ func newHarness(t *testing.T, mutate func(*config.Config)) *harness {
 	h := &harness{t: t, cfg: cfg, q: &fakeQueue{}, cluster: &fakeCluster{ready: 3, schedulable: 3},
 		images: fakeImages{}, sums: fakeChecksums{}, depot: &fakeDepot{cold: map[string]bool{}}, clock: newFakeClock()}
 	h.starter = &fakeStarter{q: h.q}
-	h.st = &fakeState{state: State{PoolChecks: map[string]model.PoolCheckState{}, Active: map[PoolState]int{}}}
+	h.st = &fakeState{state: State{PoolChecks: map[string]model.PoolCheckState{}, Active: map[PoolState]int{}}, q: h.q}
 	for _, p := range cfg.Pools {
 		h.images[p.Name] = true
 		h.sums[p.Name] = "sum-" + p.Name

@@ -14,6 +14,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
+	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/model"
 )
 
@@ -150,6 +151,8 @@ func buildRole(t *testing.T, role string) *prometheus.Registry {
 		ctl, err = NewController(reg)
 		if err == nil {
 			ctl.TakeLease(1, LeaderSets{Pools: []string{"default"}})
+			// The three INFO counters have series only after a read (M2 Q-7).
+			ctl.SetDepotKVInfo(DepotKVInfo{})
 		}
 		m = ctl
 	case "depot-http":
@@ -232,6 +235,12 @@ func TestCatalogueMatchesSpec(t *testing.T) {
 				if !slices.Contains(sections, r.section) {
 					continue
 				}
+				if role == "depot-http" && slices.Contains(noDatabaseSeries, r.name) {
+					if _, ok := mfs[r.name]; ok {
+						t.Errorf("%s: exported by depot-http, which has no database (M2 Q-33)", r.name)
+					}
+					continue
+				}
 				mf, ok := mfs[r.name]
 				if r.notExported() {
 					if ok {
@@ -263,6 +272,11 @@ func TestCatalogueMatchesSpec(t *testing.T) {
 		})
 	}
 }
+
+// noDatabaseSeries are the metrics of Spec 10.4.2 that depot-http does not
+// export, because it has no database connection (design choice: M2 Q-33).
+var noDatabaseSeries = []string{"plumbline_db_pool_connections", "plumbline_db_errors_total",
+	"plumbline_schema_version", "plumbline_jobs_enqueued_total"}
 
 // TestDefsInSpecOrder: the defs of each table have the rows of the table in
 // the same order, with the labels in the order of the catalogue, which is
@@ -536,7 +550,9 @@ func TestControllerLease(t *testing.T) {
 		{"plumbline_log_capture_errors_total", nil, 2, 0},
 		{"plumbline_depot_kv_acl_operations_total", nil, 6, 0},
 		{"plumbline_retention_deleted_total", nil, 2, 0},
-		{"plumbline_depot_kv_evicted_keys_total", nil, 1, 0},
+		// M2 Q-7: the INFO counters have no series before the first read.
+		{"plumbline_depot_kv_evicted_keys_total", nil, 0, 0},
+		{"plumbline_depot_kv_restarts_total", nil, 1, 0},
 		{"plumbline_jobs_active", nil, 1, 3},
 		// D-2 and D-3 (Spec 10.4.5): the task results of the controller and
 		// the counter of the alert PlumblineWrapperInputRefused (Spec 10.5.2).
@@ -675,4 +691,110 @@ func TestDepotKVGaugesUnset(t *testing.T) {
 	}
 	ctl.DepotKVUp.WithLabelValues().Set(1)
 	checkZero(t, gather(t, reg), []zeroCase{{"plumbline_depot_kv_up", nil, 1, 1}})
+}
+
+// TestDepotKVInfo: Spec 10.4.5 and M2 Q-7: an INFO read sets
+// plumbline_depot_kv_up to 1, the memory gauges and the three counters to
+// the raw Valkey values; a failed read sets up to 0 and keeps the other
+// series; ResetDepotKV (term end, also at LoseLease) removes every depot-kv
+// series except the restart and ACL operation counters. A Valkey restart
+// (lower values) is a counter reset for Prometheus.
+func TestDepotKVInfo(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	ctl, err := NewController(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl.TakeLease(1, LeaderSets{})
+	ctl.SetDepotKVInfo(DepotKVInfo{UsedMemory: 100, MaxMemory: 1000, EvictedKeys: 7, KeyspaceHits: 40, KeyspaceMisses: 9})
+	checkZero(t, gather(t, reg), []zeroCase{
+		{"plumbline_depot_kv_up", nil, 1, 1},
+		{"plumbline_depot_kv_used_memory_bytes", nil, 1, 100},
+		{"plumbline_depot_kv_maxmemory_bytes", nil, 1, 1000},
+		{"plumbline_depot_kv_evicted_keys_total", nil, 1, 7},
+		{"plumbline_depot_kv_keyspace_hits_total", nil, 1, 40},
+		{"plumbline_depot_kv_keyspace_misses_total", nil, 1, 9},
+	})
+	mfs := gather(t, reg)
+	if got := mfs["plumbline_depot_kv_keyspace_hits_total"].GetType(); got != dto.MetricType_COUNTER {
+		t.Errorf("keyspace hits type %v, want counter", got)
+	}
+	ctl.SetDepotKVDown()
+	checkZero(t, gather(t, reg), []zeroCase{
+		{"plumbline_depot_kv_up", nil, 1, 0},
+		{"plumbline_depot_kv_used_memory_bytes", nil, 1, 100},
+		{"plumbline_depot_kv_evicted_keys_total", nil, 1, 7},
+	})
+	ctl.SetDepotKVInfo(DepotKVInfo{KeyspaceHits: 2})
+	checkZero(t, gather(t, reg), []zeroCase{{"plumbline_depot_kv_keyspace_hits_total", nil, 1, 2}})
+	ctl.DepotKVACLUsers.WithLabelValues().Set(3)
+	ctl.ResetDepotKV()
+	checkZero(t, gather(t, reg), []zeroCase{
+		{"plumbline_depot_kv_up", nil, 0, 0},
+		{"plumbline_depot_kv_used_memory_bytes", nil, 0, 0},
+		{"plumbline_depot_kv_maxmemory_bytes", nil, 0, 0},
+		{"plumbline_depot_kv_acl_users", nil, 0, 0},
+		{"plumbline_depot_kv_evicted_keys_total", nil, 0, 0},
+		{"plumbline_depot_kv_keyspace_hits_total", nil, 0, 0},
+		{"plumbline_depot_kv_keyspace_misses_total", nil, 0, 0},
+		{"plumbline_depot_kv_restarts_total", nil, 1, 0},
+	})
+	ctl.SetDepotKVInfo(DepotKVInfo{EvictedKeys: 1})
+	ctl.LoseLease()
+	ctl.TakeLease(2, LeaderSets{})
+	checkZero(t, gather(t, reg), []zeroCase{{"plumbline_depot_kv_evicted_keys_total", nil, 0, 0}, {"plumbline_depot_kv_up", nil, 0, 0}})
+}
+
+// TestDepotKVDisabled: Spec 10.4.5: with depot.kv.enabled false the
+// controller exports no plumbline_depot_kv_* series, also not the restart
+// and ACL operation counters that a term with depot-kv makes at the take.
+func TestDepotKVDisabled(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	ctl, err := NewController(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl.DisableDepotKV()
+	ctl.TakeLease(1, LeaderSets{})
+	for name := range gather(t, reg) {
+		if strings.HasPrefix(name, "plumbline_depot_kv_") {
+			t.Errorf("%s is exported with depot.kv.enabled false", name)
+		}
+	}
+	if _, ok := gather(t, reg)["plumbline_leader_epoch"]; !ok {
+		t.Error("the other leader series are missing")
+	}
+}
+
+// TestHostRuleValueLabel: Spec 10.4.5 plumbline_host_rule_value and M2 Q-52:
+// the label host is the host name of matchHost; the allowed set is the
+// depot-http allowlist, api.github.com, github.com and the host names of
+// rateLimits.hostBudgets; any other host is "other" (Spec 10.4.1: a bounded
+// label set).
+func TestHostRuleValueLabel(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Depot.HTTP.Hosts = []config.DepotHost{{Host: "nodejs.org"}, {Host: "github.com"}}
+	cfg.RateLimits.HostBudgets = []config.HostBudget{{MatchHost: "https://crates.io/api/"}, {MatchHost: "RubyGems.org"}}
+	hosts := HostRuleHosts(cfg)
+	if want := []string{"api.github.com", "crates.io", "github.com", "nodejs.org", "rubygems.org"}; !slices.Equal(hosts, want) {
+		t.Fatalf("HostRuleHosts = %v, want %v", hosts, want)
+	}
+	reg := prometheus.NewPedanticRegistry()
+	ctl, err := NewController(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl.TakeLease(1, LeaderSets{})
+	ctl.SetHostRuleHosts(hosts)
+	ctl.SetHostRuleValue("api.github.com", "concurrentRequestLimit", 16)
+	ctl.SetHostRuleValue("https://crates.io/api/", "maxRequestsPerSecond", 1)
+	ctl.SetHostRuleValue("registry.example.org", "maxRequestsPerSecond", 3)
+	checkZero(t, gather(t, reg), []zeroCase{
+		{"plumbline_host_rule_value", map[string]string{"host": "api.github.com", "option": "concurrentRequestLimit"}, 1, 16},
+		{"plumbline_host_rule_value", map[string]string{"host": "crates.io", "option": "maxRequestsPerSecond"}, 1, 1},
+		{"plumbline_host_rule_value", map[string]string{"host": "other", "option": "maxRequestsPerSecond"}, 1, 3},
+	})
+	if n := len(series(gather(t, reg), "plumbline_host_rule_value", nil)); n != 3 {
+		t.Errorf("%d series of plumbline_host_rule_value, want 3", n)
+	}
 }

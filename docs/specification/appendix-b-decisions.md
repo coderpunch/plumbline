@@ -1,6 +1,6 @@
 # Appendix B. Decision records
 
-This appendix gives the full text of each architecture decision record (ADR) of Plumbline. It also gives the decision log, the four owner decisions of 2026-11-28, the defaults for the other open questions, the review resolutions ADR-025 to ADR-034 and the M1 implementation decisions (ADR-035). [Section 2.6](02-architecture.md) gives a summary of each decision.
+This appendix gives the full text of each architecture decision record (ADR) of Plumbline. It also gives the decision log, the four owner decisions of 2026-11-28, the defaults for the other open questions, the review resolutions ADR-025 to ADR-034, the M1 implementation decisions (ADR-035) and the M2 implementation decisions (ADR-036). [Section 2.6](02-architecture.md) gives a summary of each decision.
 
 Each record has five parts: Status, Context, Decision, Alternatives and Consequences. "Design decision" marks a choice of the design. "(Inference.)" marks a conclusion that no source states. "Initial" marks a start value to tune. "Not measured" marks a number that no source gives.
 
@@ -43,12 +43,13 @@ Each record has five parts: Status, Context, Decision, Alternatives and Conseque
 | ADR-033 | Parity corrections | Accepted (review default) | 2026-11-28 | — | [Appendix A](appendix-a-ee-parity.md), [Section 9.9](09-configuration.md) |
 | ADR-034 | Security and access corrections | Accepted (review default; long-term option of 2026-11-29) | 2026-11-29 | — | [Section 11.5](11-security.md), [Section 8.4](08-auth-rbac-ui.md) |
 | ADR-035 | M1 implementation decisions | Accepted | 2026-11-29 | — | [Section 5.3](05-execution.md), [Section 10.5](10-operations.md), [Section 13.1](13-testing-milestones.md) |
+| ADR-036 | M2 implementation decisions | Accepted | 2026-12-04 | — | [Section 6.3](06-depot.md), [Section 6.6](06-depot.md), [Section 6.7](06-depot.md), [Section 7.4](07-api-reporting-events.md), [Section 9.8](09-configuration.md) |
 
 ADR-025 to ADR-034 record the resolutions of the specification review of 2026-11-28. Their status "Accepted (review default)" means that the owner did not confirm them yet. The owner can change each of them. On 2026-11-29, the owner asked for the long-term option in each decision. Six decisions changed: the CA of the job image and the update strategy (ADR-027), the job credential on GitLab and Bitbucket Data Center (ADR-032), and the workflow rule, the UI role and the RBAC failure status (ADR-034).
 
 A change of a decision gets a new record, or a status change in this table with the date and the reason. The status "Superseded by ADR-nnn" then replaces "Accepted".
 
-Sources: design.md Part A, Part E, Part F; owner-decisions.md; OD-1 to OD-4; review.
+Sources: ADR-036; design.md Part A, Part E, Part F; owner-decisions.md; OD-1 to OD-4; review.
 
 ## B.2 Owner decisions of 2026-11-28
 
@@ -299,7 +300,7 @@ Sources: r3 §4.6, §5.5, §5.6; Renovate spec Section 5.3; Renovate spec Sectio
     - It fails closed: dispatch pauses when it is down.
     - It also carries the Merge Confidence pass-through under `/mc/`, the only route with an upstream credential (ADR-024).
   - **Governance (controller).**
-    - Computed host rules for each job. `concurrentRequestLimit` for `api.github.com` = min(16, floor(B / active jobs of the installation)), with B initial 50. B is half of the documented 100 concurrent requests (P2 §6.5).
+    - Computed host rules for each job. `concurrentRequestLimit` for `api.github.com` = max(1, min(16, floor(B / active jobs of the installation))), with B initial 50. B is half of the documented 100 concurrent requests (P2 §6.5).
     - `maxRequestsPerSecond` initial 8 for `rubygems.org` (documented 10) and 1 for `crates.io` (r2 §4).
     - A dispatch hold while the `core` or `graphql` remainder of `GET /rate_limit` is at or below 10 %. This is the EE default threshold, but EE only warns (EE-013). The snapshot refreshes after each job.
     - Start spread, webhook debounce and a start rate for each tenant (Q16 default).
@@ -926,3 +927,33 @@ Sources: review (Section 8.4, Section 8.5, Section 8.6, Section 11.3, Section 11
 - **Consequences.** A stub image cannot go to `ghcr.io` by mistake. A private job image needs a later version. The owner gets an alert for each job input that a wrapper refuses.
 
 Sources: M1 integration of 2026-11-29 (owner records); ADR-007, ADR-022, ADR-025; Section 5.3.2, Section 5.9.3, Section 10.4, Section 10.5, Section 13.1.2.
+
+## B.39 ADR-036 M2 implementation decisions
+
+- **Status.** Accepted, 2026-12-04.
+- **Context.** The plan of milestone M2 found gaps in the specification of `depot-kv`, `depot-http`, the depot operations of the extension API and the rate governance. The main points were these:
+  - The job ACL user has the same name for each attempt. `#<hash>` only adds a password, so an old password stayed valid.
+  - The failure row of step 4 of Section 5.1.5 stopped a job when one `ACL SETUSER` failed, but `depot-kv` down lets a job run without L1.
+  - Section 6.7 gave the cold-L1 rule for each trust domain, but the gate and the claim filter work for each tenant.
+  - `depot-http` had no error code for several refusals, no readiness rule for port 9090 and no drain rule.
+  - The admin client of the extension API had no timeout, no error value for a bad answer and no TLS rule.
+  - Section 6.7 had a periodic refresh of the snapshots from M1 and no rule for the refresh at dispatch.
+  - The configuration had no start check for `depot.kv.jobCommands`, the `depot.http` allowlist, `rateLimits.hostBudgets` and the queues of dry-run pools.
+- **Decision.**
+  - `ACL SETUSER` has `resetpass` before `#<hash>` ([Section 6.3](06-depot.md)). The read-only user gets `depot.kv.jobCommands` without `set` and `del`, and the pattern `%R~`.
+  - A failed `ACL SETUSER` at dispatch fails open: the job runs without `RENOVATE_REDIS_URL` ([Section 5.1](05-execution.md)). A failed `ACL DELUSER` gets no own retry; the ACL reconcile deletes the user. The reconcile also creates a missing user of a `starting` or `running` job again.
+  - The controller keeps the cold state for each trust domain. A tenant is cold while one of its domains is cold. The gate applies only to pools with `depot-kv`. Only the job that started after the cold mark makes a domain warm ([Section 6.7](06-depot.md)).
+  - `depot-http` has the error codes of [Section 6.6](06-depot.md), one readiness check for ports 8443 and 9090, the drain of the api role, and the timeouts of the upstream client. It ignores the proxy variables. Until M5, each `/mc/` path gets `404`.
+  - The admin client calls the replicas in parallel with a timeout of 10 s, trusts only the internal CA, and gives `invalid-answer` for a bad body ([Section 7.4](07-api-reporting-events.md)). The code `depot-disabled` answers an operation whose depot part is off. A roll back and a delete lock the `repo` row.
+  - The snapshots refresh at dispatch, after each job end and each 5 min during a hold. There is no other periodic refresh. `holdEnabled: false` turns off both holds ([Section 6.7](06-depot.md)).
+  - The start checks CHK-22 to CHK-25 and two load warnings are in [Section 9.8](09-configuration.md).
+  - The egress divisor is the setting `limits.clusterMaxJobs`. A release constant turns on the fractional `maxRequestsPerSecond` after SP-19.
+- **Alternatives.**
+  - `reset` in each `ACL SETUSER`: not selected. It has the same effect on the passwords, and `resetkeys` and `resetchannels` already reset the other parts. `resetpass` is the smaller change.
+  - An infrastructure failure for a failed `ACL SETUSER`: rejected, because a job without L1 still gives a correct result.
+  - A cold state for each tenant only: rejected, because one restart of a credential set then holds all repositories of the tenant.
+  - A pool gate for `depot-http`: rejected, because FR-DEPOT-012 stops all dispatch while `depot-http` is down.
+  - A configuration key for the fractional rate: rejected, because the behavior belongs to the pinned CLI.
+- **Consequences.** A retry never leaves an old Valkey password valid. A `depot-kv` problem slows jobs but does not fail them. The owner gets clear refusals from `depot-http` and from the extension API. The configuration check finds a wrong depot or budget value before the start.
+
+Sources: M2 plan of 2026-12-04 (owner records); ADR-008, ADR-009, ADR-027, ADR-030; FR-DEPOT-012; Section 5.1.5, Section 6.3, Section 6.6, Section 6.7, Section 7.4, Section 9.8.

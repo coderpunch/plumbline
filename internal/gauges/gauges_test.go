@@ -2,16 +2,15 @@ package gauges_test
 
 import (
 	"context"
-	"errors"
-	"strings"
+	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/coderpunch/plumbline/internal/dbtest"
 	"github.com/coderpunch/plumbline/internal/gauges"
-	"github.com/coderpunch/plumbline/internal/leader"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/platform"
@@ -202,20 +201,6 @@ func TestTableBytes(t *testing.T) {
 	}
 }
 
-type fakeLimiter struct {
-	snap map[int64]platform.RateLimitSnapshot
-	fail map[int64]error
-	got  []platform.InstallationRef
-}
-
-func (f *fakeLimiter) RateLimit(_ context.Context, inst platform.InstallationRef) (platform.RateLimitSnapshot, error) {
-	f.got = append(f.got, inst)
-	if err := f.fail[inst.ID]; err != nil {
-		return platform.RateLimitSnapshot{}, err
-	}
-	return f.snap[inst.ID], nil
-}
-
 func snapshot(remaining int) platform.RateLimitSnapshot {
 	return platform.RateLimitSnapshot{
 		Resources: map[string]platform.RateLimitResource{
@@ -227,35 +212,44 @@ func snapshot(remaining int) platform.RateLimitSnapshot {
 	}
 }
 
-// TestRateRefresh (Spec 10.4.5, Spec 6.7, D-7): the snapshot of each
-// organization with an installation is stored behind the fence as the role
-// plumbline_controller, the three gauges have the labels org and resource
-// (core and graphql only), and plumbline_rate_hold_active shows
-// org.rate_hold_until. A failed GET /rate_limit keeps the last snapshot.
-func TestRateRefresh(t *testing.T) {
+// storeSnapshot writes the stored snapshot of org as the governor does.
+func storeSnapshot(t *testing.T, e *queuetest.Env, org int64, s platform.RateLimitSnapshot) {
+	t.Helper()
+	body, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Exec(`INSERT INTO plumbline.rate_limit_snapshot (org_id, installation_id, snapshot, updated_at)
+SELECT id, installation_id, $2, now() FROM plumbline.org WHERE id = $1
+ON CONFLICT (org_id) DO UPDATE SET snapshot = EXCLUDED.snapshot, updated_at = now()`, org, body)
+}
+
+// TestLoadRate (Spec 10.4.5, Spec 6.7, design choice M2 Q-47): the gauges
+// show the stored snapshot of each organization with an installation (the
+// labels org and resource, core and graphql only), read as the role
+// plumbline_controller, and plumbline_rate_hold_active shows
+// org.rate_hold_until. A removed organization loses its series. The load
+// makes no GET /rate_limit call (Spec 6.7: no periodic refresh).
+func TestLoadRate(t *testing.T) {
 	e := queuetest.New(t)
 	ctrl := e.Pool(dbtest.RoleController)
-	fencer := leader.PoolFencer{Pool: ctrl}
-	f := e.Lease(ctrl, leader.LeaseController)
 	acme, beta := e.Org("default", "acme"), e.Org("default", "beta")
 	e.Exec(`UPDATE plumbline.org SET rate_hold_until = now() + interval '1 hour' WHERE id = $1`, beta)
 	gone := e.Org("default", "gone")
 	e.Exec(`UPDATE plumbline.org SET suspended = true WHERE id = $1`, gone)
-	instOf := func(id int64) int64 { return e.Int(`SELECT installation_id FROM plumbline.org WHERE id = $1`, id) }
+	storeSnapshot(t, e, acme, snapshot(4000))
+	storeSnapshot(t, e, beta, snapshot(100))
+	storeSnapshot(t, e, gone, snapshot(1))
 
 	reg := prometheus.NewPedanticRegistry()
 	m, err := metrics.NewController(reg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.TakeLease(f.Epoch, metrics.LeaderSets{})
-	lim := &fakeLimiter{snap: map[int64]platform.RateLimitSnapshot{instOf(acme): snapshot(4000), instOf(beta): snapshot(100)}}
-	rr := gauges.RateRefresh{DB: ctrl, Fencer: fencer, Limiter: lim, Gauges: gauges.NewController(m)}
-	if err := rr.Run(ctx, f); err != nil {
+	m.TakeLease(1, metrics.LeaderSets{})
+	g := gauges.NewController(m)
+	if err := g.LoadRate(ctx, ctrl, time.Now()); err != nil {
 		t.Fatal(err)
-	}
-	if len(lim.got) != 2 || lim.got[0].Account != "acme" || lim.got[1].Account != "beta" {
-		t.Fatalf("GET /rate_limit calls %+v, want acme and beta (not the suspended gone)", lim.got)
 	}
 	check(t, reg, []gaugeCase{
 		{"plumbline_github_rate_remaining", map[string]string{"org": "acme", "resource": "core"}, 4000},
@@ -267,90 +261,65 @@ func TestRateRefresh(t *testing.T) {
 		{"plumbline_rate_hold_active", map[string]string{"org": "beta"}, 1},
 	})
 	if n := count(t, reg, "plumbline_github_rate_remaining"); n != 4 {
-		t.Errorf("plumbline_github_rate_remaining has %d series, want 4 (no search resource)", n)
-	}
-	if got := e.Int(`SELECT (snapshot->'resources'->'core'->>'remaining')::bigint FROM plumbline.rate_limit_snapshot WHERE org_id = $1`, acme); got != 4000 {
-		t.Errorf("stored core remaining %d, want 4000", got)
+		t.Errorf("plumbline_github_rate_remaining has %d series, want 4 (no search resource, no suspended org)", n)
 	}
 
-	// acme fails: its last values stay; beta refreshes.
-	lim.fail = map[int64]error{instOf(acme): errors.New("HTTP 502")}
-	lim.snap[instOf(beta)] = snapshot(90)
-	if err := rr.Run(ctx, f); err == nil || !strings.Contains(err.Error(), "acme") {
-		t.Fatalf("Run: %v, want the error of acme", err)
-	}
+	// One organization changes (the governor), the others keep their series.
+	g.SetRateSnapshot("acme", snapshot(3000))
+	g.SetRateHold("acme", true)
 	check(t, reg, []gaugeCase{
-		{"plumbline_github_rate_remaining", map[string]string{"org": "acme", "resource": "core"}, 4000},
-		{"plumbline_github_rate_remaining", map[string]string{"org": "beta", "resource": "core"}, 90},
+		{"plumbline_github_rate_remaining", map[string]string{"org": "acme", "resource": "core"}, 3000},
+		{"plumbline_github_rate_remaining", map[string]string{"org": "beta", "resource": "core"}, 100},
+		{"plumbline_rate_hold_active", map[string]string{"org": "acme"}, 1},
 	})
 
-	// A removed organization loses its series.
+	// A removed organization loses its series at the next load.
 	e.Exec(`UPDATE plumbline.org SET removed_at = now() WHERE id = $1`, acme)
-	if err := rr.Run(ctx, f); err != nil {
+	if err := g.LoadRate(ctx, ctrl, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := value(t, reg, "plumbline_github_rate_remaining", map[string]string{"org": "acme", "resource": "core"}); ok {
 		t.Error("the removed organization acme still has a series")
 	}
-
-	// A stale fence writes nothing.
-	e.ExpireLease(leader.LeaseController)
-	f2 := e.Lease(ctrl, leader.LeaseController)
-	if err := rr.Run(ctx, f); !errors.Is(err, leader.ErrNotLeader) {
-		t.Fatalf("Run with the old fence: %v, want ErrNotLeader", err)
-	}
-	if err := rr.Run(ctx, f2); err != nil {
-		t.Fatal(err)
+	if _, ok := value(t, reg, "plumbline_rate_hold_active", map[string]string{"org": "acme"}); ok {
+		t.Error("the removed organization acme still has a hold series")
 	}
 }
 
-// TestRateRefreshNewTerm (Spec 6.7 "the last snapshot stays", Spec 10.4.5
+// TestLoadRateNewTerm (Spec 6.7 "the last snapshot stays", Spec 10.4.5
 // "Last GET /rate_limit value"): after a lease handover back to this
-// replica, a failed first refresh exports the snapshot that is stored in
+// replica, the load exports the snapshot that is stored in
 // rate_limit_snapshot (written by the other leader in the meantime), never
-// the value that this process kept from its earlier term.
-func TestRateRefreshNewTerm(t *testing.T) {
+// the value that this process kept from its earlier term; an organization
+// without a stored snapshot (a new installation) has no series.
+func TestLoadRateNewTerm(t *testing.T) {
 	e := queuetest.New(t)
 	ctrl := e.Pool(dbtest.RoleController)
-	fencer := leader.PoolFencer{Pool: ctrl}
 	acme, beta := e.Org("default", "acme"), e.Org("default", "beta")
-	instOf := func(id int64) int64 { return e.Int(`SELECT installation_id FROM plumbline.org WHERE id = $1`, id) }
 	reg := prometheus.NewPedanticRegistry()
 	m, err := metrics.NewController(reg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	g := gauges.NewController(m)
-	lim := &fakeLimiter{snap: map[int64]platform.RateLimitSnapshot{instOf(acme): snapshot(4000), instOf(beta): snapshot(3000)}}
-	rr := gauges.RateRefresh{DB: ctrl, Fencer: fencer, Limiter: lim, Gauges: g}
 
 	// Term 1 of this replica.
-	f1 := e.Lease(ctrl, leader.LeaseController)
-	m.TakeLease(f1.Epoch, metrics.LeaderSets{})
-	if err := rr.Run(ctx, f1); err != nil {
-		t.Fatal(err)
-	}
+	m.TakeLease(1, metrics.LeaderSets{})
+	g.SetRateSnapshot("acme", snapshot(4000))
+	g.SetRateSnapshot("beta", snapshot(3000))
 	m.LoseLease()
 	g.Reset()
 
-	// The other leader stores newer snapshots of acme; beta has no newer
-	// row from it, and its stored row is removed (a new installation).
-	e.ExpireLease(leader.LeaseController)
-	other := e.Lease(ctrl, leader.LeaseController)
-	otherRR := gauges.RateRefresh{DB: ctrl, Fencer: fencer, Limiter: &fakeLimiter{snap: map[int64]platform.RateLimitSnapshot{instOf(acme): snapshot(50), instOf(beta): snapshot(3000)}}, Gauges: gauges.NewController(m)}
-	if err := otherRR.Run(ctx, other); err != nil {
-		t.Fatal(err)
-	}
-	m.LoseLease()
-	e.Exec(`DELETE FROM plumbline.rate_limit_snapshot WHERE org_id = $1`, beta)
+	// The other leader stores a newer snapshot of acme; beta gets a new
+	// installation, so its stored row does not match.
+	storeSnapshot(t, e, acme, snapshot(50))
+	storeSnapshot(t, e, beta, snapshot(3000))
+	e.Exec(`UPDATE plumbline.org SET installation_id = installation_id + 1 WHERE id = $1`, beta)
 
-	// Term 2 of this replica: the first refresh of both fails.
-	e.ExpireLease(leader.LeaseController)
-	f2 := e.Lease(ctrl, leader.LeaseController)
-	m.TakeLease(f2.Epoch, metrics.LeaderSets{})
-	lim.fail = map[int64]error{instOf(acme): errors.New("HTTP 502"), instOf(beta): errors.New("HTTP 502")}
-	if err := rr.Run(ctx, f2); err == nil {
-		t.Fatal("Run: no error, want the errors of acme and beta")
+	// Term 2 of this replica.
+	m.TakeLease(2, metrics.LeaderSets{})
+	if err := g.LoadRate(ctx, ctrl, time.Now()); err != nil {
+		t.Fatal(err)
 	}
 	check(t, reg, []gaugeCase{
 		{"plumbline_github_rate_remaining", map[string]string{"org": "acme", "resource": "core"}, 50},

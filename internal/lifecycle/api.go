@@ -133,6 +133,63 @@ type AfterJob interface {
 	AfterJobEnd(ctx context.Context, f queue.Fence, repoID int64, startedAt time.Time) (model.Reason, error)
 }
 
+// KVUsers is the depot-kv part of the lifecycle (Spec 5.1.5 step 4, Spec
+// 6.3 "Per-job ACL user", Spec 6.7 cold-L1 rule). The depot-kv monitor of
+// internal/depot/kvadmin implements it. A nil KVUsers keeps the M1
+// behaviour: no Valkey user, no RENOVATE_REDIS_URL.
+type KVUsers interface {
+	// Down is true while depot-kv is down (Spec 6.7, Spec 6.9): the job
+	// then gets no Valkey user and no RENOVATE_REDIS_URL (fail open).
+	Down() bool
+	// Create sends ACL SETUSER plb-job-<jobId> for the domain with the
+	// access jobconfig.KVReadOnly or jobconfig.KVReadWrite and the SHA-256
+	// of password (Spec 6.3). It never logs the password.
+	Create(ctx context.Context, jobID uuid.UUID, domainID, access, password string) error
+	// Delete sends ACL DELUSER plb-job-<jobId> (Spec 6.3). A missing user
+	// is no error.
+	Delete(ctx context.Context, jobID uuid.UUID) error
+	// JobEnded reports the end of the job of the domain (Spec 6.7 step 4:
+	// a cold domain becomes warm when the one job dispatched for it after
+	// the cold mark ends). The job ID lets the monitor ignore a job that
+	// started before the mark (C-2 of the M2 plan, design choice M2 Q-4).
+	JobEnded(jobID uuid.UUID, domainID string)
+	// Started reports a job that the dispatcher started for the domain
+	// while depot-kv is down (Down true). The job gets no Valkey user and
+	// no ACL call, but it is still "that first job" of Spec 6.7 step 4 for
+	// a cold domain, so its end (JobEnded) makes the domain warm, as after
+	// a failed ACL SETUSER (Spec 6.7 cold-L1 rule details).
+	Started(jobID uuid.UUID, domainID string)
+}
+
+// Governance is the rate part of the lifecycle (Spec 6.7, Spec 6.10 step 2).
+// The governor of internal/governance implements it. A nil Governance does
+// nothing. No GET /rate_limit call blocks the conclude of a job (design
+// choice M2 Q-59); only the database write of SecondaryHold does.
+type Governance interface {
+	// SecondaryHold runs at each end of an attempt with the CLI result of
+	// job_result ("" without a row), before the write that frees the slot
+	// of the job (Finalize or Retry). For rate-limit-exceeded it holds the
+	// organization (Spec 6.7 "Secondary limits") and returns when the hold
+	// is committed or its write failed, so no claim takes the freed slot
+	// for the organization before the hold. jobID is the job that ended:
+	// the line "rate-limit hold" has it (Spec 6.7, Spec 10.6).
+	SecondaryHold(ctx context.Context, jobID uuid.UUID, orgID int64, cliResult string)
+	// AfterJob runs after each job end: the refresh of the GET /rate_limit
+	// snapshot of the organization (Spec 6.7 "After each job end"). It
+	// returns at once.
+	AfterJob(jobID uuid.UUID, orgID, installationID int64)
+	// BeforePod and AfterPod read GET /rate_limit before the Pod create and
+	// after the container end while rateLimits.github.measurePerJob is
+	// true; AfterPod logs the line "rate-limit delta" (Spec 6.10 step 2).
+	BeforePod(ctx context.Context, jobID uuid.UUID, orgID, installationID int64)
+	AfterPod(ctx context.Context, jobID uuid.UUID, orgID, installationID int64)
+	// DropBefore forgets the snapshot that BeforePod read for an attempt
+	// that ends without a Pod (Spec 6.10 step 2: "A job attempt without a
+	// Pod gets no line"), so a later attempt of the same job never measures
+	// against it (design choice M2 Q-57).
+	DropBefore(jobID uuid.UUID)
+}
+
 // Waker wakes the dispatcher when a job ends (Spec 3.3.7). *dispatch.Dispatcher
 // implements it.
 type Waker interface {
@@ -229,6 +286,10 @@ func (t Timings) withDefaults() Timings {
 //   - Namespace: plumbline-jobs (Spec 5.2.1).
 //   - Redact: no call. The wiring connects it to the redaction of the
 //     component log (rolebase.RedactWriter, Spec 10.6 rule 5, D-8).
+//   - KV: nil, no Valkey user (M1 behaviour). The wiring passes the
+//     depot-kv monitor when depot.kv.enabled is true (M2).
+//   - Governance: nil, no rate hook (M1 behaviour). The wiring passes the
+//     governor of the term (M2).
 type Options struct {
 	Config      *config.Config
 	Builder     *jobconfig.Builder
@@ -256,6 +317,10 @@ type Options struct {
 	// each adopted job, before the controller can log a line about the job
 	// (D-8, Spec 10.6 rule 5). It must not keep the slice.
 	Redact func(secret []byte)
+	// KV is the depot-kv part (Spec 5.1.5 step 4); nil: none.
+	KV KVUsers
+	// Governance is the rate part (Spec 6.7, Spec 6.10); nil: none.
+	Governance Governance
 }
 
 // New checks the options and returns the controller.

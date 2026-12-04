@@ -21,8 +21,10 @@
 //   finished true (the line "Repository finished"), result "done",
 //   status "activated", writeRepoCache false,
 //   printSecrets false (stdout and the debug log get the lines
-//   "plumbline-stub token <token of config.json>" and
-//   "plumbline-stub job api <the Secret key job-token>": ST-16),
+//   "plumbline-stub token <token of config.json>",
+//   "plumbline-stub job api <the Secret key job-token>" and, when the job
+//   has a Valkey user (RENOVATE_REDIS_URL, Section 6.3, M2),
+//   "plumbline-stub valkey <the password of RENOVATE_REDIS_URL>": ST-16),
 //   reportSecrets false (the report gets the member plumblineStub with the
 //   token of config.json and each value of its option secrets: KT-03),
 //   validateExitCode 0, validateMessage "Config validated successfully",
@@ -103,11 +105,16 @@ process.stdout.write(
   line(30, "plumbline-stub input names", { configKeys: Object.keys(config).sort(), envNames: Object.keys(env).sort() }) + "\n",
 );
 
-// ST-16: a job prints its token and its job API token. The controller
-// redacts the stored chunks, the wrapper the debug log (Section 5.11.1).
+// ST-16: a job prints its token, its job API token and its Valkey password
+// (M2). The controller redacts the stored chunks, the wrapper the debug log
+// (Section 5.11.1).
 if (stub.printSecrets) {
   log(30, "plumbline-stub token " + (config.token || ""));
   log(30, "plumbline-stub job api " + fs.readFileSync(path.join(process.env.PLUMBLINE_JOB_DIR, "job-token"), "utf8").trim());
+  // rediss://plb-job-<jobId>:<password>@<address> (Section 6.3).
+  if (process.env.RENOVATE_REDIS_URL) {
+    log(30, "plumbline-stub valkey " + decodeURIComponent(new URL(process.env.RENOVATE_REDIS_URL).password));
+  }
 }
 
 for (const l of stub.logLines) {

@@ -17,6 +17,8 @@ controller:
   secretMounts:
     githubAppKey: plumbline-github-app
     pgpass: plumbline-pgpass-controller
+    # M2: the admin password of depot-kv (Spec 6.2, Spec 10.9.4).
+    depotKvAdmin: plumbline-depot-kv-admin
     tenants:
       kt: plumbline-tenant-kt
   env:

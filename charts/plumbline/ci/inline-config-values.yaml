@@ -5,7 +5,10 @@
 image:
   tag: 0.1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 caConfigMap: plumbline-ca
-# Spec 12.10 is the M1 file: the depot is off (Spec 13.4.3).
+# Spec 12.10 is the file at the end of M2: the depot is on (the global
+# switches depot.*.enabled keep their default true). The chart components
+# depotKv and depotHttp stay off here, because they need more required
+# values; the depot renders are tested with ci/h3xinfra-apps-values.yaml.
 depotKv: {enabled: false}
 depotHttp: {enabled: false}
 config:

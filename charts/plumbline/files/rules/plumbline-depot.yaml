@@ -17,3 +17,8 @@
         sum by (registry_host) (rate(plumbline_job_datasource_cache_total{action="hit"}[1h]))
         /
         sum by (registry_host) (rate(plumbline_job_datasource_cache_total{action=~"hit|miss"}[1h]))
+    - record: plumbline:job_github_revalidated_ratio:rate1h
+      expr: |
+        sum(rate(plumbline_job_http_revalidated_total{host="api.github.com"}[1h]))
+        /
+        sum(rate(plumbline_job_upstream_requests_total{host="api.github.com"}[1h]))

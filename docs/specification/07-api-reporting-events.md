@@ -215,9 +215,10 @@ The `409` errors have one more rule. OA gives no example for its `ConflictError`
 | `queue-in-use` | `409` | A job in state `pending` has the queue as its effective queue (U-21). |
 | `declared-in-config` | `409` | The YAML file declares this queue or assignment (ADR-016, U-21). |
 | `exec-pool-queue` | `409` | The queue belongs to a pool that allows commands. Only the YAML file can assign it (TM-23, [Section 11.5](11-security.md)). |
-| `repo-cache-not-found` | `404` | The repository has no stored repository cache (Section 7.4). |
+| `repo-cache-not-found` | `404` | The repository has no stored repository cache (Section 7.4), or the repository of the job is no longer in the tenant of the job token (Section 7.5). |
 | `domain-not-found` | `404` | No trust domain of the configuration has this ID ([Section 6.3](06-depot.md)). |
-| `attempt-not-active` | `409` | Job API: the token belongs to an attempt that is not the newest one, or the job went back to `pending` (Section 7.5). |
+| `depot-disabled` | `404` | Extension API: the depot part of the operation is off: `depot.http.enabled: false` for the stats read and the purge, `depot.kv.enabled: false` for the `depot-kv` purge (Section 7.4, ADR-036). |
+| `attempt-not-active` | `409` | Job API: the token belongs to an attempt that is not the newest one, or the job went back to `pending`, or the repository of the job is now in another tenant than the token (Section 7.5). |
 | `job-cancelled` | `409` | Job API: the job has a cancel request, so the API refuses its repository cache (Section 7.5). |
 | `upload-in-progress` | `409` | Job API: another upload of the same kind for the same attempt runs (Section 7.5). |
 | `content-sha256-mismatch` | `422` | Job API: the header `Plumbline-Content-SHA256` is absent or does not match the decoded body (Section 7.5). |
@@ -355,7 +356,7 @@ Seven request schemas set `additionalProperties: false`: `EnqueueJobOptions`, `A
 - `/plumbline/v1` has its own OpenAPI file (Section 7.4) and follows SemVer.
 - Plumbline implements OA at commit `e0b0aba1cf7c`. A new OA version needs a manual review and a new conformance run (Section 7.11). (Design decision.)
 
-Sources: OA:L1555-L1703, OA:L1705-L1868, OA:L2038-L2058, OA:L2148-L2215, OA:L2243-L2262, OA:L2489-L2502, OA:L3612-L3614; renovate-ce-ee/docs/api.md:L50-L54; PKG:L12-L20; r1 EE-096, EE-105 to EE-110, EE-145, EE-164, EE-166, U-21, §4; TM-23; ADR-011, ADR-012, ADR-016, ADR-018, ADR-027, ADR-032, ADR-034; J §4.2; prototype:internal/httpserver/httpserver.go:L88-L89; prototype:docs/components/http-api.md:L204-L209; OD-1, OD-3; requirements FR-API-005 to FR-API-012.
+Sources: OA:L1555-L1703, OA:L1705-L1868, OA:L2038-L2058, OA:L2148-L2215, OA:L2243-L2262, OA:L2489-L2502, OA:L3612-L3614; renovate-ce-ee/docs/api.md:L50-L54; PKG:L12-L20; r1 EE-096, EE-105 to EE-110, EE-145, EE-164, EE-166, U-21, §4; TM-23; ADR-011, ADR-012, ADR-016, ADR-018, ADR-027, ADR-032, ADR-034, ADR-036; J §4.2; prototype:internal/httpserver/httpserver.go:L88-L89; prototype:docs/components/http-api.md:L204-L209; OD-1, OD-3; requirements FR-API-005 to FR-API-012.
 
 ## 7.3 The 35 EE REST operations
 
@@ -710,7 +711,15 @@ The event `id` is `<chunk seq>:<line number in the chunk>`. A client that reconn
 
 ### Depot administration
 
-The API forwards the `depot-http` paths to the admin port 8445 of each `depot-http` replica. It finds the replicas through the DNS records of the headless Service `depot.http.replicaService`, default `depot-http-headless` ([Section 6.6](06-depot.md), ADR-027). The expected set is each ordinal of the StatefulSet, also a replica that is not ready. A replica without a DNS record or without an answer counts as failed. The body of `POST /plumbline/v1/depot/purge` is `{"url": "<url>"}` or `{"host": "<host>"}`. The response is `200` with `{"deleted": <count>}`, the sum over the replicas.
+The API forwards the `depot-http` paths to the admin port 8445 of each `depot-http` replica. It finds the replicas through the DNS records of the headless Service `depot.http.replicaService`, default `depot-http-headless` ([Section 6.6](06-depot.md), ADR-027). The expected set is each ordinal of the StatefulSet, also a replica that is not ready. A replica without a DNS record or without an answer counts as failed. The body of `POST /plumbline/v1/depot/purge` is `{"url": "<url>"}` or `{"host": "<host>"}`, with the checks of Section 6.6. A body that fails them gets `400` `invalid-body`. The response is `200` with exactly `{"deleted": <count>}`, the sum over the replicas. Only the `502` body has `replicas[].deleted`.
+
+The admin client has these rules (design decision, ADR-036):
+
+- It calls the replicas in parallel, each with a timeout of 10 s (a constant of the code).
+- It sends line 1 of `depot.http.adminTokenFile` as the bearer token.
+- It trusts only the internal CA ([Section 11.8](11-security.md)). The TLS server name is the Pod name of the replica, for example `depot-http-0.depot-http-headless.plumbline.svc`. The minimum TLS version is 1.2.
+- A timeout gives `timeout`. A refused connection, a DNS failure and a TLS failure give `unreachable`. A status other than `200` gives `status-<code>`, for example `status-401`. A `200` whose body does not decode gives `invalid-answer`.
+- With `depot.http.enabled: false`, the stats read and the purge get `404` `depot-disabled`. The API sends no call.
 
 `GET /plumbline/v1/depot/stats` returns `200` with this object, if each replica answers:
 
@@ -721,9 +730,9 @@ The API forwards the `depot-http` paths to the admin port 8445 of each `depot-ht
 | `replicas[].replica` | string | Never `null` | The Pod name, for example `depot-http-0` |
 | `replicas[].stats` | `DepotStats` | Absent if the replica did not answer | The answer of `GET /admin/v1/stats` of the replica |
 | `replicas[].deleted` | integer | Only in the answer to a purge call | The count of entries that the replica deleted |
-| `replicas[].error` | string | Absent if the replica answered | `timeout`, `unreachable` or `status-<code>` |
+| `replicas[].error` | string | Absent if the replica answered | `timeout`, `unreachable`, `invalid-answer` or `status-<code>` |
 
-`DepotStats` has the two fields of Section 6.6. `hosts` is a map from the host to its counts. `total` has the counts of all hosts. The counts are the integers `entries`, `bytes`, `hit`, `miss` and `error`.
+`DepotStats` has the two fields of Section 6.6. `hosts` is a map from the host to its counts. `total` has the counts of all hosts. The counts are the integers `entries`, `bytes`, `hit`, `miss` and `error`. Thus the sum over the replicas is at `total.total`. The contract file explains this form.
 
 If one or more replicas do not answer a purge or stats call, the response is `502` with `plumblineCode: depot-partial`. The body is the `ErrorResponse` and the list `replicas` of this table. An entry of a replica that answered has `stats` or `deleted`. An entry of a replica that did not answer has `error`. The body has no `total`. The caller can send the call again.
 
@@ -744,11 +753,23 @@ The other three operations act on L1 and L3 ([Section 6.5](06-depot.md), "Invali
 
 | Operation | Request | Action | Response |
 | --- | --- | --- | --- |
-| `POST /plumbline/v1/depot/kv/purge` | `{"domain": "<domainId>"}`, for example `{"domain": "coderpunch"}` | The API inserts one task `depot-kv-purge` with executor `controller` and the domain in `payload` ([Section 4.10](04-discovery-scheduling.md)). The controller sends `SCAN` with `MATCH plb:<domainId>:*` and `UNLINK` in batches of 1000 (initial). | `202` with `{"taskId": "<id>"}`. An unknown domain gets `404` `domain-not-found`. |
+| `POST /plumbline/v1/depot/kv/purge` | `{"domain": "<domainId>"}`, for example `{"domain": "coderpunch"}` | The API inserts one task `depot-kv-purge` with executor `controller` and the domain in `payload` ([Section 4.10](04-discovery-scheduling.md)). The dedup key of the task is `depot-kv-purge:<domainId>` ([Section 4.10](04-discovery-scheduling.md)). If an equal task waits, the API inserts no second task. The controller sends `SCAN` with `MATCH plb:<domainId>:*` and `UNLINK` in batches of 1000 (initial). | `202` with `{"taskId": "<id>"}`: the new task, or the task that waits. A domain ID that does not match the pattern of Section 6.3, or that is not a known domain, gets `404` `domain-not-found`. The known domains are each tenant ID, and `<tenantId>.<credentialSetId>` for each tenant and each `repositoryRules` entry with `hostRulesFiles`. With `depot.kv.enabled: false`, the call gets `404` `depot-disabled`. (Design decision, ADR-036.) |
 | `POST /plumbline/v1/repos/{orgRepo}/-/repo-cache/rollback` | No body | The API deletes the newest `repo_cache` generation of the repository in one transaction. The previous copy is then the current copy ([Section 6.2](06-depot.md)). | `200` with `{"deletedGeneration": <n>, "currentGeneration": <n or null>}`. No stored copy gets `404` `repo-cache-not-found`. |
 | `DELETE /plumbline/v1/repos/{orgRepo}/-/repo-cache` | No body | The API deletes all `repo_cache` rows of the repository. | `200` with `{"deleted": <count>}`, also for 0 |
 
-A job of the repository that runs during a roll back or a delete can still upload a new copy. The upload rules of Section 7.5 apply to it. An unknown repository gets `404` `repo-not-installed`. Each call of the four depot operations writes one audit row. (Design decision.)
+A job of the repository that runs during a roll back or a delete can still upload a new copy. The upload rules of Section 7.5 apply to it. The roll back and the delete lock the `repo` row with `FOR UPDATE` first. Thus they and an upload of the same repository run one after the other ([Section 3.8](03-data-model.md), ADR-036). A repository that the database does not have gets `404` `repo-not-installed`. The roll back and the delete also accept a removed repository and a repository of a suspended installation, so that an administrator can remove a bad copy at once. (Design decision, ADR-036.)
+
+Each call of the four depot operations that change state writes one audit row: the two purges, the roll back and the delete ([Section 8.3](08-auth-rbac-ui.md)). The stats read writes no audit row. (Design decision.)
+
+The contract file gives these operation IDs (ADR-036):
+
+| Method and path | Operation ID |
+| --- | --- |
+| `GET /plumbline/v1/depot/stats` | `getDepotStats` |
+| `POST /plumbline/v1/depot/purge` | `purgeDepotHttp` |
+| `POST /plumbline/v1/depot/kv/purge` | `purgeDepotKv` |
+| `POST /plumbline/v1/repos/{orgRepo}/-/repo-cache/rollback` | `rollbackRepoCache` |
+| `DELETE /plumbline/v1/repos/{orgRepo}/-/repo-cache` | `deleteRepoCache` |
 
 ### Job detail
 
@@ -898,7 +919,7 @@ The create call applies these checks:
 - A scope that fails the grammar gets `400` `invalid-body`.
 - A scope that the caller does not hold gets `403` (Section 8.3).
 
-Sources: OA:L3097-L3127, OA:L3532-L3545; r1 EE-083, U-10; ADR-009, ADR-011, ADR-012, ADR-014, ADR-023, ADR-025, ADR-026, ADR-027, ADR-031; P2 §7.9; P1 §7.1; P3 §7.6; I-04; Section 3.2, Section 5.9, Section 5.16, Section 6.2, Section 6.5, Section 6.6, Section 8.3, Section 9.2; requirements FR-API-020, FR-RPT-010, FR-DEPOT-011.
+Sources: OA:L3097-L3127, OA:L3532-L3545; r1 EE-083, U-10; ADR-009, ADR-011, ADR-012, ADR-014, ADR-023, ADR-025, ADR-026, ADR-027, ADR-031, ADR-036; P2 §7.9; P1 §7.1; P3 §7.6; I-04; Section 3.2, Section 5.9, Section 5.16, Section 6.2, Section 6.5, Section 6.6, Section 8.3, Section 9.2; requirements FR-API-020, FR-RPT-010, FR-DEPOT-011.
 
 ## 7.5 Job API (I-02)
 
@@ -922,7 +943,7 @@ The job Secret has the files `job-api` and `job-token` (I-01, [Section 5.2](05-e
 
 | Method and path | Request body | Limit | Success | Errors |
 | --- | --- | --- | --- | --- |
-| `GET /job/v1/repo-cache` | — | — | `200` with the stored repository cache file without change. The API sends `Content-Encoding: gzip` if the request allows it. | `401`; `404`: no cache exists |
+| `GET /job/v1/repo-cache` | — | — | `200` with the stored repository cache file without change. The API sends `Content-Encoding: gzip` if the request allows it. | `401`; `404`: no cache exists, or the repository is no longer in the tenant of the token |
 | `PUT /job/v1/stats` | `JobStats` JSON | 64 KiB (fixed) | `204` | `400`, `401`, `409`, `413`, `415` |
 | `PUT /job/v1/log` | The debug log, JSON Lines | `limits.uploads.logMaxBytes`, 128 MiB (initial) | `204` | `401`, `409`, `415` |
 | `PUT /job/v1/report` | The CLI report of `reportType: file` | `limits.uploads.reportMaxBytes`, 16 MiB (initial) | `204` | `400`, `401`, `409`, `413`, `415` |
@@ -955,6 +976,8 @@ Each `PUT` has the header `Plumbline-Content-SHA256` with the lowercase hex SHA-
   6. The body is not empty, it is the CLI cache format `{revision, repository, fingerprint, payload, hash}` (`renovate/lib/util/cache/repository/impl/base.ts:L80-L101`), and its `repository` is the repository of the job. Else `400` `invalid-body`.
 
   Check 1 is a second guard after a retry. The retry revokes the token of the old attempt ([Section 3.3](03-data-model.md)), but an upload can start before the revoke. [Section 6.2](06-depot.md) gives the two generations of `depot-state` (EE-233). After a stored upload, the API sets `job_result.repo_cache_stored`.
+
+  In its write transaction, after the second check of checks 1 and 2, the API locks the `repo` row of the job (`FOR SHARE`) and reads the tenant of the organization of the repository. If that tenant is not the `job_token.tenant_id` of the token, the upload gets `409` `attempt-not-active` and the API stores nothing. App Sync locks the `repo` rows before it deletes their `repo_cache` rows at a tenant change, so an upload commits before that delete or reads the new tenant ([Section 6.3](06-depot.md), rule I9; [Section 4.2](04-discovery-scheduling.md)). `GET /job/v1/repo-cache` returns a stored copy only while the repository is in the tenant of the token; else `404` `repo-cache-not-found`. (Design decision.)
 
 A `plumbline-api` replica holds the upload bodies and the restored repository caches of at most 512 MiB in memory at one time. An upload reserves the limit of its kind (two times the limit for a repository cache) before it reads its body. A restore of the repository cache reserves the decoded size and two times the stored size before it reads the stored copy, and keeps the reservation until the response ends. A request waits while the budget is used. (Design decision.)
 
@@ -1741,11 +1764,13 @@ All roles serve `/livez` and `/readyz`. `plumbline-api` and `plumbline-webhook`,
 
 All bodies are `text/plain`. The probes need no authentication. `plumbline-api` is also not ready if the certificate of port 8444 did not load.
 
+`depot-http` has no database. Its `/readyz` on ports 8443 and 9090 uses one check: the store is writable, the index is loaded, the certificate is loaded, and the process does not stop. The `503` bodies are `not ready` and `store unavailable` ([Section 6.6](06-depot.md), ADR-036).
+
 Liveness never touches the database. A failover of CNPG then does not restart all Pods. Readiness removes a Pod from the Service while its database is not reachable. Thus a webhook delivery fails at the Gateway, and the redelivery check of App Sync asks GitHub to deliver it again ([Section 4.2.6](04-discovery-scheduling.md)). GitHub does not send a failed delivery again by itself: "GitHub does not automatically redeliver failed webhook deliveries" (https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries, accessed 2026-11-28). The prototype documents both reasons (`prototype:docs/components/http-api.md:L349-L370`).
 
 The readiness of `plumbline-controller` does not depend on the leader lease. A replica without the lease is ready. [Section 10.1](10-operations.md) gives the probe periods of the chart.
 
-Sources: prototype:internal/httpserver/httpserver.go:L68-L86; prototype:docs/components/http-api.md:L131-L150, L349-L370; renovate-ce-ee/docs/overview.md:L116 (r1 EE-111); r1 EE-111, U-44; ADR-033; OD-1; requirements FR-API-023.
+Sources: prototype:internal/httpserver/httpserver.go:L68-L86; prototype:docs/components/http-api.md:L131-L150, L349-L370; renovate-ce-ee/docs/overview.md:L116 (r1 EE-111); r1 EE-111, U-44; ADR-033; ADR-036; OD-1; requirements FR-API-023.
 
 ## 7.11 OpenAPI conformance tests
 

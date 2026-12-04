@@ -275,20 +275,35 @@ func (s *Service) authenticate(ctx context.Context, authorization string) (JobId
 // GET /job/v1/repo-cache (Spec 7.5, Spec 6.2)
 
 const (
+	// restoreTenant is the predicate of both restore reads: the repository
+	// is in the tenant $2 of the token. A job that started before App Sync
+	// moved the repository to another tenant gets no copy of the new tenant
+	// (Spec 6.3 rule I9, Spec 4.2.2). The tenant and the rows come from the
+	// snapshot of one statement, and App Sync changes both in one
+	// transaction.
+	restoreTenant = `
+   AND EXISTS (SELECT 1 FROM plumbline.repo r JOIN plumbline.org o ON o.id = r.org_id
+                WHERE r.id = $1 AND o.tenant_id = $2)`
 	restoreSizeSQL = `
 SELECT generation, raw_size_bytes, size_bytes
   FROM plumbline.repo_cache
- WHERE repo_id = $1
+ WHERE repo_id = $1` + restoreTenant + `
  ORDER BY generation DESC
  LIMIT 1`
+	// restoreSQL reads the generation only with the sizes of restoreSizeSQL:
+	// a roll back and a new upload can reuse a generation number with other
+	// sizes (Spec 7.4, Spec 3.8.4); then no row comes back, and the restore
+	// reads the sizes again, so it never holds more than it reserved
+	// (Spec 7.5, M2 plan DS-3).
 	restoreSQL = `
 SELECT data, sha256
   FROM plumbline.repo_cache
- WHERE repo_id = $1 AND generation = $2`
+ WHERE repo_id = $1 AND generation = $3 AND raw_size_bytes = $4 AND size_bytes = $5` + restoreTenant
 )
 
-// restoreTries bounds the restarts of a restore whose generation an upload
-// trims between the size read and the data read.
+// restoreTries bounds the restarts of a restore whose generation an upload,
+// a roll back or a delete removes or replaces between the size read and the
+// data read.
 const restoreTries = 3
 
 // GetRepoCache implements JobAPI: the newest generation of the repository
@@ -309,7 +324,7 @@ const restoreTries = 3
 func (s *Service) GetRepoCache(ctx context.Context, job JobIdentity) (io.ReadCloser, error) {
 	for range restoreTries {
 		var gen, rawSize, size int64
-		err := s.pool.QueryRow(ctx, restoreSizeSQL, job.RepoID).Scan(&gen, &rawSize, &size)
+		err := s.pool.QueryRow(ctx, restoreSizeSQL, job.RepoID, job.TenantID).Scan(&gen, &rawSize, &size)
 		if errors.Is(err, pgx.ErrNoRows) {
 			s.countCache("miss")
 			return nil, ErrNoCache
@@ -321,9 +336,9 @@ func (s *Service) GetRepoCache(ctx context.Context, job JobIdentity) (io.ReadClo
 		if err != nil {
 			return nil, err
 		}
-		body, err := s.restore(ctx, job, gen, rawSize)
+		body, err := s.restore(ctx, job, gen, rawSize, size)
 		if errors.Is(err, pgx.ErrNoRows) {
-			free() // an upload trimmed the generation: read the newest again
+			free() // the generation went or changed its sizes: read the newest again
 			continue
 		}
 		if err != nil {
@@ -336,10 +351,11 @@ func (s *Service) GetRepoCache(ctx context.Context, job JobIdentity) (io.ReadClo
 	return nil, fmt.Errorf("jobapi: repository cache of repository %d changed during %d restores", job.RepoID, restoreTries)
 }
 
-// restore reads and decodes generation gen of the repository cache.
-func (s *Service) restore(ctx context.Context, job JobIdentity, gen, rawSize int64) (*bytes.Reader, error) {
+// restore reads and decodes generation gen of the repository cache with
+// the sizes rawSize and size; another size gives pgx.ErrNoRows.
+func (s *Service) restore(ctx context.Context, job JobIdentity, gen, rawSize, size int64) (*bytes.Reader, error) {
 	var data, sum []byte
-	if err := s.pool.QueryRow(ctx, restoreSQL, job.RepoID, gen).Scan(&data, &sum); err != nil {
+	if err := s.pool.QueryRow(ctx, restoreSQL, job.RepoID, job.TenantID, gen, rawSize, size).Scan(&data, &sum); err != nil {
 		return nil, err
 	}
 	raw, err := s.zdec.DecodeAll(data, make([]byte, 0, min(rawSize, maxStoredCacheBytes)))
@@ -738,13 +754,27 @@ WITH next AS (
 )
 INSERT INTO plumbline.repo_cache (repo_id, generation, data, raw_size_bytes, size_bytes, sha256, job_id)
 SELECT $1::bigint, g, $2::bytea, $3::bigint, $4::bigint, $5::bytea, $6::uuid FROM next`
+	// cacheTrimSQL keeps only the newest two rows (Spec 3.8.4 data-safety
+	// rule 1): after a roll back, the generations need not be consecutive.
 	cacheTrimSQL = `
 DELETE FROM plumbline.repo_cache
  WHERE repo_id = $1
-   AND generation < (SELECT max(generation) - 1 FROM plumbline.repo_cache WHERE repo_id = $1)`
+   AND generation NOT IN (SELECT generation FROM plumbline.repo_cache
+                           WHERE repo_id = $1
+                           ORDER BY generation DESC LIMIT 2)`
 	cacheNewestSHASQL = `
 SELECT sha256 FROM plumbline.repo_cache WHERE repo_id = $1 ORDER BY generation DESC LIMIT 1`
-	cacheStoredSQL = `
+	// cacheRepoLockSQL and cacheTenantSQL give the current tenant of the
+	// repository in the write transaction of an upload (Spec 6.3 rule I9,
+	// Spec 4.2.2). The FOR SHARE lock of the repo row makes a tenant change
+	// of App Sync, which locks the repo rows before it deletes their
+	// repo_cache rows, wait for the commit of the upload; an upload that
+	// waits for App Sync reads the tenant in a second statement, so it sees
+	// the committed change (READ COMMITTED takes a new snapshot for each
+	// statement).
+	cacheRepoLockSQL = `SELECT org_id FROM plumbline.repo WHERE id = $1 FOR SHARE`
+	cacheTenantSQL   = `SELECT tenant_id FROM plumbline.org WHERE id = $1`
+	cacheStoredSQL   = `
 INSERT INTO plumbline.job_result (job_id, attempt, repo_id, repo_cache_stored)
 VALUES ($1, $2, $3, true)
 ON CONFLICT (job_id, attempt) DO UPDATE SET repo_cache_stored = true`
@@ -813,6 +843,9 @@ func (s *Service) putRepoCache(ctx context.Context, job JobIdentity, body io.Rea
 			if err := s.checkActive(ctx, tx, jobID, job.Attempt); err != nil {
 				return err
 			}
+			if err := checkTenant(ctx, tx, job); err != nil {
+				return err
+			}
 			var newest []byte
 			if err := tx.QueryRow(ctx, cacheNewestSHASQL, job.RepoID).Scan(&newest); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return err
@@ -835,6 +868,30 @@ func (s *Service) putRepoCache(ctx context.Context, job JobIdentity, body io.Rea
 		})
 	})
 	return kept, err
+}
+
+// checkTenant refuses an upload of a job whose repository is now in
+// another tenant than the tenant of its token (job_token.tenant_id): App
+// Sync deleted the repo_cache rows of the repository at the tenant change,
+// and a copy of the old trust domain must not go to a job of the new one
+// (Spec 6.3 rule I9, Spec 4.2.2; ADR-036).
+//
+// Design choice: the refusal is 409 attempt-not-active, the refusal of a
+// token that no longer belongs to the run that may write the copy; the
+// API stores nothing.
+func checkTenant(ctx context.Context, tx pgx.Tx, job JobIdentity) error {
+	var orgID int64
+	if err := tx.QueryRow(ctx, cacheRepoLockSQL, job.RepoID).Scan(&orgID); err != nil {
+		return err
+	}
+	var tenant string
+	if err := tx.QueryRow(ctx, cacheTenantSQL, orgID).Scan(&tenant); err != nil {
+		return err
+	}
+	if tenant != job.TenantID {
+		return ErrAttemptNotActive
+	}
+	return nil
 }
 
 type querier interface {

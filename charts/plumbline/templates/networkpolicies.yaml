@@ -168,6 +168,21 @@ spec:
 {{- if not .Values.depotHttp.egressHosts }}
 {{- fail "depotHttp.egressHosts is required with depotHttp.enabled and networkPolicies.enabled: the hosts of depot.http.hosts and the Merge Confidence upstream (Spec 12.4.5)" }}
 {{- end }}
+{{- /* Spec 10.9.4 (ADR-036): with an inline configuration each host and each
+redirect target of config.depot.http.hosts is in depotHttp.egressHosts.
+Design choice: without depot.http.hosts the chart checks the host list of
+the release (plumbline.defaultDepotHosts), which the binary then uses. With
+config.existingConfigMap, IN-17 compares the lists. */}}
+{{- if not .Values.config.existingConfigMap }}
+{{- $hosts := ((((.Values.config).depot).http).hosts) | default (include "plumbline.defaultDepotHosts" . | fromYamlArray) }}
+{{- range $hosts }}
+{{- range (prepend (.redirectTargets | default list) .host) }}
+{{- if not (has . $.Values.depotHttp.egressHosts) }}
+{{- fail (printf "depotHttp.egressHosts has no entry %s, a host or redirect target of config.depot.http.hosts: the depot-http network policy would block it (Spec 10.9.4, Spec 12.4.5)" .) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 ---
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy

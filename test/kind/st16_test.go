@@ -5,6 +5,7 @@ package kind
 import (
 	"bytes"
 	"encoding/json"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -18,10 +19,15 @@ import (
 // the debug log that the wrapper uploads. The report half of ST-16 is in
 // TestKT03Wrapper (reportSecrets).
 //
-// M1 has no Valkey user of a job (Spec 6.3 is M2): the job has no Valkey
-// password to print.
+// M2 part (Spec 6.3): the job of the pool depot (kt-depot/st16) has a
+// Valkey user; it also prints the password of RENOVATE_REDIS_URL, which the
+// key redact holds and both places redact.
 func TestST16LogRedaction(t *testing.T) {
-	const repo = "kt/st16"
+	t.Run("M1 job", func(t *testing.T) { st16(t, "kt/st16", false) })
+	t.Run("M2 job with a Valkey user", func(t *testing.T) { st16(t, "kt-depot/st16", true) })
+}
+
+func st16(t *testing.T, repo string, valkey bool) {
 	id := enqueue(t, repo)
 	waitRunning(t, id, 3*time.Minute)
 
@@ -39,6 +45,11 @@ func TestST16LogRedaction(t *testing.T) {
 	values := map[string]string{
 		"job token":     cfg.Token,
 		"job API token": strings.TrimSpace(string(sec.Data["job-token"])),
+	}
+	want := []string{"plumbline-stub token **redacted**", "plumbline-stub job api **redacted**"}
+	if valkey {
+		values["Valkey password"] = valkeyPassword(t, sec.Data["env"])
+		want = append(want, "plumbline-stub valkey **redacted**")
 	}
 	redact := strings.Split(string(sec.Data["redact"]), "\n")
 	for name, v := range values {
@@ -63,12 +74,33 @@ func TestST16LogRedaction(t *testing.T) {
 			t.Errorf("the uploaded debug log holds the %s", name)
 		}
 	}
-	for _, want := range []string{"plumbline-stub token **redacted**", "plumbline-stub job api **redacted**"} {
-		if !contains(lines, want) {
-			t.Errorf("no stored chunk has the line %q", want)
+	for _, w := range want {
+		if !contains(lines, w) {
+			t.Errorf("no stored chunk has the line %q", w)
 		}
-		if !bytes.Contains(log, []byte(want)) {
-			t.Errorf("the uploaded debug log has no line %q", want)
+		if !bytes.Contains(log, []byte(w)) {
+			t.Errorf("the uploaded debug log has no line %q", w)
 		}
 	}
+}
+
+// valkeyPassword returns the password of the line RENOVATE_REDIS_URL of the
+// key env of a job Secret (rediss://plb-job-<jobId>:<password>@<address>,
+// Spec 6.3).
+func valkeyPassword(t *testing.T, env []byte) string {
+	t.Helper()
+	for _, l := range strings.Split(string(env), "\n") {
+		v, ok := strings.CutPrefix(l, "RENOVATE_REDIS_URL=")
+		if !ok {
+			continue
+		}
+		u, err := url.Parse(strings.Trim(v, `"'`))
+		if err != nil || u.User == nil {
+			t.Fatalf("RENOVATE_REDIS_URL of the job Secret is not a URL with a user")
+		}
+		pw, _ := u.User.Password()
+		return pw
+	}
+	t.Fatal("the job Secret of the pool depot has no RENOVATE_REDIS_URL (Spec 6.3)")
+	return ""
 }

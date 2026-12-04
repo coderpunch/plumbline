@@ -200,3 +200,58 @@ func TestFakeSendAndRedeliver(t *testing.T) {
 		t.Errorf("hook requests %q", got)
 	}
 }
+
+// mintFor mints an installation token of installation id with the App JWT.
+func mintFor(t *testing.T, s *Server, id int64) string {
+	t.Helper()
+	app := jwtFor(t, s.Key, "12345", time.Now().Add(-time.Minute), time.Now().Add(9*time.Minute))
+	resp := do(t, s, "POST", fmt.Sprintf("/app/installations/%d/access_tokens", id), app, "")
+	var m MintResponse
+	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil || m.Token == "" {
+		t.Fatalf("mint of %d: %v %+v", id, err, m)
+	}
+	return m.Token
+}
+
+// TestFakeRateLimit (IT-14, Spec 6.7, M2 plan RG-07): GET /rate_limit
+// answers the body of the installation of the token (SetRateLimit), else
+// Config.RateLimit; SetRateLimitStatus injects the next answers with
+// Retry-After; RateLimitCalls counts the calls of each installation.
+func TestFakeRateLimit(t *testing.T) {
+	s := New(t, Config{Installations: []Installation{{ID: 101, Account: "acme"}, {ID: 102, Account: "beta"}}})
+	acme, beta := mintFor(t, s, 101), mintFor(t, s, 102)
+	s.SetRateLimit(101, RateLimitBody(5000, 400, 4999, 1764417600, 1764417601))
+
+	read := func(token string) (int, map[string]any, http.Header) {
+		resp := do(t, s, "GET", "/rate_limit", token, "")
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		return resp.StatusCode, body, resp.Header
+	}
+	remaining := func(body map[string]any, res string) float64 {
+		return body["resources"].(map[string]any)[res].(map[string]any)["remaining"].(float64)
+	}
+	if code, body, _ := read(acme); code != 200 || remaining(body, "core") != 400 || remaining(body, "graphql") != 4999 {
+		t.Errorf("acme: %d %v, want 200 with core 400", code, body)
+	}
+	if code, body, _ := read(beta); code != 200 || remaining(body, "core") != 4999 {
+		t.Errorf("beta: %d %v, want the default body", code, body)
+	}
+	s.SetRateLimitStatus(http.StatusForbidden, "")
+	s.SetRateLimitStatus(http.StatusTooManyRequests, "7")
+	if code, _, _ := read(acme); code != http.StatusForbidden {
+		t.Errorf("first injected answer %d, want 403", code)
+	}
+	if code, _, h := read(beta); code != http.StatusTooManyRequests || h.Get("Retry-After") != "7" {
+		t.Errorf("second injected answer %d, Retry-After %q, want 429 and 7", code, h.Get("Retry-After"))
+	}
+	if code, _, _ := read(acme); code != 200 {
+		t.Errorf("after the injected answers %d, want 200", code)
+	}
+	if got := do(t, s, "GET", "/rate_limit", "", "").StatusCode; got != 401 {
+		t.Errorf("without a token %d, want 401", got)
+	}
+	if a, b := s.RateLimitCalls(101), s.RateLimitCalls(102); a != 3 || b != 2 {
+		t.Errorf("calls acme %d, beta %d, want 3 and 2", a, b)
+	}
+}

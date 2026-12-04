@@ -176,7 +176,40 @@ func TestExtractNamesRefuses(t *testing.T) {
 	}
 }
 
-// run reads the pinned image of the Dockerfile and writes both extracts.
+// Spec 6.10 step 9 (M2 Q-12): the namespace extract keeps the cache
+// namespaces of the CLI sorted and without repeats, with the notice and the
+// pinned image.
+func TestExtractNamespaces(t *testing.T) {
+	pin, err := ReadPin([]byte(testPin))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ExtractNamespaces([]byte(`["preset","datasource-npm:cache-provider","changelog-github-notes@v2","preset"]`), pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{
+  "notice": "` + NamespacesNotice + `",
+  "source": "ghcr.io/renovatebot/renovate:1.2.3@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ` + NamespacesModule + `",
+  "version": "1.2.3",
+  "namespaces": [
+    "changelog-github-notes@v2",
+    "datasource-npm:cache-provider",
+    "preset"
+  ]
+}
+`
+	if string(got) != want {
+		t.Errorf("extract:\n%s\nwant:\n%s", got, want)
+	}
+	for _, bad := range []string{`[]`, `{}`, `["a b"]`, `[""]`, `["x*"]`} {
+		if _, err := ExtractNamespaces([]byte(bad), pin); err == nil {
+			t.Errorf("ExtractNamespaces(%s) works, want an error", bad)
+		}
+	}
+}
+
+// run reads the pinned image of the Dockerfile and writes the three extracts.
 func TestRun(t *testing.T) {
 	dir := t.TempDir()
 	df := filepath.Join(dir, "Dockerfile")
@@ -195,30 +228,33 @@ func TestRun(t *testing.T) {
 			return []byte(testEnvJS), nil
 		case entrypoint == "node" && slices.Contains(args, datasourceKeysScript):
 			return []byte(`["npm"]`), nil
+		case entrypoint == "node" && slices.Contains(args, namespacesScript):
+			return []byte(`["datasource-npm:cache-provider"]`), nil
 		}
 		return nil, fmt.Errorf("unexpected docker run %s %v", entrypoint, args)
 	}
 	out := filepath.Join(dir, "extract.json")
 	namesOut := filepath.Join(dir, "names.json")
+	nsOut := filepath.Join(dir, "namespaces.json")
 	var stderr bytes.Buffer
-	if code := run([]string{"-dockerfile", df, "-out", out, "-names-out", namesOut}, &stderr); code != 0 {
+	if code := run([]string{"-dockerfile", df, "-out", out, "-names-out", namesOut, "-namespaces-out", nsOut}, &stderr); code != 0 {
 		t.Fatalf("exit %d: %s", code, stderr.String())
 	}
-	if len(images) != 3 {
-		t.Errorf("%d docker runs, want 3", len(images))
+	if len(images) != 4 {
+		t.Errorf("%d docker runs, want 4", len(images))
 	}
 	for _, image := range images {
 		if !strings.HasSuffix(image, "@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") {
 			t.Errorf("read the image %q, want the pinned digest", image)
 		}
 	}
-	for _, f := range []string{out, namesOut} {
+	for _, f := range []string{out, namesOut, nsOut} {
 		if b, err := os.ReadFile(f); err != nil || !json.Valid(b) {
 			t.Errorf("output %s: %v", f, err)
 		}
 	}
 	dockerRun = func(string, string, ...string) ([]byte, error) { return nil, errors.New("no docker") }
-	if code := run([]string{"-dockerfile", df, "-out", out, "-names-out", namesOut}, &stderr); code != 1 {
+	if code := run([]string{"-dockerfile", df, "-out", out, "-names-out", namesOut, "-namespaces-out", nsOut}, &stderr); code != 1 {
 		t.Errorf("exit %d without the image, want 1", code)
 	}
 	if code := run([]string{"extra"}, &stderr); code != 2 {

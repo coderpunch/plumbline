@@ -70,7 +70,11 @@ type Error struct {
 	// RetryAfter is the value of the header Retry-After in seconds, or 0
 	// for none (rbac-unavailable, Spec 7.2).
 	RetryAfter int
-	Err        error
+	// Replicas is the list of the replica results of a 502 depot-partial
+	// answer (Spec 7.4); Write puts it into ErrorResponse.Replicas. Nil for
+	// every other answer. Design choice: M2 Q-75.
+	Replicas any
+	Err      error
 }
 
 func (e *Error) Error() string {
@@ -124,6 +128,7 @@ func Write(w http.ResponseWriter, r *http.Request, mode Mode, e *Error) {
 		Message:       e.Message,
 		URL:           RequestURL(r),
 		PlumblineCode: e.Code,
+		Replicas:      e.Replicas,
 	})
 }
 

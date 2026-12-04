@@ -85,6 +85,26 @@ var M1Actions = []model.TaskAction{
 	model.TaskLogExpire, model.TaskSessionExpire, model.TaskIngest,
 }
 
+// M2Actions are the task actions of milestone M2 (Spec 13.4.4): the M1
+// actions and depot-kv-purge (Spec 4.10.2, Spec 7.4). The controller role
+// passes them as Config.Required once it registers the purge handler.
+var M2Actions = append(append([]model.TaskAction(nil), M1Actions...), model.TaskDepotKVPurge)
+
+// DepotKVPurgePayload is the payload of a depot-kv-purge task: {"domain":
+// "<domainId>"} (Spec 4.10.2, Spec 7.4).
+type DepotKVPurgePayload struct {
+	Domain string `json:"domain"`
+}
+
+// DepotKVPurge is the task of POST /plumbline/v1/depot/kv/purge (Spec
+// 4.10.2): type internal, executor controller, reason api-request, the key
+// depot-kv-purge:<domainId> and the priority of the action (70). The caller
+// checks the domain ID first (Spec 7.4: pattern and known domain).
+func DepotKVPurge(domain string) queue.NewTask {
+	return newTask(model.TaskDepotKVPurge, model.TaskInternal, model.TaskReasonAPIRequest,
+		DepotKVPurgeKey(domain), DepotKVPurgePayload{Domain: domain})
+}
+
 // AppSyncPayload is the payload of an app-sync task (Spec 4.2.1, Spec 4.2.2,
 // Spec 4.2.5).
 //

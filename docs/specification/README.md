@@ -76,7 +76,7 @@ Sources: owner-decisions.md; design.md Part F; ADR-001, ADR-011, ADR-017, ADR-02
 | 6 | [06-depot.md](06-depot.md) | Depot: shared upstream cache and rate governance | Layers L1 to L3, trust domains, keys, TTLs, `depot-http`, rate governance, failure behavior, measurements | 4 | 1 |
 | 7 | [07-api-reporting-events.md](07-api-reporting-events.md) | APIs, reporting, package index and events | EE REST API, extension API, job API, reports, GraphQL, Merge Confidence pass-through, events, health | 76 | 14 |
 | 8 | [08-auth-rbac-ui.md](08-auth-rbac-ui.md) | Authentication, RBAC and Web UI | EE schemes, API keys, RBAC, OIDC sign-in, sessions, gateway mode, Web UI | 26 | 6 |
-| 9 | [09-configuration.md](09-configuration.md) | Configuration reference | Layers, YAML schema, environment variables, name map, admin configuration, coderpunch values, start checks CHK-01 to CHK-21 | 0 | 1 |
+| 9 | [09-configuration.md](09-configuration.md) | Configuration reference | Layers, YAML schema, environment variables, name map, admin configuration, coderpunch values, start checks CHK-01 to CHK-25 | 0 | 1 |
 | 10 | [10-operations.md](10-operations.md) | Operations: HA, scaling, observability, updates and backup | Failure table, scale, targets, metrics, alerts, logs, updates, backup, images and chart, runbooks | 24 | 1 |
 | 11 | [11-security.md](11-security.md) | Security model and threat model | Assets, trust boundaries TB-1 to TB-12, secrets, roles, threats TM-01 to TM-40, Kata limits, residual risks, TLS, privacy, supply chain | 10 | 0 |
 | 12 | [12-h3xinfra-deployment.md](12-h3xinfra-deployment.md) | h3xinfra reference deployment | Terraform layer `35-plumbline`, Argo CD application, routes, Kata, monitoring, GitHub App, cut-over | 1 | 0 |
@@ -115,7 +115,7 @@ The text uses these marks from design.md Part 0:
 | --- | --- | --- |
 | EE-001 to EE-254 | Features of EE (r1 §1) | [Section A.2](appendix-a-ee-parity.md) |
 | U-01 to U-54 | EE behaviors that the sources do not document or that they document in two ways (r1 §3) | [Section A.3](appendix-a-ee-parity.md) |
-| ADR-001 to ADR-035 | Decision records. ADR-025 to ADR-034 are the review resolutions of 2026-11-28. ADR-035 has the M1 implementation decisions of 2026-11-29. | [Appendix B](appendix-b-decisions.md) |
+| ADR-001 to ADR-036 | Decision records. ADR-025 to ADR-034 are the review resolutions of 2026-11-28. ADR-035 has the M1 implementation decisions of 2026-11-29. ADR-036 has the M2 implementation decisions of 2026-12-04. | [Appendix B](appendix-b-decisions.md) |
 | OD-1 to OD-4 | Owner decisions of 2026-11-28 | This file (Owner decisions) and [Section B.2](appendix-b-decisions.md) |
 | Q1 to Q18 | Open questions of the owner and their defaults | [Section B.3](appendix-b-decisions.md) |
 | FR-`<AREA>`-nnn | Functional requirements | [Section 1.3](01-requirements.md) only |
@@ -130,13 +130,13 @@ The text uses these marks from design.md Part 0:
 | I-01 to I-10, E-01 to E-10 | Internal and external interfaces | [Section 2.5](02-architecture.md) |
 | TB-1 to TB-12 | Trust boundaries. TB-1 to TB-8 are in Section 2.3.1. TB-9 to TB-12 are in Section 11.2. | [Section 2.3](02-architecture.md), [Section 11.2](11-security.md) |
 | TM-01 to TM-40 | Threats and their mitigations | [Section 11.5](11-security.md) |
-| CHK-01 to CHK-21 | Checks at the start of each role. Section 13.2 gives their tests (UT-01, ST-04, ST-17; index in Section 13.2.15). | [Section 9.8](09-configuration.md) |
+| CHK-01 to CHK-25 | Checks at the start of each role. Section 13.2 gives their tests (UT-01, ST-04, ST-17; index in Section 13.2.15). | [Section 9.8](09-configuration.md) |
 | TC-01 to TC-19 | Classes of upstream traffic | [Section 6.1](06-depot.md) |
 | I1 to I10 | Isolation rules of the depot (from r2) | [Section 6.3](06-depot.md) |
 
 The test ID `CO-nn` and the source key `CO:L<n>` (Section "Source keys") are different items. A source key always has `:L` after it.
 
-Sources: design.md Part 0, Part C, Part D, Part E; owner-decisions.md; r1 §1, §3; r3 §7; P3 §10.6; Renovate spec Section 10.4; Section 2.3, Section 6.1, Section 6.3, Section 9.8, Section 11.2, Section 11.5, Section 13.2 (headings and ID tables of 2026-11-28).
+Sources: ADR-036; design.md Part 0, Part C, Part D, Part E; owner-decisions.md; r1 §1, §3; r3 §7; P3 §10.6; Renovate spec Section 10.4; Section 2.3, Section 6.1, Section 6.3, Section 9.8, Section 11.2, Section 11.5, Section 13.2 (headings and ID tables of 2026-11-28).
 
 ## Source keys
 

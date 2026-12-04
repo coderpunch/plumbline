@@ -200,7 +200,7 @@ In a dry run, Renovate does not save the repository cache. It logs `DRY-RUN: Wou
 
 A stored upload gets `204`.
 
-[Section 7.5](07-api-reporting-events.md) gives the wire contract of the two job API calls. The table `repo_cache` has the columns `repo_id`, `generation`, `data` (zstd), `raw_size_bytes`, `size_bytes`, `sha256`, `job_id` and `created_at`. [Section 3.2](03-data-model.md) gives the DDL. A higher `generation` is newer. Plumbline keeps the newest two generations: the current copy and the previous copy. One upload is one transaction. It inserts generation N+1 and deletes the generations older than N ([Section 3.8](03-data-model.md), data-safety rule 1).
+[Section 7.5](07-api-reporting-events.md) gives the wire contract of the two job API calls. The table `repo_cache` has the columns `repo_id`, `generation`, `data` (zstd), `raw_size_bytes`, `size_bytes`, `sha256`, `job_id` and `created_at`. [Section 3.2](03-data-model.md) gives the DDL. A higher `generation` is newer. Plumbline keeps the newest two generations: the current copy and the previous copy. One upload is one transaction. It inserts generation N+1 and keeps only the newest two rows ([Section 3.8](03-data-model.md), data-safety rule 1).
 
 The restore reads the newest generation:
 
@@ -214,13 +214,13 @@ SELECT data, sha256
 
 The scheduler runs one job for each repository at a time (ADR-004). Thus two jobs never write the same row at the same time. An empty or failed upload never replaces a stored copy (r2 §7.6).
 
-An administrator can roll back one repository with `POST /plumbline/v1/repos/{orgRepo}/-/repo-cache/rollback` of the extension API ([Section 7.4](07-api-reporting-events.md)). The roll back deletes the newest generation. The previous copy is then the current copy. Renovate ignores a stored payload whose fingerprint does not match (Renovate spec Section 5.7). Thus a bad copy costs one cold run at most.
+An administrator can roll back one repository with `POST /plumbline/v1/repos/{orgRepo}/-/repo-cache/rollback` of the extension API ([Section 7.4](07-api-reporting-events.md)). The roll back deletes the newest generation. The previous copy is then the current copy. The roll back and the delete lock the `repo` row first. Thus an upload of the same repository waits for them, or they wait for the upload (Section 3.8, ADR-036). Renovate ignores a stored payload whose fingerprint does not match (Renovate spec Section 5.7). Thus a bad copy costs one cold run at most.
 
 ### Governance
 
 The controller leader does the governance work (ADR-009, ADR-013). Section 6.7 specifies it. The controller never parses job uploads. It reads the scalar columns of `job_result` that `plumbline-api` writes (ADR-013).
 
-Sources: ADR-002; ADR-003; ADR-006; ADR-007; ADR-009; ADR-013; ADR-019; ADR-020; ADR-027; r2 §2.2, §6.a, §6.e, §7.6, §8.1, §8.6, §8.7, §8.8; r3 §6; P2 §3; P3 §5.5, §6.1; J §4.3; Renovate spec Section 5.7; `renovate/lib/util/cache/package/backend.ts:L17-L41`; `renovate/lib/util/cache/package/impl/redis.ts:L138-L167`; `renovate/lib/util/cache/repository/index.ts:L23-L29`; `renovate/lib/util/cache/repository/impl/base.ts:L80-L100`; https://valkey.io/topics/tls/, https://valkey.io/topics/persistence/, https://valkey.io/topics/acl/ (accessed 2026-11-28).
+Sources: ADR-002; ADR-003; ADR-006; ADR-007; ADR-009; ADR-013; ADR-019; ADR-020; ADR-027; ADR-036; r2 §2.2, §6.a, §6.e, §7.6, §8.1, §8.6, §8.7, §8.8; r3 §6; P2 §3; P3 §5.5, §6.1; J §4.3; Renovate spec Section 5.7; `renovate/lib/util/cache/package/backend.ts:L17-L41`; `renovate/lib/util/cache/package/impl/redis.ts:L138-L167`; `renovate/lib/util/cache/repository/index.ts:L23-L29`; `renovate/lib/util/cache/repository/impl/base.ts:L80-L100`; https://valkey.io/topics/tls/, https://valkey.io/topics/persistence/, https://valkey.io/topics/acl/ (accessed 2026-11-28).
 
 ## 6.3 Trust domains and isolation
 
@@ -255,7 +255,7 @@ The rules I1 to I10 are those of r2 §8.2. The table gives the Plumbline form of
 | I6 | `depot-http` has one shared scope `pub`. It stores a response only for a request without `Authorization`, `Cookie`, `Proxy-Authorization` or `Private-Token`, for an allowlisted host and path, and without `Cache-Control: private` or `no-store`. |
 | I7 | `depot-http` injects no upstream credentials into mirror requests. The only credential of `depot-http` is the Mend key of the Merge Confidence proxy (Section 6.12). It never goes to a mirror upstream. |
 | I8 | `depot-http` is not an open proxy. It sends upstream requests only for allowlisted hosts, redirect targets and the Mend base URL. It refuses internal and metadata addresses (Section 6.6). |
-| I9 | `depot-state` rows are for one repository. Only the job API reads and writes them, with a job token that names one job. Section 6.2 gives the two generations. Section 6.13 gives the rule of U-48. |
+| I9 | `depot-state` rows are for one repository. Only the job API reads and writes them, with a job token that names one job. Section 6.2 gives the two generations. Section 6.13 gives the rule of U-48. When App Sync moves a repository to another tenant, it deletes the `repo_cache` rows of the repository in the same transaction. That transaction locks the `repo` row of each such repository (`FOR NO KEY UPDATE`) before the DELETE: for a transfer, the upsert of the row; for a move of the organization, a lock of the `repo` rows of the organization in ID order. The write transaction of a repository cache upload reads the `repo` row `FOR SHARE` and then the tenant of the repository. If that tenant is not the tenant of the job token (`job_token.tenant_id`), the API stores nothing ([Section 7.5](07-api-reporting-events.md)). A restore gives a copy only to a job whose token has the current tenant of the repository. Thus a copy of one trust domain never goes to a job of another domain ([Section 4.2](04-discovery-scheduling.md); design decision, ADR-036). |
 | I10 | Network policy: `depot-kv` accepts only `plumbline-jobs` Pods and `plumbline-controller`. `depot-http` port 8443 accepts only `plumbline-jobs` Pods, the controller health check and `plumbline-api`, which reads the OSV data for the `remediate` scan ([Section 4.11](04-discovery-scheduling.md)). Port 8445 accepts only `plumbline-api` ([Section 5.7](05-execution.md), [Section 12.4.5](12-h3xinfra-deployment.md)). |
 
 ### Per-job ACL user
@@ -264,21 +264,23 @@ The controller creates one Valkey user for each job. The lifecycle has these ste
 
 | Event | Action of the controller |
 | --- | --- |
-| Dispatch, before the job Secret exists | Make a password of 32 random bytes, as 64 hex digits (URL-safe). Send `ACL SETUSER` with `#<sha256 of the password>`. Write the plain password only into the `RENOVATE_REDIS_URL` line of the job Secret. Store the user name in `job.valkey_user` ([Section 3.2](03-data-model.md)). |
-| Pod end, cancel, `maxPending`, node loss | Send `ACL DELUSER plb-job-<jobId>` in the same step as the token revoke (ADR-008). |
-| ACL reconcile, each 30 s (initial) | Send `ACL USERS`. Delete each `plb-job-*` user that has no active job ([Section 10.1](10-operations.md)). |
-| New Valkey `run_id` (restart) | Valkey keeps no ACL changes after a restart, because Plumbline does not save an ACL file. Create the users of all active jobs again. The controller reads each password from the job Secret `plumbline-job-<jobId>` that it wrote itself. It has `get` on Secrets in `plumbline-jobs` (ADR-013). Then apply the cold-L1 rule (Section 6.7). |
+| Dispatch, before the job Secret exists | Make a password of 32 random bytes, as 64 lowercase hex digits (URL-safe). Send `ACL SETUSER` with `on resetpass #<sha256 of the password>`. Write the plain password only into the `RENOVATE_REDIS_URL` line of the job Secret and into its `redact` key ([Section 5.2](05-execution.md)). Store the user name in `job.valkey_user` ([Section 3.2](03-data-model.md)). |
+| `ACL SETUSER` fails at dispatch | The job starts without `RENOVATE_REDIS_URL` and uses the file cache in the VM. The controller adds 1 to `plumbline_depot_kv_acl_operations_total{op="create",result="error"}` and logs one warning. The job gets no `valkey_user`. The end of the attempt still sends `ACL DELUSER`, because a `SETUSER` whose answer was lost can have created the user. (Design decision, ADR-036.) |
+| Pod end, cancel, `maxPending`, node loss, release, retry, admission refusal | Send `ACL DELUSER plb-job-<jobId>` in the same step as the token revoke (ADR-008), before the delete of the job Secret. A missing user is not an error. A failed `ACL DELUSER` gets no own retry. The next ACL reconcile deletes the user (ADR-036). |
+| ACL reconcile, each `depot.kv.infoInterval` (initial 30 s) | Only after a good `INFO` read. Send `ACL USERS` first, then read the active jobs. Delete each `plb-job-*` user that has no active job. Create again each missing user of a `starting` or `running` job whose Secret has `RENOVATE_REDIS_URL`, with the password of that Secret (`op="recreate"`), unless the controller deleted the user of that job at its end in this leader term. Never create a user for a `claimed` job without a Secret, for a `finishing` job, or for a job whose user the end step deleted. (Design decision.) ([Section 10.1](10-operations.md), ADR-036). |
+| New Valkey `run_id` (restart) | Valkey keeps no ACL changes after a restart, because Plumbline does not save an ACL file. Create the users of all active jobs again. The controller reads each password from the job Secret `plumbline-job-<jobId>` that it wrote itself. It has `get` on Secrets in `plumbline-jobs` (ADR-013). The domain comes from `redisPrefix` of `config.json`. The access follows the read-only rules again. Then apply the cold-L1 rule (Section 6.7). |
+| `depot-kv` down (Section 6.7) | The reconcile does nothing. New jobs get no `RENOVATE_REDIS_URL` (Section 6.9). The end of a job sends no `ACL DELUSER`. The first ACL reconcile after the outage deletes the user. (Design decision, ADR-036.) |
 
-The `#<hash>` rule adds "this SHA-256 hash value to the list of valid passwords for the user" (https://valkey.io/topics/acl/, accessed 2026-11-28). Thus Valkey never gets the plain password from the controller.
+The `#<hash>` rule adds "this SHA-256 hash value to the list of valid passwords for the user" (https://valkey.io/topics/acl/, accessed 2026-11-28). Thus Valkey never gets the plain password from the controller. The user name is the same for each attempt of a job. Thus `resetpass` comes before `#<hash>`: it removes the passwords of an earlier attempt or an earlier create. After a second `ACL SETUSER`, the old password does not work (test IT-12; design decision, ADR-036).
 
 Initial commands (test V1 gives the final command list):
 
 ```text
 # Read and write
-ACL SETUSER plb-job-<jobId> on #<sha256hex> resetkeys ~plb:<domainId>:* resetchannels -@all +get +set +del +ping +client|setinfo
+ACL SETUSER plb-job-<jobId> on resetpass #<sha256hex> resetkeys ~plb:<domainId>:* resetchannels -@all +get +set +del +ping +client|setinfo
 
 # Read only
-ACL SETUSER plb-job-<jobId> on #<sha256hex> resetkeys %R~plb:<domainId>:* resetchannels -@all +get +ping +client|setinfo
+ACL SETUSER plb-job-<jobId> on resetpass #<sha256hex> resetkeys %R~plb:<domainId>:* resetchannels -@all +get +ping +client|setinfo
 ```
 
 The list has these reasons:
@@ -286,7 +288,8 @@ The list has these reasons:
 - `GET`, `SET` and `DEL` are the data commands of the back end (`redis.ts:L138-L167`).
 - The client sends a ping each 30000 ms (`redis.ts:L64`). The client is `@redis/client` 6.3.1 (`renovate/package.json:L180`).
 - Renovate selects RESP 2 (`redis.ts:L24-L26`). With RESP 2, `@redis/client` 6.3.1 sends `AUTH <user> <password>` at connect, then `CLIENT SETINFO LIB-VER` and `CLIENT SETINFO LIB-NAME`. It ignores an error of the two `CLIENT SETINFO` commands. It sends no `HELLO`, and no `SELECT` for database 0 (`@redis/client` 6.3.1 `dist/lib/client/index.js:L523-L625`, read 2026-11-28). `AUTH` needs no grant (Section 6.2). Test V1 confirms the list on the pinned CLI.
-- `%R~` is the read key pattern (https://valkey.io/topics/acl/, accessed 2026-11-28). A read-only user has no `SET` and no `DEL`. The read path of Renovate deletes an entry that it cannot decode (`base.ts:L111-L119`). With a read-only user, that `DEL` fails, and Renovate logs it at debug level.
+- `depot.kv.jobCommands` gives the commands of the read-and-write user, one `+<command>` for each entry. The read-only user gets the same list without `set` and `del`. The code holds this fixed write set. (Design decision, ADR-036.) CHK-22 checks the list ([Section 9.8](09-configuration.md)).
+- `%R~` is the read key pattern (https://valkey.io/topics/acl/, accessed 2026-11-28). A read-only user has no `SET` and no `DEL`. The `%R~` pattern also blocks a write command that a changed list adds. The read path of Renovate deletes an entry that it cannot decode (`base.ts:L111-L119`). With a read-only user, that `DEL` fails, and Renovate logs it at debug level.
 - The `@connection` category also contains `CLIENT` (https://valkey.io/topics/acl/, accessed 2026-11-28). Thus Plumbline grants single commands, not the category.
 
 ### Read-only rules
@@ -306,7 +309,7 @@ Rule 2 follows ADR-009 and P1 §6.2. It adds `allowPlugins`, because that option
 
 Code that a job runs can read the Valkey password of the job. Examples are an allowed command, an unsafe execution, or a Python source build during an artifact update. The code runs as the same user as Renovate and can read `/proc/<pid>/environ` (r2 §5). With a read-and-write user, it can write false entries for the other repositories of the domain, for example a false digest. Kata does not stop this (r3 §6). The per-job user limits the password to the life of the job. The owner accepts this risk inside one trust domain (Q6 default, owner-decisions.md). [Section 11.7](11-security.md) records it.
 
-Sources: owner-decisions.md (Q6); ADR-008; ADR-009; ADR-013; ADR-016; r2 §5, §6.a, §8.2; r3 §6; P1 §6.2; P2 §6.2; J §4.4; `renovate/lib/util/cache/package/impl/redis.ts:L24-L26`, `:L64`, `:L138-L167`; `renovate/lib/util/cache/package/impl/base.ts:L75-L77`, `:L111-L119`; `renovate/package.json:L180`; `renovate/lib/config/options/index.ts:L1273-L1279`; `@redis/client` 6.3.1 `dist/lib/client/index.js:L523-L625` (npm tarball, read 2026-11-28); https://valkey.io/topics/acl/ (accessed 2026-11-28).
+Sources: owner-decisions.md (Q6); ADR-008; ADR-009; ADR-013; ADR-016; ADR-036; r2 §5, §6.a, §8.2; r3 §6; P1 §6.2; P2 §6.2; J §4.4; `renovate/lib/util/cache/package/impl/redis.ts:L24-L26`, `:L64`, `:L138-L167`; `renovate/lib/util/cache/package/impl/base.ts:L75-L77`, `:L111-L119`; `renovate/package.json:L180`; `renovate/lib/config/options/index.ts:L1273-L1279`; `@redis/client` 6.3.1 `dist/lib/client/index.js:L523-L625` (npm tarball, read 2026-11-28); https://valkey.io/topics/acl/ (accessed 2026-11-28).
 
 ## 6.4 Key schema
 
@@ -364,9 +367,11 @@ The values are design decisions of r2 §8.4. The measurement of Section 6.10 tun
 | --- | --- | --- | --- | --- | --- |
 | `immutable` | `github.com/<o>/<r>/releases/download/<tag>/<file>`, `nodejs.org/dist/v<x>/...`; Go `@v/<ver>.zip`, `.mod`, `.info` (Phase 1b) | 30 days | Revalidate with `ETag` or `Last-Modified` | 30 days | 5 min |
 | `index` | `containerbase.github.io/...`, `nodejs.org/dist/index.json`; Go `@v/list`, `@latest` (Phase 1b) | 5 min | Revalidate | 1 hour | 5 min |
-| `osv` | `osv-offline.zip` through `releases/latest/download`; the OSV export `<ECOSYSTEM>/all.zip` of the `remediate` scan (Section 6.6) | 1 hour | Revalidate | 24 hours, below `OSV_OFFLINE_MAX_AGE` `1d` | Not stored |
+| `osv` | `osv-offline.zip` through `releases/latest/download`; the OSV export `<ECOSYSTEM>/all.zip` of the `remediate` scan (Section 6.6) | 1 hour | Revalidate | 23 hours: 24 hours after the store, below `OSV_OFFLINE_MAX_AGE` `1d` | Not stored |
 | `pass` | Other paths of an allowlisted host | Not stored | — | — | Not stored |
 | `metadata` (Phase 2 only) | Packuments, PyPI simple, sparse crates index, `maven-metadata.xml`, Helm `index.yaml` | 5 min | Revalidate | 1 hour | 5 min |
+
+The `stale-if-error` time of an entry is its fresh time plus the `stale-if-error` value of its class, for each class. (Design decision, ADR-036.)
 
 `depot-http` never stores answers from `api.github.com`, Git transport, token endpoints, credentialed requests or `POST` requests (r2 §8.4). It uses its class values for freshness. It does not use the upstream `max-age`, because many registries send weak or no cache headers (r2 §6.b). It always obeys `Cache-Control: no-store` and `private` (rule I6).
 
@@ -403,7 +408,7 @@ Renovate keeps its HTTP cache entries in the file for `httpCacheTtlDays`, defaul
 - L2: the admin API deletes one URL or one host (Section 6.6). The extension operation is `POST /plumbline/v1/depot/purge`.
 - L3: the roll back of Section 6.2, or a delete of all generations of one repository with `DELETE /plumbline/v1/repos/{orgRepo}/-/repo-cache` (Section 7.4).
 
-Sources: ADR-003; ADR-009; ADR-021; r2 §2.2, §6.a, §6.b, §7.1, §7.2, §7.4, §8.4; P1 §6.4; P2 §3, §6.4; Renovate spec Sections 2.27, 10.2, 10.3; `renovate/lib/config/options/index.ts:L3471-L3477`, `:L3480-L3489`, `:L3969-L3974`; the code lines in the L1 table.
+Sources: ADR-003; ADR-009; ADR-021; ADR-036; r2 §2.2, §6.a, §6.b, §7.1, §7.2, §7.4, §8.4; P1 §6.4; P2 §3, §6.4; Renovate spec Sections 2.27, 10.2, 10.3; `renovate/lib/config/options/index.ts:L3471-L3477`, `:L3480-L3489`, `:L3969-L3974`; the code lines in the L1 table.
 
 ## 6.6 depot-http
 
@@ -421,9 +426,29 @@ The mirror maps `/m/<host>/<path>?<query>` to `https://<host>/<path>?<query>`. T
 - `depot-http` keeps the escaped path and the query byte for byte. It does not decode `%2F` or other escapes.
 - A host that is not on the allowlist gets `403` with the JSON body `{"error":"host-not-allowed"}`.
 - A mirror request with `Authorization`, `Cookie`, `Proxy-Authorization` or `Private-Token` gets `400` with the JSON body `{"error":"credentials-not-allowed"}`. `depot-http` never sends a credential to a mirror upstream (ADR-030).
-- Methods other than `GET` and `HEAD` get `405`.
+- Methods other than `GET` and `HEAD` get `405` with `{"error":"method-not-allowed"}`.
+- Until milestone M5, each `/mc/` path gets `404`. The Merge Confidence proxy of Section 6.12 comes in M5 ([Section 13.4](13-testing-milestones.md)). The loader gives a warning for `depot.mergeConfidence.enabled: true` before M5 ([Section 9.8](09-configuration.md)). (Design decision, ADR-036.)
 
-`/readyz` on port 8443 answers `200` when the store directory is writable and the index of the store is loaded. It sends no data.
+Each refusal and each error of `depot-http` has a JSON body `{"error":"<code>"}` with `Content-Type: application/json`. These are all codes (design decision, ADR-036):
+
+| Code | Status | Cause |
+| --- | --- | --- |
+| `host-not-allowed` | `403` | The host is not on the allowlist. |
+| `path-not-allowed` | `403` | No rule matches the path, and the host entry has `otherPaths: refuse`. |
+| `credentials-not-allowed` | `400` | The request has a credential header. |
+| `method-not-allowed` | `405` | The method is not `GET` or `HEAD` (mirror), or not the method of the admin call. |
+| `upstream-address-refused` | `502` | The address guard refused the upstream address. |
+| `redirect-not-allowed` | `502` | A redirect goes to a host that the entry does not allow, or not to `https`. |
+| `too-many-redirects` | `502` | The chain has more than `depot.http.redirectMaxHops` redirects. |
+| `upstream-error` | `502` | The upstream connection or TLS failed, or the upstream sent a `5xx`, outside `stale-if-error`. |
+| `upstream-timeout` | `504` | An upstream timeout, outside `stale-if-error`. |
+| `budget-exceeded` | `429` | The wait over the budget reached `depot.http.maxQueueWait`. The answer has `Retry-After`. |
+| `invalid-body` | `400` | The body of an admin call does not pass the checks of "Admin API and deletion". |
+| `unauthorized` | `401` | An admin call without a valid token. |
+
+`/readyz` on ports 8443 and 9090 answers `200` only when all of these are true: the store directory is writable, the index of the store is loaded, the TLS certificate is loaded, and the process does not stop. Else it answers `503` with the plain body `not ready`, or `store unavailable` when the store directory is not writable. It sends no data ([Section 7.10](07-api-reporting-events.md); design decision, ADR-036).
+
+After `SIGTERM`, `depot-http` does the steps of the api role: readiness goes off; the listeners accept new connections for min(5 s, `server.shutdownGrace`/4); then they drain the open requests until `server.shutdownGrace` after `SIGTERM` ([Section 10.1](10-operations.md)). The chart derives `terminationGracePeriodSeconds` of `depot-http` in the same way as for the api role ([Section 10.9](10-operations.md)). (Design decision, ADR-036.)
 
 The TLS certificate names are `depot-http.plumbline.svc`, `depot-http.plumbline.svc.cluster.local` and the Pod names of the headless Service `depot-http-headless` (Q14 default; ADR-027; [Section 11.8](11-security.md)).
 
@@ -521,14 +546,17 @@ flowchart TD
 5. Else, join the single flight of the key. The leader of the flight takes a budget token, then sends the upstream `GET`. For a stale entry, the leader adds `If-None-Match` and `If-Modified-Since` with the stored validators. Each other member of the flight counts `coalesced`.
 6. A `304` refreshes the fresh time of the entry. Count `revalidated`.
 7. A `200` goes to a temporary file. After the full body is on disk, `depot-http` renames the file into the store. Count `miss`. A `404` or `410` becomes a negative entry for 5 minutes. "Single flight" gives the rule for an answer that `depot-http` does not store.
-8. An upstream error, a timeout or a `5xx` answer serves the old entry if it is inside `stale-if-error`. Count `stale`. Else answer `502`, or `504` for a timeout. Count `error` ([Section 10.4](10-operations.md)).
+8. An upstream error, a timeout or a `5xx` answer serves the old entry if it is inside `stale-if-error`. Count `stale`. Else answer `502`, or `504` for a timeout. Count `error` ([Section 10.4](10-operations.md)). A budget refusal (`429` `budget-exceeded`) counts in `plumbline_depot_http_requests_total` with result `refused`. (Design decision.)
 9. A `429` or `403` from upstream goes to the client with its `Retry-After` header. `depot-http` does not store it.
+10. Each other upstream status (for example `400`, `401` or `451`) goes to the client unchanged. `depot-http` does not store it. The key gets the mark `uncacheable` for 60 s (see "Single flight"). Count `bypass`. (Design decision, ADR-036.)
 
 `depot-http` serves stored bodies with the Go function `http.ServeContent`. Thus it answers `Range`, `If-None-Match` and `If-Modified-Since` of the client from the stored file. (Design decision.) It adds the header `X-Plumbline-Depot` with the result word. It never stores and never forwards `Set-Cookie`.
 
-A `HEAD` request uses the `GET` entry. A `HEAD` miss goes upstream as `HEAD`. `depot-http` does not store its answer.
+A `HEAD` request uses the `GET` entry. A `HEAD` miss goes upstream as `HEAD`. A `HEAD` of a stored entry that is not fresh also goes upstream as `HEAD`; an upstream error, a timeout or a `5xx` serves the entry inside `stale-if-error` (step 8). (Design decision.) `depot-http` does not store its answer.
 
 Upstream requests carry only these headers: `Accept` (from the client), `User-Agent: plumbline/<version>` (ADR-019), and the validators of step 5. Thus no mirror request carries a credential (rule I7, ADR-030). The Go client decodes `gzip` answers. `depot-http` stores the decoded body.
+
+The host label of `plumbline_depot_http_upstream_requests_total` is the allowlist entry host. A redirect hop counts under the entry host. (Design decision.)
 
 ### Store rules
 
@@ -538,12 +566,12 @@ Upstream requests carry only these headers: `Accept` (from the client), `User-Ag
 - The class of the path is not `pass`.
 - The status is `200`, or `404` or `410` in a class with negative entries.
 - The answer has no `Cache-Control: private` and no `no-store`.
-- The body is at most `depot.http.maxObjectBytes` (initial 1 GiB). `depot-http` sends a larger body to the client and does not store it. The result is `bypass`.
+- The body is at most `depot.http.maxObjectBytes` (initial 1 GiB) and at most `depot.http.cacheMaxBytes`. `depot-http` sends a larger body to the client and does not store it. The result is `bypass`. The LRU does not delete entries for a body that it cannot store. (Design decision.)
 
 ### Single flight
 
 - Each replica has one flight for each key, with `golang.org/x/sync/singleflight` (ADR-002).
-- Waiters wait until the leader commits the body, fails, or gets an answer that `depot-http` does not store. After a commit, each waiter reads the stored file. After a failure, each waiter gets the error of the leader.
+- Waiters wait until the leader commits the body, fails, or gets an answer that `depot-http` does not store. The leader also serves its own client only after the commit. (Design decision: no copy of the body to the leader client during the download in M2. Tests D2 and T11 can change this.) After a commit, each waiter reads the stored file. After a failure, each waiter gets the error of the leader.
 - `depot-http` does not store the answer of the leader in these cases: `Cache-Control: no-store` or `private`, a body above `maxObjectBytes`, a `429` or `403` that passes to the client, and a disk write failure. Then each waiter sends its own upstream request under the host budget (ADR-030).
 - After such an answer, the key gets the mark `uncacheable` in memory for 60 s (initial). During that time, each request for the key skips single flight and sends its own upstream request under the host budget.
 - A body above `maxObjectBytes` with a `Content-Length`: the leader makes no temporary file. It streams the body to its client.
@@ -558,14 +586,24 @@ Upstream requests carry only these headers: `Accept` (from the client), `User-Ag
 - Each target must use `https`. Its host must be the host of the entry itself, or a host in `redirectTargets` of the entry.
 - Example: on 2026-11-28, `https://github.com/renovatebot/osv-offline/releases/latest/download/osv-offline.zip` answered `302` to `https://github.com/renovatebot/osv-offline/releases/download/<tag>/osv-offline.zip`. That URL answered `302` to `https://release-assets.githubusercontent.com/github-production-release-asset/...` (two `HEAD` requests, 2026-11-28). Thus the OSV download needs two hops, and the first hop stays on `github.com`.
 - `depot-http` stores the body of the last target under the key of the original URL (Section 6.4).
-- For a revalidation, `depot-http` sends the original request again and follows the new redirect. It adds the stored validators to the last request of the chain.
+- For a revalidation, `depot-http` sends the original request again and follows the new redirect. It adds the stored validators only to the request whose URL, without its query, is the stored final URL. If the redirect did not change, this is the last request of the chain. A `304` answer to another request of the chain is an upstream error (step 8). (Design decision.)
 - For a `pass` request, `depot-http` returns the redirect to the client unchanged. (Inference: the client then goes to the target direct, through the public TCP 443 egress of ADR-010.)
 
 ### Upstream address guard
 
 `depot-http` resolves each upstream name. It refuses a connection to an internal or metadata address in the dial step, after the DNS answer. This step blocks a DNS answer that changes between the check and the connection. Renovate spec Section 5.8 gives the lists. The internal ranges are `0.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `224.0.0.0/4`, `::`, `::1`, `fc00::/7` and `fe80::/10`. `depot-http` also refuses the cloud metadata addresses of that section. A refusal gives `502` with `{"error":"upstream-address-refused"}`.
 
-`depot-http` always verifies the TLS certificates of upstreams with the system CA store. No setting turns this off. Plumbline does not offer EE-235 (design.md D.1).
+`depot-http` always verifies the TLS certificates of upstreams. It uses the client HTTPS options of [Section 11.8](11-security.md): the system CA store, plus the CAs of the key `ca`. No setting turns the verification off. Plumbline does not offer EE-235 (design.md D.1).
+
+`depot-http` ignores the variables `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`. It always dials the upstream direct, through the address guard. Thus a proxy cannot skip the guard. (Design decision, ADR-036.)
+
+The upstream timeouts are these:
+
+- `depot.http.upstreamConnectTimeout` (initial 10 s): the TCP connection and the TLS handshake.
+- `depot.http.upstreamHeaderTimeout` (initial 30 s): the time from the request to the response headers.
+- `depot.http.upstreamIdleTimeout` (initial 60 s): the longest time without body bytes during a download. A longer time ends the download as a timeout (`504`, or `stale` inside `stale-if-error`). The same value is the idle time of a kept upstream connection. (Design decision, ADR-036.)
+
+Only test code can replace the dialer, the root CAs and the resolver of the upstream client, with options of the Go code. No configuration key and no build tag does this. The tests of the default guarded dialer use the default dialer (design decision, ADR-036).
 
 ### Per-host budgets
 
@@ -580,12 +618,16 @@ Upstream requests carry only these headers: `Accept` (from the client), `User-Ag
 
 | Call | Body | Result |
 | --- | --- | --- |
-| `GET /admin/v1/stats` | — | JSON `{"hosts": {"<host>": <counts>}, "total": <counts>}`. `<counts>` is `{"entries": <n>, "bytes": <n>, "hit": <n>, "miss": <n>, "error": <n>}`: the entry count, the stored bytes, and the hit, miss and error counts since the start. |
-| `POST /admin/v1/purge` | `{"url": "https://nodejs.org/dist/index.json"}` or `{"host": "nodejs.org"}` | Deletes the entries of the URL or the host. JSON `{"deleted": <n>}`. |
+| `GET /admin/v1/stats` | — | JSON `{"hosts": {"<host>": <counts>}, "total": <counts>}`. `<counts>` is `{"entries": <n>, "bytes": <n>, "hit": <n>, "miss": <n>, "error": <n>}`: the entry count, the stored bytes, and the hit, miss and error counts since the start. `hit` counts the results `hit`, `revalidated`, `coalesced`, `negative` and `stale`, as the hit ratio of Section 6.10. `miss` counts `miss`. `error` counts `error`. |
+| `POST /admin/v1/purge` | `{"url": "https://nodejs.org/dist/index.json"}` or `{"host": "nodejs.org"}` | Deletes the entries of the URL (each `varyHash` variant) or the host. JSON `{"deleted": <n>}`. |
+
+The purge body has exactly one of the keys `url` and `host`. An unknown key, both keys or no key gives `400` `invalid-body`. `url` is an absolute `https` URL with a host, without user information and without a fragment. `depot-http` normalizes it to the key of Section 6.4. `host` is a lowercase DNS name without a port, and not an IP address. The host does not have to be on the current allowlist. Thus the owner can delete the entries of a removed host. (Design decision, ADR-036.)
 
 Each admin call has the header `Authorization: Bearer <admin token>`. The admin token file `depot.http.adminTokenFile` can have two lines. `depot-http` accepts each line. `plumbline-api` sends line 1. Thus the owner can change the token without a failed call (ADR-034). A call without a valid token gets `401`.
 
 The chart has a second, headless Service for the replicas (ADR-027). `depot.http.replicaService` gives its name, default `depot-http-headless`. `plumbline-api` and the controller read its DNS records to find each replica. They then call each replica by its Pod name, for example `depot-http-0.depot-http-headless.plumbline.svc`. `depot.http.adminUrl` stays the load-balanced URL for a call that needs only one replica.
+
+The Pod names have the fixed prefix `depot-http`, the name of the StatefulSet (ADR-019). The namespace is the second DNS label of the host of `depot.http.adminUrl`. The admin port comes from `depot.http.adminUrl`, and the mirror port from `depot.http.url`. CHK-23 checks the host form `<service>.<namespace>.svc` or `<service>.<namespace>.svc.cluster.local` ([Section 9.8](09-configuration.md)). The chart refuses a value of `config.depot.http.replicaService` other than `depot-http-headless`. (Design decision, ADR-036.)
 
 These rules make the replica set complete:
 
@@ -593,21 +635,22 @@ These rules make the replica set complete:
 - The expected set is the StatefulSet ordinals `depot-http-0` to `depot-http-(N-1)`. N is the key `depot.http.replicas`, with the default 2 ([Section 9.2](09-configuration.md)). The chart sets it from the chart value `depotHttp.replicas`.
 - A replica of the expected set without a DNS record, or without an answer, counts as failed.
 
-A purge call and a stats call go to each replica. Thus a deletion reaches both stores. If a replica of the expected set fails, the extension API answers `502` with the code `depot-partial` and the result of each replica ([Section 7.4](07-api-reporting-events.md)). The caller can send the call again, because a purge has the same effect each time. The extension API gives the admin call to users with the `admin` role. `plumbline-api` writes an audit record for each deletion.
+A purge call and a stats call go to each replica. Thus a deletion reaches both stores. If a replica of the expected set fails, the extension API answers `502` with the code `depot-partial` and the result of each replica ([Section 7.4](07-api-reporting-events.md)). The caller can send the call again, because a purge has the same effect each time. The extension API gives the admin call only to callers with the grant `system` (Section 7.4). `plumbline-api` writes an audit record for each deletion.
 
 ### Storage and eviction
 
 - Each replica has one Longhorn PVC, initial size 20 GiB. The store limit `depot.http.cacheMaxBytes` is initial 16 GiB.
 - Each entry is one body file and one metadata file. The metadata holds the key, the original URL and the status. It also holds the stored headers `Content-Type`, `ETag` and `Last-Modified`. The last fields are the store time, the fresh time, the `stale-if-error` time, the size and the SHA-256 of the body.
+- The metadata also holds the final URL of the redirect chain, without its query. A signed redirect URL carries a token in its query, so the store keeps no query. (Design decision.)
 - The file name is the hex SHA-256 of the key, under a directory with its first two hex digits.
-- At start, `depot-http` loads the index from the metadata files.
+- At start, `depot-http` loads the index from the metadata files. It also deletes each file in an entry directory that is not a file of a loaded entry. (Design decision.)
 - When the store is over its limit, `depot-http` deletes the least recently used entries. A sweep each 10 min (initial) deletes entries after their `stale-if-error` time.
 - If a write to the disk fails, `depot-http` serves the answer without a store and counts `bypass`.
 
 ### Go interfaces
 
 ```go
-package depothttp
+package httpcache
 
 // Class is the TTL class of a path rule.
 type Class string
@@ -649,7 +692,7 @@ type Budget interface {
 }
 ```
 
-Sources: ADR-002; ADR-009; ADR-010; ADR-019; ADR-021; ADR-027; ADR-030; ADR-034; I-04; SP-05; Section 4.11, Section 7.1, Section 7.4; r2 §2.5, §2.6, §3, §4, §6.d, §7.2, §7.5, §7.6, §8.1 to §8.5, §8.8, §9; P1 §6.5; P2 §6.5; P3 §6.1, §10.6; J §4.3; Renovate spec Section 5.8; `renovate/lib/util/http/rate-limits.ts:L7-L24`; `renovate/lib/util/http/http.ts:L234`; `containerbase/base:docs/custom-registries.md:L32-L41` (accessed 2026-11-28).
+Sources: ADR-002; ADR-009; ADR-010; ADR-019; ADR-021; ADR-027; ADR-030; ADR-034; ADR-036; I-04; SP-05; Section 4.11, Section 7.1, Section 7.4; r2 §2.5, §2.6, §3, §4, §6.d, §7.2, §7.5, §7.6, §8.1 to §8.5, §8.8, §9; P1 §6.5; P2 §6.5; P3 §6.1, §10.6; J §4.3; Renovate spec Section 5.8; `renovate/lib/util/http/rate-limits.ts:L7-L24`; `renovate/lib/util/http/http.ts:L234`; `containerbase/base:docs/custom-registries.md:L32-L41` (accessed 2026-11-28).
 
 ## 6.7 Fleet rate governance
 
@@ -662,7 +705,7 @@ For each job, the controller writes host rules with limits into `config.json`. A
 | Scope | Meaning | Divisor `N` |
 | --- | --- | --- |
 | `installation` | The budget belongs to one platform installation, for example the GitHub secondary limit "No more than 100 concurrent requests" (r2 §4). | The active jobs of the installation, with the new job (ADR-009, FR-GOV-001) |
-| `egress` | The budget belongs to the egress IP address of the cluster, for example RubyGems "10 requests per second" per client IP (r2 §4). | The cluster cap (design decision, for NFR-RATE-003) |
+| `egress` | The budget belongs to the egress IP address of the cluster, for example RubyGems "10 requests per second" per client IP (r2 §4). | The setting `limits.clusterMaxJobs`, not the effective cap of ready nodes (design decision for NFR-RATE-003, ADR-036) |
 
 The formula for each job is:
 
@@ -677,8 +720,8 @@ func perJob(budget, n, ceiling int) int {
 
 A job keeps its host rules for its whole run. Thus the two scopes have these bounds:
 
-- **Installation scope.** For `C` active jobs of one installation, the sum of the limits is at most the sum of `min(16, floor(B / n))` for `n` from 1 to `C`. For `B` = 50, `C` = 2 gives 32, `C` = 6 gives 78, `C` = 9 gives 96, and `C` = 10 gives 101. (Inference: arithmetic.) Thus, with `B` = 50, the tenant cap must stay at 9 or less to meet NFR-RATE-002. Else the owner must lower `B`.
-- **Egress scope.** The divisor is the largest number of jobs that can run at the same time. Thus the sum over all jobs stays inside the budget. The exception is a floor of 0, where the formula writes 1. (Design decision: the jobs that run now are a wrong divisor here, because a job that starts first keeps a high limit.)
+- **Installation scope.** For `C` active jobs of one installation, the sum of the limits is at most the sum of `max(1, min(16, floor(B / n)))` for `n` from 1 to `C`. For `B` = 50, `C` = 2 gives 32, `C` = 6 gives 78, `C` = 9 gives 96, and `C` = 10 gives 101. (Inference: arithmetic.) Thus, with `B` = 50, the tenant cap must stay at 9 or less to meet NFR-RATE-002. Else the owner must lower `B`.
+- **Egress scope.** The divisor is the largest number of jobs that can run at the same time: the setting `limits.clusterMaxJobs`. Thus the sum over all jobs stays inside the budget. The exception is a floor of 0, where the formula writes 1. (Design decision: the jobs that run now are a wrong divisor here, because a job that starts first keeps a high limit.)
 
 Renovate rules for these host rules:
 
@@ -686,7 +729,7 @@ Renovate rules for these host rules:
 - A host rule can lower the concurrency limit, but it cannot raise it above the default of the host. The default is 16 for most hosts and 999 for `registry.npmjs.org` (Renovate spec Section 5.8; `renovate/lib/util/http/rate-limits.ts:L7-L24`, `:L71-L97`).
 - A `maxRequestsPerSecond` value applies only if it gives a longer interval than the default of Renovate (Renovate spec Section 5.8). The defaults are 125 ms for `rubygems.org` and 1000 ms for `https://crates.io/api/` (`rate-limits.ts:L27-L50`, `:L99-L121`).
 - A host rule with a host name in `matchHost` also matches each subdomain (`renovate/lib/util/host-rules.ts:L673-L685`). Thus a rule for `crates.io` also slows `index.crates.io` and `static.crates.io`. Plumbline writes the budget rule of crates.io for `https://crates.io/api/`, the scope of the Renovate default. (Design decision.)
-- `maxRequestsPerSecond` has the type `integer` (`renovate/lib/config/options/index.ts:L3382-L3390`). The documentation states: "Fractional values are allowed, e.g. `0.25` means 1 request per 4 seconds" (`renovate/docs/usage/configuration-options.md:L2538-L2543`). The code agrees: the check of an `integer` option accepts any number that is not negative (`renovate/lib/config/validation-helpers/utils.ts:L36-L62`), and the throttle interval is `Math.ceil(1000 / maxRequestsPerSecond)` ms (`rate-limits.ts:L102-L105`). No run of the pinned CLI tested a fractional value. Until the fractional test of [Section 13.2](13-testing-milestones.md) passes, Plumbline writes only integers.
+- `maxRequestsPerSecond` has the type `integer` (`renovate/lib/config/options/index.ts:L3382-L3390`). The documentation states: "Fractional values are allowed, e.g. `0.25` means 1 request per 4 seconds" (`renovate/docs/usage/configuration-options.md:L2538-L2543`). The code agrees: the check of an `integer` option accepts any number that is not negative (`renovate/lib/config/validation-helpers/utils.ts:L36-L62`), and the throttle interval is `Math.ceil(1000 / maxRequestsPerSecond)` ms (`rate-limits.ts:L102-L105`). No run of the pinned CLI tested a fractional value. Until the fractional test of [Section 13.2](13-testing-milestones.md) passes, Plumbline writes only integers. A release constant of the controller turns the fractional value on. It belongs to the pinned CLI. The change that records the pass of SP-19 on the pinned CLI sets the constant. No configuration key sets it. (Design decision, ADR-036.)
 
 Initial budgets:
 
@@ -718,6 +761,8 @@ Example (coderpunch, initial values):
 }
 ```
 
+The controller sets the gauge `plumbline_host_rule_value{host,option}` at each job build from these values. The label `host` is the host name of `matchHost`, for example `crates.io` for `https://crates.io/api/` ([Section 10.4](10-operations.md)). A check job sets no value. (Design decision, ADR-036.)
+
 ### GitHub rate-limit snapshots and the dispatch hold
 
 The controller keeps one snapshot of `GET /rate_limit` for each organization (EE-013). GitHub documents: "Calling this endpoint does not count against your primary rate limit, but it can count against your secondary rate limit" (https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api, accessed 2026-11-28; r2 §4). The controller uses its own cached installation token for the call (`prototype:internal/ghapp/ghapp.go:L233-L250`).
@@ -725,9 +770,9 @@ The controller keeps one snapshot of `GET /rate_limit` for each organization (EE
 | Behavior | Mend EE (`renovate-ce-ee/docs/configuration-options.md:L454-L499`) | Plumbline |
 | --- | --- | --- |
 | Switch | `MEND_RNV_GITHUB_RATE_LIMIT_MONITORING_ENABLED`, default `false` | `PLUMBLINE_GITHUB_RATE_LIMIT_MONITORING_ENABLED`, default `true` (the hold needs it, and the call costs no primary budget) |
-| Snapshot refresh | At dispatch, if the snapshot is absent or older than `MEND_RNV_GITHUB_RATE_LIMIT_STALE_AFTER` (default `10m`) | The same. Also after each job end, and each 5 min (initial) while a hold applies ([Section 10.1](10-operations.md)). M1 has no hold and no refresh at dispatch: it refreshes each organization one time each `rateLimits.github.staleAfter` ([Section 13.4](13-testing-milestones.md)). (Design decision.) |
+| Snapshot refresh | At dispatch, if the snapshot is absent or older than `MEND_RNV_GITHUB_RATE_LIMIT_STALE_AFTER` (default `10m`) | The same. Also after each job end, and each 5 min while a hold applies ([Section 10.1](10-operations.md)). There is no other periodic refresh. (Design decision, ADR-036.) |
 | Low threshold | Warning when the percentage of `core` that remains is at or below `MEND_RNV_GITHUB_RATE_LIMIT_LOW_PERCENT` (default `10`; `10` or `10%`) | `PLUMBLINE_GITHUB_RATE_LIMIT_LOW_PERCENT`, same default and forms. The warning has the EE fields: `orgName`, `installationId`, `limit`, `used`, `remaining`, `reset`, `remainingPercent`, `thresholdPercent`. |
-| Effect | Warning only. "A failed rate limit request does not block job dispatch." | Hold of the organization while `core` or `graphql` is at or below the threshold. A failed request does not block dispatch. `PLUMBLINE_GITHUB_RATE_LIMIT_HOLD_ENABLED=false` gives the EE behavior. |
+| Effect | Warning only. "A failed rate limit request does not block job dispatch." | Hold of the organization while `core` or `graphql` is at or below the threshold. A failed request does not block dispatch. `PLUMBLINE_GITHUB_RATE_LIMIT_HOLD_ENABLED=false` gives the EE behavior: no low hold and no secondary hold. |
 | Storage | One snapshot for each organization | `rate_limit_snapshot(org_id, snapshot jsonb, updated_at)` (P2 §3). `snapshot` keeps `resources` and `rate` as GitHub returns them. This is the shape of `GitHubRateLimitSnapshot` (OA:L3029-L3045). |
 | API | `/api/v1/orgs/-/rate-limit` and `/api/v1/orgs/{org}/-/rate-limit` | The same operations (EE-139, EE-140, EE-155; [Section 7.3](07-api-reporting-events.md)). `isStale` means older than the stale-after setting (U-51). |
 
@@ -768,13 +813,21 @@ UPDATE org
    AND (o.rate_hold_until IS NULL OR o.rate_hold_until <= now())
 ```
 
-The hold applies to all job reasons, also to user actions (FR-GOV-004). The controller logs each hold with the EE fields and the reason (`low-core`, `low-graphql` or `secondary`). The dispatch gate of the hold is `rate-hold` ([Section 10.4](10-operations.md)). On GitHub, one organization has one installation. Thus the hold of the organization is the hold of the installation.
+The hold applies to all job reasons, also to user actions (FR-GOV-004). The controller logs each hold with the message `rate-limit hold`, the base fields `org` and `job_id` (where a job caused it) of [Section 10.6](10-operations.md), and the reason (`low-core`, `low-graphql` or `secondary`). The low-budget warning keeps the EE fields of the table above. The dispatch gate of the hold is `rate-hold` ([Section 10.4](10-operations.md)). On GitHub, one organization has one installation. Thus the hold of the organization is the hold of the installation. Version 1 keeps the hold for each organization. M7 can change this for platforms where one organization has more installations. (Design decision, ADR-036.)
+
+The refresh has these rules (design decision, ADR-036):
+
+- **At dispatch.** Before a claim, the dispatcher reads the snapshot of each organization that has a due `pending` entry and a snapshot that is absent or older than `rateLimits.github.staleAfter`. Each call has a deadline of 10 s. One pass reads at most 10 organizations: first those without a snapshot, then the oldest snapshots (a constant of the code; design decision). An organization in the wait after a failed call (below) sends no call and does not count against the 10. A failed call keeps the last snapshot and does not block the claim (Section 6.9).
+- **After each job end.** The controller reads the snapshot after the conclude of the job, without a wait. One call for each organization runs at a time. A second request during a call joins it. A job end never waits for the call.
+- **During a hold.** Each 5 min (a constant of the code), the controller reads the snapshot of each held organization. A timer at the earliest `rate_hold_until` wakes the dispatcher.
+- **After a failed call.** The controller sends no `GET /rate_limit` for that organization until the wait ends. The wait ends at the reset time of a rate-limit answer (`retry-after`, else `x-ratelimit-reset`), or 1 min after any other failure (a constant of the code). The wait applies to each refresh above and to the measurement of Section 6.10. A good answer ends the wait. A skipped call is not logged. (Design decision, ADR-036.)
+- **Switches.** `rateLimits.github.monitoringEnabled: false` turns off the snapshots and the low hold. The secondary hold stays. `rateLimits.github.holdEnabled: false` turns off the low hold and the secondary hold. At the start of each leader term with this value, the controller removes the stored holds of all organizations in one fenced write (`UPDATE org SET rate_hold_until = NULL WHERE rate_hold_until IS NOT NULL`). Thus a hold written before the change does not hold dispatch. (Design decision, ADR-036.) `rateLimits.github.secondaryHold: 0s` turns off only the secondary hold.
 
 ### Secondary limits
 
 GitHub states for a secondary limit: honor `retry-after`. Without it, wait until `x-ratelimit-reset` if `x-ratelimit-remaining` is `0`, else "wait for at least one minute before retrying" (https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api, accessed 2026-11-28; r2 §4). Renovate turns a secondary-limit `403` into `rate-limit-exceeded` (`renovate/lib/util/http/github.ts:L153-L198`). The repository result is then `rate-limit-exceeded` (`renovate/lib/workers/repository/error.ts:L179-L183`). The ingest of `plumbline-api` writes this result into `job_result.cli_result` (I-08). The source is the field `result` of the CLI line `Repository finished` (`renovate/lib/workers/repository/index.ts:L229-L239`; [Section 7.6](07-api-reporting-events.md)). The value is the constant `PLATFORM_RATE_LIMIT_EXCEEDED` (`renovate/lib/constants/error-messages.ts:L16`). The CLI gives the same value for the abuse-detection `403` and for a primary-limit `403` (`renovate/lib/util/http/github.ts:L153-L159`, L171-L198). Thus, Plumbline uses the reason `secondary` for all three cases. For a primary limit, the snapshot after the job can make the hold longer.
 
-When the controller reads `cli_result = 'rate-limit-exceeded'`, it holds the organization for `rateLimits.github.secondaryHold` (initial 5 min), with the reason `secondary`. The snapshot after the job can make the hold longer.
+When the controller reads `cli_result = 'rate-limit-exceeded'`, it holds the organization for `rateLimits.github.secondaryHold` (initial 5 min), with the reason `secondary`. The controller commits this hold before the write that frees the slot of the job (finalize or retry, [Section 3.3.7](03-data-model.md)). Thus no claim of the organization comes between the job end and the hold. (Design decision.) The snapshot after the job can make the hold longer.
 
 ### Conditional requests
 
@@ -821,19 +874,32 @@ The cold-L1 rule has these steps (r2 §7.3; ADR-009):
 
 The state lives in the memory of the leader. A new leader applies the rule one time. The cost is one short delay. (Design decision.)
 
+The rule has these details (design decision, ADR-036):
+
+- The controller keeps the cold state for each trust domain. The gate works for each tenant: a tenant is cold while one or more of its domains are cold.
+- The cold mark of step 2 covers the trust domains that a repository can reach: the domain of each installed and enabled repository of an enabled organization that is not suspended (Section 6.3). The controller marks the known domains ([Section 7.4](07-api-reporting-events.md)), then reads the repositories and makes each marked domain warm that no such repository reaches and that has no job yet. If the read fails, each known domain stays cold until its first job ends or `depot.kv.coldStart.maxWait`. A repository that becomes selectable after the mark gives a warm domain. (Design decision.)
+- The gate applies only in the dispatch passes of pools whose effective `depot.kv` is not `off`. A pool without `depot-kv` does not wait.
+- Only the active jobs of pools whose effective `depot.kv` is not `off` count as the one active job of step 3. (Design decision.)
+- With `depot.kv.coldStart.enabled: true`, all domains are cold from the start of a leader term until the first good `INFO` read.
+- "That first job" of step 4 is the one job that the dispatcher started for the domain after the cold mark. The end of a job that started before the mark does not make the domain warm.
+- A job that starts while `depot-kv` is down gets no Valkey user. It is still the job that the dispatcher started for the domain. Thus its end makes the domain warm. (Design decision.)
+- If more than one job of the domain started after the mark, the end of any of them makes the domain warm. The first good `INFO` read of a term records the `run_id` and keeps the mark of the term start. (Design decision.)
+- An attempt that ends before its Pod create does not make the domain warm. (Design decision, ADR-036.)
+- A job whose `ACL SETUSER` failed starts without `RENOVATE_REDIS_URL` (Section 6.3). It is still the job that the dispatcher started for the domain, so its end makes the domain warm. (Design decision, ADR-036.)
+
 ### Dispatch gates of the depot
 
 The gate names are those of the metric `plumbline_dispatch_held{gate}` ([Section 10.4](10-operations.md)).
 
 | Gate | Condition | Effect | Fail mode |
 | --- | --- | --- | --- |
-| `depot-http` | The controller probes `/readyz` on port 8443 of each replica each 10 s (initial). It finds the replicas through the headless Service and the expected set of Section 6.6 (ADR-027). A replica without a DNS record fails the check. The gate closes only when all replicas of the expected set fail 3 checks in a row. Thus zero answers close the gate. It opens when one replica passes one check. | No new dispatch (FR-DEPOT-012) | Closed (ADR-009) |
-| No gate: `depot-kv` down | 2 failed `INFO` reads in a row, each 30 s (initial) | Jobs start without `RENOVATE_REDIS_URL`; tenant cap times 0.5, at least 1 | Open (r2 §7.6) |
-| `depot-kv-cold` | Section above | 1 job for each domain | — |
+| `depot-http` | The controller probes `/readyz` on port 8443 of each replica each 10 s (initial). It finds the replicas through the headless Service and the expected set of Section 6.6 (ADR-027). A replica without a DNS record fails the check. The gate closes only when all replicas of the expected set fail 3 checks in a row. Thus zero answers close the gate. It opens when one replica passes one check. The gate is closed from the start of a leader term until the first round of checks ends. Each probe has a 5 s timeout. At term start each replica counts as 3 failures, so the gate opens after the first round only when a replica passed (design decision). Only the leader probes; it starts the probes at each lease take. With `depot.http.enabled`, the gate holds all pools, also a pool with `depot.http: false` (design decision, ADR-036). | No new dispatch (FR-DEPOT-012) | Closed (ADR-009) |
+| No gate: `depot-kv` down | 2 failed `INFO` reads in a row, each 30 s (initial). One good `INFO` read ends the state. | Jobs start without `RENOVATE_REDIS_URL`; tenant cap times 0.5, at least 1; no ACL reconcile (Section 6.3) | Open (r2 §7.6) |
+| `depot-kv-cold` | Section above | 1 job for each domain, only in the passes of pools with `depot-kv` | — |
 | `rate-hold` | `org.rate_hold_until` in the future | No new jobs of the organization | — |
 | `content-limit` | Table above | No new jobs of the organization | — |
 
-Sources: ADR-004; ADR-006; ADR-009; ADR-010; ADR-013; ADR-021; ADR-027; owner-decisions.md (Q16); EE-013; U-51; r2 §0, §2.2, §2.3, §2.5, §4, §7.3, §7.6, §7.7, §8.5; P1 §6.5; P2 §3, §6.5; renovate-ce-ee/docs/configuration-options.md:L454-L499; OA:L3029-L3058; Renovate spec Sections 5.8, 10.2; `renovate/docs/usage/configuration-options.md:L2418-L2419`, `:L2538-L2543`; `renovate/lib/config/options/index.ts:L3382-L3390`; `renovate/lib/config/validation-helpers/utils.ts:L36-L62`; `renovate/lib/util/http/rate-limits.ts:L7-L121`; `renovate/lib/util/host-rules.ts:L673-L685`; `renovate/lib/util/http/github.ts:L153-L198`; `renovate/lib/workers/repository/error.ts:L179-L183`; `renovate/lib/workers/repository/index.ts:L229-L239`; `renovate/lib/constants/error-messages.ts:L16`; `renovate/lib/modules/platform/github/index.ts:L1613`, `:L1869-L1872`, `:L2061-L2064`; `prototype:internal/ghapp/ghapp.go:L233-L250`; https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api, https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api, https://guides.rubygems.org/rubygems-org-rate-limits/ (accessed 2026-11-28); `rust-lang/crates.io:svelte/src/routes/data-access/+page.svelte:L112` (accessed 2026-11-28).
+Sources: ADR-004; ADR-006; ADR-009; ADR-010; ADR-013; ADR-021; ADR-027; ADR-036; owner-decisions.md (Q16); EE-013; U-51; r2 §0, §2.2, §2.3, §2.5, §4, §7.3, §7.6, §7.7, §8.5; P1 §6.5; P2 §3, §6.5; renovate-ce-ee/docs/configuration-options.md:L454-L499; OA:L3029-L3058; Renovate spec Sections 5.8, 10.2; `renovate/docs/usage/configuration-options.md:L2418-L2419`, `:L2538-L2543`; `renovate/lib/config/options/index.ts:L3382-L3390`; `renovate/lib/config/validation-helpers/utils.ts:L36-L62`; `renovate/lib/util/http/rate-limits.ts:L7-L121`; `renovate/lib/util/host-rules.ts:L673-L685`; `renovate/lib/util/http/github.ts:L153-L198`; `renovate/lib/workers/repository/error.ts:L179-L183`; `renovate/lib/workers/repository/index.ts:L229-L239`; `renovate/lib/constants/error-messages.ts:L16`; `renovate/lib/modules/platform/github/index.ts:L1613`, `:L1869-L1872`, `:L2061-L2064`; `prototype:internal/ghapp/ghapp.go:L233-L250`; https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api, https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api, https://guides.rubygems.org/rubygems-org-rate-limits/ (accessed 2026-11-28); `rust-lang/crates.io:svelte/src/routes/data-access/+page.svelte:L112` (accessed 2026-11-28).
 
 ## 6.8 Configuration that each job gets
 
@@ -878,6 +944,7 @@ The lines have these reasons:
     { "matchHost": "depot-http.plumbline.svc" },
     { "matchHost": "api.github.com", "concurrentRequestLimit": 16 },
     { "matchHost": "rubygems.org", "maxRequestsPerSecond": 1 },
+    { "matchHost": "https://crates.io/api/", "maxRequestsPerSecond": 1 },
     {
       "hostType": "merge-confidence",
       "matchHost": "https://depot-http.plumbline.svc:8443/mc/",
@@ -920,7 +987,7 @@ EE has `MEND_RNV_DISABLE_GLOBAL_AGENT` and `MEND_RNV_ENABLE_HTTP2` (both default
 
 | EE item | Plumbline |
 | --- | --- |
-| Proxy for the Server | Each role reads `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` through the Go function `http.ProxyFromEnvironment`. (Design decision.) |
+| Proxy for the Server | Each role reads `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` through the Go function `http.ProxyFromEnvironment`. (Design decision.) The upstream client of `depot-http` is the exception: it ignores these variables (Section 6.6, ADR-036). |
 | Proxy for the Worker | A pool can set `outboundProxy` with `httpProxy`, `httpsProxy` and `noProxy`. The controller writes `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` into the `env` file. It adds `.svc` and `.cluster.local` to `NO_PROXY`. It adds `RENOVATE_X_YARN_PROXY=1`, because Yarn 2 and later need it (r2 §6.b). |
 | `MEND_RNV_DISABLE_GLOBAL_AGENT` | No Plumbline name. The Go roles have no global agent. Renovate starts `global-agent` only if `HTTP_PROXY` or `HTTPS_PROXY` has a value (`renovate/lib/proxy.ts:L37-L40`; r2 §6.b). Thus a pool without `outboundProxy` has no global agent. |
 | `MEND_RNV_ENABLE_HTTP2` | A pool host rule `enableHttp2: true` (`renovate/lib/config/options/index.ts:L3362-L3370`). `enableHttp2` has no effect with a proxy (`renovate/lib/util/http/host-rules.ts:L254-L256`; Renovate spec Section 5.8). |
@@ -1011,7 +1078,7 @@ The depot switches of a pool have these meanings:
 
 The environment names follow the rule "`MEND_RNV_<SUFFIX>` becomes `PLUMBLINE_<SUFFIX>`" (ADR-016), for example `PLUMBLINE_GITHUB_RATE_LIMIT_LOW_PERCENT`. [Section 9.2](09-configuration.md) gives the environment name of each key. [Section 9.4](09-configuration.md) gives the map of the Mend names.
 
-Sources: ADR-007; ADR-009; ADR-010; ADR-016; ADR-021; ADR-023; ADR-027; I-01; C.6; EE-012; EE-231; r2 §6.b, §6.d, §7.6, §8.8, §10 Q4; P1 §6.6; P2 §6.6; P3 §6.6; r3 §5.2; Renovate spec Sections 5.2, 5.7, 5.8; renovate-ce-ee/docs/configuration-options.md:L449-L451, L535-L536; renovate-ce-ee/docs/remediate.md:L23; `renovate/lib/config/options/index.ts:L733-L744`, `:L3362-L3370`, `:L4027-L4032`; `renovate/lib/proxy.ts:L37-L40`; `renovate/lib/util/http/host-rules.ts:L254-L256`; `renovate/lib/util/exec/env.ts:L70-L75`; `containerbase/base:docs/custom-registries.md:L9-L14` (accessed 2026-11-28); `renovate/docs/usage/configuration-options.md:L3224`; `renovate/lib/workers/repository/process/vulnerabilities.ts:L60-L75`; `renovate/lib/util/stats.ts:L280`, `:L419`, `:L557`, `:L676`; `renovate/lib/util/cache/package/impl/redis.ts:L101`.
+Sources: ADR-007; ADR-009; ADR-010; ADR-016; ADR-021; ADR-023; ADR-027; ADR-036; I-01; C.6; EE-012; EE-231; r2 §6.b, §6.d, §7.6, §8.8, §10 Q4; P1 §6.6; P2 §6.6; P3 §6.6; r3 §5.2; Renovate spec Sections 5.2, 5.7, 5.8; renovate-ce-ee/docs/configuration-options.md:L449-L451, L535-L536; renovate-ce-ee/docs/remediate.md:L23; `renovate/lib/config/options/index.ts:L733-L744`, `:L3362-L3370`, `:L4027-L4032`; `renovate/lib/proxy.ts:L37-L40`; `renovate/lib/util/http/host-rules.ts:L254-L256`; `renovate/lib/util/exec/env.ts:L70-L75`; `containerbase/base:docs/custom-registries.md:L9-L14` (accessed 2026-11-28); `renovate/docs/usage/configuration-options.md:L3224`; `renovate/lib/workers/repository/process/vulnerabilities.ts:L60-L75`; `renovate/lib/util/stats.ts:L280`, `:L419`, `:L557`, `:L676`; `renovate/lib/util/cache/package/impl/redis.ts:L101`.
 
 ## 6.9 Failure behavior
 
@@ -1022,6 +1089,7 @@ Sources: ADR-007; ADR-009; ADR-010; ADR-016; ADR-021; ADR-023; ADR-027; I-01; C.
 | `depot-kv` stops during a run | Renovate read and write errors | A read error is a miss. A write error is one warning (`base.ts:L14-L20`, `:L75-L77`). The client connects again each `min(retries*100, 3000)` ms (`redis.ts:L59-L65`). | The job continues without cache | `PlumblineDepotKvDown` |
 | `depot-kv` restart | New `run_id` | The controller creates the users of active jobs again. It reads each password from the job Secret and sends only its SHA-256 hash (Section 6.3). Then the cold-L1 rule applies. | Short slow start | — |
 | `depot-kv` memory full | `evicted_keys` grows | `allkeys-lru` deletes old keys | Lower hit ratio | `PlumblineDepotKvEvictions` |
+| `ACL SETUSER` fails at dispatch | Error of the admin connection | Fail open: the job starts without `RENOVATE_REDIS_URL` (Section 6.3) | Cold file cache in the VM for this job | — (`plumbline_depot_kv_acl_operations_total{op="create",result="error"}`) |
 | Read-only user writes | `NOPERM` | Renovate logs one warning | None | — |
 | `depot-http` down | `/readyz` of all replicas fails 3 times in a row (Section 6.7) | Fail closed: no new dispatch (FR-DEPOT-012) | A job that runs can fail a tool install or the OSV download. The next schedule runs it again. | `PlumblineDepotHttpDown` |
 | One `depot-http` replica down | Service endpoints; the probe of each replica of the expected set, also a replica without a DNS record | The other replica serves. The gate stays open. A purge or stats call of the extension API gets `502` `depot-partial` (Section 6.6). | The other replica can fetch an object again | — |
@@ -1082,6 +1150,7 @@ The catalogue of Section 10.4 also has these metrics for the depot:
 Rules for the labels:
 
 - `host` is a lowercase DNS name. Each process keeps at most 100 distinct `host` values (initial). It counts other hosts as `other`.
+- For `plumbline_host_rule_value`, the allowed `host` values are the hosts of `depot.http.hosts`, `api.github.com`, `github.com` and the host names of `rateLimits.hostBudgets`. Each other host is `other` ([Section 10.4](10-operations.md), ADR-036).
 - `registry_host` is the host of the registry URL, not the full URL.
 - The metrics carry no repository label. PostgreSQL keeps the request counts for each job (next section).
 
@@ -1115,7 +1184,7 @@ Containerbase and `osv-offline` downloads do not use the HTTP layer of Renovate.
 | L2 | Hit ratio of `depot-http` for each upstream host | The rule `plumbline:depot_http_hit_ratio:rate1h` after this table |
 | L1 | Hit ratio for each registry host | `hit / (hit + miss)` of `plumbline_job_datasource_cache_total` |
 | L1 | Hit ratio of Valkey | `keyspace_hits / (keyspace_hits + keyspace_misses)` |
-| L3 | Share of GitHub requests that reused a `304` | `plumbline_job_http_revalidated_total{host="api.github.com"} / plumbline_job_upstream_requests_total{host="api.github.com"}` |
+| L3 | Share of GitHub requests that reused a `304` | The rule `plumbline:job_github_revalidated_ratio:rate1h` after this table |
 
 ```yaml
 groups:
@@ -1136,9 +1205,14 @@ groups:
           sum by (registry_host) (rate(plumbline_job_datasource_cache_total{action="hit"}[1h]))
           /
           sum by (registry_host) (rate(plumbline_job_datasource_cache_total{action=~"hit|miss"}[1h]))
+      - record: plumbline:job_github_revalidated_ratio:rate1h
+        expr: |
+          sum(rate(plumbline_job_http_revalidated_total{host="api.github.com"}[1h]))
+          /
+          sum(rate(plumbline_job_upstream_requests_total{host="api.github.com"}[1h]))
 ```
 
-The group `plumbline-depot` is a group of the PrometheusRule `plumbline` ([Section 10.5](10-operations.md)).
+The group `plumbline-depot` is a group of the PrometheusRule `plumbline` ([Section 10.5](10-operations.md)). The rule `plumbline:job_github_revalidated_ratio:rate1h` is the L3 effect for the dashboard row "Depot" of [Section 10.9](10-operations.md). (Design decision, ADR-036.)
 
 ### Alerts of the depot
 
@@ -1173,7 +1247,7 @@ A dry run does not save the repository cache (Section 6.2). Thus L3 has no effec
 Steps:
 
 1. Pin one CLI version for all cycles (ADR-007).
-2. Set `rateLimits.github.measurePerJob: true`. The controller then takes a `GET /rate_limit` snapshot just before the Pod create and just after the Pod end. It logs one JSON line `rate-limit delta` with `jobId`, `org`, `coreUsed` and `graphqlUsed`. If `reset` changed during the job, the line has no values. Loki keeps the lines (Q17 default).
+2. Set `rateLimits.github.measurePerJob: true`. The controller then takes a `GET /rate_limit` snapshot just before the Pod create and just after the Pod end. It logs one JSON line with the message `rate-limit delta`, the base fields `job_id` and `org` of [Section 10.6](10-operations.md), and `coreUsed` and `graphqlUsed`. If `reset` of `core` or `graphql` changed during the job, the line has neither value. The controller does not store the snapshot before the Pod create. Thus, after a leader change, the line of a job that started before the change has no values. Loki keeps the lines (Q17 default). A job attempt without a Pod gets no line. (Design decision, ADR-036.)
 3. Record the Docker Hub `ratelimit-remaining` with a `HEAD` manifest request before and after each cycle. Docker documents: "Using GET emulates a real pull and counts towards the limit. Using HEAD won't." (https://docs.docker.com/docker-hub/usage/pulls/, accessed 2026-11-28; r2 §4, §7.5).
 4. For cycle Z, change the assignments of the measured repositories to `dryrun-nodepot` (Section 12.9.3, step 5).
 5. Enqueue one `api-request` job for each measured repository.
@@ -1182,9 +1256,9 @@ Steps:
 
    NOTE: These keys and files are cache data. Renovate builds them again in the next runs (ADR-003). All repositories of the domain share the L1 prefix. Thus the next normal runs of the moved repositories also start cold.
 8. Change the assignments back to `dryrun`. Run cycle A. Note the start time.
-9. After cycle A, record `plumbline_depot_kv_used_memory_bytes` and the key count of each namespace. The controller gets the count with `SCAN` and the namespace part of each key name. It reads no value.
+9. After cycle A, record `plumbline_depot_kv_used_memory_bytes` and the key count of each namespace. Run `plumbline depot kv-keys --domain <domainId>` in the controller Pod, for example with `kubectl exec`. The command uses the admin connection of the controller, sends only `SCAN`, and prints one JSON object with the count of each namespace. It reads no value. (Design decision, ADR-036.)
 
-   The split rule is: remove the prefix `plb:<domainId>:`. Compare the rest with the namespace list of the pinned CLI (`renovate/lib/util/cache/package/namespaces.ts`). The namespace is the longest list entry `<n>` for which the rest starts with `<n>-`. A key without such an entry counts as `other`. (Design decision: a namespace and a key can both contain `-`, thus a split at the first `-` is wrong.)
+   The split rule is: remove the prefix `plb:<domainId>:`. Compare the rest with the namespace list of the pinned CLI (`renovate/lib/util/cache/package/namespaces.ts`). The server embeds a generated extract of this list (`packageCacheNamespaces` and `cacheTtlOverrideNamespaces`, file `internal/depot/kvadmin/namespaces-extract.json`). The command prints `{"domain": ..., "total": ..., "namespaces": {...}}`. `tools/renovate-schema` makes it from the pinned job base image, and CI makes it again and fails on a difference, as for the other extracts of [Section 5.3](05-execution.md). The namespace is the longest list entry `<n>` for which the rest starts with `<n>-`. A key without such an entry counts as `other`. (Design decision: a namespace and a key can both contain `-`, thus a split at the first `-` is wrong.)
 10. 60 min after the start of cycle A, run cycle B.
 11. Record `used_memory` and the key counts again.
 12. Compute the tables below. Give them to the owner.
@@ -1222,7 +1296,7 @@ Two more measurements tune the caps (r2 §9):
 - **Safe K.** Raise the tenant cap step by step from 1 to 6 during normal schedules. Watch for `rate-limit-exceeded` results and `Retry-After` lines. Q16 tunes the caps after tests T8 and T9 and this step.
 - **Job time.** Compare the job time of cycle Z and cycle B. Test T11 measures the `install-tool` time through the depot.
 
-Sources: ADR-007; ADR-013; ADR-021; ADR-023; ADR-031; `renovate/lib/util/cache/package/namespaces.ts`; owner-decisions.md (Q8, Q16); reconcile.md (measurement runs before the cut-over are dry runs); r1 §5; r2 §4, §7.5, §9; r3 §7; P1 §6.8, §8.3; P2 §6.8; P3 §6.8; design.md E.1; Section 12.9.3; MT-08; `renovate/lib/config/options/index.ts:L707-L714`; `renovate/lib/util/cache/repository/index.ts:L23-L29`; `renovate/lib/workers/repository/index.ts:L218-L222`; `renovate/lib/util/stats.ts:L369-L424`, `:L490-L558`, `:L658-L677`; `renovate/lib/util/http/got.ts:L64-L71`; `renovate/lib/util/http/cache/abstract-http-cache-provider.ts:L88-L95`, `:L120-L134`.
+Sources: ADR-007; ADR-013; ADR-021; ADR-023; ADR-031; ADR-036; `renovate/lib/util/cache/package/namespaces.ts`; owner-decisions.md (Q8, Q16); reconcile.md (measurement runs before the cut-over are dry runs); r1 §5; r2 §4, §7.5, §9; r3 §7; P1 §6.8, §8.3; P2 §6.8; P3 §6.8; design.md E.1; Section 12.9.3; MT-08; `renovate/lib/config/options/index.ts:L707-L714`; `renovate/lib/util/cache/repository/index.ts:L23-L29`; `renovate/lib/workers/repository/index.ts:L218-L222`; `renovate/lib/util/stats.ts:L369-L424`, `:L490-L558`, `:L658-L677`; `renovate/lib/util/http/got.ts:L64-L71`; `renovate/lib/util/http/cache/abstract-http-cache-provider.ts:L88-L95`, `:L120-L134`.
 
 ## 6.11 Limits, Phase 1b and Phase 2
 

@@ -65,6 +65,10 @@ VALUES ($1, $2, 'api-request', 50, 'running', now(), 1, 'default', 'main')`, uui
 	if n := st.Active[PoolState{Pool: "default", State: model.JobRunning}]; n != 1 || len(st.Active) != 1 {
 		t.Errorf("Active = %v", st.Active)
 	}
+	// Spec 6.7 cold-L1 step 3: the active entries by tenant and pool.
+	if n := st.ActiveTenantPool[TenantPool{Tenant: "t1", Pool: "default"}]; n != 1 || len(st.ActiveTenantPool) != 1 {
+		t.Errorf("ActiveTenantPool = %v", st.ActiveTenantPool)
+	}
 	// Spec 10.4.5 plumbline_jobs_oldest_active_seconds: the age of the
 	// oldest active entry (PlumblineJobStuck: > 3900 s, Spec 10.5.2).
 	if st.OldestActive < 0 || st.OldestActive > 60 {

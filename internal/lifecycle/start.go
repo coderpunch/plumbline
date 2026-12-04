@@ -210,7 +210,7 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 		if ctx.Err() != nil {
 			return c.releaseNotLeader(ctx, f, js, false) // the start context ended (Spec 3.4.2)
 		}
-		c.revokeTokens(ctx, js)
+		c.endCredentials(ctx, js)
 		// Design choice: after a database error the row stays claimed; the
 		// resync of adoption maps it (Spec 5.10.6).
 		return dispatch.StartEnded, err
@@ -221,11 +221,15 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 		return res, err
 	}
 
+	// Step 4: the Valkey user, before the job Secret exists (Spec 6.3).
+	kv := c.createKVUser(ctx, js, log)
+
 	// The job configuration (Spec 5.4) and the objects (Spec 5.2).
-	files, err := c.buildFiles(ctx, job, t, tIdx, p, tok, preset, presets, apiToken)
+	files, err := c.buildFiles(ctx, job, t, tIdx, p, tok, preset, presets, apiToken, kv)
 	if err != nil {
 		return c.startInfra(ctx, f, js, log, "job configuration", err, dispatch.StartEnded)
 	}
+	c.setHostRuleValues(files.HostRuleValues)
 	js.secrets = redactLines(files.Redact)
 	// Spec 10.6 rule 5: the job secrets that the controller made are known
 	// secrets of the component log. The tenant files are read at each
@@ -261,6 +265,15 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 	}); err != nil {
 		return c.createFailed(ctx, f, js, log, resSecrets, err)
 	}
+	// Spec 6.10 step 2: with rateLimits.github.measurePerJob, the snapshot
+	// just before the Pod create. It comes before the lease check, so the
+	// time of its call does not eat the lease margin.
+	if c.o.Governance != nil {
+		js.mu.Lock()
+		js.measured = true
+		js.mu.Unlock()
+		c.o.Governance.BeforePod(ctx, js.id, job.OrgID, job.InstallationID)
+	}
 	// Spec 5.10.5: check the lease again just before the Pod create.
 	if !c.o.LeaseValid(leader.CreateMargin) {
 		return c.releaseNotLeader(ctx, f, js, true)
@@ -281,7 +294,7 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 			// context ended is no answer of the API server (Spec 3.4.2).
 			return c.releaseNotLeader(ctx, f, js, true)
 		}
-		c.revokeTokens(ctx, js) // Spec 5.2: revoke before the delete of the Secret
+		c.endCredentials(ctx, js) // Spec 5.2: revoke before the delete of the Secret
 		if derr := c.deleteSecret(ctx, js.podName); derr != nil {
 			log.Warn("lifecycle: delete of the Secret after a failed Pod create failed", "error", derr.Error())
 		}
@@ -307,6 +320,9 @@ func (c *Controller) launch(ctx context.Context, f queue.Fence, job ClaimedJob, 
 	st := queue.Starting{
 		JobID: js.id, Attempt: job.Attempt, PodName: js.podName, ImageDigest: digest,
 		RenovateVersion: version, TokenExpiresAt: tok.ExpiresAt, SizeClass: model.SizeClass(job.SizeClass),
+	}
+	if kv != nil {
+		st.ValkeyUser = kv.Name // job.valkey_user (Spec 6.3)
 	}
 	err = c.o.Queue.MarkStarting(ctx, f, st)
 	switch {
@@ -436,7 +452,7 @@ func (c *Controller) createFailed(ctx context.Context, f queue.Fence, js *jobSta
 		// a timeout or a cut connection, so it is deleted here. A failed
 		// delete does not stop the release: the orphan sweep of the resync
 		// deletes a Secret without a Pod (Spec 5.10.6).
-		c.revokeTokens(ctx, js)
+		c.endCredentials(ctx, js)
 		if resource == resSecrets {
 			if derr := c.deleteSecret(ctx, js.podName); derr != nil {
 				log.Warn("lifecycle: delete of the Secret after a failed Secret create failed", "error", derr.Error())
@@ -604,7 +620,7 @@ func (c *Controller) startStopped(ctx context.Context, f queue.Fence, js *jobSta
 	}
 	if a == nil || a.State != model.JobClaimed {
 		log.Warn("lifecycle: the job left the state claimed during the start")
-		c.revokeTokens(ctx, js)
+		c.endCredentials(ctx, js)
 		if secret {
 			if derr := c.deleteSecret(ctx, js.podName); derr != nil {
 				log.Warn("lifecycle: delete of the Secret failed", "error", derr.Error())
@@ -630,7 +646,7 @@ func (c *Controller) startStopped(ctx context.Context, f queue.Fence, js *jobSta
 func (c *Controller) releaseNotLeader(ctx context.Context, f queue.Fence, js *jobState, secret bool) (dispatch.StartResult, error) {
 	ctx, cancel := cleanupContext(ctx)
 	defer cancel()
-	c.revokeTokens(ctx, js)
+	c.endCredentials(ctx, js)
 	if secret {
 		if err := c.deleteSecret(ctx, js.podName); err != nil {
 			c.o.Log.Warn("lifecycle: delete of the Secret at the lease end failed; the resync deletes it",
@@ -685,7 +701,7 @@ func (c *Controller) releaseCancelled(ctx context.Context, f queue.Fence, js *jo
 // tenant files and the CA file are read at each dispatch (Spec 5.5.1,
 // ADR-027).
 func (c *Controller) buildFiles(ctx context.Context, job ClaimedJob, t *config.Tenant, tIdx int, p *config.Pool,
-	tok, preset platform.JobToken, presets []string, apiToken string) (*jobconfig.Files, error) {
+	tok, preset platform.JobToken, presets []string, apiToken string, kv *jobconfig.KVUser) (*jobconfig.Files, error) {
 	ts, problems := config.ReadTenantSecrets(*t, fmt.Sprintf("tenants[%d]", tIdx), c.o.ReadFile)
 	if err := config.Err(problems); err != nil {
 		return nil, err
@@ -714,12 +730,23 @@ func (c *Controller) buildFiles(ctx context.Context, job ClaimedJob, t *config.T
 		Repository: job.Repository, Reason: model.Reason(job.Reason), CheckedBranches: job.CheckedBranches,
 		RepositorySelection: sel, InstallationJobs: c.installationJobs(job.InstallationID),
 		Platform: c.o.Issuer.JobPlatformConfig(repo, bot, tok), JobToken: tok.Value,
-		JobAPIToken: apiToken, CA: ca, Credentials: jobconfig.TenantCredentials(ts, rules),
+		JobAPIToken: apiToken, CA: ca, Credentials: jobconfig.TenantCredentials(ts, rules), KV: kv,
 	}
 	if preset.Value != "" {
 		j.PresetToken, j.PresetRepositories = preset.Value, presets
 	}
 	return c.o.Builder.Build(j)
+}
+
+// setHostRuleValues sets plumbline_host_rule_value{host,option} to the
+// computed host-rule values of the config.json of a job (Spec 6.7, Spec
+// 10.4.5), after each build of a job Secret. A configuration check Pod
+// does not set it. The metrics map matchHost to its host name and an
+// unknown host to "other" (design choice: M2 Q-52).
+func (c *Controller) setHostRuleValues(vals []jobconfig.HostRuleValue) {
+	for _, v := range vals {
+		c.o.Metrics.SetHostRuleValue(v.Host, v.Option, v.Value)
+	}
 }
 
 // redactLines splits the key redact into the exact values of the stdout

@@ -31,8 +31,9 @@ config: {}
 #  checksum: ""            # SHA-256 of that file for checksum/config; required with existingConfigMap
 
 # ConfigMap with the key ca.crt, the internal CA. Each role mounts it at
-# /etc/plumbline/ca/ (server.internalCaFile). Each rendered Plumbline role
-# needs a value, from <component>.caConfigMap or from this value.
+# /etc/plumbline/ca/ (server.internalCaFile). Each rendered component
+# (controller, api, webhook, depotKv, depotHttp) needs a value, from
+# <component>.caConfigMap or from this value; depot-kv does not mount it.
 caConfigMap: ""
 
 postgres:
@@ -214,8 +215,16 @@ depotHttp:
   storage:
     # Empty: the default storage class of the cluster.
     storageClass: ""
-    # Must be larger than depot.http.cacheMaxBytes.
+    # Must be larger than depot.http.cacheMaxBytes; with an inline config
+    # the render fails otherwise (default limit 16Gi).
     size: 20Gi
   # Host names of the egress rule of the depot-http network policy. The list
-  # must cover depot.http.hosts and the Merge Confidence upstream.
+  # must cover depot.http.hosts and the Merge Confidence upstream. With an
+  # inline config, the render fails when a host or a redirect target of
+  # config.depot.http.hosts (else the host list of the release) is missing.
   egressHosts: []
+  # terminationGracePeriodSeconds of the Pods; 0 derives it from
+  # config.server.shutdownGrace (ceil + 10 s, at least 30), as for the api
+  # role (Spec 6.6). Set it with config.existingConfigMap and a shutdownGrace
+  # above 20s (Spec 9.2).
+  terminationGracePeriodSeconds: 0

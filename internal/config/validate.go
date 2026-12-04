@@ -357,6 +357,12 @@ func (l *loader) validateKeys() {
 			l.warn(fmt.Sprintf("tenants[%d].remediate.enabled", i), remediateTenantBeforeM5)
 		}
 	}
+	l.warnRateBudgets()
+	// Spec 6.6: until M5, each /mc/ path of depot-http gets 404; the loader
+	// warns for depot.mergeConfidence.enabled: true (design choice: M2 Q-24).
+	if c.Depot.MergeConfidence.Enabled {
+		l.warn("depot.mergeConfidence.enabled", "true in a release before milestone M5: the Merge Confidence proxy comes in M5, and until then each /mc/ path of depot-http gets 404 (Spec 6.6, Spec 13.4.7)")
+	}
 	declared := map[string]bool{}
 	for _, q := range c.Queues {
 		declared[q.Name] = true
@@ -366,6 +372,40 @@ func (l *loader) validateKeys() {
 			if q != QueueMain && q != QueueAll && !declared[q] {
 				l.warn(fmt.Sprintf("pools[%d].queues[%d]", i, j), "queue %q is not main, all or a declared queue; the API can make it later", q)
 			}
+		}
+	}
+}
+
+// githubSecondaryConcurrency is the GitHub secondary limit of 100 concurrent
+// requests (NFR-RATE-002, Spec 6.7).
+const githubSecondaryConcurrency = 100
+
+// warnRateBudgets gives the load warning of NFR-RATE-002 (Spec 6.7
+// "Installation scope"): for an installation-scope concurrentRequestLimit
+// budget B of api.github.com and C jobs of one installation, the sum of
+// max(1, min(16, floor(B / n))) for n from 1 to C must stay at 100 or less.
+// C is the largest tenant cap (Spec 9.8 warnings: "for n from 1 to the
+// largest tenant cap"; Spec 6.7: "the tenant cap must stay at 9 or less"),
+// not bounded by limits.clusterMaxJobs. Design choice: M2 Q-58 (a warning,
+// not an error) and Q-50 (the floor of 1).
+func (l *loader) warnRateBudgets() {
+	c := l.cfg
+	jobs := 0
+	for _, t := range c.Tenants {
+		jobs = max(jobs, t.MaxConcurrentJobs)
+	}
+	for i, b := range c.RateLimits.HostBudgets {
+		if b.Scope != "installation" || b.Option != "concurrentRequestLimit" || MatchHostName(b.MatchHost) != "api.github.com" {
+			continue
+		}
+		sum := 0
+		for n := 1; n <= jobs; n++ {
+			sum += max(1, min(16, int(b.Budget)/n))
+		}
+		if sum > githubSecondaryConcurrency {
+			l.warn(fmt.Sprintf("rateLimits.hostBudgets[%d].budget", i),
+				"with the budget %v and %d jobs of one installation, the jobs can hold %d concurrent requests, more than the GitHub secondary limit of %d (NFR-RATE-002, Spec 6.7); lower the budget or the tenant cap",
+				b.Budget, jobs, sum, githubSecondaryConcurrency)
 		}
 	}
 }

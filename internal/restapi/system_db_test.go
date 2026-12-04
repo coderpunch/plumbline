@@ -125,6 +125,11 @@ func TestBodyLimitAllRoutes(t *testing.T) {
 		{opJobDetail, "GET", "/plumbline/v1/jobs/" + run.ID.String(), true},
 		{opCancelJob, "POST", "/plumbline/v1/jobs/" + run.ID.String() + "/cancel", true},
 		{opCancelJob, "POST", "/plumbline/v1/jobs/" + pend.String() + "/cancel", true},
+		{opDepotStats, "GET", "/plumbline/v1/depot/stats", true},
+		{opDepotPurge, "POST", "/plumbline/v1/depot/purge", true},
+		{opDepotKVPurge, "POST", "/plumbline/v1/depot/kv/purge", true},
+		{opRollbackRC, "POST", "/plumbline/v1/repos/coderpunch/pending/-/repo-cache/rollback", true},
+		{opDeleteRC, "DELETE", "/plumbline/v1/repos/coderpunch/pending/-/repo-cache", true},
 	}
 	covered := map[string]bool{}
 	for _, tc := range cases {
@@ -150,8 +155,8 @@ func TestBodyLimitAllRoutes(t *testing.T) {
 			}
 		}
 	}
-	if n := e.Int(t, `SELECT count(*) FROM plumbline.task WHERE action = 'app-sync'`); n != 0 {
-		t.Fatalf("%d app-sync tasks after refused requests", n)
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.task WHERE action IN ('app-sync', 'depot-kv-purge')`); n != 0 {
+		t.Fatalf("%d app-sync or depot-kv-purge tasks after refused requests", n)
 	}
 	if n := e.Int(t, `SELECT count(*) FROM plumbline.job_cancel`); n != 0 {
 		t.Fatalf("%d cancel rows after refused requests", n)

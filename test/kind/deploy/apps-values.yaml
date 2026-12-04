@@ -1,6 +1,7 @@
-# Release plumbline in plumbline: the api role (the shape of
-# charts/plumbline/ci/h3xinfra-apps-values.yaml without the webhook role,
-# which the kind tests do not use). setup.sh adds image.tag and `config`.
+# Release plumbline in plumbline: the api role, depot-kv and depot-http (the
+# shape of charts/plumbline/ci/h3xinfra-apps-values.yaml without the webhook
+# role, which the kind tests do not use). setup.sh adds image.tag,
+# depotKv.image.tag and `config`.
 fullnameOverride: plumbline
 caConfigMap: plumbline-ca
 networkPolicies:
@@ -19,5 +20,34 @@ api:
     pgpass: plumbline-pgpass-api
     apiSecrets: plumbline-api-secrets
     jobApiTls: plumbline-job-api-tls
-depotKv: {enabled: false}
-depotHttp: {enabled: false}
+    depotHttpAdmin: plumbline-depot-http-admin
+# M2 (KT-06): depot-kv and depot-http with the chart objects of Spec 12.4.2.
+# setup.sh adds depotKv.image.tag (the pinned Valkey image of
+# images/test/dt01_tls.sh, with the digest that the node stores) and makes
+# the Secrets.
+depotKv:
+  enabled: true
+  image:
+    repository: docker.io/valkey/valkey
+  maxmemory: 64mb
+  nodeSelector: {node-role.kubernetes.io/control-plane: ""}
+  resources:
+    requests: {cpu: 50m, memory: 96Mi}
+    limits: {cpu: "1", memory: 192Mi}
+  aclSecret: plumbline-depot-kv-acl
+  tlsSecret: plumbline-depot-kv-tls
+  restartOnCertificateChange: true
+depotHttp:
+  enabled: true
+  # Two replicas: the gate closes only when every replica fails (ADR-027).
+  replicas: 2
+  nodeSelector: {node-role.kubernetes.io/control-plane: ""}
+  resources:
+    requests: {cpu: 50m, memory: 64Mi, ephemeral-storage: 64Mi}
+    limits: {cpu: "1", memory: 256Mi, ephemeral-storage: 256Mi}
+  secretMounts:
+    tls: plumbline-depot-http-tls
+    adminToken: plumbline-depot-http-admin
+  # The default storage class of kind (local-path); larger than
+  # depot.http.cacheMaxBytes of deploy/config.yaml.tmpl (Spec 10.9.4).
+  storage: {storageClass: "", size: 1Gi}

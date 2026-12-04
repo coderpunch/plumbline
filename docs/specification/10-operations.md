@@ -103,9 +103,9 @@ Rule U-19 (design decision): all periodic tasks start on the controller leader. 
 | Dispatcher | Controller leader | `NOTIFY plumbline_jobs`, and a poll each 5 s | — | ADR-004 |
 | Pod watch, adoption and stdout capture | Controller leader | Continuous | — | ADR-006, ADR-023 |
 | Token revoke retry | Controller replica that made the first try (started by the leader) | After a failed revoke, until the token expires or the process stops. It goes on after a lease loss (Section 10.4.5). | — | ADR-008 |
-| Valkey ACL reconcile | Controller leader | Each 30 s (initial) | Delete the users of ended jobs. Create the users of active jobs again after a `run_id` change. | Design decision of this section; ADR-009 |
+| Valkey ACL reconcile | Controller leader | Each `depot.kv.infoInterval` (initial 30 s), after a good `INFO` read. Not while `depot-kv` is down. | Delete the users of ended jobs. Create again a missing user of a `starting` or `running` job whose Secret has `RENOVATE_REDIS_URL`. Create the users of active jobs again after a `run_id` change. | Design decision of this section; ADR-009, ADR-036 |
 | Valkey `INFO` read | Controller leader | Each 30 s (initial) | Feeds the `plumbline_depot_kv_*` metrics and the cold-L1 rule. | Design decision of this section; I-03 |
-| GitHub `GET /rate_limit` snapshot | Controller leader | After each job. Also each 5 min (initial) while a hold is active. In M1, one snapshot of each organization each `rateLimits.github.staleAfter` ([Section 6.7](06-depot.md), design decision). | — | ADR-009 |
+| GitHub `GET /rate_limit` snapshot | Controller leader | At dispatch, for each organization with a due `pending` entry and a snapshot older than `rateLimits.github.staleAfter`. After each job. Also each 5 min while a hold is active ([Section 6.7](06-depot.md)). No other periodic refresh. | — | ADR-009, ADR-036 |
 | Log cleanup (`log-cleanup`), all log stores | Leader adds the task `log-expire`, an API replica runs it | `0 0 * * *` | TTL 30 days | EE-102, U-26; [Section 3.6.4](03-data-model.md) |
 | History cleanup (`history-cleanup`) | Controller leader (task `retention`). It then adds the API task `session-expire`. | `0 0 * * *` | TTL 120 days | EE-103; Section 3.6.4 |
 | Other retention ([Section 3.6](03-data-model.md)) | Controller leader | With the history cleanup | — | P2 §3.5 |
@@ -118,6 +118,13 @@ Rule U-19 (design decision): all periodic tasks start on the controller leader. 
 | `webhook-reconcile` task (M7) | Controller leader | Each App Sync | — | EE-010 |
 
 The Valkey ACL reconcile is a design decision of this section. A Valkey restart deletes all ACL users, because `depot-kv` has no persistence (ADR-009). The controller reads the password of each active job from its job Secret. It then runs `ACL SETUSER` again with the same rules. The Renovate client can then connect again. (Inference: the client tries to connect again after a lost connection. Test V2 checks the behavior.)
+
+The reconcile has these rules (design decision, ADR-036):
+
+- `depot-kv` is up after one good `INFO` read. It is down after 2 failed reads in a row. While it is down, the reconcile does nothing.
+- The reconcile sends `ACL USERS` first and reads the active jobs after it. Thus a job that starts between the two reads keeps its user.
+- It creates no user for a `claimed` job without a Secret, and none for a `finishing` job.
+- A failed `ACL DELUSER` at the end of a job gets no own retry. The next reconcile deletes the user.
 
 ### 10.1.4 Services, load balancer and probes (EE-089)
 
@@ -138,7 +145,7 @@ Probes (U-44 gives the endpoint rules; [Section 7.10](07-api-reporting-events.md
 | --- | --- | --- |
 | `plumbline-webhook`, `plumbline-api` | `/livez`: the process is alive. | `/readyz`: the database answers in 2 s and the schema is current. `plumbline-api` and `plumbline-webhook` also serve `/health` on port 8080 with the same check, for the EE probe path (EE-111, ADR-033). |
 | `plumbline-controller` | `/livez` | `/readyz`: the database answers. A standby is also ready. |
-| `depot-http` | `/livez` | `/readyz`: the cache volume is mounted and writable. Upstream state does not change readiness. |
+| `depot-http` | `/livez` | `/readyz` on port 9090: the cache volume is mounted and writable, the index is loaded, the certificate is loaded, and the process does not stop ([Section 6.6](06-depot.md)). Upstream state does not change readiness. |
 | `depot-kv` | Exec check `cmp -s /tls/tls.crt /run/depot-kv/tls.crt.loaded` each 60 s, `failureThreshold: 3`. It fails after a certificate renewal, and the kubelet restarts the container ([Section 12.4.2](12-h3xinfra-deployment.md)). | TCP check on 6379 |
 
 A liveness probe must never read the database. A PostgreSQL failover then does not restart the Pods. The prototype has this rule and the 2 s ping (prototype:internal/httpserver/httpserver.go:L68-L86, prototype:internal/app/app.go:L193-L203). The prototype calls its liveness path `/healthz`. Plumbline reuses that code with the path `/livez` (OD-1).
@@ -154,9 +161,9 @@ With `server.httpDisabled: true`, the probes of `plumbline-webhook` and `plumbli
 
 The readiness timeout is longer than the 2 s database ping, so a slow database gives `503` and not a probe timeout. The HTTP server of each role starts before the migrations of the controller. Thus `/livez` answers during the migrations, and `/readyz` fails until they end. (Design decision.)
 
-After `SIGTERM`, readiness goes off. The webhook and api roles keep accepting new connections for the drain delay, min(5 s, `server.shutdownGrace`/4), so the endpoint removal reaches kube-proxy or Cilium and the gateway. Then the listeners drain the open requests until `server.shutdownGrace` after `SIGTERM`. The controller has no drain delay. (Design decision.)
+After `SIGTERM`, readiness goes off. The webhook, api and `depot-http` roles keep accepting new connections for the drain delay, min(5 s, `server.shutdownGrace`/4), so the endpoint removal reaches kube-proxy or Cilium and the gateway. Then the listeners drain the open requests until `server.shutdownGrace` after `SIGTERM`. The controller has no drain delay. (Design decision.)
 
-Sources: ADR-003, ADR-004, ADR-005, ADR-006, ADR-008, ADR-009, ADR-013, ADR-015, ADR-016, ADR-020, ADR-021, ADR-022, ADR-023, ADR-025, ADR-026, ADR-027, ADR-033; OD-1; Q5; r1 EE-010, EE-015, EE-016, EE-019, EE-024 to EE-027, EE-085 to EE-089, EE-102, EE-103, EE-111, U-14, U-15, U-18, U-19, U-26, U-44, U-49; r2 §7.6; r3 §5.13; P1 §4.1, §8.1; P2 §3.4, §3.5, §8.1; P3 §8.1; Renovate spec Sections 5.12, 7.6; Sections 3.6.4, 3.9.2, 5.10, 6.9, 7.10; `renovate-ce-ee/docs/high-server-availability.md:L26-L27`; `renovate-ce-ee/docs/configuration-options.md:L286`, `:L298`; prototype:internal/httpserver/httpserver.go:L68-L86; prototype:internal/app/app.go:L193-L203; `h3xinfra/inventory/production/host_vars/k8s/kured.yml:L22`; h3xinfra@d70d0fb:playbooks/10-kured/standup.yml:L81; kured flag `--drain-grace-period` (https://kured.dev/docs/configuration/, accessed 2026-11-28); r4 §5 (LAN outages of 2026-09-09 and 2026-11-17); I-03, I-07, I-10 (Section 2.5).
+Sources: ADR-003, ADR-004, ADR-005, ADR-006, ADR-008, ADR-009, ADR-013, ADR-015, ADR-016, ADR-020, ADR-021, ADR-022, ADR-023, ADR-025, ADR-026, ADR-027, ADR-033, ADR-036; OD-1; Q5; r1 EE-010, EE-015, EE-016, EE-019, EE-024 to EE-027, EE-085 to EE-089, EE-102, EE-103, EE-111, U-14, U-15, U-18, U-19, U-26, U-44, U-49; r2 §7.6; r3 §5.13; P1 §4.1, §8.1; P2 §3.4, §3.5, §8.1; P3 §8.1; Renovate spec Sections 5.12, 7.6; Sections 3.6.4, 3.9.2, 5.10, 6.9, 7.10; `renovate-ce-ee/docs/high-server-availability.md:L26-L27`; `renovate-ce-ee/docs/configuration-options.md:L286`, `:L298`; prototype:internal/httpserver/httpserver.go:L68-L86; prototype:internal/app/app.go:L193-L203; `h3xinfra/inventory/production/host_vars/k8s/kured.yml:L22`; h3xinfra@d70d0fb:playbooks/10-kured/standup.yml:L81; kured flag `--drain-grace-period` (https://kured.dev/docs/configuration/, accessed 2026-11-28); r4 §5 (LAN outages of 2026-09-09 and 2026-11-17); I-03, I-07, I-10 (Section 2.5).
 
 ## 10.2 Scaling and capacity on h3xinfra
 
@@ -300,7 +307,7 @@ Sources: ADR-005; r3 §4.4, §7; P1 §4.3, §8.3; P2 §8.3; P3 §8.3; Section 13
 - No metric has a repository label. Only `plumbline_job_info` has a job label. It has one series for each active job (Section 10.4.5). Logs carry these values (Section 10.6). Plumbline allows the `org` label, because the number of installations is small.
 - Each counter whose label values are a fixed set exists with the value 0 for each label set. A role makes these series at its start. The controller makes its leader series at each lease take. Thus `increase()` sees the first event. (Design decision.)
 - A fixed set is a set that the code or the YAML file gives: for example `op` and `result`, the pool names and the configured sinks. A label such as `code` or `host` is an open set. An alert on such a counter uses the first-event form of Section 10.5.2.
-- A `host` or `registry_host` label has only the hosts of the `depot-http` allowlist, `api.github.com` and `github.com`. All other hosts become `other`. A `datasource` label has only the datasource names of the pinned CLI. The datasource names of the pinned CLI come from the extract `internal/config/renovate/cli-names-extract.json` ([Section 5.3.6](05-execution.md)). Thus a job cannot add label values.
+- A `host` or `registry_host` label has only the hosts of the `depot-http` allowlist, `api.github.com` and `github.com`. The `host` label of `plumbline_host_rule_value` also allows the host names of `rateLimits.hostBudgets`: the host name of `matchHost`, for example `crates.io` for `https://crates.io/api/` (ADR-036). All other hosts become `other`. A `datasource` label has only the datasource names of the pinned CLI. The datasource names of the pinned CLI come from the extract `internal/config/renovate/cli-names-extract.json` ([Section 5.3.6](05-execution.md)). Thus a job cannot add label values.
 - Durations are in seconds. Sizes are in bytes. The five EE metrics keep the EE base names with the `plumbline_` prefix ([Appendix A](appendix-a-ee-parity.md)).
 
 ### 10.4.2 Metrics of all roles
@@ -319,6 +326,10 @@ Sources: ADR-005; r3 §4.4, §7; P1 §4.3, §8.3; P2 §8.3; P3 §8.3; Section 13
 | `plumbline_github_requests_total` | counter | `role`, `endpoint`, `code` | Calls of the control plane to the GitHub API. `endpoint` is the route template. |
 | `plumbline_leader` | gauge (0 or 1) | `lease` | 1 on the replica that holds the lease (`controller` or `events`) |
 | `go_*`, `process_*` | client_golang | — | Go runtime and process (EE-199) |
+
+The `endpoint` values of `plumbline_tls_certificate_expiry_timestamp_seconds` for the depot are `depot-kv` (the certificate that `depot-kv` sends, reported by the controller), and `mirror` and `admin` (the two listeners of `depot-http`). Only the leader exports the `depot-kv` series. It sets the value after each good `INFO` read of its term and removes the series when the term ends. (Design decision, ADR-036.)
+
+The role `depot-http` has no database. Thus it does not export `plumbline_db_pool_connections`, `plumbline_db_errors_total`, `plumbline_schema_version` and `plumbline_jobs_enqueued_total`. (Design decision, ADR-036.)
 
 ### 10.4.3 Metrics of `plumbline-webhook`
 
@@ -435,13 +446,20 @@ The leader exports the job and dispatch metrics. A standby exports only the metr
 
 The controller reads Valkey `INFO` itself with its admin connection (I-03). Plumbline thus needs no separate Valkey exporter image. (Design decision of this section.) The `plumbline_depot_kv_*` gauges have no series before the first `INFO` read. (Design decision.)
 
+The `depot-kv` series have these rules (design decision, ADR-036):
+
+- `plumbline_depot_kv_evicted_keys_total`, `plumbline_depot_kv_keyspace_hits_total` and `plumbline_depot_kv_keyspace_misses_total` export the raw value of the last `INFO` read. A Valkey restart sets them to 0. `rate()` treats this as a counter reset.
+- `plumbline_depot_kv_up` is 1 after one good `INFO` read and 0 after 2 failed reads in a row. While it is 0, the other series keep their last value.
+- `plumbline_depot_kv_acl_users` is the count of the `plb-job-*` names in the last `ACL USERS` answer. The admin user does not count.
+- At the end of a lease term, the replica removes the `plumbline_depot_kv_*` gauges and the three raw counters, because a standby does not export them. With `depot.kv.enabled: false`, the controller opens no connection and exports no `plumbline_depot_kv_*` series.
+
 ### 10.4.6 Metrics of `depot-http`
 
 [Section 6.10](06-depot.md) uses these names for the depot measurements.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `plumbline_depot_http_requests_total` | counter | `host`, `result` | Client requests. `result`: `hit`, `miss`, `revalidated`, `stale`, `coalesced`, `bypass`, `negative`, `refused`, `error`. `error` is a client request that ended with `502` or `504` ([Section 6.10](06-depot.md)). `refused` also counts a request with a credential header, which gets `400` `credentials-not-allowed` (ADR-030). |
+| `plumbline_depot_http_requests_total` | counter | `host`, `result` | Client requests. `result`: `hit`, `miss`, `revalidated`, `stale`, `coalesced`, `bypass`, `negative`, `refused`, `error`. `error` is a client request that ended with `502` or `504` ([Section 6.10](06-depot.md)). `refused` also counts a request with a credential header, which gets `400` `credentials-not-allowed` (ADR-030). A request whose client goes away before `depot-http` answers is not counted. (Design decision.) |
 | `plumbline_depot_http_bytes_total` | counter | `host`, `result` | Bytes sent to clients |
 | `plumbline_depot_http_upstream_requests_total` | counter | `host`, `code` | Requests to upstreams |
 | `plumbline_depot_http_upstream_duration_seconds` | histogram | `host` | Upstream request time |
@@ -579,7 +597,7 @@ groups:
 
 The memory peak of one job is `max_over_time(plumbline:job_memory_working_set_bytes{job_id="<jobId>"}[1h])`. The working set is a sample each 30 s. A short peak between two samples does not show. Use these values to size the classes, together with the outcome `kernel-out-of-memory`.
 
-Sources: ADR-010, ADR-011, ADR-015, ADR-019, ADR-022, ADR-023, ADR-025, ADR-026, ADR-030, ADR-031, ADR-034; OD-4; Appendix A; I-03, I-08 (Section 2.5); r1 EE-013, EE-033, EE-035, EE-043, EE-068, EE-092, EE-113, EE-198 to EE-205, U-24; r2 §7.5; r3 §5.11, §7; P1 §7.8; P2 §6.8, §7.11; Renovate spec Section 6.11; Sections 3.2.8, 3.6, 3.9.2, 5.5.3, 6.10, 7.6, 7.9, 12.2.6, 12.7.1; `renovate-ce-ee/docs/prometheus-metrics.md:L1-L154`; `renovate-ce-ee/docs/openapi-enterprise.yaml:L59-L71` (`/metrics` without security); `renovate-ce-ee/docs/openapi-enterprise.yaml:L2528-L2553` (23 job reasons); `terraform/layers/22-monitoring/gha-runners-monitoring.tf:L1-L24`; `terraform/layers/22-monitoring/kube-prometheus-stack-values.yaml:L287-L300`.
+Sources: ADR-010, ADR-011, ADR-015, ADR-019, ADR-022, ADR-023, ADR-025, ADR-026, ADR-030, ADR-031, ADR-034, ADR-036; OD-4; Appendix A; I-03, I-08 (Section 2.5); r1 EE-013, EE-033, EE-035, EE-043, EE-068, EE-092, EE-113, EE-198 to EE-205, U-24; r2 §7.5; r3 §5.11, §7; P1 §7.8; P2 §6.8, §7.11; Renovate spec Section 6.11; Sections 3.2.8, 3.6, 3.9.2, 5.5.3, 6.10, 7.6, 7.9, 12.2.6, 12.7.1; `renovate-ce-ee/docs/prometheus-metrics.md:L1-L154`; `renovate-ce-ee/docs/openapi-enterprise.yaml:L59-L71` (`/metrics` without security); `renovate-ce-ee/docs/openapi-enterprise.yaml:L2528-L2553` (23 job reasons); `terraform/layers/22-monitoring/gha-runners-monitoring.tf:L1-L24`; `terraform/layers/22-monitoring/kube-prometheus-stack-values.yaml:L287-L300`.
 
 ## 10.5 Alerts
 
@@ -635,6 +653,8 @@ These current alerts of the cluster also cover Plumbline. Plumbline adds no copy
 The owner can test the rules with `promtool test rules` in the style of `tests/monitoring/backup.test.yaml` (test DT-08, [Section 12.7.1](12-h3xinfra-deployment.md)).
 
 The rule `PlumblineDepotHttpDown` reads `up{job="depot-http"}`. The Prometheus Operator sets `job` to the name of the Service when the ServiceMonitor has no `jobLabel`. (Inference: the chart names the Service `depot-http`. DT-08 checks the label with a rendered ServiceMonitor.) The headless Service `depot-http-headless` has no port `metrics`. Thus the ServiceMonitor makes no second target for a replica, and each replica has this `job` value.
+
+The chart writes the namespace of `depot-http` into the expression of `PlumblineDepotHttpDown` from a template. The value is the release namespace when the release renders `depot-http`; else the namespace of the host of an inline `depot.http.adminUrl`; else `plumbline`, the namespace of the default `depot.http.adminUrl`. The block below shows the h3xinfra value `namespace="plumbline"`. The chart test that compares the rendered rules with this block allows this one value. (Design decision, ADR-036.)
 
 Alerts on the first event (design decision):
 
@@ -869,7 +889,7 @@ spec:
             description: 'The controller and the job image have different job protocols, or someone changed a job Secret. Runbook: Section 10.10.19.'
 ```
 
-Sources: ADR-009, ADR-013, ADR-015, ADR-022, ADR-025, ADR-026, ADR-034, ADR-035; OD-4; r1 EE-043, EE-057; r3 §5.5; P1 §10.4; P2 §10.5; P3 §10.5; Renovate spec Section 10.1; Sections 6.9, 6.10, 12.2.6, 12.7.1; `terraform/layers/22-monitoring/gha-runners-rules.yaml:L1-L12`, `cnpg-replication-rules.yaml`, `cnpg-monitoring.tf:L1-L40`, `postgres-backup-rules.yaml`, `backup-rules.yaml`, `platform-health-rules.yaml`, `node-health-rules.yaml`; `tests/monitoring/backup.test.yaml`; ServiceMonitor `jobLabel` default (https://docs.okd.io/4.12/rest_api/monitoring_apis/servicemonitor-monitoring-coreos-com-v1.html, accessed 2026-11-28).
+Sources: ADR-009, ADR-013, ADR-015, ADR-022, ADR-025, ADR-026, ADR-034, ADR-035, ADR-036; OD-4; r1 EE-043, EE-057; r3 §5.5; P1 §10.4; P2 §10.5; P3 §10.5; Renovate spec Section 10.1; Sections 6.9, 6.10, 12.2.6, 12.7.1; `terraform/layers/22-monitoring/gha-runners-rules.yaml:L1-L12`, `cnpg-replication-rules.yaml`, `cnpg-monitoring.tf:L1-L40`, `postgres-backup-rules.yaml`, `backup-rules.yaml`, `platform-health-rules.yaml`, `node-health-rules.yaml`; `tests/monitoring/backup.test.yaml`; ServiceMonitor `jobLabel` default (https://docs.okd.io/4.12/rest_api/monitoring_apis/servicemonitor-monitoring-coreos-com-v1.html, accessed 2026-11-28).
 
 ## 10.6 Component logs (EE-101)
 
@@ -1156,10 +1176,10 @@ Values of each component:
 | `<component>.priorityClassName` | `string` | The value of `priorityClassName` | PriorityClass of the Pods |
 | `<component>.caConfigMap` | `string` | The value of `caConfigMap` | For a release that sets the CA only for one component, as the controller release of Section 12.2 does |
 | `<component>.podAnnotations` | `map<string,string>` | `{}` | More Pod annotations, for example the checksum of a Secret |
-| `<component>.env` | `map<string,string>` | `{}` | More variables of [Section 9.3](09-configuration.md) for the component, for example `PLUMBLINE_GITHUB_APP_ID`. No secret value. Not for `depotKv`. The render fails for the names that the chart sets or derives from `config`: the port names, `PLUMBLINE_HTTP_SERVER_DISABLED`, `PLUMBLINE_LOG_STORE`, `PLUMBLINE_LOG_HISTORY_DIR`, `PLUMBLINE_LOG_STORE_SHARED_VOLUME`, `PLUMBLINE_DEPOT_HTTP_REPLICAS` and `PLUMBLINE_SERVER_SHUTDOWN_GRACE`. |
+| `<component>.env` | `map<string,string>` | `{}` | More variables of [Section 9.3](09-configuration.md) for the component, for example `PLUMBLINE_GITHUB_APP_ID`. No secret value. Not for `depotKv`. The render fails for the names that the chart sets or derives from `config`: the port names, `PLUMBLINE_HTTP_SERVER_DISABLED`, `PLUMBLINE_LOG_STORE`, `PLUMBLINE_LOG_HISTORY_DIR`, `PLUMBLINE_LOG_STORE_SHARED_VOLUME`, `PLUMBLINE_DEPOT_HTTP_REPLICAS`, `PLUMBLINE_DEPOT_HTTP_CACHE_DIR`, `PLUMBLINE_DEPOT_HTTP_CACHE_MAX_BYTES`, `PLUMBLINE_DEPOT_HTTP_REPLICA_SERVICE` and `PLUMBLINE_SERVER_SHUTDOWN_GRACE`. |
 | `<component>.secretMounts.<key>` | `string` | `""` | Name of a Secret that exists. The next table gives the keys. The chart renders no Secret (EE-242). |
 | `<component>.extraSecretMounts` | `list<object>` | `[]` | Entries `{secret, mountPath}` for files that the next table does not name, for example the Kafka files and the M7 platform tokens. |
-| `<component>.terminationGracePeriodSeconds` | `integer` | `0` | For `controller`, `api` and `webhook`. `0`: the chart sets ceil(`server.shutdownGrace`) + 10 s, at least 30 s. Set it with `config.existingConfigMap` and a `server.shutdownGrace` above `20s`. (Design decision.) |
+| `<component>.terminationGracePeriodSeconds` | `integer` | `0` | For `controller`, `api`, `webhook` and `depotHttp` ([Section 6.6](06-depot.md), ADR-036). `0`: the chart sets ceil(`server.shutdownGrace`) + 10 s, at least 30 s. Set it with `config.existingConfigMap` and a `server.shutdownGrace` above `20s`. (Design decision.) |
 | `controller.dispatchEnabled` | `bool` | `true` | `PLUMBLINE_DISPATCH_ENABLED` (Section 9.3, Section 10.8.2) |
 | `api.logStoreClaim` | `string` | `""` | A PersistentVolumeClaim that exists. The chart mounts it at `logStore.filesystem.dir`. Required with `logStore.type: filesystem`. The api render also fails for this type with more than one replica and no `logStore.sharedVolume: true` ([Section 3.5](03-data-model.md)). With `config.existingConfigMap` the chart mounts a given claim at `/var/lib/plumbline/logs`, and the operator keeps the replica rule. (Design decision.) |
 | `controller.strategy` | `object` | `{}` (the Kubernetes default rolling update) | The Deployment `strategy` of the controller. A deployment with a required anti-affinity and only as many controller nodes as replicas must set `rollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1` (Section 10.7.1). |
@@ -1170,8 +1190,8 @@ Values of each component:
 | `depotKv.tlsSecret` | `string` | Required with `depotKv.enabled` | Secret with `tls.crt` and `tls.key` of `depot-kv` |
 | `depotKv.restartOnCertificateChange` | `bool` | `true` | The liveness check of Section 10.1.4 that restarts `depot-kv` after a certificate renewal |
 | `depotHttp.storage.storageClass` | `string` | `""` (the default class of the cluster) | Storage class of the cache volume of each replica |
-| `depotHttp.storage.size` | `quantity` | `20Gi` (initial) | Size of that volume. It must be larger than `depot.http.cacheMaxBytes`. |
-| `depotHttp.egressHosts` | `list<string>` | `[]` | Host names of the egress rule of the `depot-http` network policy. The list must cover `depot.http.hosts` and the Merge Confidence upstream. Required with `depotHttp.enabled` and `networkPolicies.enabled`. |
+| `depotHttp.storage.size` | `quantity` | `20Gi` (initial) | Size of that volume. The chart mounts it at `depot.http.cacheDir` (with `config.existingConfigMap`: `/var/cache/depot-http`). It must be larger than `depot.http.cacheMaxBytes`. With an inline configuration the render fails otherwise. (Design decision.) |
+| `depotHttp.egressHosts` | `list<string>` | `[]` | Host names of the egress rule of the `depot-http` network policy. The list must cover `depot.http.hosts` and the Merge Confidence upstream. Required with `depotHttp.enabled` and `networkPolicies.enabled`. With an inline configuration, the render fails when a host or a redirect target of `config.depot.http.hosts` is not in the list. With `config.existingConfigMap`, the chart cannot see the hosts, and IN-17 checks the list. Without `depot.http.hosts` in the inline configuration, the chart checks the host list of the release (Section 6.6). (Design decision, ADR-036.) |
 
 Secret mounts. The chart mounts each key of a Secret at the default path of its configuration key in Section 9.2. Thus the configuration needs no path keys.
 
@@ -1220,6 +1240,7 @@ With `grafanaDashboard.enabled: true`, the chart renders the ConfigMap `plumblin
 | GitHub | Budget of each organization, and holds | `plumbline_github_rate_remaining`, `plumbline_github_rate_limit`, `plumbline_rate_hold_active` |
 | Depot | Hit ratio of `depot-http` by host, and the cache size | `plumbline:depot_http_hit_ratio:rate1h`, `plumbline_depot_http_cache_bytes`, `plumbline_depot_http_cache_limit_bytes` |
 | Depot | Hit ratio and memory of `depot-kv` | `plumbline:depot_kv_hit_ratio:rate1h`, `plumbline_depot_kv_used_memory_bytes`, `plumbline_depot_kv_evicted_keys_total` |
+| Depot | Repository cache restores and uploads by result, and the share of `api.github.com` requests that reused a `304` (L3, ADR-036) | `plumbline_repo_cache_requests_total`, `plumbline_ingest_total`, `plumbline:job_github_revalidated_ratio:rate1h` |
 | Events and database | Event backlog, lost events and table sizes | `plumbline_events_backlog`, `plumbline_events_dropped_total`, `plumbline_db_table_bytes` |
 
 ### 10.9.6 Chart `plumbline-job-namespace` (ADR-027)
@@ -1255,7 +1276,7 @@ The product repository has a second chart, `plumbline-job-namespace`, beside the
 - The `kind` tests of [Section 13.1](13-testing-milestones.md) install this chart. Thus the tests and each deployment use the same policy.
 - On h3xinfra, Terraform layer `35-plumbline` renders the chart and applies the output (Section 12.2). Argo CD does not install it. Thus the ownership split of ADR-020 stays.
 
-Sources: ADR-007, ADR-013, ADR-016, ADR-018, ADR-019, ADR-020, ADR-025, ADR-027; Q1; r1 EE-061, EE-238 to EE-247, U-38; Renovate spec Sections 5.1, 7.1, 7.17; Sections 12.3, 12.4, 12.7.1; `renovate/tools/docker/Dockerfile:L86-L89`, `:L121`; `renovate-ce-ee/helm-charts/mend-renovate-ee/Chart.yaml:L3-L4`; `renovate-ce-ee/.github/workflows/main.yml:L53`; `renovate-ce-ee/docs/installation-helm.md:L19`; `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/server-deployment.yaml:L21-L22`; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L40-L42 (no PodDisruptionBudget).
+Sources: ADR-007, ADR-013, ADR-016, ADR-018, ADR-019, ADR-020, ADR-025, ADR-027, ADR-036; Q1; r1 EE-061, EE-238 to EE-247, U-38; Renovate spec Sections 5.1, 7.1, 7.17; Sections 12.3, 12.4, 12.7.1; `renovate/tools/docker/Dockerfile:L86-L89`, `:L121`; `renovate-ce-ee/helm-charts/mend-renovate-ee/Chart.yaml:L3-L4`; `renovate-ce-ee/.github/workflows/main.yml:L53`; `renovate-ce-ee/docs/installation-helm.md:L19`; `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/server-deployment.yaml:L21-L22`; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L40-L42 (no PodDisruptionBudget).
 
 ## 10.10 Runbooks
 

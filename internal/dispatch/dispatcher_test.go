@@ -654,3 +654,231 @@ func TestJobWaitMetrics(t *testing.T) {
 		}
 	}
 }
+
+// TestColdGateOnlyKVPools: the cold-L1 rule applies only in the passes of
+// pools whose effective depot.kv is not off (Spec 6.7 "The rule has these
+// details", design choice M2 Q-4): a pool without depot-kv does not wait.
+// With depot.kv.enabled false no pool has depot-kv, so the cold state holds
+// nothing.
+func TestColdGateOnlyKVPools(t *testing.T) {
+	cases := []struct {
+		name          string
+		kvEnabled     bool
+		wantKV, wantN int
+		wantHeld      bool
+	}{
+		{"depot-kv on", true, 1, 2, true},
+		{"depot.kv.enabled false", false, 2, 2, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, func(c *config.Config) {
+				c.Tenants[0].MaxConcurrentJobs = 4
+				c.Limits.TenantStartsPerMinute = 10
+				c.Depot.KV.Enabled = tc.kvEnabled
+				c.Pools = []config.Pool{
+					{Name: "kv", Queues: []string{config.QueueMain}, Class: "m", MaxConcurrentJobs: 6, Depot: config.PoolDepot{KV: "rw", HTTP: true, State: true}},
+					{Name: "nokv", Queues: []string{"other"}, Class: "m", MaxConcurrentJobs: 6, Depot: config.PoolDepot{KV: "off"}},
+				}
+			})
+			h.depot.cold["t1"] = true
+			for range 2 {
+				h.q.add("t1", 1, "main")
+				h.q.add("t1", 1, "other")
+			}
+			h.pass()
+			byPool := map[string]int{}
+			for _, j := range h.q.active {
+				byPool[j.pool]++
+			}
+			if byPool["kv"] != tc.wantKV || byPool["nokv"] != tc.wantN {
+				t.Errorf("active by pool %v, want kv %d and nokv %d", byPool, tc.wantKV, tc.wantN)
+			}
+			if got := h.held(GateDepotKVCold); got != tc.wantHeld {
+				t.Errorf("depot-kv-cold held = %v, want %v", got, tc.wantHeld)
+			}
+		})
+	}
+}
+
+// TestDepotHTTPGateHoldsAllPools: with depot.http.enabled the gate
+// depot-http holds all pools, also a pool with depot.http: false
+// (FR-DEPOT-012, Spec 6.7 gate table, KT-06; M2 Q-22 (a), plan C-2/C-6).
+func TestDepotHTTPGateHoldsAllPools(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) {
+		c.Pools = []config.Pool{
+			{Name: "nodepot", Queues: []string{config.QueueMain}, Class: "m", MaxConcurrentJobs: 6, Depot: config.PoolDepot{KV: "off"}},
+		}
+	})
+	h.depot.httpDown = true
+	h.q.add("t1", 1, "main")
+	h.pass()
+	if got := h.q.activeCount(); got != 0 {
+		t.Errorf("active = %d with depot-http down, want 0", got)
+	}
+	if !h.held(GateDepotHTTP) {
+		t.Error("depot-http not held for a pool with depot.http: false")
+	}
+}
+
+// fakeGovernor records the refresh calls and the claims that came before.
+// waiting is the result of Waiting.
+type fakeGovernor struct {
+	q       *fakeQueue
+	calls   [][]int64
+	waiting []int64
+	// claimsBefore is the number of claims before each call.
+	claimsBefore []int
+}
+
+func (g *fakeGovernor) Waiting() []int64 { return g.waiting }
+
+func (g *fakeGovernor) RefreshStale(_ context.Context, orgs []int64) {
+	g.q.mu.Lock()
+	defer g.q.mu.Unlock()
+	g.calls = append(g.calls, orgs)
+	g.claimsBefore = append(g.claimsBefore, len(g.q.filters))
+}
+
+type fakeStale struct {
+	orgs  []int64
+	err   error
+	calls int
+	skip  [][]int64
+}
+
+func (f *fakeStale) StaleOrgs(_ context.Context, skip []int64) ([]int64, error) {
+	f.calls++
+	f.skip = append(f.skip, skip)
+	return f.orgs, f.err
+}
+
+// TestRefreshStaleBeforeClaim: before the claims of a pass, the dispatcher
+// gives the governor the organizations with a due entry and a stale
+// snapshot, at most MaxStaleOrgs (Spec 6.7 "At dispatch", FR-GOV-003; M2
+// Q-46, Q-56). A failed read does not block the claim (Spec 6.9). No
+// refresh runs while a gate of the scope all holds or the cluster cap is
+// full, and none without a governor (monitoringEnabled false).
+func TestRefreshStaleBeforeClaim(t *testing.T) {
+	many := make([]int64, MaxStaleOrgs+3)
+	for i := range many {
+		many[i] = int64(i + 1)
+	}
+	cases := []struct {
+		name      string
+		orgs      []int64
+		err       error
+		close     func(h *harness)
+		wantCalls int
+		wantOrgs  int
+		wantClaim bool
+	}{
+		{"stale orgs", []int64{1, 2}, nil, nil, 1, 2, true},
+		{"no stale org", nil, nil, nil, 0, 0, true},
+		{"more than the maximum", many, nil, nil, 1, MaxStaleOrgs, true},
+		{"read fails", nil, errors.New("read failed"), nil, 0, 0, true},
+		{"depot-http closed", []int64{1}, nil, func(h *harness) { h.depot.httpDown = true }, 0, 0, false},
+		{"cluster cap full", []int64{1}, nil, func(h *harness) { h.cluster.schedulable = 0 }, 0, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			gov := &fakeGovernor{q: h.q}
+			stale := &fakeStale{orgs: tc.orgs, err: tc.err}
+			h.d.governor, h.d.stale = gov, stale
+			if tc.close != nil {
+				tc.close(h)
+			}
+			h.q.add("t1", 1, "main")
+			h.pass()
+			if len(gov.calls) != tc.wantCalls {
+				t.Fatalf("RefreshStale calls %d, want %d", len(gov.calls), tc.wantCalls)
+			}
+			if tc.wantCalls > 0 {
+				if len(gov.calls[0]) != tc.wantOrgs {
+					t.Errorf("RefreshStale got %d orgs, want %d", len(gov.calls[0]), tc.wantOrgs)
+				}
+				if gov.claimsBefore[0] != 0 {
+					t.Errorf("RefreshStale ran after %d claims, want before the first", gov.claimsBefore[0])
+				}
+			}
+			if got := h.q.activeCount() == 1; got != tc.wantClaim {
+				t.Errorf("claimed = %v, want %v", got, tc.wantClaim)
+			}
+		})
+	}
+
+	// Spec 6.7 "At dispatch" with "After a failed call": the read of the
+	// stale organizations leaves out those whose call waits after a failed
+	// call, so they do not take the slots of the others.
+	h := newHarness(t, nil)
+	gov := &fakeGovernor{q: h.q, waiting: []int64{4, 9}}
+	stale := &fakeStale{orgs: []int64{1}}
+	h.d.governor, h.d.stale = gov, stale
+	h.q.add("t1", 1, "main")
+	h.pass()
+	if len(stale.skip) != 1 || !slices.Equal(stale.skip[0], []int64{4, 9}) {
+		t.Errorf("StaleOrgs skip %v, want [[4 9]] (the waiting organizations)", stale.skip)
+	}
+
+	h = newHarness(t, nil)
+	h.q.add("t1", 1, "main")
+	h.pass() // no governor: no refresh, the claim runs
+	if h.q.activeCount() != 1 {
+		t.Error("without a governor the claim did not run")
+	}
+	if _, err := New(Options{Config: h.cfg, Queue: h.q, State: h.st, Starter: h.starter, Images: h.images,
+		Checksums: h.sums, Cluster: h.cluster, Governor: &fakeGovernor{q: h.q}}); err == nil {
+		t.Error("New with a Governor without StaleOrgs: no error")
+	}
+}
+
+// TestColdGateCountsOnlyKVJobs: for a cold domain the dispatcher allows one
+// active job (Spec 6.7 cold-L1 step 3), and the gate applies only in the
+// passes of pools whose effective depot.kv is not off: "A pool without
+// depot-kv does not wait" (Spec 6.7 "The rule has these details", Spec 4.9.2,
+// M2 Q-4 (b)). A job of a pool without depot-kv that is already active does
+// not count, so a cold tenant still gets one job of a pool with depot-kv. A
+// job of a pool with depot-kv that is already active counts.
+func TestColdGateCountsOnlyKVJobs(t *testing.T) {
+	cases := []struct {
+		name       string
+		firstQueue string // the queue of the job that is active before the cold mark
+		wantKV     int    // active jobs of the pool kv after the cold pass
+	}{
+		{"active job of a pool without depot-kv", "other", 1},
+		{"active job of a pool with depot-kv", config.QueueMain, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, func(c *config.Config) {
+				c.Tenants[0].MaxConcurrentJobs = 4
+				c.Limits.TenantStartsPerMinute = 10
+				c.Pools = []config.Pool{
+					{Name: "kv", Queues: []string{config.QueueMain}, Class: "m", MaxConcurrentJobs: 6, Depot: config.PoolDepot{KV: "rw", HTTP: true, State: true}},
+					{Name: "nokv", Queues: []string{"other"}, Class: "m", MaxConcurrentJobs: 6, Depot: config.PoolDepot{KV: "off"}},
+				}
+			})
+			h.q.add("t1", 1, tc.firstQueue)
+			h.pass()
+			if got := h.q.activeCount(); got != 1 {
+				t.Fatalf("warm pass: active = %d, want 1", got)
+			}
+			h.depot.cold["t1"] = true
+			h.clock.Advance(time.Minute)
+			h.q.add("t1", 1, config.QueueMain)
+			h.q.add("t1", 1, config.QueueMain)
+			h.pass()
+			byPool := map[string]int{}
+			for _, j := range h.q.active {
+				byPool[j.pool]++
+			}
+			if byPool["kv"] != tc.wantKV {
+				t.Errorf("active by pool %v, want kv %d", byPool, tc.wantKV)
+			}
+			if !h.held(GateDepotKVCold) {
+				t.Error("depot-kv-cold not held")
+			}
+		})
+	}
+}

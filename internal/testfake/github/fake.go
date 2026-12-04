@@ -156,6 +156,18 @@ type Server struct {
 	hookClient *http.Client
 	payloads   map[int64]payload // by delivery ID
 	nextID     int64
+
+	// GET /rate_limit (IT-14): the body of each installation, the status
+	// of the next answers, and the calls of each installation.
+	rateBodies map[int64]map[string]any
+	rateStatus []rateStatus
+	rateCalls  map[int64]int
+}
+
+// rateStatus is one answer of SetRateLimitStatus.
+type rateStatus struct {
+	code       int
+	retryAfter string
 }
 
 // payload is the event and the body of one delivery, for its redelivery.
@@ -209,6 +221,9 @@ func New(t testing.TB, cfg Config) *Server {
 		failures: map[string][]int{},
 		payloads: map[int64]payload{},
 		nextID:   1_000_000,
+
+		rateBodies: map[int64]map[string]any{},
+		rateCalls:  map[int64]int{},
 	}
 	for _, d := range cfg.Deliveries {
 		s.nextID = max(s.nextID, d.ID+1)
@@ -677,8 +692,69 @@ func (s *Server) listRepositories(w http.ResponseWriter, r *http.Request, a auth
 	respond(w, http.StatusOK, map[string]any{"total_count": len(repos), "repository_selection": sel, "repositories": page(r, repos)})
 }
 
-func (s *Server) rateLimit(w http.ResponseWriter, _ *http.Request, _ authResult) {
-	respond(w, http.StatusOK, s.cfg.RateLimit)
+// SetRateLimit sets the body of GET /rate_limit for the installation
+// installationID (IT-14). The other installations keep Config.RateLimit.
+func (s *Server) SetRateLimit(installationID int64, body map[string]any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rateBodies[installationID] = body
+}
+
+// SetRateLimitStatus makes the next call of GET /rate_limit answer code with
+// a message body (IT-14: a failed call keeps the last snapshot, Spec 6.9).
+// A retryAfter that is not empty is sent as the header Retry-After. Each
+// call adds one answer; the calls after them answer the body again.
+func (s *Server) SetRateLimitStatus(code int, retryAfter string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rateStatus = append(s.rateStatus, rateStatus{code: code, retryAfter: retryAfter})
+}
+
+// RateLimitCalls returns the number of GET /rate_limit calls with a token of
+// the installation installationID (Spec 6.7: one call for each organization
+// at a time; IT-14).
+func (s *Server) RateLimitCalls(installationID int64) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rateCalls[installationID]
+}
+
+// RateLimitBody returns a GET /rate_limit body with core and graphql: limit,
+// remaining and reset (Unix seconds) of each; used is limit - remaining.
+// rate is the core resource, as GitHub sends it.
+func RateLimitBody(limit, coreRemaining, graphqlRemaining int, coreReset, graphqlReset int64) map[string]any {
+	res := func(remaining int, reset int64) map[string]any {
+		return map[string]any{"limit": limit, "used": limit - remaining, "remaining": remaining, "reset": reset}
+	}
+	core := res(coreRemaining, coreReset)
+	return map[string]any{
+		"resources": map[string]any{"core": core, "graphql": res(graphqlRemaining, graphqlReset)},
+		"rate":      core,
+	}
+}
+
+func (s *Server) rateLimit(w http.ResponseWriter, _ *http.Request, a authResult) {
+	s.mu.Lock()
+	inst := a.token.installation
+	s.rateCalls[inst]++
+	var st *rateStatus
+	if len(s.rateStatus) > 0 {
+		st = &s.rateStatus[0]
+		s.rateStatus = s.rateStatus[1:]
+	}
+	body, ok := s.rateBodies[inst]
+	if !ok {
+		body = s.cfg.RateLimit
+	}
+	s.mu.Unlock()
+	if st != nil {
+		if st.retryAfter != "" {
+			w.Header().Set("Retry-After", st.retryAfter)
+		}
+		message(w, st.code, "injected rate_limit answer")
+		return
+	}
+	respond(w, http.StatusOK, body)
 }
 
 // revokeToken serves DELETE /installation/token: 204 for a valid token, 401

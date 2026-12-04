@@ -803,6 +803,49 @@
       }
     },
     {
+      "id": 27,
+      "type": "timeseries",
+      "title": "Repository cache restores and uploads by result, and the share of api.github.com requests that reused a 304",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 87
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (result) (increase(plumbline_repo_cache_requests_total[1h]))",
+          "legendFormat": "restores {{result}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (result) (increase(plumbline_ingest_total{kind=\"repo-cache\"}[1h]))",
+          "legendFormat": "uploads {{result}}"
+        },
+        {
+          "refId": "C",
+          "expr": "plumbline:job_github_revalidated_ratio:rate1h",
+          "legendFormat": "api.github.com 304 share"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
       "id": 25,
       "type": "row",
       "title": "Events and database",
@@ -811,7 +854,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 87
+        "y": 95
       },
       "panels": []
     },
@@ -823,7 +866,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 88
+        "y": 96
       },
       "targets": [
         {

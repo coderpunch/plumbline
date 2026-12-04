@@ -666,10 +666,11 @@ Sources: design.md Part C.1, Part C.2; ADR-009, ADR-010, ADR-012, ADR-013, ADR-0
 | ADR-033 | Parity corrections | Review default | [Section 9.9](09-configuration.md), [Appendix A](appendix-a-ee-parity.md) |
 | ADR-034 | Security and access corrections: a workflow change needs a review of the owner through a ruleset and `CODEOWNERS`; no separate UI role in version 1; an RBAC lookup failure gives `503` in `strict` mode and `500` in `ee` mode | Owner: long-term option | [Section 11.5](11-security.md), [Section 8.4](08-auth-rbac-ui.md), [Section 8.6](08-auth-rbac-ui.md) |
 | ADR-035 | M1 implementation decisions: the stub job image has the tag of the CLI version and the label `plumbline.h3x.cat/stub="true"`, and no workflow pushes it; exit code 80 has a counter and an alert; version 1 reads job images without registry credentials | — | [Section 5.3](05-execution.md), [Section 10.5](10-operations.md), [Section 13.1](13-testing-milestones.md) |
+| ADR-036 | M2 implementation decisions: `resetpass` in the job ACL user, a failed `ACL SETUSER` fails open, the cold-L1 state for each trust domain, the `depot-http` error codes and readiness, the admin client rules, the refresh points of `GET /rate_limit`, the start checks CHK-22 to CHK-25 | — | [Section 6.3](06-depot.md), [Section 6.6](06-depot.md), [Section 6.7](06-depot.md), [Section 7.4](07-api-reporting-events.md), [Section 9.8](09-configuration.md) |
 
 ADR-025 to ADR-034 record the defaults of the specification review of 2026-11-28. The owner can change each of them. For ADR-027, ADR-032 and ADR-034, the owner chose the long-term option after the review.
 
-Sources: ADR-001 to ADR-035; OD-1 to OD-4; design.md Part A, Part F; owner-decisions.md.
+Sources: ADR-001 to ADR-036; OD-1 to OD-4; design.md Part A, Part F; owner-decisions.md.
 
 ## 2.7 Technology stack
 

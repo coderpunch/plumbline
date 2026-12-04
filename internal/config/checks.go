@@ -37,7 +37,7 @@ type checkInput struct {
 
 func (in *checkInput) devMode() bool { return in.cfg.Process.DevMode }
 
-// Checks are CHK-01 to CHK-21 of Spec 9.8, in order. Load runs each check
+// Checks are CHK-01 to CHK-25 of Spec 9.8, in order. Load runs each check
 // for its roles and collects all problems into one list.
 var Checks = []Check{
 	{ID: "CHK-01", Run: chk01},
@@ -61,6 +61,10 @@ var Checks = []Check{
 	{ID: "CHK-19", Run: chk19},
 	{ID: "CHK-20", Run: chk20},
 	{ID: "CHK-21", Roles: []Role{RoleController}, Run: chk21},
+	{ID: "CHK-22", Run: chk22},
+	{ID: "CHK-23", Run: chk23},
+	{ID: "CHK-24", Run: chk24},
+	{ID: "CHK-25", Run: chk25},
 }
 
 func (l *loader) runChecks() {

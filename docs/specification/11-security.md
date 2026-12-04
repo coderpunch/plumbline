@@ -590,6 +590,7 @@ Layer `35-plumbline` makes a new cert-manager CA issuer, the `ClusterIssuer` `pl
 3. The Go roles read a certificate file again when it changes. They need no restart. This rule is for TLS files only. The controller also reads the tenant files again at each dispatch ([Section 5.5.1](05-execution.md)). The configuration file and the other secret files need a restart (ADR-016). `depot-kv` reads its certificate only at start. Its liveness probe restarts it after each renewal ([Section 12.4.2](12-h3xinfra-deployment.md), [Section 10.10.12](10-operations.md)). Valkey 9.1.0 and later have the directive `tls-auto-reload-interval` (default `0`, no reload). With a pin of 9.1 or later and a value above `0`, the restart can go ([Section 12.2.5](12-h3xinfra-deployment.md)).
 4. The job image has no CA of a deployment. One image works for each deployment (ADR-027). The controller and the API get the CA certificate from a mounted file (`server.internalCaFile`). The file can hold more than one certificate. The controller writes its PEM text into each job Secret as the key `ca.crt`. Before its first connection, the wrapper makes the bundle `/tmp/plumbline-ca-bundle.crt` from the system bundle and `ca.crt`. It exports `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO` and `REQUESTS_CA_BUNDLE` with the bundle path, and `NODE_EXTRA_CA_CERTS` with the path of `ca.crt` ([Section 5.3](05-execution.md)). `pools[].env` cannot set these five names. `ca.crt` is public data. The check Pod of Section 5.16 has no network and gets no `ca.crt`.
 5. `plumbline_tls_certificate_expiry_timestamp_seconds` reports each certificate in use ([Section 10.4.2](10-operations.md)).
+6. The admin client of `plumbline-api` for the `depot-http` port 8445 trusts only the internal CA, not the system roots. Its TLS server name is the Pod name of the replica. The minimum TLS version is 1.2 ([Section 7.4](07-api-reporting-events.md); design decision, ADR-036).
 
 To change the CA, do these steps in this order:
 
@@ -600,7 +601,7 @@ To change the CA, do these steps in this order:
 5. Restart `depot-kv`.
 6. Remove the old CA certificate from the file and apply layer 35. Then delete the old CA.
 
-Sources: ADR-007, ADR-009, ADR-014, ADR-016, ADR-027; Q14; r1 EE-060, EE-178, EE-206 to EE-211, EE-235, U-45, §4; Renovate spec Sections 6.12, 7.3; I-01; Sections 5.3, 5.16, 9.2, 9.3, 12.2.5, 13.2; `renovate-ce-ee/docs/tls.md` (variables, precedence of the JSON variables, `ServerHttpsConfig`, `file://` and `base64://`, the `ca` caution); `renovate-ce-ee/docs/web-ui.md:L124-L130` (UI TLS variables); `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/_worker-pod.tpl:L199-L206`.
+Sources: ADR-007, ADR-009, ADR-014, ADR-016, ADR-027, ADR-036; Q14; r1 EE-060, EE-178, EE-206 to EE-211, EE-235, U-45, §4; Renovate spec Sections 6.12, 7.3; I-01; Sections 5.3, 5.16, 9.2, 9.3, 12.2.5, 13.2; `renovate-ce-ee/docs/tls.md` (variables, precedence of the JSON variables, `ServerHttpsConfig`, `file://` and `base64://`, the `ca` caution); `renovate-ce-ee/docs/web-ui.md:L124-L130` (UI TLS variables); `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/_worker-pod.tpl:L199-L206`.
 
 ## 11.9 Privacy and personal data
 
@@ -677,7 +678,7 @@ A trust domain is the set of repositories that run with the same administrator c
 | Rule | Content | How Plumbline enforces it |
 | --- | --- | --- |
 | I1 | One Valkey prefix for each trust domain: `plb:<domainId>:` | `redisPrefix` is a fixed key of `config.json` ([Section 5.4](05-execution.md)). A tenant ID has no `.` and no `:`, so the pattern of one domain never covers the keys of another domain. |
-| I2 (changed) | One ACL user for each job, not static users for each tenant | `ACL SETUSER plb-job-<jobId> on #<sha256 of the password> resetkeys ~plb:<domainId>:* resetchannels -@all +<commands>`. Valkey gets only the hash. Test V1 gives the command list (ADR-009). |
+| I2 (changed) | One ACL user for each job, not static users for each tenant | `ACL SETUSER plb-job-<jobId> on resetpass #<sha256 of the password> resetkeys ~plb:<domainId>:* resetchannels -@all +<commands>`. Valkey gets only the hash. `resetpass` removes the password of an earlier attempt (ADR-036). Test V1 gives the command list (ADR-009). |
 | I3 | Read-only users for untrusted repositories and for each pool that allows commands | `%R~plb:<domainId>:*` (ADR-009). Test V3 checks that Renovate only warns. |
 | I4 | A different credential set inside a tenant is its own trust domain. | Prefix `plb:<tenantId>.<credentialSetId>:` (Section 6.3) |
 | I5 | `cachePrivatePackages: true` only inside one trust domain | Fixed key of `config.json` (Section 5.4) |
@@ -706,7 +707,7 @@ The owner sees false data only in a pull request: a version or a digest that the
 - The caps exist for each tenant ([Section 10.2.2](10-operations.md)).
 - All jobs share the namespace `plumbline-jobs`. A namespace with its own ResourceQuota for each tenant is the option for a hard tenant limit later (r3 §5.14). Today there is one tenant, `coderpunch`.
 
-Sources: ADR-006, ADR-009, ADR-010; OD-4; Q6; r2 §5, §8.2; r3 §5.14, §6; P1 §9.5; P2 §9.4; Sections 5.4, 6.2, 6.3, 6.4; `renovate/lib/util/merge-confidence/index.ts:L43`, `:L180-L214`; `renovate/lib/util/cache/package/key.ts` (`buildCacheKey` joins the parts with `:`); Valkey ACL rules `#<hash>`, `%R~`, `resetkeys` and `resetchannels` (https://valkey.io/topics/acl/, accessed 2026-11-28).
+Sources: ADR-006, ADR-009, ADR-010, ADR-036; OD-4; Q6; r2 §5, §8.2; r3 §5.14, §6; P1 §9.5; P2 §9.4; Sections 5.4, 6.2, 6.3, 6.4; `renovate/lib/util/merge-confidence/index.ts:L43`, `:L180-L214`; `renovate/lib/util/cache/package/key.ts` (`buildCacheKey` joins the parts with `:`); Valkey ACL rules `#<hash>`, `%R~`, `resetkeys` and `resetchannels` (https://valkey.io/topics/acl/, accessed 2026-11-28).
 
 ## 11.12 Merge Confidence key handling (OD-4)
 

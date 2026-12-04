@@ -207,19 +207,26 @@ func (a api) cancelAtEnd(t *testing.T, jobID string) {
 // jobDetail is the part of GET /plumbline/v1/jobs/{jobId} (Spec 7.4 "Job
 // detail") that the tests read.
 type jobDetail struct {
-	JobID            string   `json:"jobId"`
-	Repository       string   `json:"repository"`
-	State            string   `json:"state"`
-	Status           string   `json:"status"`
-	PlumblineOutcome *string  `json:"plumblineOutcome"`
-	Flags            []string `json:"flags"`
-	Pool             *string  `json:"pool"`
-	PodName          *string  `json:"podName"`
-	NodeName         *string  `json:"nodeName"`
-	CancelRequested  bool     `json:"cancelRequested"`
+	JobID            string     `json:"jobId"`
+	Repository       string     `json:"repository"`
+	State            string     `json:"state"`
+	Status           string     `json:"status"`
+	PlumblineOutcome *string    `json:"plumblineOutcome"`
+	Flags            []string   `json:"flags"`
+	Pool             *string    `json:"pool"`
+	PodName          *string    `json:"podName"`
+	NodeName         *string    `json:"nodeName"`
+	CancelRequested  bool       `json:"cancelRequested"`
+	AddedAt          time.Time  `json:"addedAt"`
+	StartedAt        *time.Time `json:"startedAt"`
+	CompletedAt      *time.Time `json:"completedAt"`
+	DurationMS       *int64     `json:"durationMs"`
+	SizeClass        *string    `json:"sizeClass"`
 	Result           *struct {
-		ReportPresent   bool `json:"reportPresent"`
-		DebugLogPresent bool `json:"debugLogPresent"`
+		ReportPresent   bool   `json:"reportPresent"`
+		DebugLogPresent bool   `json:"debugLogPresent"`
+		RepoCacheStored bool   `json:"repoCacheStored"`
+		DiskUsedBytes   *int64 `json:"diskUsedBytes"`
 	} `json:"result"`
 }
 
@@ -425,7 +432,16 @@ type promSample struct {
 // returns the vector.
 func promQuery(t *testing.T, base, query string) []promSample {
 	t.Helper()
+	return promQueryAt(t, base, query, time.Time{})
+}
+
+// promQueryAt runs an instant query at the time at (the zero time: now).
+func promQueryAt(t *testing.T, base, query string, at time.Time) []promSample {
+	t.Helper()
 	u := strings.TrimRight(base, "/") + "/api/v1/query?query=" + url.QueryEscape(query)
+	if !at.IsZero() {
+		u += "&time=" + strconv.FormatInt(at.Unix(), 10)
+	}
 	status, body, err := doHTTP(http.MethodGet, u, nil, nil)
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("Prometheus query %q: %d %s %v", query, status, body, err)

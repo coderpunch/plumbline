@@ -2599,6 +2599,12 @@
             }
           },
           "type": "object"
+        },
+        "terminationGracePeriodSeconds": {
+          "default": 0,
+          "description": "terminationGracePeriodSeconds of the Pods; 0 derives it from config.server.shutdownGrace (ceil + 10 s, at least 30), as for the api role (Spec 6.6). Set it with config.existingConfigMap (Spec 9.2)",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "type": "object"

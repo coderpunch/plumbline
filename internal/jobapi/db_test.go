@@ -877,7 +877,7 @@ func TestUploadReadHoldsNoConnection(t *testing.T) {
 	for _, kind := range []string{KindLog, KindReport, KindRepoCache} {
 		t.Run(kind, func(t *testing.T) {
 			j := e.ActiveJob(t, "coderpunch/slow-"+kind)
-			job := JobIdentity{JobID: j.ID.String(), Attempt: j.Attempt, RepoID: j.RepoID, FullName: j.FullName}
+			job := JobIdentity{JobID: j.ID.String(), Attempt: j.Attempt, RepoID: j.RepoID, FullName: j.FullName, TenantID: "default"}
 			data := []byte(`{"level":30,"msg":"x"}` + "\n")
 			if kind == KindReport {
 				data = []byte(`{"repositories":{}}`)
@@ -941,7 +941,7 @@ func TestUploadMemoryBudget(t *testing.T) {
 	}
 	start := func(kind string, i int) upload {
 		j := e.ActiveJob(t, fmt.Sprintf("coderpunch/mem-%s-%d", kind, i))
-		job := JobIdentity{JobID: j.ID.String(), Attempt: j.Attempt, RepoID: j.RepoID, FullName: j.FullName}
+		job := JobIdentity{JobID: j.ID.String(), Attempt: j.Attempt, RepoID: j.RepoID, FullName: j.FullName, TenantID: "default"}
 		u := upload{done: make(chan error, 1)}
 		switch kind {
 		case KindLog:
@@ -1014,7 +1014,7 @@ func TestUploadMemoryBudget(t *testing.T) {
 
 	// A wait ends with the context of the request, and keeps no reservation.
 	j := e.ActiveJob(t, "coderpunch/mem-timeout")
-	job := JobIdentity{JobID: j.ID.String(), Attempt: j.Attempt, RepoID: j.RepoID, FullName: j.FullName}
+	job := JobIdentity{JobID: j.ID.String(), Attempt: j.Attempt, RepoID: j.RepoID, FullName: j.FullName, TenantID: "default"}
 	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
 	if err := e.svc.PutLog(short, job, bytes.NewReader(logData), sha(logData), false); !errors.Is(err, context.DeadlineExceeded) {
@@ -1029,7 +1029,7 @@ func TestUploadMemoryBudget(t *testing.T) {
 	// alone and never waits for ever.
 	big := newEnvMemory(t, Limits{LogMaxBytes: 4 * max}, max)
 	bj := big.ActiveJob(t, "coderpunch/mem-big")
-	bjob := JobIdentity{JobID: bj.ID.String(), Attempt: bj.Attempt, RepoID: bj.RepoID, FullName: bj.FullName}
+	bjob := JobIdentity{JobID: bj.ID.String(), Attempt: bj.Attempt, RepoID: bj.RepoID, FullName: bj.FullName, TenantID: "default"}
 	if err := big.svc.PutLog(ctx, bjob, bytes.NewReader(logData), sha(logData), false); err != nil {
 		t.Fatalf("PutLog with a limit above the budget: %v", err)
 	}
@@ -1142,7 +1142,7 @@ func TestRepoCacheRestoreMemoryBudget(t *testing.T) {
 	e := newEnvMemory(t, Limits{LogMaxBytes: 4000, CacheMaxBytes: 6000}, budget)
 	ctx := context.Background()
 	j := e.ActiveJob(t, "coderpunch/restore-mem")
-	job := JobIdentity{JobID: j.ID.String(), Attempt: j.Attempt, RepoID: j.RepoID, FullName: j.FullName}
+	job := JobIdentity{JobID: j.ID.String(), Attempt: j.Attempt, RepoID: j.RepoID, FullName: j.FullName, TenantID: "default"}
 	free := func() bool { // the full budget is free, and stays free
 		if !e.svc.uploadMem.TryAcquire(budget) {
 			return false

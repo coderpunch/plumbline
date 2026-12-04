@@ -397,6 +397,8 @@ A scoped task (`app-sync:<installation ID>`) also does steps 1 to 3. Then it doe
 
 The upsert key is the platform repository ID (`repo.platform_key`), not the name. Thus, a rename or a transfer changes `full_name` and keeps the history, the queue assignment and the repository cache of the repository. (Design decision.)
 
+The tenant of a repository can change: a transfer to an organization of another tenant, or a configuration that moves its organization to another tenant. Then App Sync deletes the `repo_cache` rows of the repository in the transaction of that change. The trust domain changes with the tenant ([Section 6.3](06-depot.md), rule I9; design decision, ADR-036).
+
 ### 4.2.3 Organization and repository records
 
 App Sync writes these fields. The EE field is the name in the API ([Section 7.3](07-api-reporting-events.md)). [Section 3.2](03-data-model.md) gives the columns.
@@ -540,7 +542,7 @@ Rules:
 - `sync.forkProcessing: managed` gives `disabled` on these platforms (Section 4.3.3).
 - The redelivery of Section 4.2.6 does not apply. These platforms have no delivery list for the bot account.
 
-Sources: ADR-003, ADR-005, ADR-013, ADR-017, ADR-026, ADR-032, ADR-034; r1 EE-014 to EE-021, EE-054, U-07, U-12, U-19, U-41; P2 §4.1, §4.2; P1 §4.1; P3 §4.1; https://docs.github.com/en/rest/apps/webhooks, https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries, https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/redelivering-webhooks, https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks (accessed 2026-11-28); Renovate spec Section 6.6, Renovate spec Section 7.4; OA:L2574-L2606, OA:L2976-L3012, OA:L3152-L3157; prototype:internal/hook/hook.go:L59-L69, prototype:internal/ghapp/ghapp.go:L43-L46.
+Sources: ADR-003, ADR-005, ADR-013, ADR-017, ADR-026, ADR-032, ADR-034, ADR-036; r1 EE-014 to EE-021, EE-054, U-07, U-12, U-19, U-41; P2 §4.1, §4.2; P1 §4.1; P3 §4.1; https://docs.github.com/en/rest/apps/webhooks, https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries, https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/redelivering-webhooks, https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks (accessed 2026-11-28); Renovate spec Section 6.6, Renovate spec Section 7.4; OA:L2574-L2606, OA:L2976-L3012, OA:L3152-L3157; prototype:internal/hook/hook.go:L59-L69, prototype:internal/ghapp/ghapp.go:L43-L46.
 
 ## 4.3 Repository filter, forks, suspend and unsuspend
 
@@ -1567,7 +1569,7 @@ A pass does these steps:
 
 1. Read the active entries, grouped by pool and tenant ([Section 3.3](03-data-model.md)).
 2. Compute the free slots: cluster, pool and tenant (Section 4.9.3).
-3. Compute the set of tenants that pass the tenant cap, the start rate and the cold-L1 rule (Section 4.9.2).
+3. Compute the set of tenants that pass the tenant cap, the start rate and the cold-L1 rule (Section 4.9.2). Refresh the stale `GET /rate_limit` snapshots of the organizations with a due entry ([Section 6.7](06-depot.md)). A failed refresh does not stop the pass.
 4. For each pool in YAML order with a free slot, claim one entry with the statement of Section 4.9.5.
 5. Repeat step 4 until no pool has a free slot or no entry is claimable.
 
@@ -1588,8 +1590,8 @@ A gate holds an entry. A held entry stays `pending` with its priority and its `a
 | Start rate | `start-rate` | Starts of the tenant in the last minute below `limits.tenantStartsPerMinute` | Tenant | Section 4.9.3 |
 | GitHub budget | `rate-hold` | `org.rate_hold_until` is empty or past; the controller sets it from the `GET /rate_limit` snapshot | Organization | [Section 6.7](06-depot.md) |
 | Content creation | `content-limit` | No hold from the content-creation counter. The dispatcher gives the claim the list of the held organizations (Section 4.9.5). | Organization | Section 6.7 |
-| Cold `depot-kv` | `depot-kv-cold` | After a new Valkey `run_id`, one job for each trust domain first | Tenant | Section 6.7 |
-| `depot-http` health | `depot-http` | No new claim while `depot-http` is down (fail closed) | All | [Section 6.9](06-depot.md) |
+| Cold `depot-kv` | `depot-kv-cold` | After a new Valkey `run_id`, one job for each trust domain first. A tenant is cold while one or more of its domains are cold. The gate applies only in the passes of pools whose effective `depot.kv` is not `off` (ADR-036). | Tenant | Section 6.7 |
+| `depot-http` health | `depot-http` | No new claim while `depot-http` is down (fail closed). The gate is closed from the start of a leader term until the first probe round ends. It holds all pools (ADR-036). | All | [Section 6.9](06-depot.md) |
 | Job image | `job-image` | The pool image has a supported CLI version label (U-38) | Pool | Section 5.3 |
 | Configuration check | `config-check` | The configuration check of the pool has the state `passed` for the current pool checksum (table `pool_check`). The states `failed` and `error`, and a check that did not end yet, hold the pool. | Pool | [Section 5.16](05-execution.md); [Section 9.5](09-configuration.md) |
 | Kubernetes API | `kube-api` | The gate is open. It closes after 3 failed calls in a row to the Kubernetes API server. Rules below. | All | [Section 10.1.2](10-operations.md) |
@@ -1684,7 +1686,7 @@ If the fence fails, the process lost the lease. It must roll back and stop the d
 | The admission policy refuses a create, or the object is not valid | `infra-failure`, the alert `PlumblineJobPodCreateDenied` ([Section 10.5](10-operations.md)) and the retry rule of Section 5.10. This case is a Plumbline bug. |
 | A gate holds all tenants | No claim. The metric `plumbline_dispatch_held{gate}` shows the gate (Section 10.4). |
 
-Sources: ADR-003 to ADR-006, ADR-009, ADR-020, ADR-025, ADR-026; Q16 (owner decisions); r1 EE-056, U-23, U-38; P2 §3.3, §4.8; P1 §4.6; P3 §4.7; r2 §7.3, §7.6, §8.5, §9; r3 §5.10, §5.14; J §3.4; prototype:internal/store/store.go:L201-L226.
+Sources: ADR-003 to ADR-006, ADR-009, ADR-020, ADR-025, ADR-026, ADR-036; Q16 (owner decisions); r1 EE-056, U-23, U-38; P2 §3.3, §4.8; P1 §4.6; P3 §4.7; r2 §7.3, §7.6, §8.5, §9; r3 §5.10, §5.14; J §3.4; prototype:internal/store/store.go:L201-L226.
 
 ## 4.10 Task queue, task actions and task types
 

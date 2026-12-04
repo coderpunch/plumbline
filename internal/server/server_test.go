@@ -124,6 +124,38 @@ func TestProbes(t *testing.T) {
 	}
 }
 
+// TestProbesFunc: Spec 7.10 for depot-http, a role without a database: the
+// check of the role decides /readyz; the stop and the gates still turn
+// readiness off; /livez answers.
+func TestProbesFunc(t *testing.T) {
+	status, body := http.StatusServiceUnavailable, "store unavailable"
+	p := NewProbesFunc(func(context.Context) (int, string) { return status, body })
+	if p.Health() != nil {
+		t.Error("a health check without a database")
+	}
+	mux := http.NewServeMux()
+	p.Register(mux, false)
+	get := func(path string) (int, string) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Code, rec.Body.String()
+	}
+	if c, b := get("/readyz"); c != 503 || b != "store unavailable" {
+		t.Errorf("/readyz: %d %q", c, b)
+	}
+	status, body = http.StatusOK, webhook.BodyReady
+	if c, b := get("/readyz"); c != 200 || b != webhook.BodyReady {
+		t.Errorf("/readyz: %d %q", c, b)
+	}
+	p.SetStopping()
+	if c, b := get("/readyz"); c != 503 || b != webhook.BodyNotReady {
+		t.Errorf("/readyz while stopping: %d %q", c, b)
+	}
+	if c, _ := get("/livez"); c != 200 {
+		t.Errorf("/livez: %d", c)
+	}
+}
+
 // TestShutdownOrder: Spec 9.2 server.shutdownGrace: readiness goes off
 // first, then the listeners drain the open requests, and a request that
 // does not end within the grace is closed.

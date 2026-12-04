@@ -261,10 +261,12 @@ Rules for the columns:
 - Each row of the action table is an operation that changes state and needs `system` (Section 8.4), or a sign-in event, or a key event.
 - A read operation writes no row. An operation that needs only RBAC scopes writes no row.
 - A System operation of the table that gets `403` writes one row with the result `denied`.
+- A `denied` or `failed` row has the `details` keys that Plumbline knew at the refusal or the error, and `code`. For `depot.purge`, these are `url` or `host`, and for `failed`, `deleted` with the sum of the replicas that answered. (Design decision, ADR-036.)
+- The target `repo:<org>/<repo>` uses the stored `repo.full_name`. A `404` answer uses the spelling of the request. (Design decision, ADR-036.)
 - Plumbline writes at most one `api-key.check-failed` row each minute for each target (initial). Thus a caller cannot fill the table with false key IDs.
 - The reconcile of Section 9.6 writes a row only for an object that it changes.
 
-Sources: ADR-011; ADR-012; ADR-032; P2 §7.4; P3 §7.6; design.md Part B, C.2 (E-04); TM-12 ([Section 11.5](11-security.md)); Section 3.2; Section 7.3; Section 7.4; Section 9.6.
+Sources: ADR-011; ADR-012; ADR-032; ADR-036; P2 §7.4; P3 §7.6; design.md Part B, C.2 (E-04); TM-12 ([Section 11.5](11-security.md)); Section 3.2; Section 7.3; Section 7.4; Section 9.6.
 
 ## 8.4 RBAC model
 

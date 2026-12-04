@@ -28,6 +28,9 @@ const (
 	CodeExecPoolQueue         Code = "exec-pool-queue"
 	CodeRepoCacheNotFound     Code = "repo-cache-not-found"
 	CodeDomainNotFound        Code = "domain-not-found"
+	// CodeDepotDisabled: the depot part of an extension operation is off
+	// (Spec 7.2, Spec 7.4; design choice M2 Q-10).
+	CodeDepotDisabled         Code = "depot-disabled"
 	CodeAttemptNotActive      Code = "attempt-not-active"
 	CodeJobCancelled          Code = "job-cancelled"
 	CodeUploadInProgress      Code = "upload-in-progress"
@@ -68,6 +71,7 @@ var codeStatus = map[Code]int{
 	CodeExecPoolQueue:         http.StatusConflict,
 	CodeRepoCacheNotFound:     http.StatusNotFound,
 	CodeDomainNotFound:        http.StatusNotFound,
+	CodeDepotDisabled:         http.StatusNotFound,
 	CodeAttemptNotActive:      http.StatusConflict,
 	CodeJobCancelled:          http.StatusConflict,
 	CodeUploadInProgress:      http.StatusConflict,
@@ -90,7 +94,7 @@ var Codes = []Code{
 	CodeInvalidParameter, CodeInvalidOrgRepo, CodeRepoNotInstalled, CodeInstallationSuspended,
 	CodeOrgNotFound, CodeRBACUnavailable, CodeQueueNotFound, CodeReservedQueueName, CodeQueueExists,
 	CodeQueueLocked, CodeQueueAssigned, CodeQueueInUse, CodeDeclaredInConfig, CodeExecPoolQueue,
-	CodeRepoCacheNotFound, CodeDomainNotFound, CodeAttemptNotActive, CodeJobCancelled,
+	CodeRepoCacheNotFound, CodeDomainNotFound, CodeDepotDisabled, CodeAttemptNotActive, CodeJobCancelled,
 	CodeUploadInProgress, CodeContentSHA256Mismatch, CodeUploadTooLarge, CodeUnsupportedEncoding,
 	CodeAPIKeyNotFound, CodeDepotPartial, CodeJobNotFound, CodeLogNotFound, CodeLogExpired,
 	CodeLatestNeedsRepository, CodeJobFinished, CodeInternal,

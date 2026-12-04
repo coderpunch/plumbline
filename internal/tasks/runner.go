@@ -74,6 +74,10 @@ type Config struct {
 	// optional.
 	Results  *prometheus.CounterVec
 	Duration *prometheus.HistogramVec
+	// Required are the actions whose handler Missing checks; nil is
+	// M1Actions. The controller passes M2Actions when it registers the
+	// depot-kv-purge handler (M2 plan Section 2.8).
+	Required []model.TaskAction
 }
 
 // Runner claims and runs the tasks of one executor (Spec 4.10.3).
@@ -132,13 +136,17 @@ func (r *Runner) Register(a model.TaskAction, h Handler) error {
 	return nil
 }
 
-// Missing returns the M1 actions of the executor that have no handler. The
-// role wiring checks it at start.
+// Missing returns the actions of Config.Required (M1Actions when nil) of
+// the executor that have no handler. The role wiring checks it at start.
 func (r *Runner) Missing() []model.TaskAction {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	required := r.cfg.Required
+	if required == nil {
+		required = M1Actions
+	}
 	var out []model.TaskAction
-	for _, a := range M1Actions {
+	for _, a := range required {
 		if a.Executor() == r.cfg.Executor && r.handlers[a] == nil {
 			out = append(out, a)
 		}

@@ -145,7 +145,7 @@ A retry puts the same row, with the same job ID, back to `pending`. The next cla
 1. The dispatcher claims job J in one transaction with `FOR UPDATE SKIP LOCKED` and the epoch check (ADR-004). The state becomes `claimed`.
 2. The controller mints a GitHub installation token for the one repository of J (Section 5.5). If the tenant has `presetRepositories`, it also mints the preset token (Section 5.5.8).
 3. It creates a random job API token and keeps only its SHA-256 hash in the table `job_token` (ADR-008; Section 3.3).
-4. It creates the Valkey ACL user `plb-job-<J>` with a random password (ADR-009, [Section 6.3](06-depot.md)).
+4. It creates the Valkey ACL user `plb-job-<J>` with a random password (ADR-009, [Section 6.3](06-depot.md)). It skips this step when the effective `depot.kv` of the pool is `off` or `depot-kv` is down.
 5. It creates the Secret `plumbline-job-<J>` (Section 5.2).
 6. It creates the Pod `plumbline-job-<J>` with an explicit name. The admission policy then can compare the Secret name with the Pod name (Section 5.8).
 7. It patches the Secret with an ownerReference to the Pod. Kubernetes then deletes the Secret with the Pod. The state becomes `starting`.
@@ -162,7 +162,7 @@ Failure of a step:
 | Step that fails | Action | Outcome |
 | --- | --- | --- |
 | 2: mint | Nothing to revoke. | `access-token-error`, one retry (Section 5.10). |
-| 4: Valkey user | Revoke the token. | `infra-failure`. If `depot-kv` is down, [Section 6.9](06-depot.md) decides whether the job runs without L1. |
+| 4: Valkey user | Continue without a Valkey user: the Secret gets no `RENOVATE_REDIS_URL`, and the job uses the file cache in the VM. Count `plumbline_depot_kv_acl_operations_total{op="create",result="error"}` and log one warning ([Section 6.3](06-depot.md); design decision, ADR-036). If `depot-kv` is down, the controller does not try step 4 ([Section 6.9](06-depot.md)). | No outcome. The job runs without L1. |
 | 5 or 6: the ResourceQuota refuses the create | Revoke the token. Delete the Valkey user and the Secret. Release the claim. The gate `quota` closes ([Section 4.9](04-discovery-scheduling.md)). | No outcome, no history row, no alert. The row is `pending` again. The follow-up case below is the one exception. |
 | 5 or 6: the API server is not available | The same release. The gate `kube-api` closes after 3 failed calls in a row (Section 4.9). | No outcome, no history row, no alert. |
 | 5 or 6: an admission denial or an object that is not valid | Revoke the token. Delete the Valkey user and the Secret. | `infra-failure` and the alert `PlumblineJobPodCreateDenied` ([Section 10.5](10-operations.md)), because this case is a Plumbline bug. |
@@ -242,7 +242,7 @@ const (
 )
 ```
 
-Sources: ADR-003, ADR-004, ADR-005, ADR-006, ADR-008, ADR-013, ADR-022, ADR-025, ADR-026; OD-1; r3 §2.1, §2.2, §4.2, §4.10, §5.1; P1 §5.2; P2 §5.2; J §5; prototype:internal/runner/runner.go:L1-L227; prototype:internal/registry/registry.go:L8-L22; prototype:docs/components/credentials-and-runner.md:L35-L40, L347-L353; prototype:internal/app/e2e_test.go:L1-L3, L205-L225; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/kata.tf:L23-L45, locals.tf:L58-L66; context.md.
+Sources: ADR-003, ADR-004, ADR-005, ADR-006, ADR-008, ADR-013, ADR-022, ADR-025, ADR-026, ADR-036; OD-1; r3 §2.1, §2.2, §4.2, §4.10, §5.1; P1 §5.2; P2 §5.2; J §5; prototype:internal/runner/runner.go:L1-L227; prototype:internal/registry/registry.go:L8-L22; prototype:docs/components/credentials-and-runner.md:L35-L40, L347-L353; prototype:internal/app/e2e_test.go:L1-L3, L205-L225; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/kata.tf:L23-L45, locals.tf:L58-L66; context.md.
 
 ## 5.2 Pod and Secret templates
 
@@ -928,10 +928,10 @@ The wrapper measures the disks after the CLI ends. At the end of a run, the CLI 
 - The Renovate rule that updates the base digest also updates the label `plumbline.h3x.cat/renovate-version` and the tag.
 - The file `renovate.json5` of the repository holds this rule. One pull request updates the FROM lines of `images/job/Dockerfile`, `images/job/Dockerfile.full` and `images/job-stub/Dockerfile`, the label `plumbline.h3x.cat/renovate-version` of both Dockerfiles, and the Dockerfile of Section 5.3.1. The test `images/test/renovate_config_test.sh` checks the rule with the pinned CLI. (Design decision.)
 - The server image `ghcr.io/coderpunch/plumbline` is a different image. The job image contains no Plumbline server code.
-- The server embeds only a derived extract of `renovate-global-schema.json` of the pinned CLI, not the full file. The script `tools/renovate-schema` reads the file from the pinned base image and writes `internal/config/renovate/global-schema-extract.json`. It also writes `internal/config/renovate/cli-names-extract.json`, which holds the datasource names (the keys of `dist/modules/datasource/api.js`) and the converted `RENOVATE_X_*` names (`dist/workers/global/config/parse/env.js`) of the pinned CLI. CI makes the two files again from the pinned image and fails on a difference. The same pull request that updates the base digest thus also updates the extracts ([Section 9.5](09-configuration.md), ADR-018). (Design decision.)
+- The server embeds only a derived extract of `renovate-global-schema.json` of the pinned CLI, not the full file. The script `tools/renovate-schema` reads the file from the pinned base image and writes `internal/config/renovate/global-schema-extract.json`. It also writes `internal/config/renovate/cli-names-extract.json`, which holds the datasource names (the keys of `dist/modules/datasource/api.js`) and the converted `RENOVATE_X_*` names (`dist/workers/global/config/parse/env.js`) of the pinned CLI. From M2, it also writes `internal/config/renovate/namespaces-extract.json`, the namespace list of the package cache for the key count of [Section 6.10](06-depot.md) (ADR-036). CI makes the files again from the pinned image and fails on a difference. The same pull request that updates the base digest thus also updates the extracts ([Section 9.5](09-configuration.md), ADR-018). (Design decision.)
 - The release workflow refuses to push an image with the label `plumbline.h3x.cat/stub="true"`. Only the stub job image of the tests has this label. CI and `kind` load the stub into the nodes. No workflow pushes it to a registry ([Section 13.1](13-testing-milestones.md), ADR-035).
 
-Sources: ADR-006, ADR-007, ADR-018, ADR-025, ADR-027, ADR-033, ADR-035; EE-061, EE-068, EE-071, EE-072, EE-073; U-38, U-52; r2 §8.8; r3 §2.3, §5.3, §5.4; P2 §5.4; P3 §5.5; P1 §13.1; Renovate spec Sections 2.7, 2.25, 5.1, 5.7, 5.8, 5.9, 5.13, 7.17, 10.4; renovate/tools/docker/Dockerfile:L87-L121; renovate/tools/docker/bin/renovate:L13; renovate/lib/util/exec/common.ts:L261-L268; renovate/lib/logger/bunyan.ts:L51-L84; renovate/lib/workers/repository/index.ts:L204-L240; renovate/lib/config/options/index.ts:L1256-L1262; renovate/lib/proxy.ts:L7-L40; renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate-ce-ee/docs/tls.md:L293-L298; tests/tool-versions.env:L28; design Part C.1; context.md.
+Sources: ADR-006, ADR-007, ADR-018, ADR-025, ADR-027, ADR-033, ADR-035, ADR-036; EE-061, EE-068, EE-071, EE-072, EE-073; U-38, U-52; r2 §8.8; r3 §2.3, §5.3, §5.4; P2 §5.4; P3 §5.5; P1 §13.1; Renovate spec Sections 2.7, 2.25, 5.1, 5.7, 5.8, 5.9, 5.13, 7.17, 10.4; renovate/tools/docker/Dockerfile:L87-L121; renovate/tools/docker/bin/renovate:L13; renovate/lib/util/exec/common.ts:L261-L268; renovate/lib/logger/bunyan.ts:L51-L84; renovate/lib/workers/repository/index.ts:L204-L240; renovate/lib/config/options/index.ts:L1256-L1262; renovate/lib/proxy.ts:L7-L40; renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate-ce-ee/docs/tls.md:L293-L298; tests/tool-versions.env:L28; design Part C.1; context.md.
 
 ## 5.4 Job configuration
 
@@ -2030,7 +2030,7 @@ At each lease take, the new leader lists the Pods and the Secrets with the label
 | Pod and an active row in `claimed`, Pod not ended | The old leader stopped after the Pod create and before the write of `starting`. Adopt the Pod: patch the ownerReference if it is absent, write `starting` with the values below, then attach the status watch (ADR-026). |
 | Pod and an active row, Pod ended | Finalize: revoke, map, history, delete (Section 5.1.5, steps 12 to 14). |
 | Pod without an active row | Revoke the tokens from the Secret. Delete the Valkey user, the Pod and the Secret. Log the event `orphan-pod`. |
-| Secret without an owner and without a Pod | Revoke the tokens from the Secret. Delete the Secret. |
+| Secret without an owner and without a Pod | Revoke the tokens from the Secret. If the Secret has `RENOVATE_REDIS_URL`, delete the Valkey user. Delete the Secret. (Design decision, ADR-036.) |
 | Secret without an owner and with its Pod | Patch the ownerReference (step 7). |
 | Active row in `starting`, `running` or `finishing` without a Pod | Revoke the tokens if the Secret exists. Delete the Secret. Map `infra-failure` (rule 5). Run the retry of Section 5.10.2. |
 | Active row in `claimed` without a Pod | A token of the old leader can exist that nobody can revoke. It expires within one hour (ADR-008). Map `infra-failure`. Run the retry of Section 5.10.2. |

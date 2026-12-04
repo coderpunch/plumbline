@@ -247,6 +247,42 @@
      "ID": 500048,
      "FullName": "kt/st16",
      "DefaultBranch": "main"
+    },
+    {
+     "ID": 500049,
+     "FullName": "kt/dryrun",
+     "DefaultBranch": "main"
+    }
+   ]
+  },
+  {
+   "ID": 102,
+   "Account": "kt-depot",
+   "Repos": [
+    {
+     "ID": 500101,
+     "FullName": "kt-depot/kv-0",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500102,
+     "FullName": "kt-depot/kv-sleep-1",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500103,
+     "FullName": "kt-depot/kv-sleep-2",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500104,
+     "FullName": "kt-depot/kv-sleep-3",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500105,
+     "FullName": "kt-depot/st16",
+     "DefaultBranch": "main"
     }
    ]
   }

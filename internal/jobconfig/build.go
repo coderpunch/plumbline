@@ -187,6 +187,10 @@ type Files struct {
 	// PresetToken is the key preset-token: empty when the job has no
 	// preset token (Spec 5.5.8).
 	PresetToken []byte
+	// HostRuleValues are the computed host-rule values of config.json
+	// (Spec 6.7) in the order of rateLimits.hostBudgets, for
+	// plumbline_host_rule_value (Spec 10.4.5). Not a key of the Secret.
+	HostRuleValues []HostRuleValue
 }
 
 // SecretData returns the keys of the job Secret: the six keys of each job,
@@ -379,7 +383,7 @@ type assembly struct {
 //
 // Design choice: the rules of the platform adapter come after the preset
 // rules; Spec 5.4.4 does not place them.
-func (b *Builder) assemble(a assembly) (map[string]any, error) {
+func (b *Builder) assemble(a assembly) (map[string]any, []HostRuleValue, error) {
 	layers := []map[string]any{releaseDefaults(), a.pool.RenovateConfig}
 	layers = append(layers, a.userLayers...)
 	computed := map[string]any{}
@@ -391,18 +395,20 @@ func (b *Builder) assemble(a assembly) (map[string]any, error) {
 
 	depotHost, err := hostOf(string(b.cfg.Depot.HTTP.URL))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	apiHost, err := hostOf(string(b.cfg.Server.JobAPIURL))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	fixedRules := append([]map[string]any{}, a.credentialRules...)
 	fixedRules = append(fixedRules,
 		map[string]any{"matchHost": depotHost},
 		map[string]any{"matchHost": apiHost},
 	)
-	fixedRules = append(fixedRules, governanceRules(b.cfg.RateLimits.HostBudgets, a.installationJobs, b.cfg.Limits.ClusterMaxJobs)...)
+	govRules, values := governanceRules(b.cfg.RateLimits.HostBudgets, a.installationJobs, b.cfg.Limits.ClusterMaxJobs,
+		config.FractionalRequestsPerSecond)
+	fixedRules = append(fixedRules, govRules...)
 	if a.mergeConfidence {
 		fixedRules = append(fixedRules, map[string]any{
 			"hostType":  "merge-confidence",
@@ -412,7 +418,7 @@ func (b *Builder) assemble(a assembly) (map[string]any, error) {
 	}
 	existing, _ := merged["hostRules"].([]any)
 	merged["hostRules"] = MergeHostRules(existing, fixedRules)
-	return merged, nil
+	return merged, values, nil
 }
 
 // fixedInput is the job part of the fixed keys of Spec 5.4.1.
@@ -589,7 +595,7 @@ func (b *Builder) Build(j Job) (*Files, error) {
 	credRules = append(credRules, platformRules(j.Platform.HostRules, jobSecret)...)
 
 	depot := b.cfg.EffectiveDepot(*p)
-	merged, err := b.assemble(assembly{
+	merged, hostRuleValues, err := b.assemble(assembly{
 		pool:             p,
 		userLayers:       user,
 		installationJobs: j.InstallationJobs,
@@ -619,6 +625,9 @@ func (b *Builder) Build(j Job) (*Files, error) {
 		// Spec 5.5.8: adoption finds the preset token in its own key, also
 		// after a configuration change of presetRepositories.
 		PresetToken: []byte(j.PresetToken),
+		// Spec 6.7: the controller sets plumbline_host_rule_value from
+		// these values after the build of each job.
+		HostRuleValues: hostRuleValues,
 	}, nil
 }
 

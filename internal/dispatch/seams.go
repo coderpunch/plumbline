@@ -37,6 +37,10 @@ type State struct {
 	RateHold bool
 	// Active counts the active entries by pool and state (Spec 10.4.5).
 	Active map[PoolState]int
+	// ActiveTenantPool counts the active entries by tenant and pool, for
+	// the cold-L1 rule (Spec 6.7 step 3): only the active jobs of the pools
+	// whose effective depot.kv is not off count against a cold tenant.
+	ActiveTenantPool map[TenantPool]int
 	// OldestActive is the age in seconds of the oldest active entry, 0
 	// without one: plumbline_jobs_oldest_active_seconds (Spec 10.4.5,
 	// PlumblineJobStuck of Spec 10.5.2).
@@ -50,6 +54,12 @@ type OrgContent struct {
 	Org        string // org.name, the value of the label org
 	LastMinute int
 	LastHour   int
+}
+
+// TenantPool is the key of State.ActiveTenantPool.
+type TenantPool struct {
+	Tenant string
+	Pool   string
 }
 
 // PoolState is the key of State.Active.
@@ -83,7 +93,23 @@ type Depot interface {
 	KVDown() bool
 	// Cold is true while a trust domain of the tenant is cold after a new
 	// Valkey run_id (gate depot-kv-cold): the tenant gets one active job.
+	// The dispatcher applies it only in the passes of pools whose effective
+	// depot.kv is not off (design choice: M2 Q-4).
 	Cold(tenant string) bool
+}
+
+// RateGovernor refreshes the GET /rate_limit snapshot of the given
+// organizations before a claim (FR-GOV-003, Spec 6.7 "at dispatch"; design
+// choice M2 Q-46). It writes any hold itself; it logs its errors and never
+// returns them, so a failed read never blocks the dispatch (Spec 6.9). Nil
+// when rateLimits.github.monitoringEnabled is false (no refresh).
+type RateGovernor interface {
+	RefreshStale(ctx context.Context, orgIDs []int64)
+	// Waiting returns the organizations whose GET /rate_limit call waits
+	// after a failed call (Spec 6.7 "After a failed call"): no call goes
+	// out for them, so StaleOrgs leaves them out before its limit of
+	// MaxStaleOrgs (Spec 6.7 "At dispatch").
+	Waiting() []int64
 }
 
 // NoDepot is the Depot of a fleet without a depot (depot.*.enabled false, or

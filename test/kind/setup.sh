@@ -31,9 +31,16 @@ SERVER_REPO=ghcr.io/coderpunch/plumbline
 SERVER_TAG=0.0.0-kt
 FAKES_IMAGE=kt.local/plumbline-fakes:dev
 PG_IMAGE=docker.io/library/postgres:18
+# The pinned Valkey image of depot-kv: the VALKEY_IMAGE line of
+# images/test/dt01_tls.sh, which the Valkey tests of internal/depot/kvtest
+# also use (Spec 13.1.2, M2 Q-16).
+VALKEY_IMAGE="$(sed -n 's/^readonly VALKEY_IMAGE=\(.*\)$/\1/p' "$ROOT/images/test/dt01_tls.sh")"
+VALKEY_REF="${VALKEY_IMAGE%@*}"   # docker.io/valkey/valkey:<tag>
+VALKEY_TAG="${VALKEY_REF##*:}"
 
 log() { printf '[setup] %s\n' "$*" >&2; }
 [ -n "$JOB_TAG" ] || { log "images/job-stub/Dockerfile has no label plumbline.h3x.cat/renovate-version"; exit 1; }
+[[ "$VALKEY_IMAGE" == *:*@sha256:* ]] || { log "images/test/dt01_tls.sh has no VALKEY_IMAGE <repo>:<tag>@sha256:<digest>"; exit 1; }
 for tool in kind kubectl helm docker go openssl python3; do
   command -v "$tool" >/dev/null || { log "missing tool: $tool"; exit 1; }
 done
@@ -85,8 +92,14 @@ cert() { # $1 name, $2 SAN list
 cert pg "DNS:plumbline-pg-rw.plumbline-system.svc,DNS:plumbline-pg-rw.plumbline-system.svc.cluster.local,DNS:localhost,IP:127.0.0.1"
 cert job-api "DNS:plumbline-api.plumbline.svc,DNS:plumbline-api.plumbline.svc.cluster.local"
 cert fakes "DNS:fake-github.kt-infra.svc,DNS:fake-github.kt-infra.svc.cluster.local,DNS:ghcr.io,DNS:localhost,IP:127.0.0.1"
+# M2: depot-kv (Spec 6.2) and depot-http with the Pod name of each replica
+# under the headless Service, the TLS server name of the replica clients
+# (Spec 6.6, Spec 11.8; deploy/apps-values.yaml has 2 replicas).
+cert depot-kv "DNS:depot-kv.plumbline.svc,DNS:depot-kv.plumbline.svc.cluster.local"
+cert depot-http "DNS:depot-http.plumbline.svc,DNS:depot-http.plumbline.svc.cluster.local,DNS:depot-http-0.depot-http-headless.plumbline.svc,DNS:depot-http-1.depot-http-headless.plumbline.svc,DNS:depot-http-0.depot-http-headless.plumbline.svc.cluster.local,DNS:depot-http-1.depot-http-headless.plumbline.svc.cluster.local"
 [ -f "$pki/app.pem" ] || openssl genrsa -traditional -out "$pki/app.pem" 2048 2>/dev/null
-for p in pg-superuser pg-migrate pg-controller pg-api pg-webhook api-server-secret api-session-key api-encryption-key; do
+for p in pg-superuser pg-migrate pg-controller pg-api pg-webhook api-server-secret api-session-key api-encryption-key \
+  kv-admin-password depot-http-admin-token; do
   [ -f "$pki/$p" ] || rand > "$pki/$p"
 done
 chmod 600 "$pki"/*
@@ -114,6 +127,10 @@ ctx="$WORK/images/fakes"; mkdir -p "$ctx"
 docker build -q -f "$HERE/images/fakes.Dockerfile" -t "$FAKES_IMAGE" "$ctx" >/dev/null
 
 docker image inspect "$PG_IMAGE" >/dev/null 2>&1 || docker pull -q "$PG_IMAGE" >/dev/null
+# The Valkey image by its digest (CI pulls it before), with the tag as the
+# name for the archive below.
+docker image inspect "$VALKEY_IMAGE" >/dev/null 2>&1 || docker pull -q "$VALKEY_IMAGE" >/dev/null
+docker tag "${VALKEY_REF%:*}@${VALKEY_IMAGE##*@}" "$VALKEY_REF"
 
 # Each image goes into the node from an archive with the linux/amd64
 # content only: a pulled multi-platform image has an index whose other
@@ -128,7 +145,7 @@ load() { # $1 image, $2 comma-separated nodes
   kind load image-archive "$WORK/images/load.tar" --name "$CLUSTER" --nodes "$2" >/dev/null
 }
 load "$JOB_REPO:$JOB_TAG" "$ALL_NODES"
-for img in "$SERVER_REPO:$SERVER_TAG" "$FAKES_IMAGE" "$PG_IMAGE"; do
+for img in "$SERVER_REPO:$SERVER_TAG" "$FAKES_IMAGE" "$PG_IMAGE" "$VALKEY_REF"; do
   load "$img" "$NODE"
 done
 rm -f "$WORK/images/load.tar"
@@ -150,6 +167,7 @@ pin() { # $1 repo:tag, $2 comma-separated nodes; prints the digest
 }
 SERVER_DIGEST="$(pin "$SERVER_REPO:$SERVER_TAG" "$NODE")"
 JOB_DIGEST="$(pin "$JOB_REPO:$JOB_TAG" "$ALL_NODES")"
+VALKEY_DIGEST="$(pin "$VALKEY_REF" "$NODE")"
 
 # The fake registry serves the index, the manifests and the image
 # configurations of the job image as the node stores them, so the image
@@ -216,6 +234,18 @@ apply_secret plumbline plumbline-pgpass-api --from-literal=pgpass="$(pgpass api)
 apply_secret plumbline plumbline-api-secrets --from-literal=server-secret="$(pw api-server-secret)" \
   --from-literal=session-key="$(pw api-session-key)" --from-literal=encryption-key="$(pw api-encryption-key)"
 apply_secret plumbline plumbline-job-api-tls --from-file=tls.crt="$pki/job-api.crt" --from-file=tls.key="$pki/job-api.key"
+# M2: the depot Secrets (Spec 10.9.4, Spec 12.4.4). The ACL file of
+# depot-kv has the default user off and the admin line of Spec 6.2 with the
+# SHA-256 of the admin password; the controller reads the plain password.
+printf 'user default off\nuser plumbline-admin on #%s ~plb:* resetchannels -@all +acl|setuser +acl|deluser +acl|users +info +ping +client|setinfo +scan +unlink\n' \
+  "$(printf '%s' "$(pw kv-admin-password)" | sha256sum | cut -c1-64)" > "$WORK/users.acl"
+chmod 600 "$WORK/users.acl"
+apply_secret plumbline plumbline-depot-kv-acl --from-file=users.acl="$WORK/users.acl"
+apply_secret plumbline plumbline-depot-kv-tls --from-file=tls.crt="$pki/depot-kv.crt" --from-file=tls.key="$pki/depot-kv.key" \
+  --from-file=ca.crt="$pki/ca.crt"
+apply_secret plumbline-system plumbline-depot-kv-admin --from-literal=admin-password="$(pw kv-admin-password)"
+apply_secret plumbline plumbline-depot-http-tls --from-file=tls.crt="$pki/depot-http.crt" --from-file=tls.key="$pki/depot-http.key"
+apply_secret plumbline plumbline-depot-http-admin --from-literal=admin-token="$(pw depot-http-admin-token)"
 apply_cm kt-infra kt-fake-github --from-file=config.json="$HERE/deploy/fake-github.json"
 apply_cm kt-infra kt-fake-registry --from-file="$WORK/registry"
 apply_secret kt-infra kt-fake-app --from-file=private-key.pem="$pki/app.pem"
@@ -247,14 +277,16 @@ log "installing plumbline-job-namespace"
 log "installing plumbline (controller) in plumbline-system"
 "${HELM[@]}" upgrade --install plumbline "$ROOT/charts/plumbline" -n plumbline-system \
   -f "$HERE/deploy/controller-values.yaml" -f "$WORK/config-values.yaml" "${image[@]}" --wait --timeout 5m >/dev/null
-log "installing plumbline (api) in plumbline"
+log "installing plumbline (api, depot-kv, depot-http) in plumbline"
 "${HELM[@]}" upgrade --install plumbline "$ROOT/charts/plumbline" -n plumbline \
-  -f "$HERE/deploy/apps-values.yaml" -f "$WORK/config-values.yaml" "${image[@]}" --wait --timeout 5m >/dev/null
+  -f "$HERE/deploy/apps-values.yaml" -f "$WORK/config-values.yaml" "${image[@]}" \
+  --set "depotKv.image.tag=$VALKEY_TAG@$VALKEY_DIGEST" --wait --timeout 5m >/dev/null
 
 cat > "$WORK/env" <<EOF
 KT_CLUSTER=$CLUSTER
 KT_CONTEXT=$CTX
 KT_JOB_IMAGE=$JOB_REPO:$JOB_TAG@$JOB_DIGEST
 KT_SERVER_IMAGE_REF=$SERVER_REPO:$SERVER_TAG@$SERVER_DIGEST
+KT_VALKEY_IMAGE_REF=$VALKEY_REF@$VALKEY_DIGEST
 EOF
 log "ready: KT_WORK=$WORK go test -tags kind ./test/kind/"

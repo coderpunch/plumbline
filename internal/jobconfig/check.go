@@ -166,7 +166,8 @@ func (b *Builder) checkConfig(poolName string, plat platform.JobPlatformConfig, 
 	if err != nil {
 		return nil, err
 	}
-	return b.assemble(assembly{
+	// A check job sets no plumbline_host_rule_value (Spec 6.7).
+	merged, _, err := b.assemble(assembly{
 		pool:             p,
 		userLayers:       user,
 		installationJobs: 1,
@@ -175,4 +176,5 @@ func (b *Builder) checkConfig(poolName string, plat platform.JobPlatformConfig, 
 		fixed:            fixed,
 		credentialRules:  credRules,
 	})
+	return merged, err
 }

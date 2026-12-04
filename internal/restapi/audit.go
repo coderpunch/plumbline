@@ -44,9 +44,11 @@ func (h *Handler) audit(ctx context.Context, tx pgx.Tx, c *call, result string, 
 }
 
 // auditOutside writes the denied or failed row of an action in its own
-// transaction. details has the key code with the plumblineCode of the
-// answer, only when the answer has one (Spec 8.3). A failed write goes to
-// the log; the answer of the request does not change.
+// transaction. details has the catalogue keys that the handler knew at the
+// refusal or the error (c.details, Spec 8.3, design choice M2 Q-68), and
+// the key code with the plumblineCode of the answer, only when the answer
+// has one (Spec 8.3). A failed write goes to the log; the answer of the
+// request does not change.
 //
 // Design choice: Spec 8.3 gives no rule for a 401; a caller without a valid
 // credential writes no row, because no row names an actor that Plumbline
@@ -56,6 +58,9 @@ func (h *Handler) auditOutside(c *call, result string, code apierr.Code) {
 		return
 	}
 	details := map[string]any{}
+	for k, v := range c.details {
+		details[k] = v
+	}
 	if code != "" {
 		details["code"] = string(code)
 	}

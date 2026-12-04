@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -106,6 +107,10 @@ func roleEnv(t *testing.T, role config.Role) (dir string, ports map[string]int) 
 	certFile, keyFile := selfSigned(t, dir, key)
 	set["PLUMBLINE_SERVER_JOB_API_CERT_FILE"] = certFile
 	set["PLUMBLINE_SERVER_JOB_API_KEY_FILE"] = keyFile
+	// The chart mounts the internal CA (Spec 11.8.5); depot.kv and depot.http
+	// are on by default since M2, and the controller and the api read the CA
+	// at the start. The self-signed certificate serves as the CA here.
+	set["PLUMBLINE_SERVER_INTERNAL_CA_FILE"] = certFile
 	for k, v := range set {
 		t.Setenv(k, v)
 	}
@@ -142,9 +147,23 @@ func TestCommandLine(t *testing.T) {
 	if code, _, _ := runFor(t, time.Second); code != exitFail {
 		t.Errorf("an unknown role: %d", code)
 	}
+	// depot-http is a role since M2 (Spec 2.2): it goes to the
+	// configuration load of Spec 9.8 (here: no configuration file), not to
+	// a refusal.
 	t.Setenv("PLUMBLINE_ROLE", "depot-http")
-	if code, _, errOut := runFor(t, time.Second); code != exitFail || !strings.Contains(errOut, "milestone M2") {
+	if code, _, errOut := runFor(t, time.Second); code != exitFail || strings.Contains(errOut, "milestone M2") ||
+		!strings.Contains(errOut, "cannot read the configuration file") {
 		t.Errorf("depot-http: %d %q", code, errOut)
+	}
+
+	// Spec 6.10 step 9 (M2 Q-12): `plumbline depot kv-keys` needs --domain
+	// (exit 2), and without a configuration file it fails (exit 1).
+	if code, _, errOut := runFor(t, time.Second, "depot", "kv-keys"); code != exitUsage || !strings.Contains(errOut, "--domain") {
+		t.Errorf("depot kv-keys without --domain: %d %q", code, errOut)
+	}
+	if code, _, errOut := runFor(t, time.Second, "depot", "kv-keys", "--domain", "coderpunch"); code != exitFail ||
+		!strings.Contains(errOut, "depot kv-keys:") {
+		t.Errorf("depot kv-keys without a configuration: %d %q", code, errOut)
 	}
 
 	// Spec 9.8: config check without the secret files.
@@ -460,4 +479,73 @@ func rsaKey() (string, error) {
 		rsaPEM = string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}))
 	})
 	return rsaPEM, rsaErr
+}
+
+// TestDepotHTTPServe is Spec 2.2 and Spec 6.6: PLUMBLINE_ROLE=depot-http
+// starts the depot-http role without a database (Spec 9.1); /readyz of
+// port 9090 and of the mirror port 8443 become 200; the end of the context
+// (the test stands in for SIGTERM) stops it with exit code 0; no secret
+// value reaches the log.
+func TestDepotHTTPServe(t *testing.T) {
+	dir, ports := roleEnv(t, config.RoleDepotHTTP)
+	mirror, admin := freePort(t), freePort(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certFile, keyFile := selfSigned(t, t.TempDir(), key)
+	for k, v := range map[string]string{
+		"PLUMBLINE_DEPOT_HTTP_MIRROR_PORT":   strconv.Itoa(mirror),
+		"PLUMBLINE_DEPOT_HTTP_ADMIN_PORT":    strconv.Itoa(admin),
+		"PLUMBLINE_DEPOT_HTTP_TLS_CERT_FILE": certFile,
+		"PLUMBLINE_DEPOT_HTTP_TLS_KEY_FILE":  keyFile,
+		"PLUMBLINE_DEPOT_HTTP_CACHE_DIR":     filepath.Join(dir, "cache"),
+		"PLUMBLINE_SERVER_SHUTDOWN_GRACE":    "2s",
+	} {
+		t.Setenv(k, v)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stdout, stderr syncBuffer
+	done := make(chan int, 1)
+	go func() { done <- run(ctx, nil, processEnv(), &stdout, &stderr) }()
+	insecure := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // the test certificate is self-signed
+	}}
+	defer insecure.CloseIdleConnections()
+	probes := []string{fmt.Sprintf("http://127.0.0.1:%d/readyz", ports["metrics"]), fmt.Sprintf("https://127.0.0.1:%d/readyz", mirror)}
+	deadline := time.Now().Add(20 * time.Second)
+	for _, probe := range probes {
+		for {
+			resp, err := insecure.Get(probe)
+			if err == nil {
+				b, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode == 200 && string(b) == "ready" {
+					break
+				}
+			}
+			select {
+			case code := <-done:
+				t.Fatalf("exit %d before ready:\n%s\n%s", code, stdout.String(), stderr.String())
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s not ready:\n%s", probe, stdout.String())
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	cancel()
+	select {
+	case code := <-done:
+		if code != exitOK {
+			t.Errorf("exit %d after the stop:\n%s", code, stdout.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("depot-http did not stop")
+	}
+	if strings.Contains(stdout.String(), strings.Repeat("d", 40)) {
+		t.Error("the admin token reached the log")
+	}
 }

@@ -207,6 +207,9 @@ func TestKT01PodSecretCancel(t *testing.T) {
 		t.Errorf("job_token rows for the Secret token: %d %v", n, err)
 	}
 
+	// M2 (FR-OPS-012): the job series join the kubelet series of the Pod.
+	checkJobInfoJoin(t, pod, id, "s")
+
 	// Cancel the active job (202), then the end.
 	if status := cancel(t, id); status != http.StatusAccepted {
 		t.Errorf("cancel of an active job: %d, want 202", status)

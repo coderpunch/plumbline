@@ -709,9 +709,10 @@ func ruleKey(f *fixture, key string) *fixture {
 	return f
 }
 
-// TestChecksTable: the list has CHK-01 to CHK-21 in order.
+// TestChecksTable: the list has CHK-01 to CHK-25 in order (Spec 9.8; CHK-22
+// to CHK-25: M2 plan Section 2.4).
 func TestChecksTable(t *testing.T) {
-	if len(Checks) != 21 {
+	if len(Checks) != 25 {
 		t.Fatalf("%d checks", len(Checks))
 	}
 	for i, c := range Checks {

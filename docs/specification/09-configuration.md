@@ -313,10 +313,10 @@ Rules change settings for a set of repositories (ADR-016). For each field, the r
 | Key | Type | Default | Environment | Rule |
 | --- | --- | --- | --- | --- |
 | `depot.kv.enabled` | `bool` | `true` | `PLUMBLINE_DEPOT_KV_ENABLED` | L1 package cache (ADR-009) |
-| `depot.kv.address` | `string` | `depot-kv.plumbline.svc:6379` | `PLUMBLINE_DEPOT_KV_ADDRESS` | TLS only (`rediss://`) |
+| `depot.kv.address` | `string` | `depot-kv.plumbline.svc:6379` | `PLUMBLINE_DEPOT_KV_ADDRESS` | `host:port` without a scheme, port 1 to 65535 (CHK-22). The connection always uses TLS (`rediss://`). (Design decision, ADR-036.) |
 | `depot.kv.adminUser` | `string` | `plumbline-admin` | `PLUMBLINE_DEPOT_KV_ADMIN_USER` | Valkey user of the controller (Section 6.2) |
 | `depot.kv.adminPasswordFile` | `path` | `/etc/plumbline/secrets/depot-kv/admin-password` | `PLUMBLINE_VALKEY_ADMIN_PASSWORD_FILE` | Controller only |
-| `depot.kv.jobCommands` | `list<string>` | The list of the release (test V1) | — | Commands of the job ACL user (Section 6.3) |
+| `depot.kv.jobCommands` | `list<string>` | The list of the release (test V1) | — | Commands of the job ACL user (Section 6.3). The read-only user gets the list without `set` and `del`. CHK-22 checks the list. |
 | `depot.kv.infoInterval` | `duration` | `30s` (initial) | `PLUMBLINE_DEPOT_KV_INFO_INTERVAL` | `INFO` read and ACL reconcile |
 | `depot.kv.downTenantCapFactor` | `number` | `0.5` (initial) | `PLUMBLINE_DEPOT_KV_DOWN_TENANT_CAP_FACTOR` | Tenant cap factor while `depot-kv` is down (Section 6.9) |
 | `depot.kv.coldStart.enabled` | `bool` | `true` | `PLUMBLINE_DEPOT_KV_COLD_START_ENABLED` | Cold-L1 rule (ADR-009) |
@@ -324,7 +324,7 @@ Rules change settings for a set of repositories (ADR-016). For each field, the r
 | `depot.http.enabled` | `bool` | `true` | `PLUMBLINE_DEPOT_HTTP_ENABLED` | L2 mirror cache |
 | `depot.http.url` | `url` | `https://depot-http.plumbline.svc:8443` | `PLUMBLINE_DEPOT_HTTP_URL` | Mirror base URL for `URL_REPLACE_*` (Section 6.8) |
 | `depot.http.adminUrl` | `url` | `https://depot-http.plumbline.svc:8445` | `PLUMBLINE_DEPOT_HTTP_ADMIN_URL` | I-04. The load-balanced URL, for a call that one replica can answer. |
-| `depot.http.replicaService` | `string` | `depot-http-headless` | `PLUMBLINE_DEPOT_HTTP_REPLICA_SERVICE` | Name of the headless Service of `depot-http`, in the namespace of `depot.http.adminUrl`. `plumbline-api` and the controller find each replica through its DNS records (ADR-027, Section 6.6). |
+| `depot.http.replicaService` | `string` | `depot-http-headless` | `PLUMBLINE_DEPOT_HTTP_REPLICA_SERVICE` | Name of the headless Service of `depot-http`, in the namespace of `depot.http.adminUrl`. `plumbline-api` and the controller find each replica through its DNS records (ADR-027, Section 6.6). The chart refuses another value (ADR-036). |
 | `depot.http.replicas` | `int` (1 to 9) | `2` | `PLUMBLINE_DEPOT_HTTP_REPLICAS` | Number of `depot-http` replicas that `plumbline-api` and the controller expect: the ordinals 0 to N-1 of the StatefulSet. The chart sets it from the chart value `depotHttp.replicas` (ADR-027, Section 6.6). |
 | `depot.http.adminTokenFile` | `path` | `/etc/plumbline/secrets/depot-http/admin-token` | `PLUMBLINE_DEPOT_HTTP_ADMIN_TOKEN_FILE` | `plumbline-api` and `depot-http` |
 | `depot.http.mirrorPort` | `int` | `8443` | `PLUMBLINE_DEPOT_HTTP_MIRROR_PORT` | `depot-http` role ([Section 6.6](06-depot.md)) |
@@ -338,10 +338,10 @@ Rules change settings for a set of repositories (ADR-016). For each field, the r
 | `depot.http.redirectMaxHops` | `int` | `5` (initial) | `PLUMBLINE_DEPOT_HTTP_REDIRECT_MAX_HOPS` | Section 6.6 |
 | `depot.http.upstreamConnectTimeout` | `duration` | `10s` (initial) | `PLUMBLINE_DEPOT_HTTP_UPSTREAM_CONNECT_TIMEOUT` | Section 6.6 |
 | `depot.http.upstreamHeaderTimeout` | `duration` | `30s` (initial) | `PLUMBLINE_DEPOT_HTTP_UPSTREAM_HEADER_TIMEOUT` | Section 6.6 |
-| `depot.http.upstreamIdleTimeout` | `duration` | `60s` (initial) | `PLUMBLINE_DEPOT_HTTP_UPSTREAM_IDLE_TIMEOUT` | Section 6.6 |
+| `depot.http.upstreamIdleTimeout` | `duration` | `60s` (initial) | `PLUMBLINE_DEPOT_HTTP_UPSTREAM_IDLE_TIMEOUT` | Longest time without body bytes during a download, and idle time of a kept upstream connection (Section 6.6) |
 | `depot.http.defaultBudget` | `object` | `{concurrency: 16}` | — | Per-host budget if a host entry has none |
 | `depot.http.hosts` | `list<object>` | The list of the release: `github.com`, `containerbase.github.io`, `nodejs.org` and `osv-vulnerabilities.storage.googleapis.com` | — | Allowlist entries `{host, replace, rules, otherPaths, redirectTargets, budget}` (Section 6.6) |
-| `depot.http.forwardProxy.enabled` | `bool` | `false` | — | Phase 2 only ([Section 6.11](06-depot.md)) |
+| `depot.http.forwardProxy.enabled` | `bool` | `false` | — | Phase 2 only ([Section 6.11](06-depot.md)). The value `true` stops the start in version 1 (CHK-23). |
 | `depot.state.enabled` | `bool` | `true` | `PLUMBLINE_DEPOT_STATE_ENABLED` | L3 repository cache |
 | `depot.state.maxBytes` | `quantity` | `32Mi` (initial) | `PLUMBLINE_DEPOT_STATE_MAX_BYTES` | Body cap of `PUT /job/v1/repo-cache` (Section 7.5) |
 | `depot.state.restoreTimeout` | `duration` | `30s` (initial) | `PLUMBLINE_DEPOT_STATE_RESTORE_TIMEOUT` | Section 6.2. The job gets it as `PLUMBLINE_CACHE_RESTORE_TIMEOUT` ([Section 5.3](05-execution.md)). |
@@ -366,16 +366,16 @@ The controller writes the Merge Confidence keys into `config.json` only if three
 
 | Key | Type | Default | Environment | Rule |
 | --- | --- | --- | --- | --- |
-| `rateLimits.github.monitoringEnabled` | `bool` | `true` | `PLUMBLINE_GITHUB_RATE_LIMIT_MONITORING_ENABLED` | Snapshots and the rate-limit API data (EE-013). The EE default is `false` (Section 9.9). |
-| `rateLimits.github.holdEnabled` | `bool` | `true` | `PLUMBLINE_GITHUB_RATE_LIMIT_HOLD_ENABLED` | Dispatch hold at or below `lowPercent`. `false` gives the EE behavior (EE-013). It needs `monitoringEnabled: true`. |
+| `rateLimits.github.monitoringEnabled` | `bool` | `true` | `PLUMBLINE_GITHUB_RATE_LIMIT_MONITORING_ENABLED` | Snapshots and the rate-limit API data (EE-013). The EE default is `false` (Section 9.9). `false` also turns off the low hold. The secondary hold stays ([Section 6.7](06-depot.md), ADR-036). |
+| `rateLimits.github.holdEnabled` | `bool` | `true` | `PLUMBLINE_GITHUB_RATE_LIMIT_HOLD_ENABLED` | Dispatch hold at or below `lowPercent`. `false` gives the EE behavior (EE-013): no low hold and no secondary hold. At the start of each leader term with `false`, the controller removes the stored holds of all organizations ([Section 6.7](06-depot.md)). The low hold needs `monitoringEnabled: true` (ADR-036). |
 | `rateLimits.github.lowPercent` | `int` (0 to 100) | `10` | `PLUMBLINE_GITHUB_RATE_LIMIT_LOW_PERCENT` | The environment form accepts a final `%` (EE-013) |
 | `rateLimits.github.staleAfter` | `duration` | `10m` | `PLUMBLINE_GITHUB_RATE_LIMIT_STALE_AFTER` | EE-013, U-51 |
-| `rateLimits.github.secondaryHold` | `duration` | `5m` (initial) | `PLUMBLINE_RATE_LIMITS_GITHUB_SECONDARY_HOLD` | Hold after a secondary limit |
+| `rateLimits.github.secondaryHold` | `duration` | `5m` (initial) | `PLUMBLINE_RATE_LIMITS_GITHUB_SECONDARY_HOLD` | Hold after a secondary limit. `0s` turns off only the secondary hold (ADR-036). |
 | `rateLimits.github.measurePerJob` | `bool` | `false` | `PLUMBLINE_RATE_LIMITS_GITHUB_MEASURE_PER_JOB` | `true` only for the measurement plan ([Section 6.10](06-depot.md)) |
 | `rateLimits.github.contentCreation.perMinute` | `int` | `80` | — | Secondary limit of GitHub: "no more than 80 content-generating requests per minute" (r2 §4; GitHub REST documentation, accessed 2026-11-28) |
 | `rateLimits.github.contentCreation.perHour` | `int` | `500` | — | Secondary limit of GitHub: "no more than 500 content-generating requests per hour" (same sources) |
 | `rateLimits.github.contentCreation.slowDownAt` | `number` | `0.8` (initial) | — | Share of the limit that delays starts |
-| `rateLimits.hostBudgets` | `list<object>` | `api.github.com` 50 concurrent requests for each installation; `rubygems.org` 8 and `https://crates.io/api/` 1 requests per second (initial). The crates.io entry names the API path, because a host name also matches its subdomains, for example the sparse index `index.crates.io` ([Section 6.7](06-depot.md)). | — | Entries `{matchHost, option, budget, scope}`. The controller divides each budget by the active jobs (ADR-009, r2 §4). |
+| `rateLimits.hostBudgets` | `list<object>` | `api.github.com` 50 concurrent requests for each installation; `rubygems.org` 8 and `https://crates.io/api/` 1 requests per second (initial). The crates.io entry names the API path, because a host name also matches its subdomains, for example the sparse index `index.crates.io` ([Section 6.7](06-depot.md)). | — | Entries `{matchHost, option, budget, scope}`. The controller divides each budget by the active jobs (ADR-009, r2 §4). CHK-24 checks the entries. |
 
 ### `limits`
 
@@ -540,7 +540,7 @@ The key names and the aliases are those of the `librdkafka` configuration list (
 
 [Section 3.6](03-data-model.md) gives the cleanup of each table.
 
-Sources: ADR-004 to ADR-011; ADR-013; ADR-015; ADR-016; ADR-017; ADR-021; ADR-023; ADR-024; ADR-027; ADR-032; ADR-033; ADR-034; OD-1; OD-2; OD-4; Q5; Q6; Q8; Q9; Q14; Q16; Q17; TM-23; P2 §3.5, Appendix B; r2 §4, §8.2; r3 §5.5; Renovate spec Appendix C; renovate/lib/config/options/index.ts:L163-L182; renovate/lib/util/merge-confidence/index.ts:L37-L51; renovate/lib/config/presets/internal/merge-confidence.preset.ts:L3-L11; renovate/lib/workers/repository/process/vulnerabilities.ts:L764-L796; renovate/lib/workers/global/config/parse/env.ts:L159-L189; renovate/lib/workers/global/config/parse/index.ts:L109-L123; renovate-ce-ee/docs/events.md:L20-L58; https://raw.githubusercontent.com/confluentinc/librdkafka/6d8ce88c6a2d02881e6c93f405c4518dcec9570a/CONFIGURATION.md (accessed 2026-11-28); https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api (accessed 2026-11-28); Section 3.2; Section 3.3; Section 3.5; Section 5.3; Section 5.6; Section 6.3; Section 7.5; Section 7.9.
+Sources: ADR-004 to ADR-011; ADR-013; ADR-015; ADR-016; ADR-017; ADR-021; ADR-023; ADR-024; ADR-027; ADR-032; ADR-033; ADR-034; ADR-036; OD-1; OD-2; OD-4; Q5; Q6; Q8; Q9; Q14; Q16; Q17; TM-23; P2 §3.5, Appendix B; r2 §4, §8.2; r3 §5.5; Renovate spec Appendix C; renovate/lib/config/options/index.ts:L163-L182; renovate/lib/util/merge-confidence/index.ts:L37-L51; renovate/lib/config/presets/internal/merge-confidence.preset.ts:L3-L11; renovate/lib/workers/repository/process/vulnerabilities.ts:L764-L796; renovate/lib/workers/global/config/parse/env.ts:L159-L189; renovate/lib/workers/global/config/parse/index.ts:L109-L123; renovate-ce-ee/docs/events.md:L20-L58; https://raw.githubusercontent.com/confluentinc/librdkafka/6d8ce88c6a2d02881e6c93f405c4518dcec9570a/CONFIGURATION.md (accessed 2026-11-28); https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api (accessed 2026-11-28); Section 3.2; Section 3.3; Section 3.5; Section 5.3; Section 5.6; Section 6.3; Section 7.5; Section 7.9.
 
 ## 9.3 Environment variables and secret files
 
@@ -1124,6 +1124,10 @@ Sources: design.md Part C.5, F; owner-decisions.md (OD-4, Q5 to Q17); ADR-016; A
 | CHK-19 | `assignments` use declared queues, or `main` for a repository |
 | CHK-20 | A repository rule with `schedule` has a `name` that matches `^[a-z][a-z-]{0,30}$` ([Section 4.4](04-discovery-scheduling.md)) |
 | CHK-21 | Controller only. Each tenant secret value for the job Secret key `redact` has 8 characters or more. The values are each host-rule `token`, `password` and `httpsPrivateKey` (`tenants[].hostRulesFile`, `repositoryRules[].hostRulesFiles`) and each value of `renovateSecretsFile` and `jobEnvFile`. The `redact` key has one line for each line of an `httpsPrivateKey`, so CHK-21 checks each of these lines. An `httpsPrivateKey` must be a string. (Design decision.) The wrapper does not redact a shorter value ([Section 5.3.4](05-execution.md), [Section 11.7](11-security.md)). |
+| CHK-22 | `depot.kv.address` is `host:port`: no scheme, and a port from 1 to 65535. Each `depot.kv.jobCommands` entry matches `^[a-z][a-z-]*(\|[a-z][a-z-]*)?$` and is not `all`. The list is not empty and contains `get` ([Section 6.3](06-depot.md)). (Design decision, ADR-036.) |
+| CHK-23 | Each `depot.http.hosts[].host` and each `redirectTargets` value is a lowercase DNS name without a port, and not an IP address. Each rule `path` compiles as a glob of Section 6.6. With `depot.http.enabled: true`, the `URL_REPLACE_*` pairs keep the order rule of Section 6.8: no `TO` value starts with the `FROM` value of a later pair. With `depot.http.enabled: true`, the allowlist allows the `github.com` path of `OSV_OFFLINE_DATABASE_URL` (Section 6.8). `depot.http.forwardProxy.enabled` is `false` ([Section 6.11](06-depot.md)). The host of `depot.http.adminUrl` has the form `<service>.<namespace>.svc` or `<service>.<namespace>.svc.cluster.local` (Section 6.6). (Design decision, ADR-036.) |
+| CHK-24 | Each `rateLimits.hostBudgets` entry has a `budget` above 0. The pair of the host name of `matchHost` and `option` is unique. A `concurrentRequestLimit` entry has an integer `budget` and a bare host name in `matchHost`. A `maxRequestsPerSecond` entry has an integer `budget` while the release constant for fractional values is off ([Section 6.7](06-depot.md)). (Design decision, ADR-036.) |
+| CHK-25 | No pool without `dryRun` serves a queue of a pool with `dryRun: full`. A pool with the queue `all` serves each queue. (Design decision, ADR-036.) |
 
 CHK-21 needs the tenant files. Thus `plumbline config check` without the secret files does not run it. The controller reads the tenant files again at each dispatch (Section 9.3). CHK-21 thus sees a rotated value only at the next start of the controller. Use 8 characters or more for each rotated tenant secret value. (Design decision.)
 
@@ -1137,6 +1141,8 @@ Warnings that do not stop the start:
 - `server.httpDisabled: true` without `server.httpsConfigFile` in `plumbline config check`. The `webhook` and `api` roles then need `PLUMBLINE_SERVER_HTTPS_CONFIG`.
 - `schedulers.remediate.enabled: true` in a release before M5. The OSV scheduler comes in M5 ([Section 13.4.7](13-testing-milestones.md)). Until then, no OSV scan and no `remediate` job runs. But the `remediate` presets enter the check configuration and the checksum of each pool ([Section 5.16.2](05-execution.md), layer 5). Thus, a preset that the check refuses stops the dispatch of each pool. (Design decision.)
 - `tenants[].remediate.enabled: true` in a release before M5. Until then, the key has no effect. (Design decision.)
+- `depot.mergeConfidence.enabled: true` in a release before M5. Until then, `depot-http` answers `404` for each `/mc/` path ([Section 6.6](06-depot.md)). (Design decision, ADR-036.)
+- A `rateLimits.hostBudgets` entry for `api.github.com` with the scope `installation`, where the sum of `max(1, min(16, floor(B / n)))` for `n` from 1 to the largest tenant cap is above 100. `B` is the budget. The computed limits then do not meet NFR-RATE-002 ([Section 6.7](06-depot.md)). (Design decision, ADR-036.)
 
 ### Report
 
@@ -1157,7 +1163,7 @@ type Problem struct {
 func Load(path string, getenv func(string) string, role Role) (*Config, []Problem)
 ```
 
-Sources: ADR-002; ADR-008; ADR-016; ADR-021; ADR-027; TM-23; r1 §4, EE-243; P1 §3.2; prototype:internal/config/config.go:L221-L235, L394-L424; https://raw.githubusercontent.com/go-yaml/yaml/v3.0.1/README.md (accessed 2026-11-28); Section 4.4; Section 7.9; Section 4.11, Section 13.4.7.
+Sources: ADR-002; ADR-008; ADR-016; ADR-021; ADR-027; ADR-036; TM-23; r1 §4, EE-243; P1 §3.2; prototype:internal/config/config.go:L221-L235, L394-L424; https://raw.githubusercontent.com/go-yaml/yaml/v3.0.1/README.md (accessed 2026-11-28); Section 4.4; Section 7.9; Section 4.11, Section 13.4.7.
 
 ## 9.9 Product defaults for undocumented EE defaults (U-45)
 

@@ -557,6 +557,11 @@ func TestChartRefusals(t *testing.T) {
 		{"YAML 1.1 off for kv", append(base, "-f", "plumbline/ci/inline-config-values.yaml", "--set", "config.pools[3].depot.kv=false"), "kv"},
 		{"existingConfigMap without checksum", append(base, "--set", "config.existingConfigMap=x"), "config.checksum"},
 		{"depot-kv without tag", append(base, "--set", "depotKv.enabled=true,depotKv.aclSecret=a,depotKv.tlsSecret=b"), "depotKv.image.tag"},
+		// Spec 10.9.4 caConfigMap: depotKv is a component, so a release
+		// that renders only depot-kv also needs a CA ConfigMap.
+		{"depot-kv without CA ConfigMap", []string{"--set", "image.tag=" + digestTag,
+			"--set", "controller.enabled=false,api.enabled=false,webhook.enabled=false,depotHttp.enabled=false",
+			"--set", "depotKv.image.tag=" + digestTag + ",depotKv.aclSecret=a,depotKv.tlsSecret=b"}, "depotKv.caConfigMap"},
 		{"depot-http without egress hosts", append(base, "--set", "depotHttp.enabled=true"), "egressHosts"},
 		{"route without parents", append(base, "--set", "webhookRoute.enabled=true"), "parentRefs"},
 		{"PG variable in env", append(base, "--set", "api.env.PGPASSWORD=x"), "PGPASSWORD"},

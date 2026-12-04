@@ -90,11 +90,16 @@ func (c *Controller) adopt(ctx context.Context, f queue.Fence) error {
 		// delete the Pod and the Secret.
 		c.o.Log.Warn("lifecycle: Pod without an active job row", "event", "orphan-pod", "job_id", key, "pod", pod.Name)
 		js := newJobState(ClaimedJob{ID: key, Repository: pod.Annotations[jobpod.AnnotRepo]}, id.UUID())
-		if sec := secrets[key]; sec != nil {
+		sec := secrets[key]
+		if sec != nil {
 			js.tokens, _ = secretTokens(sec, nil)
 		}
+		// Spec 5.10.6: "Delete the Valkey user, the Pod and the Secret", also
+		// when the Secret is gone or has no RENOVATE_REDIS_URL (a missing
+		// user is no error, Spec 6.3).
+		js.kvUser = c.o.KV != nil
 		delete(secrets, key)
-		c.revokeTokens(ctx, js)
+		c.endCredentials(ctx, js)
 		if err := c.deleteObjects(ctx, js, nil); err != nil {
 			c.o.Log.Warn("lifecycle: delete of an orphan Pod failed", "job_id", key, "error", err.Error())
 		}
@@ -107,7 +112,11 @@ func (c *Controller) adopt(ctx context.Context, f queue.Fence) error {
 		// Secret without an owner and without a Pod: revoke, then delete.
 		js := newJobState(ClaimedJob{ID: key}, id.UUID())
 		js.tokens, _ = secretTokens(sec, nil)
-		c.revokeTokens(ctx, js)
+		// Design choice: the job of the Secret has no active row, so its
+		// Valkey user goes before the Secret, as on each revoke path (Spec
+		// 6.3).
+		js.kvUser = c.o.KV != nil && secretHasKVUser(sec)
+		c.endCredentials(ctx, js)
 		if err := c.deleteSecret(ctx, sec.Name); err != nil {
 			c.o.Log.Warn("lifecycle: delete of an orphan Secret failed", "job_id", key, "error", err.Error())
 		}
@@ -130,6 +139,7 @@ func (c *Controller) adoptRow(ctx context.Context, t *term, seq0 uint64, a queue
 	if sec != nil {
 		js.tokens, js.secrets = secretTokens(sec, a.TokenExpiresAt)
 	}
+	c.adoptedKV(js, a.ValkeyUser, sec)
 	if a.StartedAt != nil {
 		js.startedAt = *a.StartedAt
 	}
@@ -191,11 +201,18 @@ func (c *Controller) adoptRow(ctx context.Context, t *term, seq0 uint64, a queue
 		// The old leader stopped after the Pod create and before the write
 		// starting (ADR-026). The values come from the objects.
 		digest, version := imageParts(containerImage(pod))
-		err := c.o.Queue.MarkStarting(ctx, f, queue.Starting{
+		st := queue.Starting{
 			JobID: a.JobID, Attempt: a.Attempt, PodName: pod.Name, ImageDigest: digest, RenovateVersion: version,
 			// A token lives 3600 s from its mint, and the mint was before now.
 			TokenExpiresAt: time.Now().Add(time.Hour), SizeClass: model.SizeClass(job.SizeClass),
-		})
+		}
+		if secretHasKVUser(sec) {
+			// Spec 5.10.6: the fixed name of step 4, for a job whose Secret
+			// has RENOVATE_REDIS_URL (a job without a Valkey user has no
+			// valkey_user, Spec 6.3).
+			st.ValkeyUser = kvUserName(job.ID)
+		}
+		err := c.o.Queue.MarkStarting(ctx, f, st)
 		if err != nil && !errors.Is(err, queue.ErrStateChanged) {
 			c.untrack(js)
 			return err

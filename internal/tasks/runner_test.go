@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -262,6 +263,18 @@ func TestRunnerMissing(t *testing.T) {
 	_ = a.Register(model.TaskPurge, PurgeHandler{})
 	if got := a.Missing(); len(got) != 3 {
 		t.Errorf("api M1 actions without handler: %v", got)
+	}
+	// M2 (Spec 13.4.4, M2 plan Section 2.8): with Required M2Actions, the
+	// controller also needs the depot-kv-purge handler.
+	m2, err := New(Config{Executor: model.ExecutorController, Holder: "pod/0123456789abcdef", Required: M2Actions})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m2.Missing(); len(got) != 4 || got[3] != model.TaskDepotKVPurge {
+		t.Errorf("controller M2 actions without handler: %v", got)
+	}
+	if len(M1Actions) != 7 || !slices.Contains(M2Actions, model.TaskDepotKVPurge) || slices.Contains(M1Actions, model.TaskDepotKVPurge) {
+		t.Errorf("M1Actions %v, M2Actions %v", M1Actions, M2Actions)
 	}
 }
 

@@ -12,9 +12,14 @@ info:
     api.enableExtension; with a switch off, the answer is 404 with
     plumblineCode api-disabled.
 
-    The file grows with each operation (Spec 13.4.3). Version 1 of milestone
-    M1 has the OpenAPI file, the job detail and the cancel.
-  version: 1.0.0
+    The file grows with each operation (Spec 13.4.3). Version 1.0 of
+    milestone M1 has the OpenAPI file, the job detail and the cancel.
+    Version 1.1 of milestone M2 adds the five depot operations (Spec 7.4
+    "Depot administration", ADR-036): getDepotStats, purgeDepotHttp,
+    purgeDepotKv, rollbackRepoCache and deleteRepoCache. Each needs the
+    grant system; the server API secret meets it. The four operations that
+    change state write one audit row each; the stats read writes none.
+  version: 1.1.0
 servers:
   - url: /
 security:
@@ -124,6 +129,194 @@ paths:
                     plumblineCode: job-finished
         '500':
           $ref: '#/components/responses/InternalServerError'
+  /plumbline/v1/depot/stats:
+    get:
+      operationId: getDepotStats
+      summary: depot-http statistics for each host and result
+      description: |
+        plumbline-api calls GET /admin/v1/stats on port 8445 of each replica
+        of the expected set depot-http-0 to depot-http-(N-1), in parallel,
+        with a timeout of 10 s for each replica. total is the sum over the
+        replicas. It is a DepotStats object: total.hosts sums each host, and
+        total.total sums the totals, so the sum over all hosts and replicas
+        is at total.total. If a replica does not answer, the answer is 502
+        with plumblineCode depot-partial. With depot.http.enabled false the
+        answer is 404 with plumblineCode depot-disabled; no replica gets a
+        call. The caller needs system.
+      responses:
+        '200':
+          description: Each replica answered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DepotStatsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/DepotNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/DepotPartial'
+  /plumbline/v1/depot/purge:
+    post:
+      operationId: purgeDepotHttp
+      summary: Delete the depot-http entries of one URL or one host (L2)
+      description: |
+        plumbline-api sends the body to POST /admin/v1/purge of each replica.
+        The body has exactly one of the keys url and host. url is an absolute
+        https URL with a host, without user information and without a
+        fragment; each varyHash variant of its entry goes. host is a
+        lowercase DNS name without a port, and not an IP address; it does not
+        have to be on the current allowlist. A body that fails these checks
+        gets 400 with plumblineCode invalid-body. 200 has exactly
+        {"deleted": n}, the sum over the replicas. Only the 502 body has
+        replicas[].deleted. A purge has the same effect each time, so the
+        caller can send it again after a 502. With depot.http.enabled false
+        the answer is 404 with plumblineCode depot-disabled. The caller needs
+        system. One audit row depot.purge (target depot-http:<host>).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DepotPurgeRequest'
+            examples:
+              url:
+                value:
+                  url: https://nodejs.org/dist/index.json
+              host:
+                value:
+                  host: nodejs.org
+      responses:
+        '200':
+          description: Each replica answered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeletedResponse'
+        '400':
+          $ref: '#/components/responses/InvalidBody'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/DepotNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/DepotPartial'
+  /plumbline/v1/depot/kv/purge:
+    post:
+      operationId: purgeDepotKv
+      summary: Delete all depot-kv keys of one trust domain prefix (L1)
+      description: |
+        plumbline-api inserts one task depot-kv-purge with executor
+        controller and the domain in its payload. The dedup key of the task
+        is depot-kv-purge:<domainId> (Section 4.10): if an equal task waits,
+        no second task is inserted, and the answer names the waiting task.
+        The controller sends SCAN with MATCH plb:<domainId>:* and UNLINK in
+        batches. A domain ID that does not match the pattern of trust domain
+        IDs, or that is not a known domain, gets 404 with plumblineCode
+        domain-not-found. The known domains are each tenant ID, and
+        <tenantId>.<credentialSetId> for each tenant and each repositoryRules
+        entry with hostRulesFiles. With depot.kv.enabled false the answer is
+        404 with plumblineCode depot-disabled. The caller needs system. One
+        audit row depot.kv-purge (target depot-kv:<domainId>, details taskId).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DepotKvPurgeRequest'
+            examples:
+              tenant:
+                value:
+                  domain: coderpunch
+      responses:
+        '202':
+          description: The new task, or the task that waits
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskIdResponse'
+        '400':
+          $ref: '#/components/responses/InvalidBody'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/DepotNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /plumbline/v1/repos/{orgRepo}/-/repo-cache/rollback:
+    post:
+      operationId: rollbackRepoCache
+      summary: Delete the newest repository cache generation of one repository (L3)
+      description: |
+        No request body. One transaction locks the repo row (FOR UPDATE) and
+        deletes the newest repo_cache generation; the previous copy is then
+        the current copy. An upload of the same repository waits for the
+        roll back, or the roll back waits for the upload. A repository that
+        the database does not have gets 404 with plumblineCode
+        repo-not-installed; a removed repository and a repository of a
+        suspended installation are accepted. No stored copy gets 404 with
+        plumblineCode repo-cache-not-found. The caller needs system. One
+        audit row repo-cache.rollback (target repo:<org>/<repo>).
+      parameters:
+        - $ref: '#/components/parameters/OrgRepo'
+      responses:
+        '200':
+          description: The newest generation is deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RollbackResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/RepoCacheNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /plumbline/v1/repos/{orgRepo}/-/repo-cache:
+    delete:
+      operationId: deleteRepoCache
+      summary: Delete all repository cache generations of one repository (L3)
+      description: |
+        No request body. One transaction locks the repo row (FOR UPDATE) and
+        deletes all repo_cache rows of the repository. 200 has the count,
+        also for 0. A repository that the database does not have gets 404
+        with plumblineCode repo-not-installed; a removed repository and a
+        repository of a suspended installation are accepted. The caller
+        needs system. One audit row repo-cache.delete (target
+        repo:<org>/<repo>).
+      parameters:
+        - $ref: '#/components/parameters/OrgRepo'
+      responses:
+        '200':
+          description: The rows are deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeletedResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/RepoCacheNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 components:
   securitySchemes:
     serverApiSecret:
@@ -150,6 +343,17 @@ components:
       required: true
       schema:
         $ref: '#/components/schemas/JobId'
+    OrgRepo:
+      name: orgRepo
+      in: path
+      required: true
+      description: |
+        The plain organization and repository path, for example
+        coderpunch/h3xinfra. The client does not URL-encode it; it can
+        contain /. Two or more segments; no segment is empty or "-" (else 400
+        with plumblineCode invalid-org-repo). The name compare ignores case.
+      schema:
+        type: string
   responses:
     BadRequest:
       description: A parameter fails its check (plumblineCode invalid-parameter)
@@ -171,6 +375,52 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+    InvalidBody:
+      description: The body is not JSON or fails the schema (invalid-body), or is above the limit (body-too-large)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    DepotNotFound:
+      description: |
+        The depot part of the operation is off (depot-disabled), the
+        operation is off (api-disabled), or the trust domain is not known
+        (domain-not-found, depot-kv purge only)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    RepoCacheNotFound:
+      description: |
+        The database has no repository with this name (repo-not-installed),
+        the repository has no stored repository cache (repo-cache-not-found,
+        roll back only), or the operation is off (api-disabled)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    DepotPartial:
+      description: |
+        One or more depot-http replicas did not answer (depot-partial). The
+        body is the ErrorResponse with the list replicas and has no total.
+        An entry of a replica that answered has stats or deleted; an entry of
+        a replica that did not answer has error.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/DepotPartialError'
+          examples:
+            purge:
+              value:
+                reason: Bad Gateway
+                message: 1 of 2 depot-http replicas did not answer
+                url: https://plumbline.lan.example/plumbline/v1/depot/purge
+                plumblineCode: depot-partial
+                replicas:
+                  - replica: depot-http-0
+                    deleted: 3
+                  - replica: depot-http-1
+                    error: timeout
     InternalServerError:
       description: Any internal fault; the message is "internal error"
       content:
@@ -218,6 +468,151 @@ components:
         - reason
         - message
         - url
+    DepotCounts:
+      description: |
+        The counts of one host, or of all hosts: the entry count, the stored
+        bytes, and the hit, miss and error counts since the start of the
+        replica. hit counts the results hit, revalidated, coalesced, negative
+        and stale; miss counts miss; error counts error.
+      type: object
+      properties:
+        entries:
+          type: integer
+          minimum: 0
+        bytes:
+          type: integer
+          minimum: 0
+        hit:
+          type: integer
+          minimum: 0
+        miss:
+          type: integer
+          minimum: 0
+        error:
+          type: integer
+          minimum: 0
+      required:
+        - entries
+        - bytes
+        - hit
+        - miss
+        - error
+    DepotStats:
+      description: |
+        The answer of GET /admin/v1/stats of one replica, or the sum over the
+        replicas. hosts maps each host to its counts; total has the counts of
+        all hosts. In the field total of DepotStatsResponse, the sum over all
+        hosts and replicas is thus at total.total.
+      type: object
+      properties:
+        hosts:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/DepotCounts'
+        total:
+          $ref: '#/components/schemas/DepotCounts'
+      required:
+        - hosts
+        - total
+    DepotReplica:
+      description: |
+        The result of one replica, in the order of the Pod names. stats is
+        present in a stats answer of a replica that answered; deleted only in
+        the 502 answer of a purge, for a replica that answered; error only for
+        a replica that did not answer.
+      type: object
+      additionalProperties: false
+      properties:
+        replica:
+          description: The Pod name, for example depot-http-0
+          type: string
+        stats:
+          $ref: '#/components/schemas/DepotStats'
+        deleted:
+          type: integer
+          minimum: 0
+        error:
+          description: timeout, unreachable, invalid-answer or status-<code>, for example status-401
+          type: string
+          pattern: '^(timeout|unreachable|invalid-answer|status-[0-9]{3})$'
+      required:
+        - replica
+    DepotStatsResponse:
+      type: object
+      properties:
+        total:
+          $ref: '#/components/schemas/DepotStats'
+        replicas:
+          type: array
+          items:
+            $ref: '#/components/schemas/DepotReplica'
+      required:
+        - total
+        - replicas
+    DepotPartialError:
+      allOf:
+        - $ref: '#/components/schemas/ErrorResponse'
+        - type: object
+          properties:
+            replicas:
+              type: array
+              items:
+                $ref: '#/components/schemas/DepotReplica'
+          required:
+            - replicas
+    DepotPurgeRequest:
+      description: Exactly one of url and host
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      maxProperties: 1
+      properties:
+        url:
+          description: An absolute https URL with a host, without user information and without a fragment
+          type: string
+        host:
+          description: A lowercase DNS name without a port, not an IP address
+          type: string
+    DeletedResponse:
+      type: object
+      additionalProperties: false
+      properties:
+        deleted:
+          type: integer
+          minimum: 0
+      required:
+        - deleted
+    DepotKvPurgeRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        domain:
+          description: A trust domain ID, for example coderpunch or coderpunch.cs0123456789ab
+          type: string
+      required:
+        - domain
+    TaskIdResponse:
+      type: object
+      additionalProperties: false
+      properties:
+        taskId:
+          description: The ID of the task depot-kv-purge, as a string
+          type: string
+      required:
+        - taskId
+    RollbackResponse:
+      type: object
+      additionalProperties: false
+      properties:
+        deletedGeneration:
+          type: integer
+          minimum: 1
+        currentGeneration:
+          description: The generation that is now the current copy, or null when no copy is left
+          $ref: '#/components/schemas/NullableInteger'
+      required:
+        - deletedGeneration
+        - currentGeneration
     CancelResponse:
       type: object
       additionalProperties: false

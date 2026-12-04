@@ -82,7 +82,17 @@ type fleetOptions struct {
 	Limits string
 	// Installations of the fake GitHub; default: coderpunch with app and lib.
 	Installations []ghfake.Installation
+	// Depot is the section depot; default: m1Depot (depot-kv and
+	// depot-http off, the run path of M1).
+	Depot string
+	// ExtraCA is added to the internal CA file (server.internalCaFile):
+	// the CAs of the test depot-kv and depot-http.
+	ExtraCA []byte
 }
+
+// m1Depot turns off the depot parts that need a server (depot-kv,
+// depot-http): the M1 tests run without them (Spec 13.4.3).
+const m1Depot = "depot:\n  kv:\n    enabled: false\n  http:\n    enabled: false\n"
 
 // fleet is one Plumbline installation in the test process: a scratch
 // database, the fake GitHub, the fake clientset with the kubelet simulator,
@@ -126,6 +136,7 @@ func newFleet(t *testing.T, o fleetOptions) *fleet {
 		return p
 	}
 	certFile, keyFile, caPEM := jobAPICert(t, dir)
+	caPEM = append(caPEM, o.ExtraCA...)
 	f.caPEM = caPEM
 	f.env = map[string]string{
 		"PLUMBLINE_DEV_MODE":                    "true",
@@ -143,6 +154,9 @@ func newFleet(t *testing.T, o fleetOptions) *fleet {
 	privKey := write("private-key", privateKeyText+"\n")
 	hostRules := write("host-rules.json", fmt.Sprintf(`[{"matchHost":"npm.pkg.github.com","hostType":"npm","token":%q}]`, hostRuleToken))
 	renSecrets := write("renovate-secrets.json", fmt.Sprintf(`{"NPM_TOKEN":%q}`, renovateSecret))
+	if o.Depot == "" {
+		o.Depot = m1Depot
+	}
 	sync := o.Sync
 	if sync == "" {
 		sync = "sync:\n  enqueueOnStartup: disabled\n"
@@ -175,8 +189,8 @@ limits:
 pools:
   - name: %s
     image: %s
-%s`, gh.Endpoint(), gh.AppID(), indent(o.Server, "  "), sync, indent(o.Limits, "  "), org, org, npmrc, privKey, hostRules, renSecrets,
-		indent(o.Tenant, "    "), defaultPoolName, testImage, o.YAML)
+%s%s`, gh.Endpoint(), gh.AppID(), indent(o.Server, "  "), sync, indent(o.Limits, "  "), org, org, npmrc, privKey, hostRules, renSecrets,
+		indent(o.Tenant, "    "), defaultPoolName, testImage, o.Depot, o.YAML)
 	f.env["PLUMBLINE_CONFIG_FILE"] = write("config.yaml", yaml)
 
 	ctx := context.Background()

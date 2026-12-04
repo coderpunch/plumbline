@@ -88,7 +88,7 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 
 {{/*
 The CA ConfigMap of a component: <component>.caConfigMap, else caConfigMap.
-The render fails if a rendered Plumbline role has none (Spec 10.9.4).
+The render fails if a rendered component has none (Spec 10.9.4).
 */}}
 {{- define "plumbline.caConfigMap" -}}
 {{- $root := index . 0 -}}
@@ -113,6 +113,7 @@ existingConfigMap and checksum (Spec 9.8), with depot.http.replicas from
 depotHttp.replicas (Spec 9.2, ADR-027).
 */}}
 {{- define "plumbline.configYaml" -}}
+{{- include "plumbline.depotHttpChecks" . -}}
 {{- $cfg := omit (deepCopy .Values.config) "existingConfigMap" "checksum" -}}
 {{- $depot := get $cfg "depot" | default dict -}}
 {{- $http := get $depot "http" | default dict -}}
@@ -318,13 +319,20 @@ Call: include "plumbline.env" (list $ "api" "plumbline_api")
 {{- end }}
 {{- /* An environment value wins over the YAML file (Spec 9.1); the chart
 derives the log-store volume and the replica rule (Spec 3.5, Spec 9.2
-logStore.sharedVolume), the depot-http replicas (ADR-027) and the Pod grace
+logStore.sharedVolume), the depot-http replicas (ADR-027), the depot-http
+cache volume, size check and headless Service, and the Pod grace
 (server.shutdownGrace) from these keys, so it refuses them in env. */}}
 {{- if has $k (list "PLUMBLINE_LOG_STORE" "PLUMBLINE_LOG_HISTORY_DIR" "PLUMBLINE_LOG_STORE_SHARED_VOLUME") }}
 {{- fail (printf "%s.env must not set %s: the chart takes the log-store volume and the replica rule from config.logStore; set the key there (Spec 3.5, Spec 9.2)" $comp $k) }}
 {{- end }}
 {{- if eq $k "PLUMBLINE_DEPOT_HTTP_REPLICAS" }}
 {{- fail (printf "%s.env must not set %s: the chart sets depot.http.replicas from depotHttp.replicas; set depotHttp.replicas (Spec 10.9.4, ADR-027)" $comp $k) }}
+{{- end }}
+{{- if has $k (list "PLUMBLINE_DEPOT_HTTP_CACHE_DIR" "PLUMBLINE_DEPOT_HTTP_CACHE_MAX_BYTES" "PLUMBLINE_DEPOT_HTTP_REPLICA_SERVICE") }}
+{{- fail (printf "%s.env must not set %s: the chart takes the cache volume, its size check and the headless Service of depot-http from config.depot.http; set the key there (Spec 9.2, Spec 10.9.4)" $comp $k) }}
+{{- end }}
+{{- if has $k (list "PLUMBLINE_DEPOT_HTTP_MIRROR_PORT" "PLUMBLINE_DEPOT_HTTP_ADMIN_PORT") }}
+{{- fail (printf "%s.env must not set %s: the Services and the network policies of depot-http use the ports 8443 and 8445 (Spec 9.2, Spec 10.1.4, Spec 12.4.5)" $comp $k) }}
 {{- end }}
 {{- if eq $k "PLUMBLINE_SERVER_SHUTDOWN_GRACE" }}
 {{- fail (printf "%s.env must not set %s: the chart takes terminationGracePeriodSeconds from config.server.shutdownGrace; set the key there (Spec 9.2)" $comp $k) }}
@@ -579,4 +587,127 @@ the ports of plumbline.publicPorts. */}}
 {{- if not $server.httpDisabled }}{{ $ports = append $ports (printf `{port: "%s", protocol: TCP}` (include "plumbline.port" (list $root "httpPort"))) }}{{ end -}}
 {{- if include "plumbline.httpsOn" . }}{{ $ports = append $ports (printf `{port: "%v", protocol: TCP}` ($server.httpsPort | default 8443)) }}{{ end -}}
 {{- join ", " $ports -}}
+{{- end -}}
+
+{{/*
+The namespace of depot-http for the expression of PlumblineDepotHttpDown
+(Spec 10.5.2, ADR-036): the release namespace when this release renders
+depot-http; else, with an inline configuration, the namespace of the host
+of config.depot.http.adminUrl (<service>.<namespace>.svc, CHK-23); else the
+namespace of the default adminUrl of Spec 9.2, plumbline.
+Design choice: no chart value of its own. The h3xinfra controller release
+(config.existingConfigMap, namespace plumbline-system) renders the rules for
+the depot-http of the apps release in the namespace plumbline (Spec 12.2.8).
+*/}}
+{{- define "plumbline.depotHttpNamespace" -}}
+{{- $url := "" -}}
+{{- if not .Values.config.existingConfigMap -}}
+{{- $url = ((((.Values.config).depot).http).adminUrl) | default "" -}}
+{{- end -}}
+{{- if .Values.depotHttp.enabled -}}
+{{- .Release.Namespace -}}
+{{- else if regexMatch "^https://[a-z0-9-]+\\.[a-z0-9-]+\\.svc(\\.cluster\\.local)?(:[0-9]+)?(/.*)?$" $url -}}
+{{- index (regexSplit "\\." (trimPrefix "https://" $url) -1) 1 -}}
+{{- else -}}
+plumbline
+{{- end -}}
+{{- end -}}
+
+{{/*
+Bytes of a quantity of Spec 9.2 or a Kubernetes quantity (the suffixes n,
+u, m, k, M, G, T, P, E and Ki to Ei; no exponent form). A number is a
+number of bytes: Helm decodes a number of a values file as a float64, which
+toString writes in exponent form, so only a string goes through the pattern
+(values.schema.json allows a number >= 0). The render fails for another
+form. Call: include "plumbline.quantityBytes" (list "depotHttp.storage.size" "20Gi")
+*/}}
+{{- define "plumbline.quantityBytes" -}}
+{{- $name := index . 0 -}}
+{{- $v := index . 1 -}}
+{{- if or (kindIs "float64" $v) (kindIs "int64" $v) (kindIs "int" $v) -}}
+{{- float64 $v -}}
+{{- else -}}
+{{- $q := $v | toString -}}
+{{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$" $q) -}}
+{{- fail (printf "%s %q is not a quantity, for example 16Gi (Spec 9.2)" $name $q) -}}
+{{- end -}}
+{{- $num := regexFind "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)" $q -}}
+{{- $suffix := trimPrefix $num $q -}}
+{{- $scale := dict "" 1.0 "n" 0.000000001 "u" 0.000001 "m" 0.001 "k" 1000.0 "M" 1000000.0 "G" 1000000000.0 "T" 1000000000000.0 "P" 1000000000000000.0 "E" 1000000000000000000.0 "Ki" 1024.0 "Mi" 1048576.0 "Gi" 1073741824.0 "Ti" 1099511627776.0 "Pi" 1125899906842624.0 "Ei" 1152921504606846976.0 -}}
+{{- mulf (float64 $num) (get $scale $suffix) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+A quantity of Spec 9.2 for an error message: a number as its plain number
+of bytes (not in exponent form), else the string.
+*/}}
+{{- define "plumbline.quantityText" -}}
+{{- if or (kindIs "float64" .) (kindIs "int64" .) (kindIs "int" .) -}}
+{{- printf "%.0f" (float64 .) -}}
+{{- else -}}
+{{- toString . -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The host list of the release (Spec 6.6, config.DefaultDepotHosts): each
+host and its redirect targets. The chart checks it against
+depotHttp.egressHosts when the inline configuration has no
+depot.http.hosts. charts/ops_test.go keeps it equal to internal/config.
+*/}}
+{{- define "plumbline.defaultDepotHosts" -}}
+- {host: github.com, redirectTargets: [release-assets.githubusercontent.com, objects.githubusercontent.com]}
+- {host: containerbase.github.io}
+- {host: nodejs.org}
+- {host: osv-vulnerabilities.storage.googleapis.com}
+{{- end -}}
+
+{{/*
+Render checks of depot-http with an inline configuration (Spec 10.9.4,
+Spec 9.2, ADR-036). With config.existingConfigMap the chart cannot read the
+file: the operator keeps these rules (IN-17).
+- config.depot.http.replicaService other than depot-http-headless fails:
+  the chart names the headless Service so (ADR-027).
+- depotHttp.storage.size must be larger than depot.http.cacheMaxBytes
+  (default 16Gi).
+- config.depot.http.mirrorPort other than 8443 or adminPort other than 8445
+  fails: the Services and the network policies of Spec 10.1.4 and Spec
+  12.4.5, and the policy of the chart plumbline-job-namespace (Spec 10.9.6),
+  use these ports. Design choice: as for config.server.jobApiPort, the chart
+  refuses another value instead of deriving all the ports.
+Call: include "plumbline.depotHttpChecks" .
+*/}}
+{{- define "plumbline.depotHttpChecks" -}}
+{{- if not .Values.config.existingConfigMap -}}
+{{- $http := (((.Values.config).depot).http) | default dict -}}
+{{- if and (hasKey $http "replicaService") (ne (toString $http.replicaService) "depot-http-headless") -}}
+{{- fail (printf "config.depot.http.replicaService %q: the chart names the headless Service of depot-http depot-http-headless; leave the key out (Spec 9.2, ADR-027)" (toString $http.replicaService)) -}}
+{{- end -}}
+{{- if .Values.depotHttp.enabled -}}
+{{- range $key, $port := dict "mirrorPort" 8443 "adminPort" 8445 -}}
+{{- if and (hasKey $http $key) (ne (int (get $http $key)) $port) -}}
+{{- fail (printf "config.depot.http.%s %v is not supported by the chart: the Services and the network policies of depot-http, and the policy of the chart plumbline-job-namespace, use port %d; leave the key out (Spec 10.1.4, Spec 12.4.5)" $key (get $http $key) $port) -}}
+{{- end -}}
+{{- end -}}
+{{- $maxValue := $http.cacheMaxBytes | default "16Gi" -}}
+{{- $max := include "plumbline.quantityBytes" (list "config.depot.http.cacheMaxBytes" $maxValue) | float64 -}}
+{{- $size := include "plumbline.quantityBytes" (list "depotHttp.storage.size" .Values.depotHttp.storage.size) | float64 -}}
+{{- if le $size $max -}}
+{{- fail (printf "depotHttp.storage.size %s must be larger than config.depot.http.cacheMaxBytes %s (Spec 10.9.4)" (include "plumbline.quantityText" .Values.depotHttp.storage.size) (include "plumbline.quantityText" $maxValue)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The mount path of the cache volume of depot-http: depot.http.cacheDir of an
+inline configuration, else its default /var/cache/depot-http (Spec 9.2).
+*/}}
+{{- define "plumbline.depotHttpCacheDir" -}}
+{{- $dir := "" -}}
+{{- if not .Values.config.existingConfigMap -}}
+{{- $dir = ((((.Values.config).depot).http).cacheDir) | default "" -}}
+{{- end -}}
+{{- $dir | default "/var/cache/depot-http" -}}
 {{- end -}}

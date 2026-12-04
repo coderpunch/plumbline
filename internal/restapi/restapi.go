@@ -2,8 +2,10 @@
 // milestone M1 (Spec 7.1 to 7.4, Spec 13.4.3): the EE REST common contract,
 // the server API secret, the minimal System API (status, sync, job add, the
 // job and task queues, the job logs), the enqueue of one repository by path
-// (row 19 of Spec 7.3.1, S in M1), GET /metrics, and the extension
-// operations of M1 (the OpenAPI file, the job detail and the cancel).
+// (row 19 of Spec 7.3.1, S in M1), GET /metrics, the extension
+// operations of M1 (the OpenAPI file, the job detail and the cancel) and the
+// five depot operations of M2 (Spec 7.4 "Depot administration", Spec
+// 13.4.4).
 //
 // The handler serves only these paths. The role wiring mounts the health
 // endpoints of Spec 7.10 and the UI paths next to it.
@@ -26,6 +28,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/apierr"
 	"github.com/coderpunch/plumbline/internal/appsync/rules"
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/jobconfig"
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/model"
@@ -130,6 +133,13 @@ type Options struct {
 	Authenticator auth.Authenticator
 	// Authorizer overrides auth.StaticAuthorizer.
 	Authorizer auth.Authorizer
+	// Depot is the admin client of the depot-http replicas
+	// (replicas.Client). The role wiring sets it when depot.http.enabled is
+	// true (Spec 7.4).
+	Depot DepotAdmin
+	// KnownDomains is the set of the known trust domains of the depot-kv
+	// purge (Spec 7.4). Nil: jobconfig.KnownDomainIDs(Config).
+	KnownDomains map[string]struct{}
 }
 
 // openAPIFile is the contract file api/plumbline-v1.yaml (Spec 7.4).
@@ -152,6 +162,9 @@ type Handler struct {
 	boot     time.Time
 	priority func(r model.Reason, repoFullName string) int
 	now      func() time.Time
+	depot    DepotAdmin
+	// knownDomains are the trust domains of the depot-kv purge (Spec 7.4).
+	knownDomains map[string]struct{}
 }
 
 // New returns the handler of port 8080. Options.Config must be the loaded
@@ -163,6 +176,7 @@ func New(o Options) http.Handler {
 		pool: o.Pool, queue: o.Queue, tasks: o.Tasks, logs: o.Logs, cfg: o.Config,
 		authn: o.Authenticator, authz: o.Authorizer, log: o.Log,
 		version: o.Version, revision: o.Revision, boot: o.BootTime, now: time.Now,
+		depot: o.Depot, knownDomains: o.KnownDomains,
 	}
 	if h.log == nil {
 		h.log = slog.Default()
@@ -192,6 +206,9 @@ func New(o Options) http.Handler {
 		h.authz = auth.StaticAuthorizer{}
 	}
 	h.priority = priorityFunc(h.cfg, h.log)
+	if h.knownDomains == nil {
+		h.knownDomains = jobconfig.KnownDomainIDs(h.cfg)
+	}
 	return h
 }
 
@@ -249,6 +266,9 @@ type call struct {
 	// target is the audit target of the operation once the handler knows
 	// it (Spec 8.3), for the rows denied and failed.
 	target string
+	// details are the catalogue keys of the action that the handler knows,
+	// for the rows denied and failed (Spec 8.3; design choice M2 Q-68).
+	details map[string]any
 }
 
 func (c *call) ctx() context.Context { return c.r.Context() }
@@ -278,9 +298,16 @@ const (
 	opOpenAPI   = "getPlumblineOpenAPI"
 	opJobDetail = "getJobDetail"
 	opCancelJob = "cancelJob"
+	// The depot operations of M2 (Spec 7.4, ADR-036).
+	opDepotStats   = "getDepotStats"
+	opDepotPurge   = "purgeDepotHttp"
+	opDepotKVPurge = "purgeDepotKv"
+	opRollbackRC   = "rollbackRepoCache"
+	opDeleteRC     = "deleteRepoCache"
 )
 
-// routes is the route table of M1. The order is the order of the match.
+// routes is the route table of M1 and M2. The order is the order of the
+// match.
 var routes = []*route{
 	{op: "getPrometheusMetrics", method: http.MethodGet, template: "/metrics", gate: gateMetrics, public: true,
 		match: exact("/metrics"), serve: (*Handler).getPrometheusMetrics},
@@ -304,6 +331,22 @@ var routes = []*route{
 		ext: true, match: matchExtJob(""), serve: (*Handler).getJobDetail},
 	{op: opCancelJob, method: http.MethodPost, template: "/plumbline/v1/jobs/{jobId}/cancel", gate: gateExtension,
 		ext: true, match: matchExtJob("cancel"), serve: (*Handler).cancelJob},
+	// Spec 7.4: each depot operation needs system; the four that change
+	// state write one audit row (Spec 8.3); the stats read writes none.
+	{op: opDepotStats, method: http.MethodGet, template: "/plumbline/v1/depot/stats", gate: gateExtension,
+		system: true, ext: true, match: exact("/plumbline/v1/depot/stats"), serve: (*Handler).getDepotStats},
+	{op: opDepotPurge, method: http.MethodPost, template: "/plumbline/v1/depot/purge", gate: gateExtension,
+		system: true, ext: true, body: true, audit: "depot.purge", match: exact("/plumbline/v1/depot/purge"),
+		serve: (*Handler).purgeDepotHTTP},
+	{op: opDepotKVPurge, method: http.MethodPost, template: "/plumbline/v1/depot/kv/purge", gate: gateExtension,
+		system: true, ext: true, body: true, audit: "depot.kv-purge", match: exact("/plumbline/v1/depot/kv/purge"),
+		serve: (*Handler).purgeDepotKv},
+	{op: opRollbackRC, method: http.MethodPost, template: "/plumbline/v1/repos/{orgRepo}/-/repo-cache/rollback",
+		gate: gateExtension, system: true, ext: true, audit: "repo-cache.rollback",
+		match: matchExtRepoRoute("repo-cache/rollback"), serve: (*Handler).rollbackRepoCache},
+	{op: opDeleteRC, method: http.MethodDelete, template: "/plumbline/v1/repos/{orgRepo}/-/repo-cache",
+		gate: gateExtension, system: true, ext: true, audit: "repo-cache.delete",
+		match: matchExtRepoRoute("repo-cache"), serve: (*Handler).deleteRepoCache},
 }
 
 // matchJobLogs matches /system/v1/jobs/logs/{jobId}. The path without the

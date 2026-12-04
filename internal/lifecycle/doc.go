@@ -18,9 +18,16 @@
 // ADR-005). A write whose fence fails ends the term: Run returns
 // queue.ErrNotLeader, and the new leader adopts the jobs.
 //
-// The Valkey user of step 4 of Spec 5.1.5 is depot work of milestone M2
-// (Spec 6.3): this package creates none, and the job configuration gets no
-// RENOVATE_REDIS_URL (Spec 6.8).
+// Step 4 of Spec 5.1.5 creates the Valkey user plb-job-<jobId> through
+// Options.KV (the depot-kv monitor, Spec 6.3) unless the effective
+// depot.kv of the pool is off or depot-kv is down; a failed create lets the
+// job run without RENOVATE_REDIS_URL. Each end of an attempt deletes the
+// user in the same step as the token revoke, before the delete of the job
+// Secret (endCredentials). Options.Governance gets the rate hooks of Spec
+// 6.7 and Spec 6.10: the snapshot around the Pod with measurePerJob, the
+// secondary hold before the write that frees the slot of the job, and the
+// refresh after each job end. A nil KV or
+// Governance keeps the M1 behaviour.
 //
 // Spec 5.1.7 gives the interface in a package "execution"; the names are a
 // design decision of the spec. Here they are Launcher, ClaimedJob and

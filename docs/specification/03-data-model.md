@@ -1970,9 +1970,10 @@ WITH gone AS (
 SELECT count(*) FILTER (WHERE pending_sinks <> '{}') AS lost FROM gone;
 
 -- Removed repositories: history first, then caches, then the repository rows.
+-- repo_cache: $1 = retention.removedRepoCacheDays (initial 30).
 DELETE FROM plumbline.repo_cache
  WHERE repo_id IN (SELECT id FROM plumbline.repo
-                    WHERE state = 'removed' AND removed_at < now() - interval '30 days');
+                    WHERE state = 'removed' AND removed_at < now() - make_interval(days => $1));
 DELETE FROM plumbline.repo r
  WHERE r.state = 'removed' AND r.removed_at < now() - make_interval(days => $1)
    AND NOT EXISTS (SELECT 1 FROM plumbline.job_history h WHERE h.repo_id = r.id)
@@ -2224,7 +2225,7 @@ These rules follow the owner preference "data safety first" (context.md):
    - The SHA-256 of the body matches the value that the wrapper sent.
    - The token belongs to the active attempt of the repository.
 
-   Then one transaction inserts generation N+1 and deletes the generations older than N:
+   Then one transaction inserts generation N+1 and keeps only the newest two rows:
 
    ```sql
    WITH next AS (
@@ -2235,8 +2236,12 @@ These rules follow the owner preference "data safety first" (context.md):
    SELECT $1::bigint, g, $2::bytea, $3::bigint, $4::bigint, $5::bytea, $6::uuid FROM next;
    DELETE FROM plumbline.repo_cache
     WHERE repo_id = $1
-      AND generation < (SELECT max(generation) - 1 FROM plumbline.repo_cache WHERE repo_id = $1);
+      AND generation NOT IN (SELECT generation FROM plumbline.repo_cache
+                              WHERE repo_id = $1
+                              ORDER BY generation DESC LIMIT 2);
    ```
+
+   A roll back and a delete of the extension API ([Section 7.4](07-api-reporting-events.md)) first lock the `repo` row with `SELECT ... FOR UPDATE`. The insert of an upload takes a `FOR KEY SHARE` lock on the same row through the foreign key. Thus a roll back or a delete and an upload of the same repository run one after the other. The upload rule "keep the newest two rows" stays correct after a roll back that removed the newest generation. (Design decision, ADR-036.)
 
 2. Only the active job of a repository can write its cache. The job token names one job, one attempt and one repository. Rule 2 of Section 3.3.1 allows one active job for each repository.
 3. No migration deletes user data (Section 3.7.4). There is no "recreate the database" path, also not for a schema change.
@@ -2246,7 +2251,7 @@ These rules follow the owner preference "data safety first" (context.md):
 7. Each table that holds secrets keeps only hashes or encrypted values: `job_token`, `api_key`, `ui_session`. The GitHub installation token is never in PostgreSQL (ADR-008).
 8. One Plumbline instance uses one database (Section 3.1.1).
 
-Sources: ADR-003, ADR-008, ADR-020, ADR-025; P1 §10.5; P2 §3.7; r2 §6.e, §7.6, §8.3; r1 U-07; Section 10.8; context.md (owner preferences); terraform/layers/30-postgres-backup/README.md:L49-L50, L74-L78; terraform/layers/30-postgres-backup/backup.json:L8; terraform/layers/30-postgres-backup/files/backup.py:L321-L322, L367-L368, L372; https://www.postgresql.org/docs/18/app-pgdump.html (accessed 2026-11-28).
+Sources: ADR-003, ADR-008, ADR-020, ADR-025, ADR-036; P1 §10.5; P2 §3.7; r2 §6.e, §7.6, §8.3; r1 U-07; Section 10.8; context.md (owner preferences); terraform/layers/30-postgres-backup/README.md:L49-L50, L74-L78; terraform/layers/30-postgres-backup/backup.json:L8; terraform/layers/30-postgres-backup/files/backup.py:L321-L322, L367-L368, L372; https://www.postgresql.org/docs/18/app-pgdump.html (accessed 2026-11-28).
 
 ## 3.9 Size: not measured; the measurement method
 

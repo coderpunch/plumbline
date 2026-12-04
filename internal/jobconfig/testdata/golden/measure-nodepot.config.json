@@ -1,0 +1,58 @@
+{
+  "allowScripts": false,
+  "allowedCommands": [],
+  "allowedUnsafeExecutions": [],
+  "autodiscover": false,
+  "baseDir": "/tmp/renovate",
+  "binarySource": "install",
+  "cacheDir": "/tmp/renovate/cache",
+  "cacheHardTtlMinutes": 10080,
+  "cachePrivatePackages": true,
+  "checkedBranches": [],
+  "dryRun": "full",
+  "endpoint": "https://api.github.com/",
+  "exitCodeForErrors": true,
+  "forkProcessing": "enabled",
+  "gitAuthor": "coderpunch-plumbline[bot] <BOT_USER_ID+coderpunch-plumbline[bot]@users.noreply.github.com>",
+  "hostRules": [
+    {
+      "matchHost": "ghcr.io",
+      "password": "ghp_readonlyGHCRtoken0123456789",
+      "username": "coderpunch-owner"
+    },
+    {
+      "matchHost": "depot-http.plumbline.svc"
+    },
+    {
+      "matchHost": "plumbline-api.plumbline.svc"
+    },
+    {
+      "concurrentRequestLimit": 16,
+      "matchHost": "api.github.com"
+    },
+    {
+      "matchHost": "rubygems.org",
+      "maxRequestsPerSecond": 1
+    },
+    {
+      "matchHost": "https://crates.io/api/",
+      "maxRequestsPerSecond": 1
+    }
+  ],
+  "internalHostAccess": "block",
+  "platform": "github",
+  "prFooter": "This pull request comes from Plumbline, an orchestrator for Renovate.",
+  "redisPrefix": "plb:coderpunch:",
+  "reportPath": "/tmp/plumbline/report.json",
+  "reportType": "file",
+  "repositories": [
+    "coderpunch/h3xinfra-apps"
+  ],
+  "repositoryCache": "enabled",
+  "repositoryCacheType": "local",
+  "token": "ghs_jobtoken0123456789abcdef",
+  "toolSettings": {
+    "nodeMaxMemory": 2048
+  },
+  "username": "coderpunch-plumbline[bot]"
+}

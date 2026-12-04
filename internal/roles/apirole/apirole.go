@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/depot/replicas"
 	"github.com/coderpunch/plumbline/internal/gauges"
 	"github.com/coderpunch/plumbline/internal/inbox"
 	"github.com/coderpunch/plumbline/internal/ingest"
@@ -136,11 +137,15 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 	taskQueue := queue.NewTasks(pool, nil)
 
 	// Port 8080: the REST API of Spec 7.3 and 7.4 beside the probes.
-	rest := restapi.New(restapi.Options{
+	ro := restapi.Options{
 		Pool: pool, Queue: jobs, Tasks: taskQueue, Logs: reader, Config: cfg,
 		Metrics: &restapi.Metrics{Common: p.Common, API: am, Gatherer: d.Registry},
 		Log:     d.Log.With("component", "restapi"), Version: d.Version, Revision: d.Revision, BootTime: boot,
-	})
+	}
+	if ro.Depot, err = depotAdmin(cfg, d.ReadFile, d.DepotDial); err != nil {
+		return err
+	}
+	rest := restapi.New(ro)
 	// No http.ServeMux in front of restapi: a mux redirects a path that is
 	// not clean before the router of Spec 7.2 sees it (Probes.Route).
 	public.set(p.Probes.Route(true, rest))
@@ -401,4 +406,21 @@ func publicRoute(r *http.Request) string {
 		return server.PatternRoute(r) // Spec 10.4.2: the template, "/livez"
 	}
 	return server.RouteSkip
+}
+
+// depotAdmin returns the admin client of the depot-http replicas for the
+// depot operations of Spec 7.4, or nil with depot.http.enabled false (the
+// operations then answer 404 depot-disabled). The client does no I/O at the
+// start: an unreachable depot-http is a 502 depot-partial answer of each
+// call, not a start error.
+func depotAdmin(cfg *config.Config, readFile func(string) ([]byte, error), dial replicas.DialFunc) (restapi.DepotAdmin, error) {
+	if !cfg.Depot.HTTP.Enabled {
+		return nil, nil
+	}
+	o, err := replicas.ConfigOptions(cfg, readFile)
+	if err != nil {
+		return nil, fmt.Errorf("the depot-http admin client: %w", err)
+	}
+	o.Dial = dial
+	return replicas.NewClient(o), nil
 }

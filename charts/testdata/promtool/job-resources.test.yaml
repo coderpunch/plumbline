@@ -1,0 +1,64 @@
+# promtool unit tests of the group plumbline-job-resources (Spec 10.4.9,
+# FR-OPS-012; DT-08 applies from M2). plumbline_job_info comes from the
+# controller target, so its pod label is the controller Pod; the rules take
+# the job Pod name from job_pod. Only the Pod-level cgroup series
+# (container="") of the job namespace count.
+rule_files:
+  - plumbline.rules.yml
+evaluation_interval: 30s
+tests:
+  - interval: 30s
+    input_series:
+      - series: 'plumbline_job_info{pod="plumbline-controller-0", job_pod="plumbline-job-a", job_id="11111111-1111-1111-1111-111111111111", class="m"}'
+        values: '1x40'
+      - series: 'plumbline_job_info{pod="plumbline-controller-0", job_pod="plumbline-job-b", job_id="22222222-2222-2222-2222-222222222222", class="m"}'
+        values: '1x40'
+      - series: 'plumbline_job_info{pod="plumbline-controller-0", job_pod="plumbline-job-c", job_id="33333333-3333-3333-3333-333333333333", class="l"}'
+        values: '1x40'
+      # Job a uses 1 core (30 CPU seconds each 30 s), job b half a core.
+      - series: 'container_cpu_usage_seconds_total{namespace="plumbline-jobs", pod="plumbline-job-a", container=""}'
+        values: '0+30x40'
+      - series: 'container_cpu_usage_seconds_total{namespace="plumbline-jobs", pod="plumbline-job-a", container="renovate"}'
+        values: '0+300x40'
+      - series: 'container_cpu_usage_seconds_total{namespace="plumbline-jobs", pod="plumbline-job-b", container=""}'
+        values: '0+15x40'
+      # A Pod of the same name in another namespace does not count.
+      - series: 'container_cpu_usage_seconds_total{namespace="default", pod="plumbline-job-b", container=""}'
+        values: '0+300x40'
+      - series: 'container_memory_working_set_bytes{namespace="plumbline-jobs", pod="plumbline-job-a", container=""}'
+        values: '1000000000x40'
+      - series: 'container_memory_working_set_bytes{namespace="plumbline-jobs", pod="plumbline-job-b", container=""}'
+        values: '3000000000x40'
+      - series: 'container_memory_working_set_bytes{namespace="plumbline-jobs", pod="plumbline-job-c", container=""}'
+        values: '2000000000x40'
+    promql_expr_test:
+      - expr: plumbline:job_cpu_usage_cores:rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: 'plumbline:job_cpu_usage_cores:rate5m{job_id="11111111-1111-1111-1111-111111111111", class="m"}'
+            value: 1
+          - labels: 'plumbline:job_cpu_usage_cores:rate5m{job_id="22222222-2222-2222-2222-222222222222", class="m"}'
+            value: 0.5
+      - expr: plumbline:job_cpu_seconds
+        eval_time: 10m
+        exp_samples:
+          - labels: 'plumbline:job_cpu_seconds{job_id="11111111-1111-1111-1111-111111111111", class="m"}'
+            value: 600
+          - labels: 'plumbline:job_cpu_seconds{job_id="22222222-2222-2222-2222-222222222222", class="m"}'
+            value: 300
+      - expr: plumbline:job_memory_working_set_bytes
+        eval_time: 10m
+        exp_samples:
+          - labels: 'plumbline:job_memory_working_set_bytes{job_id="11111111-1111-1111-1111-111111111111", class="m"}'
+            value: 1000000000
+          - labels: 'plumbline:job_memory_working_set_bytes{job_id="22222222-2222-2222-2222-222222222222", class="m"}'
+            value: 3000000000
+          - labels: 'plumbline:job_memory_working_set_bytes{job_id="33333333-3333-3333-3333-333333333333", class="l"}'
+            value: 2000000000
+      - expr: plumbline:job_memory_working_set_bytes:max_by_class
+        eval_time: 10m
+        exp_samples:
+          - labels: 'plumbline:job_memory_working_set_bytes:max_by_class{class="m"}'
+            value: 3000000000
+          - labels: 'plumbline:job_memory_working_set_bytes:max_by_class{class="l"}'
+            value: 2000000000

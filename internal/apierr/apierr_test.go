@@ -23,7 +23,7 @@ func TestCodeStatus(t *testing.T) {
 		CodeRBACUnavailable: 503, CodeQueueNotFound: 404, CodeReservedQueueName: 400,
 		CodeQueueExists: 409, CodeQueueLocked: 409, CodeQueueAssigned: 409, CodeQueueInUse: 409,
 		CodeDeclaredInConfig: 409, CodeExecPoolQueue: 409, CodeRepoCacheNotFound: 404,
-		CodeDomainNotFound: 404, CodeAttemptNotActive: 409, CodeJobCancelled: 409,
+		CodeDomainNotFound: 404, CodeDepotDisabled: 404, CodeAttemptNotActive: 409, CodeJobCancelled: 409,
 		CodeUploadInProgress: 409, CodeContentSHA256Mismatch: 422, CodeUploadTooLarge: 413,
 		CodeUnsupportedEncoding: 415, CodeAPIKeyNotFound: 404, CodeDepotPartial: 502,
 		CodeJobNotFound: 404, CodeLogNotFound: 404, CodeLogExpired: 404,
@@ -240,5 +240,31 @@ func TestWriteUnauthorized(t *testing.T) {
 	WriteUnauthorized(w)
 	if w.Code != http.StatusUnauthorized || w.Body.Len() != 0 {
 		t.Errorf("%d %q", w.Code, w.Body.String())
+	}
+}
+
+// TestWriteReplicas: the 502 depot-partial body of Spec 7.4 is the
+// ErrorResponse and the list replicas; Write takes the list from
+// Error.Replicas (M2 Q-75). Every other answer has no replicas member.
+func TestWriteReplicas(t *testing.T) {
+	type replica struct {
+		Replica string `json:"replica"`
+		Error   string `json:"error,omitempty"`
+	}
+	r := httptest.NewRequest(http.MethodPost, "https://api.example/plumbline/v1/depot/purge", nil)
+	w := httptest.NewRecorder()
+	Write(w, r, ModeStrict, &Error{Code: CodeDepotPartial, Message: "1 of 2 depot-http replicas did not answer",
+		Replicas: []replica{{Replica: "depot-http-0"}, {Replica: "depot-http-1", Error: "timeout"}}})
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status %d, want 502", w.Code)
+	}
+	want := `{"reason":"Bad Gateway","message":"1 of 2 depot-http replicas did not answer","url":"https://api.example/plumbline/v1/depot/purge","plumblineCode":"depot-partial","replicas":[{"replica":"depot-http-0"},{"replica":"depot-http-1","error":"timeout"}]}`
+	if got := strings.TrimSpace(w.Body.String()); got != want {
+		t.Errorf("body\n got %s\nwant %s", got, want)
+	}
+	w = httptest.NewRecorder()
+	Write(w, r, ModeStrict, New(CodeDepotDisabled, "depot-http is off"))
+	if w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), "replicas") {
+		t.Errorf("depot-disabled: status %d body %s", w.Code, w.Body.String())
 	}
 }

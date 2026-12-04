@@ -830,3 +830,30 @@ func TestJobAPIKeyNoTrailingSlash(t *testing.T) {
 		t.Fatalf("job-api = %q, want the URL without the trailing slash", got)
 	}
 }
+
+// TestHostRuleValues: Build returns the computed host-rule values of
+// config.json for plumbline_host_rule_value (Spec 6.7, Spec 10.4.5;
+// FR-GOV-001: the divisor is the active jobs of the installation with the
+// new job).
+func TestHostRuleValues(t *testing.T) {
+	files := baseFiles()
+	b := load(t, baseYAML, files)
+	j := testJob(t, b, files)
+	j.InstallationJobs = 6
+	f, cfg := build(t, b, j)
+	want := []HostRuleValue{
+		{Host: "api.github.com", Option: "concurrentRequestLimit", Value: 8},
+		{Host: "rubygems.org", Option: "maxRequestsPerSecond", Value: 1},
+		{Host: "https://crates.io/api/", Option: "maxRequestsPerSecond", Value: 1},
+	}
+	if !reflect.DeepEqual(f.HostRuleValues, want) {
+		t.Errorf("HostRuleValues = %+v, want %+v", f.HostRuleValues, want)
+	}
+	rules := cfg["hostRules"].([]any)
+	if r := rules[3].(map[string]any); r["matchHost"] != "api.github.com" || r["concurrentRequestLimit"] != 8.0 {
+		t.Errorf("config.json rule %v, want api.github.com with 8", r)
+	}
+	if len(f.SecretData()) != 6 {
+		t.Errorf("the host-rule values must not be a key of the Secret: %v", f.SecretData())
+	}
+}

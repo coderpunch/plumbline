@@ -9,8 +9,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -382,6 +382,85 @@ VALUES ('controller', 'internal', 'retention', 'test')`); err != nil {
 	})
 }
 
+// TestRoleDepotWiring is DA-4 and DA-8 of the M2 plan (Spec 7.4, Spec 6.7,
+// Spec 10.4.5): the controller with the depot on reads depot-kv INFO (here
+// unreachable: plumbline_depot_kv_up 0 after 2 failed reads) and holds
+// dispatch on the gate depot-http while no replica answers; with both depot
+// switches off it opens no connection, exports no plumbline_depot_kv_*
+// series and keeps the gate open. plumbline-api starts with an unreachable
+// depot-http, and GET /plumbline/v1/depot/stats answers 502 depot-partial
+// with both replicas unreachable.
+func TestRoleDepotWiring(t *testing.T) {
+	u := dbtest.New(t)
+	controller := func(t *testing.T, yaml string) string {
+		f := newFixture(t, yaml)
+		r := start(t, config.RoleController, roles.Deps{
+			Config: f.load(t, config.RoleController), OpenPool: openAs(u, dbtest.RoleController, t),
+			MigrateConnString: dbtest.URLAs(t, u, dbtest.RoleMigrate), Kube: fake.NewClientset(), Images: alwaysRefused{},
+		}, "metrics")
+		return r.url("metrics", "/metrics")
+	}
+
+	t.Run("controller depot on", func(t *testing.T) {
+		url := controller(t, "depot:\n  kv:\n    infoInterval: 1s\n")
+		waitBody(t, url, 200, `plumbline_depot_kv_up 0`)
+		m := waitBody(t, url, 200, `plumbline_dispatch_held{gate="depot-http"} 1`)
+		for _, want := range []string{
+			`plumbline_depot_kv_acl_operations_total{op="create",result="ok"} 0`,
+			`plumbline_depot_kv_restarts_total 0`,
+			`plumbline_tasks_total{action="depot-kv-purge",result="success",type="internal"} 0`,
+		} {
+			if !strings.Contains(m, want) {
+				t.Errorf("metrics of the controller have no %s; series of the metric:\n%s", want, seriesOf(m, want))
+			}
+		}
+	})
+
+	t.Run("controller depot off", func(t *testing.T) {
+		url := controller(t, "depot:\n  kv:\n    enabled: false\n  http:\n    enabled: false\n")
+		m := waitBody(t, url, 200, `plumbline_dispatch_held{gate="depot-http"} 0`)
+		if strings.Contains(m, "plumbline_depot_kv_") {
+			t.Errorf("the controller exports depot-kv series with depot.kv.enabled false:\n%s", seriesOf(m, "plumbline_depot_kv_up"))
+		}
+	})
+
+	t.Run("api depot-http unreachable", func(t *testing.T) {
+		f := newFixture(t, "api:\n  enabled: true\n  enableExtension: true\n")
+		r := start(t, config.RoleAPI, roles.Deps{Config: f.load(t, config.RoleAPI), OpenPool: openAs(u, dbtest.RoleAPI, t)},
+			"api", "metrics", "job-api")
+		waitBody(t, r.url("api", "/readyz"), 200, "ready")
+		req, err := http.NewRequest(http.MethodGet, r.url("api", "/plumbline/v1/depot/stats"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+strings.Repeat("a", 40))
+		client := &http.Client{Timeout: 30 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var body struct {
+			Code     string `json:"plumblineCode"`
+			Replicas []struct {
+				Replica string `json:"replica"`
+				Error   string `json:"error"`
+			} `json:"replicas"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusBadGateway || body.Code != "depot-partial" || len(body.Replicas) != 2 {
+			t.Fatalf("depot stats: %d %+v, want 502 depot-partial with 2 replicas", resp.StatusCode, body)
+		}
+		for _, rr := range body.Replicas {
+			if rr.Error != "unreachable" {
+				t.Errorf("replica %s: error %q, want unreachable", rr.Replica, rr.Error)
+			}
+		}
+	})
+}
+
 // TestControllerStartCheckOutage: Spec 4.1.2 (only a configuration error
 // stops the process), Spec 10.1.2 (GitHub API errors: "Recovery:
 // Automatic") and Spec 10.1.1 (failover target). GET /app answers 503 at the
@@ -451,11 +530,46 @@ func TestControllerStartCheck(t *testing.T) {
 	}
 }
 
-// TestDepotHTTPRefused: depot-http is milestone M2; the binary refuses it.
-func TestDepotHTTPRefused(t *testing.T) {
-	if err := roles.Run(context.Background(), config.RoleDepotHTTP, roles.Deps{}); !errors.Is(err, roles.ErrDepotHTTPNotAvailable) {
-		t.Errorf("depot-http: %v", err)
+// TestDepotHTTPRuns is Spec 2.2 and Spec 6.6 (milestone M2):
+// PLUMBLINE_ROLE=depot-http runs the depot-http role without a database
+// (Spec 9.1): the listeners mirror, admin and metrics start, /readyz of
+// port 9090 becomes 200, and the role stops at the end of ctx.
+func TestDepotHTTPRuns(t *testing.T) {
+	f := newFixture(t, "")
+	dir := t.TempDir()
+	certFile, keyFile, _ := selfSigned(t, dir)
+	f.env["PLUMBLINE_DEPOT_HTTP_TLS_CERT_FILE"] = certFile
+	f.env["PLUMBLINE_DEPOT_HTTP_TLS_KEY_FILE"] = keyFile
+	f.env["PLUMBLINE_DEPOT_HTTP_CACHE_DIR"] = filepath.Join(dir, "cache")
+	f.env["PLUMBLINE_SERVER_SHUTDOWN_GRACE"] = "2s"
+	r := start(t, config.RoleDepotHTTP, roles.Deps{Config: f.load(t, config.RoleDepotHTTP)}, "mirror", "admin", "metrics")
+	mirror := strings.Replace(r.url("mirror", "/readyz"), "http://", "https://", 1)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		code, body, _ := get(t, r.url("metrics", "/readyz"))
+		mcode, mbody, _ := get(t, mirror)
+		if code == 200 && body == "ready" && mcode == 200 && mbody == "ready" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("/readyz: metrics %d %q, mirror %d %q", code, body, mcode, mbody)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
+	// DA-8 of the M2 plan (Spec 10.4.2, Spec 10.4.6): the role exports its
+	// depot-http series and no database series (Q-33).
+	_, m, _ := get(t, r.url("metrics", "/metrics"))
+	if !strings.Contains(m, `plumbline_build_info{`) || !strings.Contains(m, `role="depot-http"`) ||
+		!strings.Contains(m, "plumbline_depot_http_") {
+		t.Errorf("metrics of depot-http have no build info or no plumbline_depot_http_* series")
+	}
+	for _, name := range []string{"plumbline_db_pool_connections", "plumbline_db_errors_total", "plumbline_schema_version",
+		"plumbline_jobs_enqueued_total", "plumbline_leader"} {
+		if strings.Contains(m, name+"{") || strings.Contains(m, name+" ") {
+			t.Errorf("depot-http exports %s (Spec 10.4.2: no database connection)", name)
+		}
+	}
+	// The cleanup of start stops the role and checks that Run returns nil.
 }
 
 // selfSigned writes a certificate and key for the job API and returns the

@@ -82,6 +82,11 @@ type Deps struct {
 	Addr func(listener string, port int) string
 	// OnListen is called with the bound address of each listener; optional.
 	OnListen func(listener string, addr net.Addr)
+	// DepotDial is the test seam of the connections of plumbline-api and
+	// the controller to the depot-http replicas (Spec 7.4 admin calls,
+	// Spec 6.7 probe): the tests send the Pod names to their in-process
+	// replicas. nil dials the address. No configuration key sets it.
+	DepotDial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// Redactor is the redacting writer under Log (NewRedactWriter). The
 	// controller adds to it each token that it mints for a job and each job
 	// API token (Spec 10.6 rule 5, D-8). Optional: nil adds nothing.

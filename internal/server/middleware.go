@@ -22,6 +22,8 @@ const (
 	ListenerJobAPI  = "job-api" // port 8444
 	ListenerHTTPS   = "https"   // the EE-206 listener
 	ListenerMetrics = "metrics" // port 9090
+	ListenerMirror  = "mirror"  // port 8443 of depot-http
+	ListenerAdmin   = "admin"   // port 8445 of depot-http
 )
 
 // RouteOther is the route label of a request that no route matched.
