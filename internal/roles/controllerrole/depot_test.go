@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/depot/kvadmin"
+	"github.com/coderpunch/plumbline/internal/leader"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/queue"
@@ -170,10 +172,16 @@ func TestDepotGatesCold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := depotParts{kv: mon}.gates()
+	d := depotParts{kv: mon}
+	g := d.gates()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	fake.SetDown(true)
+	// The lease take and the end of the start-up tasks (Lead).
+	d.resetTerm()
+	if err := d.coldAfterStartup(func(context.Context, leader.Term) error { return nil })(ctx, leader.Term{}); err != nil {
+		t.Fatal(err)
+	}
 	go func() { done <- mon.Run(ctx) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for !g.Cold("coderpunch") {
@@ -351,4 +359,116 @@ func TestTermGovernorBetweenTerms(t *testing.T) {
 	g.AfterJob(uuid.New(), 1, 2)
 	g.BeforePod(ctx, uuid.New(), 1, 2)
 	g.AfterPod(ctx, uuid.New(), 1, 2)
+}
+
+// TestColdMarkBeforeFirstPass: Spec 6.7 cold-L1 rule details ("With
+// depot.kv.coldStart.enabled: true, all domains are cold from the start of a
+// leader term until the first good INFO read"), step 3 ("For a cold domain,
+// the dispatcher allows one active job") and step 4, M2 Q-4 (review finding
+// m2r4-kv-KV-R4-1). The earlier term left every domain warm. The cold mark
+// of the new term is set when the start-up tasks end, before any part of
+// step F starts, so the first pass of the dispatcher sees the tenant cold
+// whatever part of step F the scheduler runs first. The monitor that starts
+// later in step F keeps the job of that pass as "that first job": its end
+// makes the domain warm.
+func TestColdMarkBeforeFirstPass(t *testing.T) {
+	for _, coldStart := range []bool{true, false} {
+		t.Run(fmt.Sprintf("coldStart=%v", coldStart), func(t *testing.T) {
+			c, _, _ := depotController(t, true, false)
+			kv := c.cfg.Depot.KV
+			kv.ColdStart = config.ColdStart{Enabled: coldStart, MaxWait: 15 * time.Minute}
+			fake := kvadmin.NewFake()
+			mon, err := kvadmin.NewMonitor(kvadmin.MonitorOptions{
+				Admin: fake, Active: noActive{}, JobUsers: noUsers{}, KV: kv,
+				Domains: map[string]struct{}{"coderpunch": {}}, Metrics: c.m, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := depotParts{kv: mon}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			// The earlier term: its first job warms the domain.
+			d.resetTerm()
+			if err := d.coldAfterStartup(func(context.Context, leader.Term) error { return nil })(ctx, leader.Term{}); err != nil {
+				t.Fatal(err)
+			}
+			first := uuid.New()
+			if err := mon.Create(ctx, first, "coderpunch", "rw", strings.Repeat("a", 64)); err != nil {
+				t.Fatal(err)
+			}
+			mon.JobEnded(first, "coderpunch")
+			if d.gates().Cold("coderpunch") {
+				t.Fatal("the domain is cold at the end of the earlier term")
+			}
+
+			// The next term, built as Lead builds it. The dispatcher part
+			// runs its first pass before the depot-kv part starts.
+			var monitor termPart
+			for _, p := range d.termParts() {
+				if p.name == "depot-kv" {
+					monitor = p
+				}
+			}
+			if monitor.run == nil {
+				t.Fatal("no depot-kv term part")
+			}
+			job := uuid.New()
+			seen := make(chan bool, 1)
+			parts := []termPart{{"dispatcher", func(ctx context.Context) error {
+				cold := d.gates().Cold("coderpunch")
+				if cold {
+					// The one job of the cold domain (step 3).
+					if err := mon.Create(ctx, job, "coderpunch", "rw", strings.Repeat("b", 64)); err != nil {
+						return err
+					}
+				}
+				seen <- cold
+				return monitor.run(ctx)
+			}}}
+			life := termPart{"lifecycle", func(ctx context.Context) error { <-ctx.Done(); return nil }}
+			startup := d.coldAfterStartup(func(context.Context, leader.Term) error { return nil })
+			d.resetTerm()
+			done := make(chan error, 1)
+			go func() {
+				done <- leadTerm(ctx, leader.Term{}, slog.New(slog.NewTextHandler(io.Discard, nil)),
+					backoff{min: time.Millisecond, max: time.Millisecond}, func(context.Context) error { return nil },
+					life, startup, parts)
+			}()
+			var cold bool
+			select {
+			case cold = <-seen:
+			case err := <-done:
+				t.Fatalf("the term ended early: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("step F did not start")
+			}
+			if cold != coldStart {
+				t.Fatalf("Cold at the first pass of the term = %v, want %v", cold, coldStart)
+			}
+			if coldStart {
+				// The first good INFO read of the monitor keeps the mark and
+				// the job of the first pass.
+				deadline := time.Now().Add(5 * time.Second)
+				for !slices.Contains(fake.Calls(), "ACL USERS") {
+					if time.Now().After(deadline) {
+						t.Fatal("no INFO read after the monitor started")
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				if !d.gates().Cold("coderpunch") {
+					t.Fatal("the domain is warm before its first job of the term ended")
+				}
+				mon.JobEnded(job, "coderpunch")
+				if d.gates().Cold("coderpunch") {
+					t.Error("the domain is still cold after the job of the first pass ended (Spec 6.7 step 4)")
+				}
+			}
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("leadTerm = %v, want nil at the end of the term", err)
+			}
+		})
+	}
 }

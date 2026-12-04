@@ -210,6 +210,8 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 	}
 	c.gate = dispatch.NewKubeAPIGate(nil)
 	c.cluster = dispatch.NewInformerCluster(c.kube, "", "", 0)
+	// Process.Close waits for this: no informer goroutine outlives Run.
+	p.Go(func(bg context.Context) { <-bg.Done(); c.cluster.Stop() })
 	if !c.cluster.Start(ctx) {
 		return nil, errors.New("the Kubernetes watches of the dispatcher did not sync")
 	}
@@ -570,19 +572,7 @@ func (c *controller) init(ctx context.Context, f leader.Fence) error {
 	if err != nil {
 		return err
 	}
-	state := dispatch.PGState{Pool: c.pool, StaleAfter: c.cfg.RateLimits.GitHub.StaleAfter}
-	opts := dispatch.Options{
-		Config: c.cfg, Queue: c.queue, State: state, Starter: c.lifecycle,
-		Images: c.images, Checksums: checks.Checksums(), Cluster: c.cluster, Depot: c.depot.gates(),
-		KubeAPI: c.gate, Probe: dispatch.NamespaceProbe(c.kube, ""), Listen: dispatch.PoolListener(c.pool),
-		Metrics: c.m, Log: c.log.With("component", "dispatch"),
-	}
-	// Spec 6.7 "At dispatch": the refresh of the stale snapshots before a
-	// claim needs rateLimits.github.monitoringEnabled (FR-GOV-003).
-	if c.cfg.RateLimits.GitHub.MonitoringEnabled {
-		opts.Governor, opts.StaleOrgs = &c.gov, state
-	}
-	disp, err := dispatch.New(opts)
+	disp, err := dispatch.New(c.dispatchOptions(checks.Checksums()))
 	if err != nil {
 		return err
 	}
@@ -594,6 +584,24 @@ func (c *controller) init(ctx context.Context, f leader.Fence) error {
 		c.log.Warn(w)
 	}
 	return nil
+}
+
+// dispatchOptions returns the options of the dispatcher that init makes,
+// with the pool checksums sums.
+func (c *controller) dispatchOptions(sums dispatch.Checksums) dispatch.Options {
+	state := dispatch.PGState{Pool: c.pool, StaleAfter: c.cfg.RateLimits.GitHub.StaleAfter}
+	opts := dispatch.Options{
+		Config: c.cfg, Queue: c.queue, State: state, Starter: c.lifecycle,
+		Images: c.images, Checksums: sums, Cluster: c.cluster, Depot: c.depot.gates(),
+		KubeAPI: c.gate, Probe: dispatch.NamespaceProbe(c.kube, ""), Listen: dispatch.PoolListener(c.pool),
+		Metrics: c.m, Log: c.log.With("component", "dispatch"),
+	}
+	// Spec 6.7 "At dispatch": the refresh of the stale snapshots before a
+	// claim needs rateLimits.github.monitoringEnabled (FR-GOV-003).
+	if c.cfg.RateLimits.GitHub.MonitoringEnabled {
+		opts.Governor, opts.StaleOrgs = &c.gov, state
+	}
+	return opts
 }
 
 // checkPlatform is the platform configuration of the configuration check
@@ -658,12 +666,19 @@ func (c *controller) Lead(ctx context.Context, term leader.Term) {
 	defer c.stopGovernor(gov)
 	parts = append(parts, termPart{"rate-hold", gov.HoldLoop})
 	life := termPart{"lifecycle", func(ctx context.Context) error { return c.lifecycle.Run(ctx, f) }}
-	startup := func(ctx context.Context, term leader.Term) error {
+	// The cold mark of the term (Spec 6.7 cold-L1 rule) is set when the
+	// start-up tasks end, before step F (coldAfterStartup).
+	startup := c.depot.coldAfterStartup(func(ctx context.Context, term leader.Term) error {
 		if err := c.prepare(ctx, f, log); err != nil || ctx.Err() != nil {
 			return err
 		}
 		return c.syncer.Startup(ctx, term.Fence, term)
-	}
+	})
+	// The depot-kv state of the term starts before the lifecycle part, so the
+	// user deletes and the down state of the start-up phase belong to this
+	// term (Spec 6.3 "ACL reconcile", Spec 6.7); the monitor itself starts
+	// in step F.
+	c.depot.resetTerm()
 	wait := backoff{min: initRetryMin, max: initRetryMax}
 	if err := leadTerm(ctx, term, log, wait, stepC, life, startup, parts); err != nil {
 		c.endTerm(ctx, log, "leader work", err)

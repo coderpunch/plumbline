@@ -263,6 +263,39 @@ func TestDepotKvCaConfigMap(t *testing.T) {
 		"--set", "depotKv.image.tag="+digestTag+",depotKv.aclSecret=a,depotKv.tlsSecret=b,depotKv.caConfigMap=ca")
 }
 
+// TestExtraSecretMounts: Spec 10.9.4 <component>.extraSecretMounts
+// ("Entries {secret, mountPath}", default []) holds for each component,
+// depotKv included: the row names no exception, and values.schema.json has
+// the same keys. Each entry renders a read-only mount without subPath and a
+// Secret volume (Spec 10.9.4 Secret mounts).
+func TestExtraSecretMounts(t *testing.T) {
+	const entry = `[{"secret":"extra-files","mountPath":"/etc/extra"}]`
+	for _, c := range []struct{ comp, values, kind, name string }{
+		{"controller", minimalVal, "Deployment", "plumbline-controller"},
+		{"api", minimalVal, "Deployment", "plumbline-api"},
+		{"webhook", minimalVal, "Deployment", "plumbline-webhook"},
+		{"depotKv", "plumbline/ci/h3xinfra-apps-values.yaml", "Deployment", "depot-kv"},
+		{"depotHttp", "plumbline/ci/h3xinfra-apps-values.yaml", "StatefulSet", "depot-http"},
+	} {
+		t.Run(c.comp, func(t *testing.T) {
+			// The default [] renders.
+			mustRender(t, mainChart, "-f", c.values, "--set-json", c.comp+".extraSecretMounts=[]")
+			d := find(t, mustRender(t, mainChart, "-f", c.values, "--set-json", c.comp+".extraSecretMounts="+entry), c.kind, c.name)
+			if got := mountPath(t, d, "extra-0"); got != "/etc/extra" {
+				t.Errorf("%s: mount extra-0 at %v, want /etc/extra", c.name, got)
+			}
+			for _, m := range get(container(t, d), "volumeMounts").([]any) {
+				if get(m, "name") == "extra-0" && (get(m, "readOnly") != true || get(m, "subPath") != nil) {
+					t.Errorf("%s: mount extra-0 %v, want readOnly and no subPath", c.name, m)
+				}
+			}
+			if got := get(volumes(d)["extra-0"], "secret", "secretName"); got != "extra-files" {
+				t.Errorf("%s: volume extra-0 has the Secret %v, want extra-files", c.name, got)
+			}
+		})
+	}
+}
+
 // TestEgressHostsCoverDepotHosts: Spec 10.9.4 depotHttp.egressHosts (ADR-036,
 // M2 Q-71): with an inline configuration the render fails when a host or a
 // redirect target of config.depot.http.hosts is not in the list. Without

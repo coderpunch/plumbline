@@ -73,6 +73,16 @@ func newEnvMemory(t *testing.T, lim Limits, mem int64) *tenv {
 	if lim.DiskFilters == nil {
 		lim.DiskFilters = []string{"/dev/**"}
 	}
+	// A cap that the test does not set gets the initial value of Spec 9.2,
+	// as from the default configuration.
+	for _, c := range []struct {
+		v   *int64
+		def int64
+	}{{&lim.LogMaxBytes, DefaultLogMaxBytes}, {&lim.ReportMaxBytes, DefaultReportMaxBytes}, {&lim.CacheMaxBytes, DefaultCacheMaxBytes}} {
+		if *c.v == 0 {
+			*c.v = c.def
+		}
+	}
 	svc, err := NewService(Options{Pool: env.API, Artifacts: logstore.NewArtifacts(stores, 30, log),
 		Tasks: queue.NewTasks(env.API, nil), Limits: lim, Metrics: m, Log: log, UploadMemoryBytes: mem})
 	if err != nil {

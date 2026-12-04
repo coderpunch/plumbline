@@ -199,3 +199,67 @@ func TestPerWriteDeadline(t *testing.T) {
 		t.Errorf("the second request did not wait in the budget queue (%v)", took)
 	}
 }
+
+// TestHostBudgetZeroWait is Spec 6.6 "Per-host budgets" and Spec 9.2
+// depot.http.maxQueueWait (min 0s): a 429 comes only after a wait over the
+// budget. With a wait of 0 and a free budget, each request gets its slot
+// and its token at once; none is refused.
+func TestHostBudgetZeroWait(t *testing.T) {
+	at := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		budget config.Budget
+	}{
+		{"no rate limit", config.Budget{Concurrency: 16}},
+		{"tokens free", config.Budget{Concurrency: 16, RequestsPerSecond: 1000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := NewAllowlist([]config.DepotHost{{Host: "a.example", Budget: &tc.budget}}, config.Budget{Concurrency: 1})
+			b := NewHostBudget(a, config.Budget{Concurrency: 1}, func() time.Time { return at })
+			refused := 0
+			for range 200 {
+				ctx, cancel := context.WithTimeout(context.Background(), 0)
+				release, _, err := b.Acquire(ctx, "a.example")
+				cancel()
+				if err != nil {
+					refused++
+					continue
+				}
+				release()
+			}
+			if refused != 0 {
+				t.Errorf("%d of 200 requests refused with a free budget and a wait of 0", refused)
+			}
+		})
+	}
+	// Over the budget, a wait of 0 refuses at once.
+	a, _ := NewAllowlist([]config.DepotHost{{Host: "a.example", Budget: &config.Budget{Concurrency: 1}}}, config.Budget{Concurrency: 1})
+	b := NewHostBudget(a, config.Budget{Concurrency: 1}, nil)
+	release, _, err := b.Acquire(context.Background(), "a.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(context.Background(), 0)
+	defer cancel()
+	if _, _, err := b.Acquire(ctx, "a.example"); !errors.Is(err, ErrBudgetExceeded) {
+		t.Errorf("over the budget with a wait of 0: %v, want ErrBudgetExceeded", err)
+	}
+}
+
+// TestHandlerZeroQueueWait is Spec 6.6 "Per-host budgets" and Spec 9.2:
+// with depot.http.maxQueueWait 0s and a free budget, misses and pass
+// requests get no 429 budget-exceeded.
+func TestHandlerZeroQueueWait(t *testing.T) {
+	f := newFixture(t, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, r.URL.Path) },
+		func(o *Options, _ *UpstreamOptions) { o.MaxQueueWait = 0 })
+	for i := range 40 {
+		resp, _ := f.get(fmt.Sprintf("/m/nodejs.org/dist/v%d.0.0/node.tar.xz", i))
+		expect(t, resp, 200, ResultMiss)
+		resp, _ = f.get(fmt.Sprintf("/m/nodejs.org/download/%d", i))
+		expect(t, resp, 200, ResultBypass)
+	}
+	if n := f.requests("nodejs.org", ResultRefused); n != 0 {
+		t.Errorf("%v requests refused with a free budget", n)
+	}
+}

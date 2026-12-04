@@ -172,9 +172,10 @@ repositoryRules:
   # KT-03: the report holds the token and the tenant secret before the
   # redaction of the wrapper.
   - {match: [kt/inspect], renovateConfig: {variables: {plumblineStub: {reportSecrets: true}}}}
-  # ST-16: the job prints its token and its job API token; it runs 20 s,
-  # so the test reads the job Secret while the Pod runs.
-  - {match: [kt/st16], renovateConfig: {variables: {plumblineStub: {printSecrets: true, sleepSeconds: 20}}}}
+  # ST-16: the job prints its token and its job API token and writes both
+  # into the report; it runs 20 s, so the test reads the job Secret while the
+  # Pod runs.
+  - {match: [kt/st16], renovateConfig: {variables: {plumblineStub: {printSecrets: true, reportSecrets: true, sleepSeconds: 20}}}}
   # KT-03: repository cache rules.
   - {match: [kt/cache-write], renovateConfig: {variables: {plumblineStub: {writeRepoCache: true}}}}
   - {match: [kt/cache-fail], renovateConfig: {variables: {plumblineStub: {writeRepoCache: true, exitCode: 2, finished: false}}}}
@@ -184,8 +185,9 @@ repositoryRules:
   # KT-06: jobs of the domain kt-depot that stay active, so a test sees the
   # cold-L1 rule hold the second job of a cold domain (Spec 6.7).
   - {match: ["kt-depot/kv-sleep-*"], renovateConfig: {variables: {plumblineStub: {sleepSeconds: 60}}}}
-  # ST-16 (M2 part): the job also prints its Valkey password.
-  - {match: [kt-depot/st16], renovateConfig: {variables: {plumblineStub: {printSecrets: true, sleepSeconds: 20}}}}
+  # ST-16 (M2 part): the job also prints its Valkey password and writes it
+  # into the report.
+  - {match: [kt-depot/st16], renovateConfig: {variables: {plumblineStub: {printSecrets: true, reportSecrets: true, sleepSeconds: 20}}}}
 limits:
   # KT-02 (Spec 5.12.2): the cluster cap is min(clusterMaxJobs, ready Kata
   # nodes x perNodeMaxJobs). With 3 nodes it is 5 (clusterMaxJobs); with one

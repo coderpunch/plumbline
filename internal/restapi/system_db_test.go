@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -327,6 +328,25 @@ func TestEnqueueRepoJob(t *testing.T) {
 	}
 	if okRows != 4+2 || failed != 2*len(bad) {
 		t.Fatalf("audit rows: %d ok, %d failed", okRows, failed)
+	}
+	// Spec 8.3: a 404 repo-not-installed for a name that the database does
+	// not have uses the spelling of the request; a name that no repo row can
+	// have (Spec 3.2.4) gives the target NULL; a removed repository uses the
+	// stored name.
+	targets := map[string]int{}
+	for _, a := range ok {
+		if a.Result != "failed" || a.Details["code"] != "repo-not-installed" {
+			continue
+		}
+		key := "NULL"
+		if a.Target != nil {
+			key = *a.Target
+		}
+		targets[key]++
+	}
+	wantTargets := map[string]int{"repo:coderpunch/nothing": 2, "repo:a/-": 2, "repo:gone/repo": 2, "NULL": 4}
+	if !maps.Equal(targets, wantTargets) {
+		t.Fatalf("repo-not-installed targets %v, want %v", targets, wantTargets)
 	}
 	if w := do(e.strict, "POST", path, `{"repository":"coderpunch/h3xinfra"}`, authBad); w.Code != 401 {
 		t.Fatalf("bad secret: %d", w.Code)

@@ -18,8 +18,9 @@ import (
 )
 
 // validateTags applies the key rules of the struct tags (Spec 9.2): enum,
-// pattern, min, max; the checks of the types URL, Path, Cron, Scheduler and
-// OffOrCron. It walks the whole tree, the lists and maps too.
+// pattern, min, max (for a quantity, on its Bytes value); the checks of
+// the types URL, Path, Cron, Scheduler and OffOrCron. It walks the whole
+// tree, the lists and maps too.
 func validateTags(cfg *Config, devMode bool) []Problem {
 	w := &tagWalker{devMode: devMode}
 	w.walkStruct(reflect.ValueOf(cfg).Elem(), "")
@@ -83,6 +84,11 @@ func (w *tagWalker) walkValue(v reflect.Value, tag reflect.StructTag, p string) 
 		if err := OffOrCron(v.String()).check(); err != nil {
 			w.fail(p, "%v", err)
 		}
+		return
+	case quantityType:
+		// A range tag of a quantity bounds its Bytes value (the byte caps
+		// of Spec 7.5); the decoder checked the text.
+		w.checkRange(p, tag, float64(Quantity(v.String()).Bytes()), false)
 		return
 	case renovateConfigType, durationType:
 		if v.Type() == durationType {
@@ -340,9 +346,10 @@ func (l *loader) validateKeys() {
 	if c.LogStore.Type == "s3" && c.LogStore.S3.URL == "" {
 		l.add("logStore.s3.url", "is required with logStore.type: s3")
 	}
-	// Warnings (Spec 9.8).
+	// Warnings (Spec 9.8). Spec 6.7 "Switches": without the snapshots only
+	// the low hold has no data; the secondary hold stays.
 	if gh := c.RateLimits.GitHub; gh.HoldEnabled && !gh.MonitoringEnabled {
-		l.warn("rateLimits.github.holdEnabled", "true with monitoringEnabled: false; the hold has no data")
+		l.warn("rateLimits.github.holdEnabled", "true with monitoringEnabled: false; the low hold has no data, the secondary hold stays")
 	}
 	// Design choice (Spec 9.8, Spec 4.11, Spec 13.4.7): the OSV remediate
 	// scheduler comes in M5. Until then, remediate.enabled: true starts no

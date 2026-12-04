@@ -38,7 +38,10 @@ const (
 	KindRepoCache = "repo-cache"
 )
 
-// Initial values of Spec 7.5 and Spec 7.1.
+// Initial values of Spec 7.5 and Spec 7.1. The three Default caps are the
+// initial values of limits.uploads.logMaxBytes, reportMaxBytes and
+// depot.state.maxBytes (Spec 9.2); the configuration gives the caps that
+// the service uses (LimitsFrom).
 const (
 	StatsMaxBytes         = 64 << 10 // fixed
 	DefaultLogMaxBytes    = 128 << 20
@@ -72,16 +75,25 @@ func LimitsFrom(c *config.Config) Limits {
 	}
 }
 
-func (l *Limits) defaults() {
-	if l.LogMaxBytes <= 0 {
-		l.LogMaxBytes = DefaultLogMaxBytes
+// check refuses a cap that is not positive. The wrapper and the API apply
+// the same caps (Spec 7.5, Spec 5.2): the job gets the configured values
+// (Spec 5.3), so the service never replaces one (M2 review round 5). The
+// load refuses a cap of 0 bytes (Spec 9.2); this check guards a caller
+// that does not use LimitsFrom.
+func (l Limits) check() error {
+	for _, c := range []struct {
+		key string
+		v   int64
+	}{
+		{"limits.uploads.logMaxBytes", l.LogMaxBytes},
+		{"limits.uploads.reportMaxBytes", l.ReportMaxBytes},
+		{"depot.state.maxBytes", l.CacheMaxBytes},
+	} {
+		if c.v <= 0 {
+			return fmt.Errorf("jobapi: %s is %d bytes; the cap must be 1 byte or more", c.key, c.v)
+		}
 	}
-	if l.ReportMaxBytes <= 0 {
-		l.ReportMaxBytes = DefaultReportMaxBytes
-	}
-	if l.CacheMaxBytes <= 0 {
-		l.CacheMaxBytes = DefaultCacheMaxBytes
-	}
+	return nil
 }
 
 // maxStoredCacheBytes bounds the decoded size of a stored repository cache
@@ -138,7 +150,9 @@ func NewService(o Options) (*Service, error) {
 	if o.Pool == nil || o.Artifacts == nil || o.Tasks == nil {
 		return nil, errors.New("jobapi: the service needs a pool, the artifacts and the task queue")
 	}
-	o.Limits.defaults()
+	if err := o.Limits.check(); err != nil {
+		return nil, err
+	}
 	filters, err := compileFilters(o.Limits.DiskFilters)
 	if err != nil {
 		return nil, err

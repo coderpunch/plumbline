@@ -202,7 +202,14 @@ func (h *Handler) purgeDepotHTTP(c *call) error {
 	if !ok {
 		return depotPartial(results)
 	}
-	ctx := c.ctx()
+	// Spec 8.3: the replicas deleted their entries, so the action ran and
+	// the row is ok. The purge cannot commit with its row as the other
+	// three operations do, so the row is written on a context that does
+	// not end with the client: a client that closes the connection after
+	// the fan-out must not turn it into a failed row. A real database error
+	// still gives a failed row through fail.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx()), auditTimeout)
+	defer cancel()
 	if err := h.inTx(ctx, func(tx pgx.Tx) error { return h.audit(ctx, tx, c, auditOK, c.details) }); err != nil {
 		return err
 	}

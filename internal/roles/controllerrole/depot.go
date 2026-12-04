@@ -15,6 +15,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/dispatch"
 	"github.com/coderpunch/plumbline/internal/governance"
 	"github.com/coderpunch/plumbline/internal/jobconfig"
+	"github.com/coderpunch/plumbline/internal/leader"
 	"github.com/coderpunch/plumbline/internal/lifecycle"
 	"github.com/coderpunch/plumbline/internal/queue"
 	"github.com/coderpunch/plumbline/internal/tasks"
@@ -206,6 +207,42 @@ func (d depotParts) kvUsers() lifecycle.KVUsers {
 	return d.kv
 }
 
+// resetTerm starts the depot-kv state of a term at the lease take
+// (kvadmin.Monitor.ResetTerm); nothing with depot.kv.enabled false.
+func (d depotParts) resetTerm() {
+	if d.kv != nil {
+		d.kv.ResetTerm()
+	}
+}
+
+// coldAfterStartup returns the start-up tasks of the term (steps D and E of
+// Spec 4.2.7) followed by the cold mark of the term
+// (kvadmin.Monitor.MarkTermCold) when they succeed; startup itself with
+// depot.kv.enabled false.
+//
+// Spec 6.7 cold-L1 details: "With depot.kv.coldStart.enabled: true, all
+// domains are cold from the start of a leader term until the first good
+// INFO read". runTerm starts the parts of step F only after the start-up
+// tasks return, so the mark happens before the first dispatch pass, whatever
+// part of step F runs first (review finding m2r4-kv-KV-R4-1). Spec 6.7
+// cold-L1 details: "The controller sets the cold mark of a term when the
+// start-up tasks end, before step F"; not at the lease take, because the
+// start-up App Sync has no time bound, and depot.kv.coldStart.maxWait
+// counted from the take could make every domain warm before the first
+// dispatch pass.
+func (d depotParts) coldAfterStartup(startup func(context.Context, leader.Term) error) func(context.Context, leader.Term) error {
+	if d.kv == nil {
+		return startup
+	}
+	return func(ctx context.Context, term leader.Term) error {
+		if err := startup(ctx, term); err != nil || ctx.Err() != nil {
+			return err
+		}
+		d.kv.MarkTermCold()
+		return nil
+	}
+}
+
 // purgeAdmin is kvadmin.PurgeOptions.Admin: an untyped nil with
 // depot.kv.enabled false, so the handler refuses each task (M2 Q-10).
 func (d depotParts) purgeAdmin() kvadmin.Admin {
@@ -241,10 +278,12 @@ func (g depotGates) Cold(tenant string) bool { return g.kv != nil && g.kv.Cold(t
 // term ends. The depot-kv part removes the series of the depot-kv
 // certificate at the end (kvCertExpiry).
 //
-// Design choice: the monitor starts with the other parts of step F. The
-// dispatcher waits for the first adoption of the term, so the monitor has
-// set the cold state of the term start (Spec 6.7) before the first claim;
-// the probe keeps the gate depot-http closed until its first round.
+// Design choice: the monitor starts with the other parts of step F, in no
+// order with the dispatcher. The cold state of the term start (Spec 6.7) is
+// set before step F starts (coldAfterStartup), so the first claim never
+// reads the cold state of the earlier term; the monitor only narrows it and
+// reads INFO. The probe keeps the gate depot-http closed until its first
+// round.
 func (d depotParts) termParts() []termPart {
 	var parts []termPart
 	if d.kv != nil {

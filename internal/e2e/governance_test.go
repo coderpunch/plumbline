@@ -43,15 +43,17 @@ func heldMetric(t *testing.T, ctrl *running, gate string) bool {
 // oneAtATime pushes app and lib of the tenant coderpunch while its trust
 // domain is cold (Spec 6.7 cold-L1 rule): the dispatcher allows one active
 // job; the second job starts only after the first job ended. The first job
-// writes debugLog (nil: the default log).
-func oneAtATime(t *testing.T, d *depotFleet, ctrl, hook *running, round string, debugLog []string) (first string) {
+// writes debugLog (nil: the default log). running (nil: none) runs while the
+// first job runs, before any job of the round ended. It returns the IDs of
+// the first and the second job.
+func oneAtATime(t *testing.T, d *depotFleet, ctrl, hook *running, round string, debugLog []string,
+	running func(first string)) (first, second string) {
 	t.Helper()
 	h1, h2 := make(chan struct{}), make(chan struct{})
 	d.sim.setDefault(script{Hold: h1, DebugLog: debugLog})
 	d.push(hook, repoAppID, repoApp, round+"-app")
 	d.push(hook, repoLibID, repoLib, round+"-lib")
 	app, lib := d.activeJob(repoApp, 30*time.Second), d.activeJob(repoLib, 30*time.Second)
-	var second string
 	eventually(t, 60*time.Second, round+": one job runs", func() bool {
 		switch {
 		case len(d.sim.runsOf(app)) > 0:
@@ -68,21 +70,33 @@ func oneAtATime(t *testing.T, d *depotFleet, ctrl, hook *running, round string, 
 	if n := len(d.sim.runsOf(second)); n != 0 {
 		t.Fatalf("%s: the second job of the cold tenant started while the first runs", round)
 	}
+	if running != nil {
+		running(first)
+	}
 	close(h1)
 	d.historyOf(first, 60*time.Second)
 	// Spec 6.7 step 4: the end of that first job makes the domain warm.
 	d.sim.waitRun(second, 60*time.Second)
 	close(h2)
 	d.historyOf(second, 60*time.Second)
-	return first
+	return first, second
 }
+
+// snapshotSQL reads the GET /rate_limit snapshot row of the organization $1
+// (Spec 6.7: table rate_limit_snapshot).
+const snapshotSQL = `SELECT count(*) FROM plumbline.rate_limit_snapshot s JOIN plumbline.org o ON o.id = s.org_id
+ WHERE o.name = $1`
 
 // TestRateGovernance is the assembly of IT-14 (Spec 6.7, Spec 6.10 step 2;
 // FR-GOV-003 to FR-GOV-007): the controller with depot-kv on (the pinned
 // Valkey image), the GET /rate_limit answers of the fake GitHub and the
 // job lifecycle of the kubelet simulator. It checks:
 //   - the stale read: the dispatcher reads GET /rate_limit of the
-//     organization without a snapshot before the claim (FR-GOV-003);
+//     organization without a snapshot (round 1) and of the organization
+//     with a stale snapshot (round 2) before the claim (FR-GOV-003). Before
+//     the first job end of a round only that read stores a snapshot: the
+//     refresh after a job end needs a job end, the hold loop refreshes only
+//     held organizations, and the measurement of measurePerJob stores none;
 //   - the cold-L1 rule at the term start and after a Valkey restart (new
 //     run_id): one active job of the tenant until that first job ends;
 //   - measurePerJob: one line "rate-limit delta" for the job with coreUsed;
@@ -108,14 +122,14 @@ func TestRateGovernance(t *testing.T) {
 		`{"level":20,"msg":"HTTP statistics","hosts":{"api.github.com":{"count":3}}}`,
 		`{"level":30,"msg":"Repository finished","result":"done","status":"activated","durationMs":1000}`,
 	}
-	first := oneAtATime(t, d, ctrl, hook, "cold-start", content)
-	if n := d.gh.RateLimitCalls(instID); n < 1 {
-		t.Errorf("GET /rate_limit calls %d, want the stale read before the claim", n)
+	if n := d.count(snapshotSQL, org); n != 0 {
+		t.Fatalf("snapshot rows of %s before the first claim: %d, want 0", org, n)
 	}
-	if n := d.count(`SELECT count(*) FROM plumbline.rate_limit_snapshot s JOIN plumbline.org o ON o.id = s.org_id
- WHERE o.name = $1`, org); n != 1 {
-		t.Errorf("snapshot rows of %s: %d, want 1", org, n)
-	}
+	first, second := oneAtATime(t, d, ctrl, hook, "cold-start", content, func(string) {
+		if n := d.count(snapshotSQL, org); n != 1 {
+			t.Errorf("snapshot rows of %s while the first job runs: %d, want 1 (the stale read before the claim)", org, n)
+		}
+	})
 	if n := d.count(`SELECT coalesce(max(content_created), -1) FROM plumbline.job_result WHERE job_id = $1`, first); n != 2 {
 		t.Errorf("content_created of the first job: %d, want 2", n)
 	}
@@ -132,11 +146,28 @@ func TestRateGovernance(t *testing.T) {
 	})
 
 	// Round 2: a Valkey restart (new run_id) makes the domains cold again.
+	// The snapshot is made older than staleAfter (10m) after the refresh of
+	// the last job end of round 1; the read before the claim stores a newer
+	// one before any job of the round ends.
+	eventually(t, 30*time.Second, "the refresh after the last job end of round 1", func() bool {
+		return d.count(snapshotSQL+` AND s.updated_at >= (SELECT completed_at FROM plumbline.job_history WHERE id = $2)`,
+			org, second) == 1
+	})
 	d.kv.Restart(t)
 	eventually(t, 30*time.Second, "the restart count", func() bool {
 		return strings.Contains(ctrl.metrics(t), "plumbline_depot_kv_restarts_total 1")
 	})
-	oneAtATime(t, d, ctrl, hook, "restart", nil)
+	var aged time.Time
+	if err := d.admin.QueryRow(context.Background(), `UPDATE plumbline.rate_limit_snapshot s
+   SET updated_at = now() - interval '1 hour' FROM plumbline.org o
+ WHERE o.id = s.org_id AND o.name = $1 RETURNING now()`, org).Scan(&aged); err != nil {
+		t.Fatalf("make the snapshot stale: %v", err)
+	}
+	oneAtATime(t, d, ctrl, hook, "restart", nil, func(string) {
+		if n := d.count(snapshotSQL+` AND s.updated_at >= $2`, org, aged); n != 1 {
+			t.Errorf("the stale snapshot of %s was not read again before the claim", org)
+		}
+	})
 
 	// Round 3: the refresh after a job end reads 6 % core: the hold of the
 	// organization until the reset; the next job waits and starts after it.

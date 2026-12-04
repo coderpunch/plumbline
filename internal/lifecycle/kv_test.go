@@ -3,6 +3,8 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"regexp"
 	"slices"
 	"strings"
@@ -13,9 +15,12 @@ import (
 	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/depot/kvadmin"
 	"github.com/coderpunch/plumbline/internal/dispatch"
 	"github.com/coderpunch/plumbline/internal/jobconfig"
 	"github.com/coderpunch/plumbline/internal/jobpod"
@@ -664,4 +669,104 @@ func (h *harness) gauge(name string, labels map[string]string) float64 {
 		}
 	}
 	return -1
+}
+
+// TestKVUserOfEarlierAttemptAfterOutage (Spec 6.3 "Per-job ACL user", rows
+// "depot-kv down": "The end of a job sends no ACL DELUSER. The first ACL
+// reconcile after the outage deletes the user." and "Pod end, ... retry";
+// rule I2; review finding m2r5 E2E-R5-01) with the real depot-kv monitor:
+// attempt 1 has a Valkey user and ends while depot-kv is down; attempt 2 of
+// the same job is claimed while depot-kv is still down, so its Secret has no
+// RENOVATE_REDIS_URL. The first good INFO read deletes plb-job-<jobId>
+// (the user of attempt 1), although the job is active again, and the
+// reconcile does not create it again.
+func TestKVUserOfEarlierAttemptAfterOutage(t *testing.T) {
+	admin := kvadmin.NewFake()
+	var mon *kvadmin.Monitor
+	h := newHarness(t, func(o *Options) {
+		var err error
+		mon, err = kvadmin.NewMonitor(kvadmin.MonitorOptions{
+			Admin: admin, Active: o.Queue.(kvadmin.ActiveLister),
+			JobUsers: kvadmin.SecretUsers{Kube: o.Kube,
+				Access: func(queue.ActiveJob) (string, error) { return jobconfig.KVReadWrite, nil }},
+			KV:  config.DepotKV{Enabled: true, JobCommands: config.DefaultJobCommands(), InfoInterval: 30 * time.Second},
+			Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mon.ResetTerm()
+		mon.MarkTermCold()
+		o.KV = mon
+	})
+	ctx := context.Background()
+	user := func(id uuid.UUID) bool { _, ok := admin.User(kvUserName(id.String())); return ok }
+	mon.Tick(ctx)
+	h.run()
+
+	// Attempt 1 gets its user.
+	cl := h.claim("app", 1)
+	h.q.mu.Lock()
+	row := *h.q.rows[cl.JobID]
+	h.q.mu.Unlock()
+	if res := h.start(cl); res != dispatch.StartOK {
+		t.Fatalf("Start of attempt 1 = %v", res)
+	}
+	if !user(cl.JobID) {
+		t.Fatal("attempt 1 has no Valkey user")
+	}
+	h.setStatus(cl.JobID, running)
+	h.eventually("running", func() bool { return len(h.q.snapshot().running) == 1 })
+
+	// depot-kv goes down; attempt 1 ends with a retry: no ACL DELUSER.
+	admin.SetDown(true)
+	mon.Tick(ctx)
+	mon.Tick(ctx)
+	if !mon.Down() {
+		t.Fatal("depot-kv is not down after 2 failed INFO reads")
+	}
+	h.setStatus(cl.JobID, ended(corev1.PodFailed, 137, "Error"))
+	if _, retry := h.waitEnd(cl.JobID); retry == nil {
+		t.Fatal("no retry")
+	}
+	h.eventually("attempt 1 is untracked", func() bool { return h.c.tracked(cl.JobID) == nil })
+
+	// The dispatcher claims attempt 2 while depot-kv is still down.
+	next := row
+	next.Attempt = 2
+	h.q.mu.Lock()
+	h.q.rows[cl.JobID] = &next
+	h.q.mu.Unlock()
+	cl2 := *cl
+	cl2.Attempt = 2
+	if res := h.start(&cl2); res != dispatch.StartOK {
+		t.Fatalf("Start of attempt 2 = %v", res)
+	}
+	sec, err := h.kube.CoreV1().Secrets(jobpod.Namespace).Get(ctx, jobpod.JobName(cl.JobID.String()), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := envLine(sec, "RENOVATE_REDIS_URL"); ok {
+		t.Fatal("attempt 2 claimed while depot-kv is down has RENOVATE_REDIS_URL")
+	}
+	h.q.mu.Lock()
+	state := h.q.rows[cl.JobID].State
+	h.q.mu.Unlock()
+	if state != model.JobStarting {
+		t.Fatalf("attempt 2 row is %s, want starting", state)
+	}
+	if !user(cl.JobID) {
+		t.Fatal("test setup: the user of attempt 1 is gone before the outage ends")
+	}
+
+	// depot-kv answers again: the first reconcile deletes the user.
+	admin.SetDown(false)
+	mon.Tick(ctx)
+	if user(cl.JobID) {
+		t.Fatal("the user of attempt 1 outlives the outage while attempt 2 runs")
+	}
+	mon.Tick(ctx)
+	if user(cl.JobID) {
+		t.Error("the reconcile created the user again for attempt 2, whose Secret has no RENOVATE_REDIS_URL")
+	}
 }

@@ -150,6 +150,10 @@ func (c *Controller) dropBefore(js *jobState) {
 // Design choice: while depot-kv is down, no delete is sent; the ACL
 // reconcile after the first good INFO read deletes each plb-job-* user
 // without an active job (Spec 6.3), and a Valkey restart loses all users.
+// When a new attempt of the job is claimed during the outage, the job is
+// active again but the attempt has no user (createKVUser): the reconcile
+// then deletes the user because the job Secret has no RENOVATE_REDIS_URL
+// (kvadmin.Monitor, review finding m2r5 E2E-R5-01).
 func (c *Controller) deleteKVUser(ctx context.Context, js *jobState) {
 	if c.o.KV == nil || !js.takeKVUser() {
 		return

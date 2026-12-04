@@ -267,7 +267,7 @@ The controller creates one Valkey user for each job. The lifecycle has these ste
 | Dispatch, before the job Secret exists | Make a password of 32 random bytes, as 64 lowercase hex digits (URL-safe). Send `ACL SETUSER` with `on resetpass #<sha256 of the password>`. Write the plain password only into the `RENOVATE_REDIS_URL` line of the job Secret and into its `redact` key ([Section 5.2](05-execution.md)). Store the user name in `job.valkey_user` ([Section 3.2](03-data-model.md)). |
 | `ACL SETUSER` fails at dispatch | The job starts without `RENOVATE_REDIS_URL` and uses the file cache in the VM. The controller adds 1 to `plumbline_depot_kv_acl_operations_total{op="create",result="error"}` and logs one warning. The job gets no `valkey_user`. The end of the attempt still sends `ACL DELUSER`, because a `SETUSER` whose answer was lost can have created the user. (Design decision, ADR-036.) |
 | Pod end, cancel, `maxPending`, node loss, release, retry, admission refusal | Send `ACL DELUSER plb-job-<jobId>` in the same step as the token revoke (ADR-008), before the delete of the job Secret. A missing user is not an error. A failed `ACL DELUSER` gets no own retry. The next ACL reconcile deletes the user (ADR-036). |
-| ACL reconcile, each `depot.kv.infoInterval` (initial 30 s) | Only after a good `INFO` read. Send `ACL USERS` first, then read the active jobs. Delete each `plb-job-*` user that has no active job. Create again each missing user of a `starting` or `running` job whose Secret has `RENOVATE_REDIS_URL`, with the password of that Secret (`op="recreate"`), unless the controller deleted the user of that job at its end in this leader term. Never create a user for a `claimed` job without a Secret, for a `finishing` job, or for a job whose user the end step deleted. (Design decision.) ([Section 10.1](10-operations.md), ADR-036). |
+| ACL reconcile, each `depot.kv.infoInterval` (initial 30 s) | Only after a good `INFO` read. Send `ACL USERS` first, then read the active jobs. Delete each `plb-job-*` user that has no active job. Also delete the user of a `starting` or `running` job whose job Secret does not exist or has no `RENOVATE_REDIS_URL` (`op="delete"`): that user belongs to an earlier attempt that ended while `depot-kv` was down, because the user name is the same for each attempt. Skip this delete for a job whose Secret read fails, and for a job whose user the controller created after the `ACL USERS` read of this reconcile. (Design decision.) Create again each missing user of a `starting` or `running` job whose Secret has `RENOVATE_REDIS_URL`, with the password of that Secret (`op="recreate"`), unless the controller deleted the user of that job at its end in this leader term. Never create a user for a `claimed` job without a Secret, for a `finishing` job, or for a job whose user the end step deleted. (Design decision.) ([Section 10.1](10-operations.md), ADR-036). |
 | New Valkey `run_id` (restart) | Valkey keeps no ACL changes after a restart, because Plumbline does not save an ACL file. Create the users of all active jobs again. The controller reads each password from the job Secret `plumbline-job-<jobId>` that it wrote itself. It has `get` on Secrets in `plumbline-jobs` (ADR-013). The domain comes from `redisPrefix` of `config.json`. The access follows the read-only rules again. Then apply the cold-L1 rule (Section 6.7). |
 | `depot-kv` down (Section 6.7) | The reconcile does nothing. New jobs get no `RENOVATE_REDIS_URL` (Section 6.9). The end of a job sends no `ACL DELUSER`. The first ACL reconcile after the outage deletes the user. (Design decision, ADR-036.) |
 
@@ -429,7 +429,7 @@ The mirror maps `/m/<host>/<path>?<query>` to `https://<host>/<path>?<query>`. T
 - Methods other than `GET` and `HEAD` get `405` with `{"error":"method-not-allowed"}`.
 - Until milestone M5, each `/mc/` path gets `404`. The Merge Confidence proxy of Section 6.12 comes in M5 ([Section 13.4](13-testing-milestones.md)). The loader gives a warning for `depot.mergeConfidence.enabled: true` before M5 ([Section 9.8](09-configuration.md)). (Design decision, ADR-036.)
 
-Each refusal and each error of `depot-http` has a JSON body `{"error":"<code>"}` with `Content-Type: application/json`. These are all codes (design decision, ADR-036):
+Each refusal and each error of a mirror request (`/m/`) and of an admin call has a JSON body `{"error":"<code>"}` with `Content-Type: application/json`. These are all codes (design decision, ADR-036):
 
 | Code | Status | Cause |
 | --- | --- | --- |
@@ -445,8 +445,11 @@ Each refusal and each error of `depot-http` has a JSON body `{"error":"<code>"}`
 | `budget-exceeded` | `429` | The wait over the budget reached `depot.http.maxQueueWait`. The answer has `Retry-After`. |
 | `invalid-body` | `400` | The body of an admin call does not pass the checks of "Admin API and deletion". |
 | `unauthorized` | `401` | An admin call without a valid token. |
+| `not-ready` | `503` | An admin call with a valid token before the index load of the start ends ("Storage and eviction"). |
 
-`/readyz` on ports 8443 and 9090 answers `200` only when all of these are true: the store directory is writable, the index of the store is loaded, the TLS certificate is loaded, and the process does not stop. Else it answers `503` with the plain body `not ready`, or `store unavailable` when the store directory is not writable. It sends no data ([Section 7.10](07-api-reporting-events.md); design decision, ADR-036).
+On ports 8443 and 8445, a request that is not a mirror request, not an admin call and not a `GET` or `HEAD` of `/readyz` gets `404` with the plain body `404 page not found` and no code. Each `/mc/` path until M5 gets the same answer. On port 8445, the token check and the check of the index load come first. Thus a call to an unknown path on port 8445 gets `401` `unauthorized` or `503` `not-ready` before the `404`. (Design decision, ADR-036.)
+
+`/readyz` on ports 8443 and 9090 answers `200` only when all of these are true: the store directory is writable, the index of the store is loaded, the TLS certificate is loaded, and the process does not stop. Else it answers `503` with the plain body `not ready`, or `store unavailable` when the store directory is not writable. A full disk does not make the store directory not writable: `depot-http` serves without a store and counts `bypass` (Section 6.9). Only a directory that cannot be created into, such as a read-only mount, a refused permission or a missing directory, is not writable. (Design decision.) It sends no data ([Section 7.10](07-api-reporting-events.md); design decision, ADR-036).
 
 After `SIGTERM`, `depot-http` does the steps of the api role: readiness goes off; the listeners accept new connections for min(5 s, `server.shutdownGrace`/4); then they drain the open requests until `server.shutdownGrace` after `SIGTERM` ([Section 10.1](10-operations.md)). The chart derives `terminationGracePeriodSeconds` of `depot-http` in the same way as for the api role ([Section 10.9](10-operations.md)). (Design decision, ADR-036.)
 
@@ -623,7 +626,7 @@ Only test code can replace the dialer, the root CAs and the resolver of the upst
 
 The purge body has exactly one of the keys `url` and `host`. An unknown key, both keys or no key gives `400` `invalid-body`. `url` is an absolute `https` URL with a host, without user information and without a fragment. `depot-http` normalizes it to the key of Section 6.4. `host` is a lowercase DNS name without a port, and not an IP address. The host does not have to be on the current allowlist. Thus the owner can delete the entries of a removed host. (Design decision, ADR-036.)
 
-Each admin call has the header `Authorization: Bearer <admin token>`. The admin token file `depot.http.adminTokenFile` can have two lines. `depot-http` accepts each line. `plumbline-api` sends line 1. Thus the owner can change the token without a failed call (ADR-034). A call without a valid token gets `401`.
+Each admin call has the header `Authorization: Bearer <admin token>`. The admin token file `depot.http.adminTokenFile` can have two lines. `depot-http` accepts each line. `plumbline-api` sends line 1. Thus the owner can change the token without a failed call (ADR-034). A call without a valid token gets `401`. Until the index load of the start ends, an admin call with a valid token gets `503` `not-ready`. A purge deletes only the loaded entries, and the stats count only them. Thus the extension API counts the replica as failed, and the caller sends the call again. (Design decision, ADR-036.)
 
 The chart has a second, headless Service for the replicas (ADR-027). `depot.http.replicaService` gives its name, default `depot-http-headless`. `plumbline-api` and the controller read its DNS records to find each replica. They then call each replica by its Pod name, for example `depot-http-0.depot-http-headless.plumbline.svc`. `depot.http.adminUrl` stays the load-balanced URL for a call that needs only one replica.
 
@@ -881,6 +884,7 @@ The rule has these details (design decision, ADR-036):
 - The gate applies only in the dispatch passes of pools whose effective `depot.kv` is not `off`. A pool without `depot-kv` does not wait.
 - Only the active jobs of pools whose effective `depot.kv` is not `off` count as the one active job of step 3. (Design decision.)
 - With `depot.kv.coldStart.enabled: true`, all domains are cold from the start of a leader term until the first good `INFO` read.
+- The controller sets the cold mark of a term when the start-up tasks end, before step F ([Section 4.2.7](04-discovery-scheduling.md)). Thus `depot.kv.coldStart.maxWait` counts from that mark. (Design decision.)
 - "That first job" of step 4 is the one job that the dispatcher started for the domain after the cold mark. The end of a job that started before the mark does not make the domain warm.
 - A job that starts while `depot-kv` is down gets no Valkey user. It is still the job that the dispatcher started for the domain. Thus its end makes the domain warm. (Design decision.)
 - If more than one job of the domain started after the mark, the end of any of them makes the domain warm. The first good `INFO` read of a term records the `run_id` and keeps the mark of the term start. (Design decision.)
@@ -1048,7 +1052,7 @@ rateLimits:
     lowPercent: 10
     staleAfter: 10m
     secondaryHold: 5m            # initial
-    measurePerJob: false         # true only in the measurement plan (Section 6.10)
+    measurePerJob: false         # true only in the measurement plan (Section 6.10) and the move window of MT-13 (Section 12.9.4)
     contentCreation:
       perMinute: 80
       perHour: 500

@@ -16,12 +16,14 @@ import (
 // its job API token to stdout and to the debug log (printSecrets,
 // deploy/config.yaml.tmpl). The chunks that the controller stores from the
 // kubelet log stream show **redacted** in place of each value, and so does
-// the debug log that the wrapper uploads. The report half of ST-16 is in
-// TestKT03Wrapper (reportSecrets).
+// the debug log that the wrapper uploads. The stub report holds both values
+// (reportSecrets), and the uploaded report shows **redacted** in place of
+// each. The tenant secret in the report is in TestKT03Wrapper.
 //
 // M2 part (Spec 6.3): the job of the pool depot (kt-depot/st16) has a
-// Valkey user; it also prints the password of RENOVATE_REDIS_URL, which the
-// key redact holds and both places redact.
+// Valkey user; it also prints the password of RENOVATE_REDIS_URL and writes
+// it into the report. The key redact holds it, and the chunks, the debug log
+// and the report show **redacted** in its place.
 func TestST16LogRedaction(t *testing.T) {
 	t.Run("M1 job", func(t *testing.T) { st16(t, "kt/st16", false) })
 	t.Run("M2 job with a Valkey user", func(t *testing.T) { st16(t, "kt-depot/st16", true) })
@@ -80,6 +82,40 @@ func st16(t *testing.T, repo string, valkey bool) {
 		}
 		if !bytes.Contains(log, []byte(w)) {
 			t.Errorf("the uploaded debug log has no line %q", w)
+		}
+	}
+
+	// The report: the stub wrote each value into the member plumblineStub
+	// (reportSecrets, deploy/config.yaml.tmpl); the wrapper redacts it with
+	// the key redact before the upload.
+	report := artifact(t, id, "report")
+	for name, v := range values {
+		if bytes.Contains(report, []byte(v)) {
+			t.Errorf("the uploaded report holds the %s", name)
+		}
+	}
+	var rep struct {
+		PlumblineStub *struct {
+			Token  string  `json:"token"`
+			JobAPI string  `json:"jobApi"`
+			Valkey *string `json:"valkey"`
+		} `json:"plumblineStub"`
+	}
+	if err := json.Unmarshal(report, &rep); err != nil || rep.PlumblineStub == nil {
+		t.Fatalf("the uploaded report has no member plumblineStub: %v", err)
+	}
+	got := map[string]string{"job token": rep.PlumblineStub.Token, "job API token": rep.PlumblineStub.JobAPI}
+	switch {
+	case valkey && rep.PlumblineStub.Valkey == nil:
+		t.Error("the uploaded report has no Valkey password member")
+	case valkey:
+		got["Valkey password"] = *rep.PlumblineStub.Valkey
+	case rep.PlumblineStub.Valkey != nil:
+		t.Error("the report of a job without a Valkey user has a Valkey password member")
+	}
+	for name, v := range got {
+		if v != "**redacted**" {
+			t.Errorf("the %s in the uploaded report is not **redacted**", name)
 		}
 	}
 }

@@ -24,6 +24,7 @@ const (
 	CodeBudgetExceeded         = "budget-exceeded"          // 429
 	CodeInvalidBody            = "invalid-body"             // 400
 	CodeUnauthorized           = "unauthorized"             // 401
+	CodeNotReady               = "not-ready"                // 503
 )
 
 // codeClientGone is the internal code of an upstream request that ended
@@ -45,6 +46,7 @@ var codeStatus = map[string]int{
 	CodeBudgetExceeded:         http.StatusTooManyRequests,
 	CodeInvalidBody:            http.StatusBadRequest,
 	CodeUnauthorized:           http.StatusUnauthorized,
+	CodeNotReady:               http.StatusServiceUnavailable,
 }
 
 // errorBody is {"error":"<code>"}.

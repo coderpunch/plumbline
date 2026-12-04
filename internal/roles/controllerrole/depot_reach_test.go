@@ -15,6 +15,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/dbtest"
 	"github.com/coderpunch/plumbline/internal/depot/kvadmin"
 	"github.com/coderpunch/plumbline/internal/jobconfig"
+	"github.com/coderpunch/plumbline/internal/leader"
 	"github.com/coderpunch/plumbline/internal/queue/queuetest"
 )
 
@@ -74,6 +75,12 @@ func TestKVMonitorColdReachable(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
+	// The lease take and the end of the start-up tasks (Lead), then step F.
+	d := depotParts{kv: mon}
+	d.resetTerm()
+	if err := d.coldAfterStartup(func(context.Context, leader.Term) error { return nil })(ctx, leader.Term{}); err != nil {
+		t.Fatal(err)
+	}
 	go func() { done <- mon.Run(ctx) }()
 	defer func() {
 		cancel()

@@ -57,9 +57,11 @@ var refusedPrefixes = []netip.Prefix{
 var metadataNames = map[string]bool{"metadata.google.internal": true, "metadata.packet.net": true}
 
 // RefusedAddr reports whether the guard refuses ip (Spec 6.6). An IPv4
-// address in IPv6 form is checked as IPv4.
+// address in IPv6 form is checked as IPv4. The IPv6 zone is dropped first:
+// netip.Prefix.Contains is false for each address with a zone, and a
+// /etc/hosts answer keeps the zone (fe80::1%eth0 is in fe80::/10).
 func RefusedAddr(ip netip.Addr) bool {
-	ip = ip.Unmap()
+	ip = ip.WithZone("").Unmap()
 	if !ip.IsValid() {
 		return true
 	}
@@ -207,9 +209,14 @@ type upstreamRequest struct {
 	follow  bool
 	maxHops int
 	// observe is called after each hop with the status code ("" for a
-	// transport error) and the time.
+	// transport error) and the time. Design choice: the time ends at the
+	// headers of the answer (upstream_duration_seconds, Spec 10.4.6
+	// "Upstream request time"), as promhttp.InstrumentRoundTripperDuration
+	// does; the body transfer shows in the in-flight gauge.
 	observe func(code string, d time.Duration)
-	// inflight is called with +1 and -1 around each hop.
+	// inflight is called with +1 before each hop and with -1 when the hop
+	// ends: at a transport error, or when its body is closed (Spec 10.4.6
+	// "Upstream requests in flight").
 	inflight func(delta float64)
 }
 
@@ -316,14 +323,18 @@ func (u *Upstream) once(ctx context.Context, r upstreamRequest, target string, v
 		req.Header.Set("If-Modified-Since", r.modified)
 	}
 	start := time.Now()
+	// Spec 10.4.6 and Spec 6.10 ("Upstream time and load"): the request is
+	// in flight until its body is closed, as long as it holds the slot of
+	// the per-host concurrency budget (Spec 6.6), not only until its headers
+	// (review finding m2r5-obs-OBS-R5-01).
+	done := func() {}
 	if r.inflight != nil {
 		r.inflight(1)
+		done = func() { r.inflight(-1) }
 	}
 	resp, err := u.client.Do(req)
-	if r.inflight != nil {
-		r.inflight(-1)
-	}
 	if err != nil {
+		done()
 		cancel(nil)
 		// A request that ended because its client went away is no upstream
 		// outcome: it does not count code error.
@@ -335,24 +346,27 @@ func (u *Upstream) once(ctx context.Context, r upstreamRequest, target string, v
 	if r.observe != nil {
 		r.observe(fmt.Sprint(resp.StatusCode), time.Since(start))
 	}
-	resp.Body = newIdleBody(resp.Body, u.idle, cancel)
+	resp.Body = newIdleBody(resp.Body, u.idle, cancel, done)
 	return resp, nil
 }
 
 // idleBody ends the body with errIdleTimeout when no byte comes for the
-// idle time (Spec 6.6 depot.http.upstreamIdleTimeout).
+// idle time (Spec 6.6 depot.http.upstreamIdleTimeout). Its first Close
+// calls done (the end of the in-flight request); a later Close does not.
 type idleBody struct {
 	rc     io.ReadCloser
 	idle   time.Duration
 	cancel context.CancelCauseFunc
+	done   func()
+	closed sync.Once
 
 	mu    sync.Mutex
 	timer *time.Timer
 	fired bool
 }
 
-func newIdleBody(rc io.ReadCloser, idle time.Duration, cancel context.CancelCauseFunc) io.ReadCloser {
-	b := &idleBody{rc: rc, idle: idle, cancel: cancel}
+func newIdleBody(rc io.ReadCloser, idle time.Duration, cancel context.CancelCauseFunc, done func()) io.ReadCloser {
+	b := &idleBody{rc: rc, idle: idle, cancel: cancel, done: done}
 	if idle > 0 {
 		b.timer = time.AfterFunc(idle, b.fire)
 	}
@@ -388,6 +402,7 @@ func (b *idleBody) Close() error {
 	}
 	err := b.rc.Close()
 	b.cancel(nil)
+	b.closed.Do(b.done)
 	return err
 }
 

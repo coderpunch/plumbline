@@ -262,7 +262,7 @@ Rules for the columns:
 - A read operation writes no row. An operation that needs only RBAC scopes writes no row.
 - A System operation of the table that gets `403` writes one row with the result `denied`.
 - A `denied` or `failed` row has the `details` keys that Plumbline knew at the refusal or the error, and `code`. For `depot.purge`, these are `url` or `host`, and for `failed`, `deleted` with the sum of the replicas that answered. (Design decision, ADR-036.)
-- The target `repo:<org>/<repo>` uses the stored `repo.full_name`. A `404` answer uses the spelling of the request. (Design decision, ADR-036.)
+- The target `repo:<org>/<repo>` uses the stored `repo.full_name`, also for a `404` answer about a repository that the database has (for example `repo-cache-not-found`). When the database has no repository with this name (`404` `repo-not-installed`), the target uses the spelling of the request. A name that no `repo` row can have ([Section 3.2.4](03-data-model.md)) gives the target `NULL`. (Design decision, ADR-036.)
 - Plumbline writes at most one `api-key.check-failed` row each minute for each target (initial). Thus a caller cannot fill the table with false key IDs.
 - The reconcile of Section 9.6 writes a row only for an object that it changes.
 

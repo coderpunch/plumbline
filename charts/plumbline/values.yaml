@@ -193,6 +193,9 @@ depotKv:
   # The liveness check of Spec 10.1.4 that restarts depot-kv after a
   # certificate renewal.
   restartOnCertificateChange: true
+  # Entries {secret, mountPath} (Spec 10.9.4); depotKv has no secretMounts
+  # keys, its Secrets are aclSecret and tlsSecret.
+  extraSecretMounts: []
 
 depotHttp:
   enabled: true

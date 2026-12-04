@@ -13,7 +13,7 @@ Real-cluster tests of Plumbline spec Section 13.2 on a kind cluster:
 | SP-16 | `sp16_test.go` | A declared assignment for a repository that the installation does not have; the test adds the repository and requests an App Sync; the first job runs from the declared queue in its pool |
 | SP-17 (in-repo part) | `sp17_test.go` | The job of the pool `dryrun` and the Secret of the configuration check of that pool have `dryRun: full` in `config.json` (the test deletes the check rows of the pool and restarts the controllers, so the check runs again) |
 | ST-07 | `st07_test.go` | The admission policy of the chart `plumbline-job-namespace`: the exact job Pod and the exact validate Pod pass; one Pod for each refused rule is refused (server-side dry run) |
-| ST-16 | `st16_test.go` | A stub job prints its token and its job API token: the stored chunks and the uploaded debug log show `**redacted**` in place of each value (the report half is in KT-03); M2: the job of the pool `depot` also prints the password of its Valkey user (`RENOVATE_REDIS_URL`), which the key `redact` holds |
+| ST-16 | `st16_test.go` | A stub job prints its token and its job API token and writes both into its report: the stored chunks, the uploaded debug log and the uploaded report show `**redacted**` in place of each value (the tenant secret in the report is in KT-03); M2: the job of the pool `depot` also prints the password of its Valkey user (`RENOVATE_REDIS_URL`) and writes it into its report, and the key `redact` holds it |
 
 ## Run
 

@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -86,6 +87,28 @@ func TestInformerCluster(t *testing.T) {
 
 // TestNamespaceProbe: the probe is a GET of the namespace plumbline-jobs;
 // with the gate it opens kube-api only when the API server answers.
+// TestInformerClusterStop: Stop ends the watches while the context of Start
+// is still live, and returns only when the informer goroutines returned
+// (the role stops them before it returns; Spec 10.6 rule 1: they log
+// through the process-wide klog logger of the role).
+func TestInformerClusterStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := NewInformerCluster(fake.NewClientset(node("h3xsrv01", true, true, false)), "", "", 0)
+	if !c.Start(ctx) {
+		t.Fatal("informers did not sync")
+	}
+	done := make(chan struct{})
+	go func() { c.Stop(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop did not return while the context of Start is live")
+	}
+	c.Stop()                                                  // a second Stop is harmless
+	NewInformerCluster(fake.NewClientset(), "", "", 0).Stop() // Stop without Start returns
+}
+
 func TestNamespaceProbe(t *testing.T) {
 	client := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: JobNamespace}})
 	down := true

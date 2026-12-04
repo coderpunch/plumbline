@@ -71,7 +71,9 @@ const MessageRepoNotInDatabase = "the database has no repository with this name"
 // does not have gets 404 repo-not-installed with the audit target in the
 // spelling of the request; a removed repository and a repository of a
 // suspended installation are accepted (Spec 7.4, design decision ADR-036).
-// The audit target is repo:<stored full_name> (Spec 8.3).
+// The audit target is repo:<stored full_name> for every answer of a
+// repository that the database has, a 404 repo-cache-not-found included
+// (Spec 8.3, ADR-036).
 func (h *Handler) repoCacheTx(c *call, fn func(ctx context.Context, tx pgx.Tx, repoID int64) error) error {
 	orgRepo, _, err := SplitOrgRepo(c.params[0], extRepoPrefix)
 	if err != nil {

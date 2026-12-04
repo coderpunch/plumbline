@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -77,6 +78,46 @@ func TestDepotPurge(t *testing.T) {
 	}
 	if n := e.Int(t, `SELECT count(*) FROM plumbline.audit_log WHERE details::text LIKE '%secret-value%'`); n != 0 {
 		t.Fatal("an audit row has the URL query")
+	}
+}
+
+// cancelDepot is a fakeDepot whose Purge ends the request context after the
+// fan-out, as a client that closes the connection at that moment.
+type cancelDepot struct {
+	*fakeDepot
+	cancel context.CancelFunc
+}
+
+func (f cancelDepot) Purge(ctx context.Context, req depotwire.PurgeRequest) (int64, []depotwire.ReplicaResult, bool) {
+	n, res, ok := f.fakeDepot.Purge(ctx, req)
+	f.cancel()
+	return n, res, ok
+}
+
+// Spec 8.3 (result ok: the action ran; failed: the action started and gave
+// an error), Spec 7.4 (one audit row for each call): the replicas deleted
+// their entries, so a request context that ends after the fan-out must not
+// turn the row into failed. The row is ok with the deleted sum, and it is
+// the only row (M2R4-DA-02).
+func TestDepotPurgeClientGoneAfterFanOut(t *testing.T) {
+	e := newEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := cancelDepot{fakeDepot: &fakeDepot{purge: []depotwire.ReplicaResult{
+		{Replica: "depot-http-0", Deleted: i64(3)}, {Replica: "depot-http-1", Deleted: i64(4)}}}, cancel: cancel}
+	h := newDepotHandler(t, e, depotConfig(), f)
+	r := httptest.NewRequest("POST", "/plumbline/v1/depot/purge", strings.NewReader(`{"url": "https://nodejs.org/dist/index.json"}`))
+	r.Host = "plumbline.lan.example"
+	r.Header.Set("Authorization", authBearer)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r.WithContext(ctx))
+	if w.Code != 200 || w.Body.String() != `{"deleted":7}`+"\n" {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	rows := e.audits(t, "depot.purge")
+	if len(rows) != 1 || rows[0].Result != "ok" || rows[0].Target == nil || *rows[0].Target != "depot-http:nodejs.org" ||
+		!equalJSON(rows[0].Details, map[string]any{"url": "https://nodejs.org/dist/index.json", "deleted": 7.0}) {
+		t.Fatalf("audit rows %+v", rows)
 	}
 }
 
@@ -268,7 +309,7 @@ func TestRepoCacheOperations(t *testing.T) {
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	svc, err := jobapi.NewService(jobapi.Options{Pool: e.API, Artifacts: logstore.NewArtifacts(stores, 30, log),
-		Tasks: queue.NewTasks(e.API, nil), Limits: jobapi.Limits{DiskFilters: []string{"/dev/**"}}, Log: log})
+		Tasks: queue.NewTasks(e.API, nil), Limits: jobapi.LimitsFrom(config.Defaults()), Log: log})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,6 +379,10 @@ func TestRepoCacheOperations(t *testing.T) {
 		!equalJSON(rb[2].Details, map[string]any{"code": "repo-cache-not-found"}) {
 		t.Fatalf("rollback rows %+v", rb)
 	}
+	// Spec 8.3 (ADR-036): every row of a repository that the database has
+	// uses the stored full name, the 404 repo-cache-not-found row included;
+	// only a name that the database does not have keeps the spelling of the
+	// request (repo-not-installed below).
 	for _, r := range rb {
 		if *r.Target != "repo:CoderPunch/H3xinfra" {
 			t.Fatalf("target %q, want the stored full name", *r.Target)

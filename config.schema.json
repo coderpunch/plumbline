@@ -494,11 +494,14 @@
             "maxBytes": {
               "anyOf": [
                 {
+                  "not": {
+                    "pattern": "^(0+(\\.0+)?|\\.0+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$"
+                  },
                   "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
                   "type": "string"
                 },
                 {
-                  "minimum": 0,
+                  "minimum": 1,
                   "type": "number"
                 }
               ]
@@ -839,11 +842,14 @@
             "logMaxBytes": {
               "anyOf": [
                 {
+                  "not": {
+                    "pattern": "^(0+(\\.0+)?|\\.0+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$"
+                  },
                   "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
                   "type": "string"
                 },
                 {
-                  "minimum": 0,
+                  "minimum": 1,
                   "type": "number"
                 }
               ]
@@ -851,11 +857,14 @@
             "reportMaxBytes": {
               "anyOf": [
                 {
+                  "not": {
+                    "pattern": "^(0+(\\.0+)?|\\.0+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$"
+                  },
                   "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
                   "type": "string"
                 },
                 {
-                  "minimum": 0,
+                  "minimum": 1,
                   "type": "number"
                 }
               ]

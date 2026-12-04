@@ -89,7 +89,8 @@ const downAfter = 2
 // implements lifecycle.KVUsers (Down, Create, Delete, JobEnded, Started) and the
 // depot-kv half of dispatch.Depot (KVDown, Cold).
 //
-// The state lives in the memory of the leader (Spec 6.7): Run starts it
+// The state lives in the memory of the leader (Spec 6.7): ResetTerm at the
+// lease take and MarkTermCold at the end of the start-up tasks start it
 // fresh at each term.
 type Monitor struct {
 	o   MonitorOptions
@@ -109,6 +110,12 @@ type Monitor struct {
 	// new attempt of the job (Create) leaves the set; the reconcile drops
 	// each job that is no longer active.
 	ended map[uuid.UUID]bool
+	// seq counts the calls of Create in this term; created holds the seq of
+	// the last Create of each job. The reconcile does not delete the user of
+	// a job that Create made after its ACL USERS read (dropStale): the
+	// Secret of that new attempt can come after the read of the Secret.
+	seq     uint64
+	created map[uuid.UUID]uint64
 }
 
 // coldDomain is the cold state of one trust domain (Spec 6.7 cold-L1 rule).
@@ -150,15 +157,16 @@ func NewMonitor(o MonitorOptions) (*Monitor, error) {
 	if o.KV.InfoInterval <= 0 {
 		o.KV.InfoInterval = 30 * time.Second
 	}
-	return &Monitor{o: o, now: o.Now, log: o.Log, m: o.Metrics, cold: map[string]*coldDomain{}, ended: map[uuid.UUID]bool{}}, nil
+	return &Monitor{o: o, now: o.Now, log: o.Log, m: o.Metrics, cold: map[string]*coldDomain{}, ended: map[uuid.UUID]bool{},
+		created: map[uuid.UUID]uint64{}}, nil
 }
 
-// Run is the depot-kv part of one leader term. It starts the state of the
-// term, reads INFO at once and then each depot.kv.infoInterval, and returns
-// nil when ctx ends. At the end it removes the depot-kv series of the term
+// Run is the depot-kv part of one leader term (step F of Spec 4.2.7). It
+// narrows the cold mark of the term (MarkTermCold set it before step F),
+// reads INFO at once and then each depot.kv.infoInterval, and returns nil
+// when ctx ends. At the end it removes the depot-kv series of the term
 // (Spec 10.4.5: a standby exports none).
 func (m *Monitor) Run(ctx context.Context) error {
-	m.startTerm()
 	if m.o.KV.ColdStart.Enabled {
 		m.narrowCold(ctx)
 	}
@@ -175,17 +183,39 @@ func (m *Monitor) Run(ctx context.Context) error {
 	}
 }
 
-// startTerm resets the state at a lease take. With
-// depot.kv.coldStart.enabled, all domains are cold from the start of the
-// term until the first good INFO read (design decision, ADR-036); the first
-// read of the term then only records the run_id, so that the job started in
-// that time keeps its place as "that first job" (Spec 6.7 step 4).
-func (m *Monitor) startTerm() {
+// ResetTerm starts the state of a new leader term: the failed reads, the
+// down state, the run_id and the jobs whose user the lifecycle deleted. The
+// controller calls it at the lease take, before the lifecycle part of the
+// term starts (Spec 4.2.7: the lifecycle part runs during the start-up
+// tasks, Run starts only in step F). So a Delete of a conclude in the
+// start-up phase belongs to this term, and the reconcile never creates that
+// user again (Spec 6.3 "ACL reconcile": "Never create a user ... for a job
+// whose user the end step deleted"); and Down reads the INFO reads of this
+// term only (Spec 6.7: down is 2 failed reads of the monitor of this
+// leader), not the down state of the earlier term.
+func (m *Monitor) ResetTerm() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.fails, m.down, m.runID = 0, false, ""
-	m.cold = map[string]*coldDomain{}
 	m.ended = map[uuid.UUID]bool{}
+	m.created = map[uuid.UUID]uint64{}
+}
+
+// MarkTermCold starts the cold-L1 state of the term. With
+// depot.kv.coldStart.enabled, all domains are cold from the start of the
+// term until the first good INFO read (Spec 6.7 cold-L1 details, ADR-036);
+// the first read of the term then only records the run_id (ResetTerm
+// cleared it), so that the job started in that time keeps its place as
+// "that first job" (Spec 6.7 step 4). The controller calls it when the
+// start-up tasks end, before any part of step F starts: so the first
+// dispatch pass of the term never reads the cold state of the earlier term
+// (review finding m2r4-kv-KV-R4-1), and the start-up App Sync, which has no
+// time bound, does not use up depot.kv.coldStart.maxWait. Run does not
+// mark again, so a job that a pass started before Run keeps its place.
+func (m *Monitor) MarkTermCold() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cold = map[string]*coldDomain{}
 	if m.o.KV.ColdStart.Enabled {
 		m.markColdLocked()
 	}
@@ -280,11 +310,15 @@ func (m *Monitor) failedRead(err error) {
 // reconcile is the ACL reconcile of Spec 6.3 and Spec 10.1.3, after a good
 // INFO read: ACL USERS first, then the active jobs, so that a job that
 // starts between the two reads keeps its user. It deletes each plb-job-*
-// user without an active job and creates again each missing user of a
-// starting or running job whose Secret has RENOVATE_REDIS_URL, with the
-// password of that Secret. It creates no user for a claimed job without a
-// Secret or for a finishing job.
+// user without an active job and each user of an earlier attempt
+// (dropStale), and creates again each missing user of a starting or running
+// job whose Secret has RENOVATE_REDIS_URL, with the password of that
+// Secret. It creates no user for a claimed job without a Secret or for a
+// finishing job.
 func (m *Monitor) reconcile(ctx context.Context) {
+	m.mu.Lock()
+	since := m.seq
+	m.mu.Unlock()
 	cctx, cancel := context.WithTimeout(ctx, m.o.CallTimeout)
 	users, err := m.o.Admin.Users(cctx)
 	cancel()
@@ -318,6 +352,11 @@ func (m *Monitor) reconcile(ctx context.Context) {
 			delete(m.ended, id)
 		}
 	}
+	for id := range m.created {
+		if !isActive[id] {
+			delete(m.created, id)
+		}
+	}
 	m.mu.Unlock()
 	for u := range have {
 		if keep[u] {
@@ -338,11 +377,74 @@ func (m *Monitor) reconcile(ctx context.Context) {
 		}
 	}
 	for _, j := range active {
-		if (j.State != model.JobStarting && j.State != model.JobRunning) || have[UserName(j.JobID)] {
+		if j.State != model.JobStarting && j.State != model.JobRunning {
 			continue
 		}
-		m.recreate(ctx, j)
+		if have[UserName(j.JobID)] {
+			m.dropStale(ctx, j, since)
+		} else {
+			m.recreate(ctx, j)
+		}
 	}
+}
+
+// dropStale deletes the user of a starting or running job whose Secret has
+// no RENOVATE_REDIS_URL, or whose Secret does not exist (Spec 6.3 "depot-kv
+// down": "The first ACL reconcile after the outage deletes the user"; rule
+// I2: the user exists only while the job exists). The user name is the same
+// for each attempt of a job, so a user in ACL USERS can be the user of an
+// earlier attempt that ended while depot-kv was down (no ACL DELUSER) and
+// whose next attempt was claimed during the outage (no ACL SETUSER, so no
+// resetpass). Review finding m2r5 E2E-R5-01.
+//
+// This is safe for the user of the current attempt: launch sends ACL
+// SETUSER while the row is claimed, then creates the job Secret with the
+// line, then writes starting (Spec 5.1.5 steps 4 to 6). So a starting or
+// running attempt that has a user of its own has a Secret with the line.
+// An attempt whose SETUSER failed has no line; a user that the lost answer
+// of that SETUSER created is deleted too, as the end of the attempt would
+// (Spec 6.3 "ACL SETUSER fails at dispatch"). A user that Create made after
+// the ACL USERS read of this reconcile (since) belongs to a new attempt
+// whose Secret can come after the read below: it stays. A failed read of
+// the Secret keeps the user until the next reconcile. JobUsers also answers
+// no user when the pool of the job now has depot.kv off (a configuration
+// change while the job runs): Spec 6.3 rule 1 gives such a job no user, and
+// the reconcile does not create it again after a Valkey restart either, so
+// it deletes it.
+//
+// Design choice: the Secret is read for each starting or running job with
+// a user at each reconcile (one GET each depot.kv.infoInterval). The
+// memory of the monitor cannot replace the read: it is lost at a leader
+// change, and an attempt can end on another replica (the release at the
+// lease end).
+func (m *Monitor) dropStale(ctx context.Context, j queue.ActiveJob, since uint64) {
+	_, ok, err := m.o.JobUsers.JobUser(ctx, j)
+	if err != nil {
+		m.log.Warn("the depot-kv ACL reconcile could not read the job Secret", "job_id", j.JobID.String(), "error", err.Error())
+		return
+	}
+	if ok || m.createdSince(j.JobID, since) {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, m.o.CallTimeout)
+	err = m.o.Admin.DelUser(cctx, UserName(j.JobID))
+	cancel()
+	m.count("delete", err)
+	if err != nil {
+		m.log.Warn("the depot-kv ACL reconcile could not delete the user of an earlier attempt",
+			"job_id", j.JobID.String(), "valkey_user", UserName(j.JobID), "error", err.Error())
+		return
+	}
+	m.log.Info("the depot-kv ACL reconcile deleted the user of an earlier attempt: the job Secret has no RENOVATE_REDIS_URL",
+		"job_id", j.JobID.String(), "valkey_user", UserName(j.JobID))
+}
+
+// createdSince reports whether Create made the user of the job after the
+// Create count since.
+func (m *Monitor) createdSince(id uuid.UUID, since uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.created[id] > since
 }
 
 // recreate creates the user of an active job again from its Secret. It skips
@@ -452,6 +554,8 @@ func (m *Monitor) Create(ctx context.Context, jobID uuid.UUID, domainID, access,
 	if err == nil {
 		m.mu.Lock()
 		delete(m.ended, jobID) // a new attempt: the reconcile keeps its user
+		m.seq++
+		m.created[jobID] = m.seq
 		if c, ok := m.cold[domainID]; ok {
 			c.jobs[jobID] = true
 		}

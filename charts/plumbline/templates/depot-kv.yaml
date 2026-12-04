@@ -121,6 +121,7 @@ spec:
             - {name: tls, mountPath: /tls, readOnly: true}
             - {name: run, mountPath: /run/depot-kv}
             - {name: data, mountPath: /data}
+            {{- with (include "plumbline.secretMounts" (list $ $comp) | trim) }}{{ . | nindent 12 }}{{ end }}
       volumes:
         - name: conf
           configMap:
@@ -148,4 +149,5 @@ spec:
         - name: data
           emptyDir:
             sizeLimit: 16Mi
+        {{- with (include "plumbline.secretVolumes" (list $ $comp) | trim) }}{{ . | nindent 8 }}{{ end }}
 {{- end }}

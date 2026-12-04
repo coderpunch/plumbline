@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -215,17 +216,32 @@ func (s *DiskStore) Loaded() bool { return s.loaded.Load() }
 func (s *DiskStore) MaxBytes() int64 { return s.maxBytes }
 
 // Writable checks that the store directory is writable (readiness, Spec
-// 6.6): it creates and removes one file.
+// 6.6, Spec 10.1.4 "the cache volume is mounted and writable"): it creates
+// and removes one empty file.
+//
+// A full disk is not a store that is not writable: Spec 6.9 (row
+// "depot-http disk full or write error") serves without a store with no
+// effect on jobs, so readiness stays (review finding m2r5-failure-FP5-01).
+// Design choice: the probe writes no data, so it needs no free data block;
+// an ENOSPC or EDQUOT of the create (no free inode or directory block) also
+// counts as writable. A read-only mount (EROFS), a refused permission or a
+// missing directory stays not writable.
 func (s *DiskStore) Writable() error {
 	f, err := os.CreateTemp(filepath.Join(s.dir, tmpDir), "probe-*")
 	if err != nil {
+		if diskFull(err) {
+			return nil
+		}
 		return err
 	}
 	name := f.Name()
-	_, werr := f.Write([]byte("ok"))
-	cerr := f.Close()
-	rerr := os.Remove(name)
-	return errors.Join(werr, cerr, rerr)
+	return errors.Join(f.Close(), os.Remove(name))
+}
+
+// diskFull reports whether err says that the file system or the quota has
+// no space left.
+func diskFull(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
 }
 
 func readMeta(path string) (Entry, string, error) {

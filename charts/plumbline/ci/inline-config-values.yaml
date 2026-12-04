@@ -91,7 +91,7 @@ config:
       monitoringEnabled: true
       holdEnabled: true
       lowPercent: 10                                  # default
-      measurePerJob: false                            # true only during the cycles of MT-08
+      measurePerJob: false                            # true during the cycles of MT-08 and the move window of Section 12.9.4 (MT-13)
   limits:
     clusterMaxJobs: 6                                 # Q16 default
     perNodeMaxJobs: 2                                 # Q16 default

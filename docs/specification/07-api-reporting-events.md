@@ -1764,7 +1764,7 @@ All roles serve `/livez` and `/readyz`. `plumbline-api` and `plumbline-webhook`,
 
 All bodies are `text/plain`. The probes need no authentication. `plumbline-api` is also not ready if the certificate of port 8444 did not load.
 
-`depot-http` has no database. Its `/readyz` on ports 8443 and 9090 uses one check: the store is writable, the index is loaded, the certificate is loaded, and the process does not stop. The `503` bodies are `not ready` and `store unavailable` ([Section 6.6](06-depot.md), ADR-036).
+`depot-http` has no database. Its `/readyz` on ports 8443 and 9090 uses one check: the store is writable, the index is loaded, the certificate is loaded, and the process does not stop. The `503` bodies are `not ready` and `store unavailable` ([Section 6.6](06-depot.md), ADR-036). A full disk does not make the store directory not writable: `depot-http` serves without a store and counts `bypass` ([Section 6.9](06-depot.md)). (Design decision.)
 
 Liveness never touches the database. A failover of CNPG then does not restart all Pods. Readiness removes a Pod from the Service while its database is not reachable. Thus a webhook delivery fails at the Gateway, and the redelivery check of App Sync asks GitHub to deliver it again ([Section 4.2.6](04-discovery-scheduling.md)). GitHub does not send a failed delivery again by itself: "GitHub does not automatically redeliver failed webhook deliveries" (https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries, accessed 2026-11-28). The prototype documents both reasons (`prototype:docs/components/http-api.md:L349-L370`).
 

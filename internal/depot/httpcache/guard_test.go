@@ -24,11 +24,28 @@ func TestRefusedAddr(t *testing.T) {
 		"169.254.170.2": true, "169.254.170.23": true, "224.0.0.1": true, "239.255.255.255": true,
 		"::": true, "::1": true, "fc00::1": true, "fd00:ec2::254": true, "fe80::1": true,
 		"::ffff:10.0.0.1": true, "::ffff:127.0.0.1": true,
+		// An IPv6 zone does not hide the range (a zoned /etc/hosts entry).
+		"fe80::1%eth0": true, "::1%lo": true, "fd00:ec2::254%1": true,
 		"8.8.8.8": false, "140.82.112.3": false, "172.32.0.1": false, "100.128.0.1": false,
 		"2606:50c0:8000::153": false,
 	} {
 		if got := RefusedAddr(netip.MustParseAddr(s)); got != refused {
 			t.Errorf("%s: refused %v, want %v", s, got, refused)
+		}
+	}
+}
+
+// TestGuardControlZone is Spec 6.6 "Upstream address guard": the dial step
+// refuses an internal address also with an IPv6 zone, which a /etc/hosts
+// answer keeps (the dialer gives Control the address with its %zone).
+func TestGuardControlZone(t *testing.T) {
+	for addr, refused := range map[string]bool{
+		"[fe80::1%eth0]:443": true, "[::1%lo]:443": true, "[fd00:ec2::254%1]:443": true,
+		"[fe80::1]:443": true, "140.82.112.3:443": false, "[2606:50c0:8000::153]:443": false,
+	} {
+		err := guardControl("tcp6", addr, nil)
+		if got := errors.Is(err, ErrAddressRefused); got != refused {
+			t.Errorf("%s: refused %v (%v), want %v", addr, got, err, refused)
 		}
 	}
 }

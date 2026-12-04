@@ -102,6 +102,12 @@ type AdminOptions struct {
 	Tokens  []string
 	Metrics *metrics.DepotHTTP
 	Log     *slog.Logger
+	// Ready reports whether the store index is loaded (DiskStore.Loaded).
+	// Until then each admin call with a valid token gets 503 not-ready: a
+	// purge deletes only the entries of the index, and the stats count
+	// only them (Spec 6.6 "Admin API and deletion", "Storage and
+	// eviction"). Nil: always ready.
+	Ready func() bool
 }
 
 // Admin serves port 8445: GET /admin/v1/stats and POST /admin/v1/purge
@@ -112,6 +118,7 @@ type Admin struct {
 	tokens [][]byte
 	m      *metrics.DepotHTTP
 	log    *slog.Logger
+	ready  func() bool
 }
 
 // NewAdmin returns the admin handler. Empty token lines are ignored; without
@@ -120,7 +127,7 @@ func NewAdmin(o AdminOptions) (*Admin, error) {
 	if o.Handler == nil {
 		return nil, errors.New("httpcache: the admin API needs the handler")
 	}
-	a := &Admin{h: o.Handler, m: o.Metrics, log: o.Log}
+	a := &Admin{h: o.Handler, m: o.Metrics, log: o.Log, ready: o.Ready}
 	if a.m == nil {
 		a.m = o.Handler.m
 	}
@@ -141,8 +148,16 @@ const (
 	RouteAdminPurge = depotwire.PathPurge
 )
 
-// ServeHTTP checks the token first, then the path and the method. It sets
-// Request.Pattern to the route (server.PatternRoute).
+// ServeHTTP checks the token first, then the index load (AdminOptions.Ready),
+// then the path and the method. It sets Request.Pattern to the route
+// (server.PatternRoute).
+//
+// Spec 6.6 "Admin API and deletion" (review finding m2r4-http-DH-R4-01):
+// the admin listener starts before the index load, and the headless Service
+// publishes the replicas that are not ready. A purge during the load would
+// answer 200 {"deleted":0} for an entry that the load indexes again, so the
+// call gets 503 not-ready; the extension API counts the replica as failed
+// (depot-partial) and the caller sends the call again.
 func (a *Admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case depotwire.PathStats:
@@ -152,6 +167,10 @@ func (a *Admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !a.authorized(r.Header.Get("Authorization")) {
 		writeError(w, CodeUnauthorized, 0)
+		return
+	}
+	if a.ready != nil && !a.ready() {
+		writeError(w, CodeNotReady, 0)
 		return
 	}
 	switch r.URL.Path {

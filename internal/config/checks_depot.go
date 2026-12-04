@@ -58,8 +58,14 @@ func chk22(in *checkInput) []Problem {
 	return out
 }
 
-// checkHostPort returns "" for host:port with a port from 1 to 65535 and no
-// scheme, else the reason.
+// portRe is the form of a port: decimal digits only (strconv.Atoi alone
+// also accepts a sign).
+var portRe = regexp.MustCompile(`^[0-9]{1,5}$`)
+
+// checkHostPort returns "" for host:port with no scheme, a DNS name or an IP
+// address as host and a port from 1 to 65535, else the reason. CHK-22,
+// unlike CHK-23, allows an IP address (Spec 9.8). net.SplitHostPort has
+// already removed the brackets of an IPv6 literal.
 func checkHostPort(s string) string {
 	if strings.Contains(s, "://") {
 		return "must be host:port without a scheme"
@@ -68,8 +74,11 @@ func checkHostPort(s string) string {
 	if err != nil || host == "" {
 		return "must be host:port"
 	}
+	if net.ParseIP(host) == nil && dnsNameProblem(strings.ToLower(host)) != "" {
+		return "must have a DNS name or an IP address as host"
+	}
 	n, err := strconv.Atoi(port)
-	if err != nil || n < 1 || n > 65535 {
+	if err != nil || !portRe.MatchString(port) || n < 1 || n > 65535 {
 		return "must have a port from 1 to 65535"
 	}
 	return ""
@@ -151,6 +160,11 @@ func dnsNameProblem(s string) string {
 	if !hostPatternRe.MatchString(s) {
 		return "must be a lowercase DNS name without a port"
 	}
+	// The same limit as httpcache.ValidHost, which depot-http applies to
+	// the allowlist at its start (Spec 6.6); keep the two rules the same.
+	if len(s) > 253 {
+		return "must be a DNS name of at most 253 characters"
+	}
 	for _, label := range strings.Split(s, ".") {
 		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
 			return "must be a lowercase DNS name: each label has 1 to 63 characters and no - at its ends"
@@ -221,8 +235,9 @@ func MatchHostName(matchHost string) string {
 
 // CHK-24: rateLimits.hostBudgets. Each budget is more than 0. Each pair of
 // the host name of matchHost and option is unique. A concurrentRequestLimit
-// entry has an integer budget and a bare host as matchHost (Renovate: "Use
-// an exact host for matchHost", Spec 6.7). A maxRequestsPerSecond entry has
+// entry has an integer budget and a bare host name as matchHost (Renovate:
+// "Use an exact host for matchHost", Spec 6.7). No entry has an empty
+// matchHost. A maxRequestsPerSecond entry has
 // an integer budget while FractionalRequestsPerSecond is false (Spec 6.7).
 // Design choice: M2 Q-52 and Q-62.
 func chk24(in *checkInput) []Problem {
@@ -230,11 +245,17 @@ func chk24(in *checkInput) []Problem {
 	seen := map[[2]string]int{}
 	for i, b := range in.cfg.RateLimits.HostBudgets {
 		base := fmt.Sprintf("rateLimits.hostBudgets[%d]", i)
-		key := [2]string{MatchHostName(b.MatchHost), b.Option}
+		host := MatchHostName(b.MatchHost)
+		key := [2]string{host, b.Option}
 		if first, dup := seen[key]; dup {
 			out = append(out, problem(base+".matchHost", "the host %s and the option %s are already in rateLimits.hostBudgets[%d]; each pair is unique", key[0], b.Option, first))
 		} else {
 			seen[key] = i
+		}
+		// The required tag accepts an empty string. Renovate applies a host
+		// rule without a host to every host of the job (Spec 6.7).
+		if host == "" {
+			out = append(out, problem(base+".matchHost", "must name a host (Spec 6.7)"))
 		}
 		// The min tag refuses a negative budget; 0 passes it.
 		if b.Budget == 0 {
@@ -246,7 +267,9 @@ func chk24(in *checkInput) []Problem {
 			if !integer {
 				out = append(out, problem(base+".budget", "concurrentRequestLimit needs an integer budget, got %v", b.Budget))
 			}
-			if strings.ContainsAny(b.MatchHost, ":/") {
+			// dnsNameProblem refuses a URL, a port, a path, a glob and upper
+			// case; the empty value has its own line above.
+			if host != "" && dnsNameProblem(b.MatchHost) != "" {
 				out = append(out, problem(base+".matchHost", "concurrentRequestLimit needs an exact host, not %q (Spec 6.7)", b.MatchHost))
 			}
 		case "maxRequestsPerSecond":

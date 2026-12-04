@@ -75,10 +75,19 @@ func (b *HostBudget) limiter(host string) *hostLimiter {
 // at once, and the answer carries that wait as retryAfter.
 func (b *HostBudget) Acquire(ctx context.Context, host string) (func(), time.Duration, error) {
 	l := b.limiter(host)
+	// A free slot is taken first, also when ctx has ended: a select with
+	// both cases ready picks one at random, so depot.http.maxQueueWait 0s
+	// (a ctx that is done at once) would refuse about half of the requests
+	// on a free budget. Spec 6.6 "Per-host budgets": the 429 comes only
+	// after a wait over the budget.
 	select {
 	case l.slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, slotRetryAfter, ErrBudgetExceeded
+	default:
+		select {
+		case l.slots <- struct{}{}:
+		case <-ctx.Done():
+			return nil, slotRetryAfter, ErrBudgetExceeded
+		}
 	}
 	var once sync.Once
 	release := func() { once.Do(func() { <-l.slots }) }

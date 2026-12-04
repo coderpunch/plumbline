@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -175,6 +176,26 @@ type repoRef struct {
 	Suspended bool
 }
 
+// storableRepoRe is the CHECK of repo.full_name (migration 0001, Spec
+// 3.2.4): segments of [A-Za-z0-9._-], at least two, none of them "." or
+// "..".
+var storableRepoRe = regexp.MustCompile(`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$`)
+
+// storableRepoName reports whether a repo row can have the name. The audit
+// target of a 404 repo-not-installed uses the spelling of the request only
+// for such a name; any other name gives the target NULL (Spec 8.3).
+func storableRepoName(name string) bool {
+	if len(name) > 512 || !storableRepoRe.MatchString(name) {
+		return false
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
 // lookupRepo returns the repository, or nil if no row has the name.
 func lookupRepo(ctx context.Context, q pgx.Tx, name string) (*repoRef, error) {
 	var r repoRef
@@ -236,6 +257,9 @@ func (h *Handler) enqueue(c *call, name string, branches []string) error {
 			return err
 		}
 		if ref == nil {
+			if storableRepoName(name) {
+				c.target = "repo:" + name
+			}
 			return apierr.New(apierr.CodeRepoNotInstalled, MessageRepoNotInstalled)
 		}
 		c.target = "repo:" + ref.FullName

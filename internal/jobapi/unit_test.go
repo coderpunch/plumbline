@@ -12,7 +12,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/klauspost/compress/gzip"
+
+	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/logstore"
+	"github.com/coderpunch/plumbline/internal/queue"
 )
 
 // TestTokenHash checks the job API token of Spec 7.5: 256 random bits as
@@ -281,5 +286,53 @@ func TestSpoolMemory(t *testing.T) {
 				t.Errorf("read back %d bytes, %v; want %d bytes", len(got), err, len(tc.want))
 			}
 		})
+	}
+}
+
+// TestLimitsConfigured: Spec 7.5 and Spec 5.2 say that the wrapper and the
+// API apply the same caps; the job gets depot.state.maxBytes as
+// PLUMBLINE_CACHE_MAX_BYTES and limits.uploads.logMaxBytes and
+// reportMaxBytes as PLUMBLINE_LOG_MAX_BYTES and PLUMBLINE_REPORT_MAX_BYTES
+// (Spec 5.3, Spec 9.2). So the service uses each configured cap as it is:
+// a cap that is not positive is a start error, never a silent change to
+// the initial value (M2 review round 5). The initial values of Spec 9.2
+// give the constants of Spec 7.5.
+func TestLimitsConfigured(t *testing.T) {
+	// The dependencies are not used before the first call.
+	pool := new(pgxpool.Pool)
+	opts := func(l Limits) Options {
+		return Options{Pool: pool, Artifacts: new(logstore.Artifacts), Tasks: queue.NewTasks(pool, nil), Limits: l}
+	}
+	ok := Limits{LogMaxBytes: 1, ReportMaxBytes: 1, CacheMaxBytes: 1}
+	svc, err := NewService(opts(ok))
+	if err != nil {
+		t.Fatalf("NewService(caps of 1 byte): %v", err)
+	}
+	if l := svc.Limits(); l.LogMaxBytes != 1 || l.ReportMaxBytes != 1 || l.CacheMaxBytes != 1 {
+		t.Errorf("Limits() = %+v, want the configured caps of 1 byte", l)
+	}
+	for _, c := range []struct {
+		name string
+		set  func(*Limits)
+		key  string
+	}{
+		{"cache 0", func(l *Limits) { l.CacheMaxBytes = 0 }, "depot.state.maxBytes"},
+		{"cache negative", func(l *Limits) { l.CacheMaxBytes = -1 }, "depot.state.maxBytes"},
+		{"log 0", func(l *Limits) { l.LogMaxBytes = 0 }, "limits.uploads.logMaxBytes"},
+		{"report 0", func(l *Limits) { l.ReportMaxBytes = 0 }, "limits.uploads.reportMaxBytes"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			l := ok
+			c.set(&l)
+			svc, err := NewService(opts(l))
+			if err == nil || svc != nil || !strings.Contains(err.Error(), c.key) {
+				t.Errorf("NewService = %v, %v; want an error that names %s", svc, err, c.key)
+			}
+		})
+	}
+	want := Limits{LogMaxBytes: DefaultLogMaxBytes, ReportMaxBytes: DefaultReportMaxBytes, CacheMaxBytes: DefaultCacheMaxBytes}
+	got := LimitsFrom(config.Defaults())
+	if got.LogMaxBytes != want.LogMaxBytes || got.ReportMaxBytes != want.ReportMaxBytes || got.CacheMaxBytes != want.CacheMaxBytes {
+		t.Errorf("LimitsFrom(defaults) = %+v, want the caps of %+v", got, want)
 	}
 }

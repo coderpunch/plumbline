@@ -128,7 +128,8 @@ func newRig(t *testing.T, kv config.DepotKV, domains ...string) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.mon.startTerm()
+	r.mon.ResetTerm()
+	r.mon.MarkTermCold()
 	return r
 }
 
@@ -573,5 +574,63 @@ func TestMonitorRunEndsTerm(t *testing.T) {
 func TestNewMonitorRequires(t *testing.T) {
 	if _, err := NewMonitor(MonitorOptions{Admin: NewFake()}); err == nil {
 		t.Error("NewMonitor without Active and JobUsers works")
+	}
+}
+
+// Spec 6.3 "ACL reconcile" row: the reconcile never creates the user of a
+// job whose user the end step deleted in this leader term. The lifecycle
+// part of a term starts before the start-up tasks and so before Run (step
+// F): ResetTerm at the lease take starts the term state, and the Delete of
+// a conclude in the start-up phase belongs to the term. Spec 6.3 "depot-kv
+// down" row, Spec 6.7: down is 2 failed INFO reads of the monitor of this
+// term, so the down state of the earlier term ends at the take.
+func TestMonitorResetTermKeepsStartupDelete(t *testing.T) {
+	r := newRig(t, testKV(true), "coderpunch")
+	ctx := context.Background()
+
+	// The earlier term ends with depot-kv down.
+	r.fake.SetDown(true)
+	r.mon.Tick(ctx)
+	r.mon.Tick(ctx)
+	if !r.mon.Down() {
+		t.Fatal("depot-kv is not down after 2 failed reads")
+	}
+	r.fake.SetDown(false)
+
+	// The next lease take: the lifecycle adopts the running job J, its
+	// container ends during the start-up App Sync, and markFinishing fails,
+	// so the row stays running and its Secret stays.
+	r.mon.ResetTerm()
+	if r.mon.Down() {
+		t.Error("the down state of the earlier term survives the lease take")
+	}
+	j := job(model.JobRunning)
+	r.users[j.JobID] = JobUser{DomainID: "coderpunch", Access: jobconfig.KVReadWrite, Password: "pw-j"}
+	r.active.set(j)
+	if err := r.mon.Delete(ctx, j.JobID); err != nil {
+		t.Fatal(err)
+	}
+	r.fake.ResetCalls()
+
+	// Step F: Run starts with its first INFO read and reconcile.
+	rctx, cancel := context.WithCancel(ctx)
+	done := make(chan error)
+	go func() { done <- r.mon.Run(rctx) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !slices.Contains(r.fake.Calls(), "ACL USERS") {
+		if time.Now().After(deadline) {
+			t.Fatal("no reconcile after Run")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(r.fake.Calls(), "ACL SETUSER "+UserName(j.JobID)) {
+		t.Errorf("the reconcile created again the user of a job that the end step deleted in this term: %v", r.fake.Calls())
+	}
+	if _, ok := r.fake.User(UserName(j.JobID)); ok {
+		t.Error("the user of the ended job exists")
 	}
 }

@@ -26,7 +26,9 @@
 //   has a Valkey user (RENOVATE_REDIS_URL, Section 6.3, M2),
 //   "plumbline-stub valkey <the password of RENOVATE_REDIS_URL>": ST-16),
 //   reportSecrets false (the report gets the member plumblineStub with the
-//   token of config.json and each value of its option secrets: KT-03),
+//   token of config.json, each value of its option secrets (KT-03), the
+//   Secret key job-token as jobApi and, when the job has a Valkey user, the
+//   password of RENOVATE_REDIS_URL as valkey (ST-16)),
 //   validateExitCode 0, validateMessage "Config validated successfully",
 //   validateSleepSeconds 0 (the mode validate waits this long before it
 //   prints the message and exits: a check Pod that stays Running, for the
@@ -105,15 +107,23 @@ process.stdout.write(
   line(30, "plumbline-stub input names", { configKeys: Object.keys(config).sort(), envNames: Object.keys(env).sort() }) + "\n",
 );
 
+// The job API token (the Secret key job-token) and the password of the
+// Valkey user: rediss://plb-job-<jobId>:<password>@<address> (Section 6.3).
+function jobAPIToken() {
+  return fs.readFileSync(path.join(process.env.PLUMBLINE_JOB_DIR, "job-token"), "utf8").trim();
+}
+function valkeyPassword() {
+  return decodeURIComponent(new URL(process.env.RENOVATE_REDIS_URL).password);
+}
+
 // ST-16: a job prints its token, its job API token and its Valkey password
 // (M2). The controller redacts the stored chunks, the wrapper the debug log
 // (Section 5.11.1).
 if (stub.printSecrets) {
   log(30, "plumbline-stub token " + (config.token || ""));
-  log(30, "plumbline-stub job api " + fs.readFileSync(path.join(process.env.PLUMBLINE_JOB_DIR, "job-token"), "utf8").trim());
-  // rediss://plb-job-<jobId>:<password>@<address> (Section 6.3).
+  log(30, "plumbline-stub job api " + jobAPIToken());
   if (process.env.RENOVATE_REDIS_URL) {
-    log(30, "plumbline-stub valkey " + decodeURIComponent(new URL(process.env.RENOVATE_REDIS_URL).password));
+    log(30, "plumbline-stub valkey " + valkeyPassword());
   }
 }
 
@@ -126,9 +136,13 @@ function finish() {
   if (config.reportPath) {
     fs.mkdirSync(path.dirname(config.reportPath), { recursive: true });
     const report = { problems: [], repositories: { [repository]: { problems: [], branches: [], packageFiles: {} } } };
-    // KT-03: secret values in the report, which the wrapper redacts before the upload.
+    // KT-03 and ST-16: secret values in the report, which the wrapper
+    // redacts before the upload.
     if (stub.reportSecrets) {
-      report.plumblineStub = { token: config.token || "", secrets: Object.values(config.secrets || {}) };
+      report.plumblineStub = { token: config.token || "", secrets: Object.values(config.secrets || {}), jobApi: jobAPIToken() };
+      if (process.env.RENOVATE_REDIS_URL) {
+        report.plumblineStub.valkey = valkeyPassword();
+      }
     }
     fs.writeFileSync(config.reportPath, JSON.stringify(report));
   }

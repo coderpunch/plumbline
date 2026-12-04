@@ -585,3 +585,63 @@ func TestDrain(t *testing.T) {
 		t.Fatal("Run did not return after the drain")
 	}
 }
+
+// TestAdminBeforeIndexLoad is Spec 6.6 "Admin API and deletion" (the purge
+// "Deletes the entries of the URL ... or the host"; "A replica of the
+// expected set without a DNS record, or without an answer, counts as
+// failed") and "Storage and eviction" ("At start, depot-http loads the index
+// from the metadata files"); review finding m2r4-http-DH-R4-01. The admin
+// listener starts before the index load. During the load each admin call
+// with a valid token gets 503 not-ready: the purge cannot delete the entries
+// that the index does not hold yet, and the stats would be too low. So the
+// extension API counts the replica as failed and the caller sends the call
+// again, instead of an answer 200 {"deleted":0} for an entry that serves
+// again after the load. After the load the purge deletes the entry.
+func TestAdminBeforeIndexLoad(t *testing.T) {
+	ca := newTestCA(t)
+	up := newUpstream(t, ca, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "[1]") })
+	dir := filepath.Join(t.TempDir(), "cache")
+	keep := func(env map[string]string) { env["PLUMBLINE_DEPOT_HTTP_CACHE_DIR"] = dir }
+	r1 := startReplica(t, ca, up, keep)
+	r1.waitReady(server.ListenerMirror, 200, "ready")
+	if resp, _ := r1.get("/m/nodejs.org/dist/index.json"); resp.Header.Get(httpcache.HeaderDepot) != httpcache.ResultMiss {
+		t.Fatalf("first: %q", resp.Header.Get(httpcache.HeaderDepot))
+	}
+	r1.stop()
+	if err := <-r1.done; err != nil {
+		t.Fatal(err)
+	}
+	r1.done <- nil // for the cleanup of r1
+
+	// The restart: the index load waits until release.
+	release := make(chan struct{})
+	seams := up.seams(ca)
+	seams.Load = func(load func() error) error {
+		<-release
+		return load()
+	}
+	r2 := startReplicaSeams(t, ca, seams, keep)
+	var once sync.Once
+	open := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(open) // runs before the stop of r2
+	purge := `{"url":"https://nodejs.org/dist/index.json"}`
+	if code, body := r2.admin(depotwire.PathPurge, "Bearer "+token1, purge); code != 503 || body != "{\"error\":\"not-ready\"}\n" {
+		t.Errorf("purge during the index load: %d %q, want 503 not-ready", code, body)
+	}
+	if code, body := r2.admin(depotwire.PathStats, "Bearer "+token2, ""); code != 503 || body != "{\"error\":\"not-ready\"}\n" {
+		t.Errorf("stats during the index load: %d %q, want 503 not-ready", code, body)
+	}
+	// The token check comes first (Spec 6.6: a call without a valid token
+	// gets 401).
+	if code, _ := r2.admin(depotwire.PathPurge, "Bearer wrong", purge); code != 401 {
+		t.Errorf("purge with a wrong token during the index load: %d, want 401", code)
+	}
+	open()
+	r2.waitReady(server.ListenerMirror, 200, "ready")
+	if code, body := r2.admin(depotwire.PathPurge, "Bearer "+token1, purge); code != 200 || body != "{\"deleted\":1}\n" {
+		t.Errorf("purge after the index load: %d %q, want 200 deleted 1", code, body)
+	}
+	if resp, _ := r2.get("/m/nodejs.org/dist/index.json"); resp.Header.Get(httpcache.HeaderDepot) != httpcache.ResultMiss {
+		t.Errorf("after the purge: %q, want miss", resp.Header.Get(httpcache.HeaderDepot))
+	}
+}

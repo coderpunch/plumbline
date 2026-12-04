@@ -343,7 +343,7 @@ Rules change settings for a set of repositories (ADR-016). For each field, the r
 | `depot.http.hosts` | `list<object>` | The list of the release: `github.com`, `containerbase.github.io`, `nodejs.org` and `osv-vulnerabilities.storage.googleapis.com` | — | Allowlist entries `{host, replace, rules, otherPaths, redirectTargets, budget}` (Section 6.6) |
 | `depot.http.forwardProxy.enabled` | `bool` | `false` | — | Phase 2 only ([Section 6.11](06-depot.md)). The value `true` stops the start in version 1 (CHK-23). |
 | `depot.state.enabled` | `bool` | `true` | `PLUMBLINE_DEPOT_STATE_ENABLED` | L3 repository cache |
-| `depot.state.maxBytes` | `quantity` | `32Mi` (initial) | `PLUMBLINE_DEPOT_STATE_MAX_BYTES` | Body cap of `PUT /job/v1/repo-cache` (Section 7.5) |
+| `depot.state.maxBytes` | `quantity` (1 byte or more) | `32Mi` (initial) | `PLUMBLINE_DEPOT_STATE_MAX_BYTES` | Body cap of `PUT /job/v1/repo-cache` (Section 7.5) |
 | `depot.state.restoreTimeout` | `duration` | `30s` (initial) | `PLUMBLINE_DEPOT_STATE_RESTORE_TIMEOUT` | Section 6.2. The job gets it as `PLUMBLINE_CACHE_RESTORE_TIMEOUT` ([Section 5.3](05-execution.md)). |
 | `depot.state.uploadAttempts` | `int` | `3` (initial) | `PLUMBLINE_DEPOT_STATE_UPLOAD_ATTEMPTS` | Section 6.2. The job gets it as `PLUMBLINE_CACHE_UPLOAD_ATTEMPTS` ([Section 5.3](05-execution.md)). |
 | `depot.mergeConfidence.enabled` | `bool` | `false` | `PLUMBLINE_DEPOT_MERGE_CONFIDENCE_ENABLED` | Global switch of the pass-through to Mend (OD-4, ADR-024). Off unless set (U-50). |
@@ -371,7 +371,7 @@ The controller writes the Merge Confidence keys into `config.json` only if three
 | `rateLimits.github.lowPercent` | `int` (0 to 100) | `10` | `PLUMBLINE_GITHUB_RATE_LIMIT_LOW_PERCENT` | The environment form accepts a final `%` (EE-013) |
 | `rateLimits.github.staleAfter` | `duration` | `10m` | `PLUMBLINE_GITHUB_RATE_LIMIT_STALE_AFTER` | EE-013, U-51 |
 | `rateLimits.github.secondaryHold` | `duration` | `5m` (initial) | `PLUMBLINE_RATE_LIMITS_GITHUB_SECONDARY_HOLD` | Hold after a secondary limit. `0s` turns off only the secondary hold (ADR-036). |
-| `rateLimits.github.measurePerJob` | `bool` | `false` | `PLUMBLINE_RATE_LIMITS_GITHUB_MEASURE_PER_JOB` | `true` only for the measurement plan ([Section 6.10](06-depot.md)) |
+| `rateLimits.github.measurePerJob` | `bool` | `false` | `PLUMBLINE_RATE_LIMITS_GITHUB_MEASURE_PER_JOB` | `true` only for the measurement plan ([Section 6.10](06-depot.md)) and the move window of test MT-13 ([Section 12.9.4](12-h3xinfra-deployment.md)) |
 | `rateLimits.github.contentCreation.perMinute` | `int` | `80` | — | Secondary limit of GitHub: "no more than 80 content-generating requests per minute" (r2 §4; GitHub REST documentation, accessed 2026-11-28) |
 | `rateLimits.github.contentCreation.perHour` | `int` | `500` | — | Secondary limit of GitHub: "no more than 500 content-generating requests per hour" (same sources) |
 | `rateLimits.github.contentCreation.slowDownAt` | `number` | `0.8` (initial) | — | Share of the limit that delays starts |
@@ -392,12 +392,12 @@ The controller writes the Merge Confidence keys into `config.json` only if three
 | `limits.ingestTimeout` | `duration` | `60s` (initial) | `PLUMBLINE_LIMITS_INGEST_TIMEOUT` | After this time, the controller ends the status from Kubernetes data only (ADR-013) |
 | `limits.defaultClass` | `enum(s, m, l)` | `m` | `PLUMBLINE_LIMITS_DEFAULT_CLASS` | r3 §5.5 |
 | `limits.classes` | `map<class,object>` | Table below | — | Size classes (Section 5.6) |
-| `limits.uploads.logMaxBytes` | `quantity` | `128Mi` (initial) | — | Body cap of `PUT /job/v1/log`. The job gets it as `PLUMBLINE_LOG_MAX_BYTES` (Section 5.3, Section 7.5). |
-| `limits.uploads.reportMaxBytes` | `quantity` | `16Mi` (initial) | — | Body cap of `PUT /job/v1/report`, as `PLUMBLINE_REPORT_MAX_BYTES` |
+| `limits.uploads.logMaxBytes` | `quantity` (1 byte or more) | `128Mi` (initial) | — | Body cap of `PUT /job/v1/log`. The job gets it as `PLUMBLINE_LOG_MAX_BYTES` (Section 5.3, Section 7.5). |
+| `limits.uploads.reportMaxBytes` | `quantity` (1 byte or more) | `16Mi` (initial) | — | Body cap of `PUT /job/v1/report`, as `PLUMBLINE_REPORT_MAX_BYTES` |
 | `limits.diskUsage.warnThresholdPercent` | `int` (0 to 100) | `70` | `PLUMBLINE_DISK_USAGE_WARN_THRESHOLD` | `0` turns the warning off (EE-068, U-52). The job gets it as `PLUMBLINE_DISK_WARN_THRESHOLD` (Section 5.3). |
 | `limits.diskUsage.filter` | `list<string>` | `["/dev/**"]` | `PLUMBLINE_DISK_USAGE_FILTER` | EE-068. The job gets it as `PLUMBLINE_DISK_FILTERS`, with the entries separated by spaces. An entry that starts with `^` is a regular expression, else a glob (Section 5.3). |
 
-Section 7.5 owns the job API and its limits. The cap of `PUT /job/v1/repo-cache` is `depot.state.maxBytes` (32 MiB, initial). The job gets it as `PLUMBLINE_CACHE_MAX_BYTES=33554432`. The cap of `PUT /job/v1/stats` is a fixed 64 KiB. Test T10 measures the real sizes. The owner sets the final values after T10.
+Section 7.5 owns the job API and its limits. The cap of `PUT /job/v1/repo-cache` is `depot.state.maxBytes` (32 MiB, initial). The job gets it as `PLUMBLINE_CACHE_MAX_BYTES=33554432`. The cap of `PUT /job/v1/stats` is a fixed 64 KiB. Test T10 measures the real sizes. The owner sets the final values after T10. A cap of 0 bytes stops the start (Section 9.8). The API and the job always use the configured cap. (Design decision.)
 
 `limits.classes` has the keys `s`, `m` and `l`. Each class is an object with these keys. The default values are the initial values of the table in [Section 5.6](05-execution.md) (r3 §5.5). This part does not copy the values, so that the two parts cannot disagree.
 
@@ -1124,9 +1124,9 @@ Sources: design.md Part C.5, F; owner-decisions.md (OD-4, Q5 to Q17); ADR-016; A
 | CHK-19 | `assignments` use declared queues, or `main` for a repository |
 | CHK-20 | A repository rule with `schedule` has a `name` that matches `^[a-z][a-z-]{0,30}$` ([Section 4.4](04-discovery-scheduling.md)) |
 | CHK-21 | Controller only. Each tenant secret value for the job Secret key `redact` has 8 characters or more. The values are each host-rule `token`, `password` and `httpsPrivateKey` (`tenants[].hostRulesFile`, `repositoryRules[].hostRulesFiles`) and each value of `renovateSecretsFile` and `jobEnvFile`. The `redact` key has one line for each line of an `httpsPrivateKey`, so CHK-21 checks each of these lines. An `httpsPrivateKey` must be a string. (Design decision.) The wrapper does not redact a shorter value ([Section 5.3.4](05-execution.md), [Section 11.7](11-security.md)). |
-| CHK-22 | `depot.kv.address` is `host:port`: no scheme, and a port from 1 to 65535. Each `depot.kv.jobCommands` entry matches `^[a-z][a-z-]*(\|[a-z][a-z-]*)?$` and is not `all`. The list is not empty and contains `get` ([Section 6.3](06-depot.md)). (Design decision, ADR-036.) |
+| CHK-22 | `depot.kv.address` is `host:port`: no scheme, a host that is a DNS name or an IP address, and a port of digits only from 1 to 65535. Each `depot.kv.jobCommands` entry matches `^[a-z][a-z-]*(\|[a-z][a-z-]*)?$` and is not `all`. The list is not empty and contains `get` ([Section 6.3](06-depot.md)). (Design decision, ADR-036.) |
 | CHK-23 | Each `depot.http.hosts[].host` and each `redirectTargets` value is a lowercase DNS name without a port, and not an IP address. Each rule `path` compiles as a glob of Section 6.6. With `depot.http.enabled: true`, the `URL_REPLACE_*` pairs keep the order rule of Section 6.8: no `TO` value starts with the `FROM` value of a later pair. With `depot.http.enabled: true`, the allowlist allows the `github.com` path of `OSV_OFFLINE_DATABASE_URL` (Section 6.8). `depot.http.forwardProxy.enabled` is `false` ([Section 6.11](06-depot.md)). The host of `depot.http.adminUrl` has the form `<service>.<namespace>.svc` or `<service>.<namespace>.svc.cluster.local` (Section 6.6). (Design decision, ADR-036.) |
-| CHK-24 | Each `rateLimits.hostBudgets` entry has a `budget` above 0. The pair of the host name of `matchHost` and `option` is unique. A `concurrentRequestLimit` entry has an integer `budget` and a bare host name in `matchHost`. A `maxRequestsPerSecond` entry has an integer `budget` while the release constant for fractional values is off ([Section 6.7](06-depot.md)). (Design decision, ADR-036.) |
+| CHK-24 | Each `rateLimits.hostBudgets` entry has a `budget` above 0 and a `matchHost` that names a host. The pair of the host name of `matchHost` and `option` is unique. A `concurrentRequestLimit` entry has an integer `budget` and a bare host name in `matchHost`. A `maxRequestsPerSecond` entry has an integer `budget` while the release constant for fractional values is off ([Section 6.7](06-depot.md)). (Design decision, ADR-036.) |
 | CHK-25 | No pool without `dryRun` serves a queue of a pool with `dryRun: full`. A pool with the queue `all` serves each queue. (Design decision, ADR-036.) |
 
 CHK-21 needs the tenant files. Thus `plumbline config check` without the secret files does not run it. The controller reads the tenant files again at each dispatch (Section 9.3). CHK-21 thus sees a rotated value only at the next start of the controller. Use 8 characters or more for each rotated tenant secret value. (Design decision.)
@@ -1135,7 +1135,7 @@ The loader parses each cron with the parser of the schedulers. A step that is no
 
 Warnings that do not stop the start:
 
-- `rateLimits.github.holdEnabled: true` with `monitoringEnabled: false`. The hold has no data then.
+- `rateLimits.github.holdEnabled: true` with `monitoringEnabled: false`. The low hold has no data then. The secondary hold stays ([Section 6.7](06-depot.md)).
 - A pool queue that is not `main`, `all` or a declared queue.
 - A `MEND_RNV_*` variable in the environment (Section 9.1).
 - `server.httpDisabled: true` without `server.httpsConfigFile` in `plumbline config check`. The `webhook` and `api` roles then need `PLUMBLINE_SERVER_HTTPS_CONFIG`.

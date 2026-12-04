@@ -32,6 +32,10 @@ type Options struct {
 	// CAs and the resolver; no configuration key and no build tag does
 	// this). The timeouts and the TLS come from the configuration.
 	Upstream httpcache.UpstreamOptions
+	// Load runs the index load of the start (Spec 6.6 "Storage and
+	// eviction"): it calls load and returns its error. Nil calls load. Test
+	// seam: a test holds the load to send calls during it.
+	Load func(load func() error) error
 }
 
 // Run runs depot-http until ctx ends, then runs the stop order of the api
@@ -100,7 +104,9 @@ func RunWith(ctx context.Context, d rolebase.Deps, o Options) error {
 	// /readyz on ports 8443 and 9090 (Spec 6.6, Spec 7.10): the store
 	// directory is writable, the index is loaded, the certificate is loaded
 	// and the process does not stop (Probes turns readiness off at the
-	// stop). Upstream state does not change readiness (Spec 10.1.4).
+	// stop). Upstream state does not change readiness (Spec 10.1.4). A full
+	// disk keeps readiness: the mirror serves without a store (Spec 6.9,
+	// DiskStore.Writable).
 	var started atomic.Bool
 	p.SetReadyCheck(func(context.Context) (int, string) {
 		switch {
@@ -124,13 +130,17 @@ func RunWith(ctx context.Context, d rolebase.Deps, o Options) error {
 	}
 	admin, err := httpcache.NewAdmin(httpcache.AdminOptions{
 		Handler: mirror, Tokens: cfg.Secrets.DepotHTTPAdminToken.Lines(), Metrics: m, Log: log,
+		// Spec 6.6: no purge and no stats before the index load (503
+		// not-ready, review finding m2r4-http-DH-R4-01).
+		Ready: store.Loaded,
 	})
 	if err != nil {
 		return err
 	}
 
 	// The listeners start before the index load, so /livez answers during
-	// it (Spec 10.1.4). Spec 7.1: no ReadTimeout and no WriteTimeout; the
+	// it (Spec 10.1.4); the admin API answers 503 not-ready until the load
+	// ends (AdminOptions.Ready). Spec 7.1: no ReadTimeout and no WriteTimeout; the
 	// write deadline moves forward at each write. Each listener gets its own
 	// tls.Config: net/http changes the config of the server it serves.
 	tc := func() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: cert.Certificate} }
@@ -147,7 +157,11 @@ func RunWith(ctx context.Context, d rolebase.Deps, o Options) error {
 	loadErr := make(chan error, 1)
 	p.Go(func(context.Context) {
 		start := time.Now()
-		if err := store.Load(); err != nil {
+		load := store.Load
+		if o.Load != nil {
+			load = func() error { return o.Load(store.Load) }
+		}
+		if err := load(); err != nil {
 			loadErr <- err
 			return
 		}

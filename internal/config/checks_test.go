@@ -886,9 +886,23 @@ func TestChecksWarnings(t *testing.T) {
 			t.Errorf("warnings = %v, want one at %s with %q", w, path, text)
 		}
 	}
+	// Spec 9.8 and Spec 6.7 "Switches": monitoringEnabled: false turns off
+	// only the snapshots and the low hold; the secondary hold stays. The
+	// warning must not say that the whole hold has no data, or an operator
+	// turns off the secondary hold too (review finding m2r5-spec-M2R5-SPEC-05).
 	t.Run("hold without monitoring", func(t *testing.T) {
-		one(t, newFixture(RoleController, minimalYAML+"rateLimits: {github: {holdEnabled: true, monitoringEnabled: false}}\n"),
-			"rateLimits.github.holdEnabled", "monitoringEnabled: false")
+		f := newFixture(RoleController, minimalYAML+"rateLimits: {github: {holdEnabled: true, monitoringEnabled: false}}\n")
+		one(t, f, "rateLimits.github.holdEnabled", "monitoringEnabled: false")
+		_, problems := f.load()
+		msg := Warnings(problems)[0].Message
+		for _, want := range []string{"the low hold has no data", "the secondary hold stays"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("warning %q does not contain %q (Spec 9.8, Spec 6.7)", msg, want)
+			}
+		}
+		if strings.Contains(msg, "the hold has no data") {
+			t.Errorf("warning %q says the whole hold has no data, but the secondary hold stays (Spec 6.7)", msg)
+		}
 	})
 	// Spec 9.8, Spec 4.11: the remediate scheduler comes in M5. Spec 5.16.2
 	// layer 5: the remediate presets still enter the configuration check and

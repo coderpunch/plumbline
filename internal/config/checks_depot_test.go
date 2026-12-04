@@ -25,6 +25,14 @@ func TestCHK22(t *testing.T) {
 		{"no port", nil, kv("    address: depot-kv.plumbline.svc\n"), "depot.kv.address", "host:port"},
 		{"port 0", nil, kv("    address: depot-kv.plumbline.svc:0\n"), "depot.kv.address", "1 to 65535"},
 		{"port too big", nil, kv("    address: depot-kv:65536\n"), "depot.kv.address", "1 to 65535"},
+		// Spec 9.8 CHK-22: host:port. A sign is not part of a port, and the
+		// host is a DNS name or an IP address (CHK-22, unlike CHK-23, allows
+		// an IP address). The values below are not host:port and become
+		// escaped garbage in RENOVATE_REDIS_URL (Spec 6.8).
+		{"port with sign", kv("    address: \"10.96.0.12:6379\"\n"), kv("    address: depot-kv:+80\n"), "depot.kv.address", "1 to 65535"},
+		{"user in host", kv("    address: \"[fd00::12]:6379\"\n"), kv("    address: user@depot-kv:6379\n"), "depot.kv.address", "DNS name or an IP address"},
+		{"space in host", nil, kv("    address: depot kv:6379\n"), "depot.kv.address", "DNS name or an IP address"},
+		{"path in host", nil, kv("    address: a/b:6379\n"), "depot.kv.address", "DNS name or an IP address"},
 		{"all", kv("    jobCommands: [get, ping, client|setinfo]\n"), kv("    jobCommands: [get, all]\n"), "depot.kv.jobCommands[1]", "all is refused"},
 		{"bad form", nil, kv("    jobCommands: [get, \"+set\"]\n"), "depot.kv.jobCommands[1]", "command|subcommand"},
 		{"upper case", nil, kv("    jobCommands: [get, SET]\n"), "depot.kv.jobCommands[1]", "lowercase"},
@@ -35,6 +43,11 @@ func TestCHK22(t *testing.T) {
 	newFixture(RoleCheck, minimalYAML).mustLoad(t)
 }
 
+// longHost is a DNS name of 255 characters: four labels of 60 characters
+// and .example.org. Its first 253 characters (ending in example.o) are a
+// valid name.
+var longHost = strings.Repeat(strings.Repeat("a", 60)+".", 4) + "example.org"
+
 // TestCHK23 is UT-01 for CHK-23 (M2 Q-23, Q-31, Q-32; Spec 6.6, Spec 6.8,
 // Spec 6.11).
 func TestCHK23(t *testing.T) {
@@ -43,6 +56,12 @@ func TestCHK23(t *testing.T) {
 		{"host IP", f(hostsYAML(osvHost + "      - host: nodejs.org\n")),
 			f(hostsYAML(osvHost + "      - host: 10.0.0.1\n")), "depot.http.hosts[1].host", "IP address"},
 		{"host empty label", nil, f(hostsYAML(osvHost + "      - host: a..b\n")), "depot.http.hosts[1].host", "each label"},
+		// Spec 9.8 CHK-23 "a lowercase DNS name": at most 253 characters, the
+		// rule of the depot-http allowlist at its start (Spec 6.6), so that
+		// a host list that passes CHK-23 does not stop depot-http.
+		{"host too long", f(hostsYAML(osvHost + "      - host: " + longHost[:253] + "\n")),
+			f(hostsYAML(osvHost + "      - host: " + longHost + "\n")), "depot.http.hosts[1].host", "253"},
+		{"redirect target too long", nil, f(hostsYAML(osvHost + "        redirectTargets: [" + longHost + "]\n")), "depot.http.hosts[0].redirectTargets[0]", "253"},
 		{"redirect target port", f(hostsYAML(osvHost + "        redirectTargets: [objects.githubusercontent.com]\n")),
 			f(hostsYAML(osvHost + "        redirectTargets: [\"objects.githubusercontent.com:443\"]\n")), "depot.http.hosts[0].redirectTargets[0]", "without a port"},
 		{"redirect target IP", nil, f(hostsYAML(osvHost + "        redirectTargets: [\"169.254.169.254\"]\n")), "depot.http.hosts[0].redirectTargets[0]", "IP address"},
@@ -91,6 +110,17 @@ func TestCHK24(t *testing.T) {
 			"rateLimits.hostBudgets[0].budget", "integer budget"},
 		{"concurrency URL", nil, budgets("    - {matchHost: \"https://api.github.com/\", option: concurrentRequestLimit, budget: 50, scope: installation}\n"),
 			"rateLimits.hostBudgets[0].matchHost", "exact host"},
+		// Spec 9.8 CHK-24: "a bare host name in matchHost". A glob and an
+		// empty value are no host name; Renovate applies a rule without a
+		// host to every host of the job (Spec 6.7).
+		{"concurrency glob", nil, budgets("    - {matchHost: \"*.github.com\", option: concurrentRequestLimit, budget: 5, scope: installation}\n"),
+			"rateLimits.hostBudgets[0].matchHost", "exact host"},
+		{"concurrency empty", nil, budgets("    - {matchHost: \"\", option: concurrentRequestLimit, budget: 5, scope: installation}\n"),
+			"rateLimits.hostBudgets[0].matchHost", "must name a host"},
+		// Spec 9.8 CHK-24: each pair has "the host name of matchHost"; an
+		// empty value has none, for each option.
+		{"rate empty", nil, budgets("    - {matchHost: \"\", option: maxRequestsPerSecond, budget: 1, scope: egress}\n"),
+			"rateLimits.hostBudgets[0].matchHost", "must name a host"},
 		{"rate fraction", nil, budgets("    - {matchHost: rubygems.org, option: maxRequestsPerSecond, budget: 0.25, scope: egress}\n"),
 			"rateLimits.hostBudgets[0].budget", "SP-19"},
 	})

@@ -35,8 +35,10 @@ var (
 const (
 	durationPattern = `^(0|([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$`
 	quantityPattern = `^([0-9]+(\.[0-9]+)?|\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$`
-	pathPattern     = `^(/.*)?$`
-	urlPattern      = `^(https?://.+)?$`
+	// zeroQuantityPattern is a quantity string of the value zero.
+	zeroQuantityPattern = `^(0+(\.0+)?|\.0+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$`
+	pathPattern         = `^(/.*)?$`
+	urlPattern          = `^(https?://.+)?$`
 )
 
 // configSchema returns the JSON Schema of the YAML file of Spec 9.2 from the
@@ -69,10 +71,16 @@ func schemaOf(t reflect.Type, tag reflect.StructTag) map[string]any {
 	case renovateType:
 		return map[string]any{"type": "object"}
 	case quantityType:
-		return map[string]any{"anyOf": []any{
-			map[string]any{"type": "string", "pattern": quantityPattern},
-			map[string]any{"type": "number", "minimum": 0},
-		}}
+		// A quantity with the tag min:"1" (a size cap, Spec 9.2) refuses
+		// zero, as the loader does: the number has the minimum of the tag,
+		// and the string may not spell zero ("0", "0Mi", "0.0").
+		str := map[string]any{"type": "string", "pattern": quantityPattern}
+		num := map[string]any{"type": "number", "minimum": 0}
+		if tag.Get("min") != "" {
+			bounds(num, tag)
+			str["not"] = map[string]any{"pattern": zeroQuantityPattern}
+		}
+		return map[string]any{"anyOf": []any{str, num}}
 	case pathType:
 		return map[string]any{"type": "string", "pattern": pathPattern}
 	case urlType:
