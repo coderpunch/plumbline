@@ -1,0 +1,7 @@
+# Chart plumbline-job-namespace for the kind tests: the admission policy, the
+# quota, the RBAC and the network policies of plumbline-jobs.
+namespace: plumbline-jobs
+controller:
+  serviceAccount: {name: plumbline-controller, namespace: plumbline-system}
+apiNamespace: plumbline
+runtimeClassName: kata-ci

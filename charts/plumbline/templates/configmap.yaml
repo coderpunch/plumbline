@@ -1,0 +1,14 @@
+{{- /* Spec 10.9.4: the ConfigMap plumbline-config with the key config.yaml.
+With config.existingConfigMap the chart renders none (Spec 12.2.6). */ -}}
+{{- if and (not .Values.config.existingConfigMap) (or .Values.controller.enabled .Values.api.enabled .Values.webhook.enabled .Values.depotHttp.enabled) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: plumbline-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.commonLabels" . | nindent 4 }}
+data:
+  config.yaml: |
+    {{- include "plumbline.configYaml" . | nindent 4 }}
+{{- end }}

@@ -1,0 +1,46 @@
+# Spec 12.2.8: terraform/layers/35-plumbline/controller-values.yaml (static
+# part), with the values that controller.tf adds: image.tag,
+# controller.env.PLUMBLINE_GITHUB_APP_ID, controller.dispatchEnabled and
+# config.checksum. The placeholders have test values.
+fullnameOverride: plumbline
+config:
+  existingConfigMap: plumbline-config
+  checksum: 3f1d5e0c2b4a69788f0e1d2c3b4a5968778695a4b3c2d1e0f9e8d7c6b5a49382
+image:
+  tag: 0.1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+controller:
+  enabled: true
+  replicas: 2                        # one leader (ADR-005)
+  nodeSelector:
+    kubernetes.io/arch: arm64        # never a Kata node (NFR-SEC-009)
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: plumbline-controller}
+  strategy:                          # two replicas, a required anti-affinity and two nodes: no surge Pod
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
+  priorityClassName: h3xinfra-app-background
+  resources:                         # initial; the pilot measures them
+    requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 64Mi}
+    limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 256Mi}
+  secretMounts:
+    githubAppKey: plumbline-github-app
+    pgpass: plumbline-pgpass-controller
+    depotKvAdmin: plumbline-depot-kv-admin
+    tenants:
+      coderpunch: plumbline-tenant-coderpunch
+  caConfigMap: plumbline-ca
+  env:
+    PLUMBLINE_GITHUB_APP_ID: "123456"
+  dispatchEnabled: true
+api: {enabled: false}
+webhook: {enabled: false}
+depotKv: {enabled: false}
+depotHttp: {enabled: false}
+podDisruptionBudget: {enabled: false}
+serviceMonitors: {enabled: true, namespaces: [plumbline-system, plumbline]}
+prometheusRules: {enabled: true, namespace: monitoring, depotAlerts: false, labels: {app.kubernetes.io/part-of: kube-prometheus-stack, release: h3xinfra-monitoring-main}}   # depotAlerts: no depot in M1
+grafanaDashboard: {enabled: true, namespace: monitoring, folder: Plumbline}

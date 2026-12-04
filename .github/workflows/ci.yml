@@ -1,0 +1,416 @@
+# CI of coderpunch/plumbline (Plumbline spec Section 12.8.4, Section 11.10,
+# Section 13.1). Each action is pinned by its commit SHA; the comment names
+# the version tag. Build tools have exact versions (Section 11.10.2).
+#
+# The job ci-ok at the end is the one status check that the rulesets of
+# Section 12.8 require. It needs every other job, the kind tests included, so
+# each test of Section 13.1.5 with the environment go, pg, kind or img is a
+# merge gate.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GO_VERSION: "1.26.11"
+  GOTOOLCHAIN: local
+  # helm v4.2.0 and the SHA-256 of its linux-amd64 archive (get.helm.sh).
+  HELM_VERSION: v4.2.0
+  HELM_SHA256: 97dbeb971be4ac4b27e3839976d9564c0fb35c6f3b1da89dd1e292d236af4096
+  # kind v0.30.0 (default node image kindest/node:v1.34.0) and the SHA-256 of
+  # kind-linux-amd64 from the release.
+  KIND_VERSION: v0.30.0
+  KIND_SHA256: 517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889
+  # kubectl of the node minor version and its SHA-256 (dl.k8s.io).
+  KUBECTL_VERSION: v1.34.13
+  KUBECTL_SHA256: b4bb494e9466a7a94bb851414548bc0d3e2f8da90757e6eccc3371e648648591
+  # A digest-pinned test tag for the renders; the value is not pulled.
+  TEST_IMAGE_TAG: 0.1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+jobs:
+  go:
+    name: gofmt, go vet, go test -race
+    # The runner rule of Section 12.8.4: the runner of the repository variable
+    # CI_RUNNER (the ARC Kata runners of the runner group h3xinfra), else the
+    # GitHub-hosted runner ubuntu-24.04. No job uses a moving runner label.
+    # Each job of this file has the same rule (TestRunnerRule).
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # The database tests fail without the URL in CI (Section 3.7, Section 13.1).
+      PLUMBLINE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Install helm (the chart tests of charts/ need it)
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/helm"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/helm.tgz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $dir/helm.tgz" | sha256sum -c -
+          tar -xzf "$dir/helm.tgz" -C "$dir" linux-amd64/helm
+          echo "$dir/linux-amd64" >> "$GITHUB_PATH"
+      - name: gofmt
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt -l lists files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go vet
+        run: go vet ./...
+      # Compile only: the h3x tests never run in the CI of a pull request
+      # (Section 13.1.5).
+      - name: go vet, h3x tests (tag cluster)
+        run: go vet -tags cluster ./test/cluster/
+      # The tag integration selects the level pg; this job has the
+      # PostgreSQL service, so it runs the go and the pg tests (Section 13.1.5).
+      - name: go test -race (levels go and pg)
+        run: go test -race -count=1 -tags integration ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+
+  spec:
+    name: specification checks
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: tools/spec_check.py
+        run: python3 tools/spec_check.py
+      # Section 13.3.3 checks 1, 3, 4, 5, 7 and 8 (Section 13.4.2): the
+      # requirement matrix against the catalogue, with the tests of the script.
+      - name: tools/coverage.py
+        run: |
+          set -euo pipefail
+          python3 -I tools/coverage_test.py
+          python3 -I tools/coverage.py
+
+  charts:
+    name: helm lint and helm template
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install helm
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/helm"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/helm.tgz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $dir/helm.tgz" | sha256sum -c -
+          tar -xzf "$dir/helm.tgz" -C "$dir" linux-amd64/helm
+          echo "$dir/linux-amd64" >> "$GITHUB_PATH"
+      # The files of ci/ hold the values of Section 10.9.4 (ci/minimal-values.yaml:
+      # the two required values with the depot turned off), Section 12.2.8 and
+      # Section 12.4.2.
+      - name: helm lint and helm template, chart plumbline
+        run: |
+          set -euo pipefail
+          for values in charts/plumbline/ci/*.yaml; do
+            echo "::group::plumbline with $values"
+            helm lint --strict charts/plumbline -f "$values"
+            helm template plumbline charts/plumbline -f "$values" --namespace plumbline > /dev/null
+            echo "::endgroup::"
+          done
+      # The chart plumbline has two required values (Section 10.9.4): image.tag
+      # and caConfigMap. The depot components are on by default and have
+      # required values of their own (depotKv.image.tag, depotKv.aclSecret,
+      # depotKv.tlsSecret, depotHttp.egressHosts), so the render with only the
+      # two values turns the depot off, as the M1 releases do (Section 13.4.3).
+      # charts/chart_test.go (TestCIRequiredValuesStep) runs this step.
+      - name: The chart plumbline refuses a render without the required values
+        run: |
+          set -euo pipefail
+          if helm template plumbline charts/plumbline > /dev/null 2>&1; then
+            echo "the render without image.tag and caConfigMap passed (Section 10.9.4)"
+            exit 1
+          fi
+          helm template plumbline charts/plumbline \
+            --set image.tag="$TEST_IMAGE_TAG" --set caConfigMap=plumbline-ca \
+            --set depotKv.enabled=false --set depotHttp.enabled=false > /dev/null
+      - name: helm lint and helm template, chart plumbline-job-namespace
+        run: |
+          set -euo pipefail
+          helm lint --strict charts/plumbline-job-namespace
+          helm template plumbline-job-namespace charts/plumbline-job-namespace > /dev/null
+          for values in charts/plumbline-job-namespace/ci/*.yaml; do
+            echo "::group::plumbline-job-namespace with $values"
+            helm lint --strict charts/plumbline-job-namespace -f "$values"
+            helm template plumbline-job-namespace charts/plumbline-job-namespace -f "$values" > /dev/null
+            echo "::endgroup::"
+          done
+      - name: helm package
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/charts"
+          helm package charts/plumbline -d "$RUNNER_TEMP/charts"
+          helm package charts/plumbline-job-namespace -d "$RUNNER_TEMP/charts"
+
+  images:
+    name: docker build and image checks (DT-01)
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    env:
+      # The builder image of the release guard test and the cosign of the base image check.
+      BUILDKIT_IMAGE: moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+      COSIGN_MODULE: github.com/sigstore/cosign/v3/cmd/cosign@v3.1.3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      # The slim pin of images/job/Dockerfile and the full pin of
+      # images/job/Dockerfile.full (EE-071) must name one CLI version.
+      - name: CLI version and base images of the job image
+        id: v
+        run: .github/scripts/job-bases.sh >> "$GITHUB_OUTPUT"
+      # Section 11.10.1: the Plumbline CI verifies the signature and the
+      # attestation of the base image and stops the build without them.
+      - name: Verify the signatures and the attestations of the base images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.v.outputs.base }}
+          FULL_BASE: ${{ steps.v.outputs.full_base }}
+        run: |
+          set -euo pipefail
+          GOBIN="$RUNNER_TEMP/bin" go install "$COSIGN_MODULE"
+          for b in "$BASE" "$FULL_BASE"; do
+            "$RUNNER_TEMP/bin/cosign" verify "$b" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity-regexp '^https://github\.com/renovatebot/renovate/\.github/workflows/build\.yml@' > /dev/null
+            gh attestation verify "oci://$b" \
+              --repo renovatebot/renovate \
+              --signer-workflow renovatebot/renovate/.github/workflows/build.yml > /dev/null
+          done
+      # D-11, Section 9.5 check 1: the structure check embeds an extract of
+      # renovate-global-schema.json of the pinned CLI, and cli-names-extract.json
+      # holds its datasource names and converted RENOVATE_X_* names. Generate
+      # both again from the verified base image and fail on a difference.
+      - name: Renovate schema extract (tools/renovate-schema)
+        run: |
+          set -euo pipefail
+          go run ./tools/renovate-schema
+          if ! git diff --exit-code -- internal/config/renovate/ || [ -n "$(git status --porcelain -- internal/config/renovate/)" ]; then
+            echo "internal/config/renovate/ differs from the extract of the pinned CLI image: run go run ./tools/renovate-schema"
+            exit 1
+          fi
+      # The default target copies the binary from the test stage, so this
+      # build also runs gofmt, go vet and go test -race (Section 2.8.4).
+      - name: Server image
+        run: |
+          docker build \
+            --build-arg VERSION="0.0.0-ci" \
+            --build-arg REVISION="${GITHUB_SHA}" \
+            -t plumbline:ci .
+      # The job images; their build context is images/. The real job image
+      # gets a localhost name, so it cannot be pushed to ghcr.io by mistake.
+      - name: Job image
+        env:
+          RENOVATE: ${{ steps.v.outputs.renovate }}
+        run: |
+          docker build --build-arg PLUMBLINE_RELEASE="0.0.0-ci" \
+            -f images/job/Dockerfile -t "localhost/plumbline-job:$RENOVATE" images
+      # The stub has the name and tag of the real job image (Section 13.1.2,
+      # D-1). No workflow pushes it; the release workflow refuses it.
+      - name: Stub job image
+        env:
+          RENOVATE: ${{ steps.v.outputs.renovate }}
+        run: |
+          docker build -f images/job-stub/Dockerfile \
+            -t "ghcr.io/coderpunch/plumbline-job:$RENOVATE" images
+      - name: Wrapper tests (images/job/test/run.sh)
+        run: images/job/test/run.sh
+      - name: DT-01 image checks, job image and stub
+        env:
+          RENOVATE: ${{ steps.v.outputs.renovate }}
+        run: |
+          set -euo pipefail
+          images/test/dt01_image.sh "localhost/plumbline-job:$RENOVATE" job 0.0.0-ci
+          images/test/dt01_image.sh "ghcr.io/coderpunch/plumbline-job:$RENOVATE" stub 0.0.0
+      - name: DT-01 run-time CA and TLS handshake, job image and stub
+        env:
+          RENOVATE: ${{ steps.v.outputs.renovate }}
+        run: |
+          set -euo pipefail
+          images/test/dt01_tls.sh "localhost/plumbline-job:$RENOVATE"
+          images/test/dt01_tls.sh "ghcr.io/coderpunch/plumbline-job:$RENOVATE"
+      # Section 5.3.6: one Renovate pull request moves every pin of the CLI
+      # version (FROM lines, labels, Section 5.3.1) and is never automerged.
+      - name: Renovate rules of the job image pin (renovate.json5)
+        run: images/test/renovate_config_test.sh
+      # The release guard test exports OCI layouts, which the docker driver
+      # without the containerd image store cannot do. The builder is not the
+      # default, so the steps above keep loading their images into Docker.
+      # network=host: the full-image test builds on a base image in the test
+      # registry at localhost:<port> of the runner (--build-context
+      # docker-image://); in its own network the builder container cannot
+      # reach that address.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        id: buildx
+        with:
+          driver-opts: |
+            image=${{ env.BUILDKIT_IMAGE }}
+            network=host
+          use: false
+      - name: Install helm (the chart part of the release guard test)
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/helm"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/helm.tgz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $dir/helm.tgz" | sha256sum -c -
+          tar -xzf "$dir/helm.tgz" -C "$dir" linux-amd64/helm
+          echo "$dir/linux-amd64" >> "$GITHUB_PATH"
+      - name: Release guard test (the stub is never pushed; chart versions)
+        env:
+          BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
+        run: images/test/release_test.sh
+
+  licenses:
+    name: Go module licenses
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      # THIRD_PARTY_NOTICES.md: the license texts of the modules in go.mod come
+      # from a tool in CI (Section 2.8.6).
+      - name: go-licenses report and save
+        run: |
+          set -euo pipefail
+          go run github.com/google/go-licenses/v2@v2.0.1 report ./cmd/... ./internal/... | tee "$RUNNER_TEMP/licenses.csv"
+          go run github.com/google/go-licenses/v2@v2.0.1 save ./cmd/... ./internal/... \
+            --save_path "$RUNNER_TEMP/third_party_licenses" \
+            --ignore github.com/coderpunch/plumbline
+          cp "$RUNNER_TEMP/licenses.csv" "$RUNNER_TEMP/third_party_licenses/"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: third-party-licenses
+          path: ${{ runner.temp }}/third_party_licenses
+          if-no-files-found: error
+
+  # The kind tests of Section 13.2: KT-01 to KT-04, KT-07, ST-07 and SP-16 on
+  # one kind cluster with one control-plane node and three worker nodes for
+  # jobs (Section 13.1.2; test/kind/README.md). Kata is not available in kind:
+  # test/kind/deploy/infra.yaml makes the RuntimeClass kata-ci with the
+  # handler runc, a test-only substitute.
+  kind:
+    name: kind tests (KT-01 to KT-04, KT-07, ST-07, SP-16)
+    # The runner rule of Section 12.8.4, as each job of this file. Section
+    # 13.1.2 expects kind to start on the ARC Kata runners (dockerd); SP-18
+    # checks it. If SP-18 fails, this job gets runs-on: ubuntu-24.04 and the
+    # specification says so (RISK-21).
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    env:
+      KT_WORK: ${{ github.workspace }}/.kind-work
+      KT_SERVER_IMAGE: dockerfile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Install helm, kind and kubectl
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSL -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP" linux-amd64/helm
+          install -m 0755 "$RUNNER_TEMP/linux-amd64/helm" "$bin/helm"
+          curl -fsSL -o "$RUNNER_TEMP/kind" "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  $RUNNER_TEMP/kind" | sha256sum -c -
+          install -m 0755 "$RUNNER_TEMP/kind" "$bin/kind"
+          curl -fsSL -o "$RUNNER_TEMP/kubectl" "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          echo "${KUBECTL_SHA256}  $RUNNER_TEMP/kubectl" | sha256sum -c -
+          install -m 0755 "$RUNNER_TEMP/kubectl" "$bin/kubectl"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Raise the inotify limits for four kind nodes
+        # Each kind node runs systemd, the kubelet and containerd, which use
+        # inotify instances; the runner default of 128 is too low for four
+        # nodes (kind known issue "Pod errors due to too many open files").
+        run: sudo sysctl -w fs.inotify.max_user_instances=512 fs.inotify.max_user_watches=524288
+      - name: Create the cluster and install Plumbline
+        run: test/kind/setup.sh
+      - name: Compile the kind tests
+        run: go vet -tags kind ./test/kind/...
+      - name: Run the kind tests
+        run: go test -tags kind -count=1 -timeout 45m -v ./test/kind/
+      - name: Cluster state and logs on failure
+        if: failure()
+        run: |
+          ctx=kind-plumbline-kt
+          kubectl --context "$ctx" get nodes -o wide || true
+          kubectl --context "$ctx" get pods -A -o wide || true
+          kubectl --context "$ctx" -n plumbline-jobs get events --sort-by=.lastTimestamp || true
+          kubectl --context "$ctx" -n plumbline-system logs -l app.kubernetes.io/name=plumbline-controller --tail=400 --prefix || true
+          kubectl --context "$ctx" -n plumbline logs -l app.kubernetes.io/name=plumbline-api --tail=400 --prefix || true
+          kubectl --context "$ctx" -n kt-infra logs deployment/fakes --tail=200 || true
+      - name: Delete the cluster
+        if: always()
+        run: test/kind/teardown.sh
+
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [go, spec, charts, images, licenses, kind]
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    steps:
+      - name: All jobs passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for r in $RESULTS; do
+            if [ "$r" != "success" ]; then
+              echo "a job ended with $r"
+              exit 1
+            fi
+          done

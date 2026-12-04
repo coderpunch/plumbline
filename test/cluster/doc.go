@@ -1,0 +1,14 @@
+// Package cluster holds the end-to-end tests of Spec 13.2 at the level
+// `h3x`: they run on h3xinfra against the deployed Plumbline (Spec 13.1.5).
+// The tests have the build tag cluster. They never run in the CI of a pull
+// request. Each test reads its targets (the kubectl context, the API base
+// URL, the API key and the sandbox repository names) from its environment
+// and skips when one is absent. README.md lists the variables, the
+// preconditions and the owner procedures of the checks that are not Go
+// tests.
+//
+// Automated: ET-01, ET-04, ET-05, ET-11 (the result check), ST-03, ST-08,
+// ST-10, DT-03 and MT-10 (the measurement). Owner procedures: ET-02, ET-03,
+// ET-06, the change steps of ET-11 and the invalid-configuration step of
+// ET-01.
+package cluster

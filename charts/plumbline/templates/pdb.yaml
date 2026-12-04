@@ -1,0 +1,24 @@
+{{- /* Spec 10.9.2: podDisruptionBudget.enabled, default false. With the
+default the chart renders no PodDisruptionBudget (FR-OPS-022, NFR-HA-005).
+Design choice: with true, each rendered component with more than one
+replica gets maxUnavailable: 1. */ -}}
+{{- if .Values.podDisruptionBudget.enabled }}
+{{- range $comp := list "controller" "api" "webhook" "depotHttp" }}
+{{- $vals := index $.Values $comp }}
+{{- if and $vals.enabled (gt (int $vals.replicas) 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "plumbline.fullname" (list $ $comp) }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ $comp) | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "plumbline.selectorLabels" (list $ $comp) | nindent 6 }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -22,7 +22,7 @@ The column Verification of [Section 1.3](01-requirements.md) and [Section 1.4](0
 
 - **Unit.** A test of one Go package. It uses no network, no database and no container.
 - **Integration.** A test of two or more parts together. Examples: a role with PostgreSQL, Valkey or Kafka in containers, job Pods on kind, or the render of the deployment code. Fakes replace GitHub and the other platforms.
-- **Conformance.** A test that compares a Plumbline interface with a written contract. The contracts are the MIT OpenAPI file (OA), the GraphQL SDL files, the cron list, the filter vectors, the adapter cases and the CLI contract.
+- **Conformance.** A test that compares a Plumbline interface with a written contract. The contracts are the MIT OpenAPI file (OA), the GraphQL SDL files, the cron list, the filter vectors, the adapter cases and the CLI contract. The tests read the Mend files only from their copies in `third_party/mend/` of the repository (ADR-028, Section 13.4.2).
 - **End-to-end.** A test on the h3xinfra cluster with real Kata VMs, the real GitHub App and sandbox repositories, or a browser test of the UI.
 - **Measurement.** A run that records a number or a behavior that no source gives. The owner records the value (Section 13.3.2).
 - **Inspection.** A review of an item against a checklist. The owner signs the result.
@@ -48,16 +48,16 @@ A test counts at the level of its family. A CT, ST, DT or SP test also counts at
 | --- | --- | --- |
 | `go` | Go unit tests | The CI of `coderpunch/plumbline`. No network, no database, no container. |
 | `pg` | Go tests with containers | PostgreSQL 18 (the major version of `plumbline-pg`), Valkey (the image of `depot-kv`), a local Kafka broker, a local S3 store and HTTP test servers. Each image has a digest pin. `PLUMBLINE_TEST_DATABASE_URL` points to the PostgreSQL container. In CI, the tests fail if it is absent ([Section 3.7](03-data-model.md)). |
-| `kind` | A kind cluster in CI | Three nodes for jobs, with the label `h3xinfra.io/kata-ci=true`. A RuntimeClass `kata-ci` with the handler `runc`, only in this test cluster. The admission policy of layer 35. A local registry that mirrors `ghcr.io`, with the stub job image. The fake GitHub. |
+| `kind` | A kind cluster in CI | One control-plane node and three worker nodes for jobs. The worker nodes have the label `h3xinfra.io/kata-ci=true` of a Kata node. A RuntimeClass `kata-ci` with the handler `runc`, only in this test cluster. The chart `plumbline-job-namespace` of the product repository, with the admission policy and the other objects of the job namespace ([Section 10.9](10-operations.md), ADR-027). Layer 35 applies the output of the same chart on h3xinfra. A read-only fake registry for `ghcr.io`. It gives the objects of the stub job image to the image check of the controller. The fake GitHub. |
 | `img` | The image build job | The CI of `coderpunch/plumbline` builds, checks and attests the server image and the job image ([Section 10.9](10-operations.md)). It can also run the job image against local HTTP test servers, without a network to the internet (SP-10, SP-19). |
 | `tf` | The CI of `h3xinfra-private` | `terraform test` with mocked plans, `tests/terraform`, `tests/helm` and `tests/monitoring` (`promtool`). No cluster. |
 | `apps` | The CI of `h3xinfra-apps` | `scripts/render.sh` and `python3 -I scripts/check-apps.py`. |
-| `h3x` | The h3xinfra cluster | Plumbline in its three namespaces, Kata on the three MS-01 nodes, the GitHub App `coderpunch-plumbline` and the sandbox repositories `coderpunch/plumbline-sandbox-*` (placeholder names). The namespace `plumbline-spike` holds the test Pods of M0 and the stub servers of ET-14 and XT-09 ([Section 12.6.5](12-h3xinfra-deployment.md)). |
+| `h3x` | The h3xinfra cluster | Plumbline in its three namespaces, Kata on the three MS-01 nodes, the GitHub App `coderpunch-plumbline` and the sandbox repositories `coderpunch/plumbline-sandbox-*` (placeholder names). The namespace `plumbline-spike` holds the test Pods of M0, the stub job API of T3 and the stub servers of ET-14 and XT-09 ([Section 12.6.5](12-h3xinfra-deployment.md)). |
 | `rev` | Review | The owner checks the items of the test and signs the milestone record. |
 
 The ARC Kata runners have no nested virtualization, because the guest has `vmx` off (ctx). Thus, no CI job can start a Kata VM. The `kind` cluster uses runc, and only the `h3x` tests prove the Kata behavior. (Inference: kind needs only Docker, and the Kata runner runs `dockerd`. Test SP-18 checks it.)
 
-The stub job image has the tag `0.0.0` and the labels of the pinned CLI version. CI pushes it into the local registry of `kind` under the name `ghcr.io/coderpunch/plumbline-job`. Thus, the real admission pattern accepts it (design decision).
+The stub job image has the name `ghcr.io/coderpunch/plumbline-job` and the tag of the pinned CLI version, for example `45.3.2`. It has the labels of the real job image. Its label `plumbline.h3x.cat/release` is `0.0.0`. The extra label `plumbline.h3x.cat/stub="true"` marks it. Thus, check 3 of [Section 5.3.2](05-execution.md) and the real admission pattern accept it (ADR-035). CI and the `kind` setup build the stub and load it into the nodes. No workflow pushes it to a registry. The release workflow must refuse to push an image with the label `plumbline.h3x.cat/stub="true"` (DT-01).
 
 ### 13.1.3 Fakes and fixtures
 
@@ -66,7 +66,8 @@ The stub job image has the tag `0.0.0` and the labels of the pinned CLI version.
 | Fake GitHub API, package `internal/testfake/github` | prototype:internal/app/e2e_test.go:L73-L120: App JWT check, installations, access tokens, a bot lookup that needs an installation token. Plumbline adds the check of the mint body, the revoke, `GET /rate_limit`, the hook deliveries and the permission calls. It also serves the GHES path prefix `/api/v3` and a GHE.com host name (UT-23). | UT-20, UT-23, IT-02, IT-07, IT-08, IT-14, IT-22, KT tests |
 | Signed webhook helper | prototype:internal/app/e2e_test.go:L271-L286 | UT-05, IT-07, ST-01, ST-02 |
 | Scratch databases, package `internal/dbtest` | prototype:internal/dbtest/dbtest.go:L1-L83, with the changes of Section 3.7 | All `pg` tests |
-| Stub job image | design.md Part D.0 (M0); P1 §8.3: it sleeps, writes a fake report and exits with a chosen code | KT-01, KT-02, KT-07, MT-07 |
+| Stub job image | design.md Part D.0 (M0); P1 §8.3: it sleeps, writes a fake report and exits with a chosen code. With `PLUMBLINE_MODE=validate`, it writes a chosen termination message and exits with a chosen code ([Section 5.16](05-execution.md)). | KT-01, KT-02, KT-07, MT-07 |
+| Stub job API | New (ADR-031). An HTTPS test server in `plumbline-spike`. It accepts `PUT /job/v1/log` and records the time and the size of each upload. M0 has no `plumbline-api` and no issuer of the internal CA. Thus, the stub has a self-signed test certificate. The Secret of the test Pod holds this certificate as the key `ca.crt`. Thus, the wrapper trusts it as it trusts the internal CA in a job (Section 11.8). One NetworkPolicy of `plumbline-spike` lets the test Pods reach the stub Pod and the test Valkey by Pod label ([Section 12.6.5](12-h3xinfra-deployment.md)). | T3 |
 | Fake CLI | The stub image with the real wrapper | KT-03, KT-04, ST-16 |
 | Fake GitLab and Bitbucket Data Center servers | New | CT-01, IT-26 |
 | Test OIDC provider | New. It signs ID tokens with a test key and serves its JWKS. | IT-23, ST-05 |
@@ -117,11 +118,13 @@ The prototype has 90 test functions in 10 packages (prototype:internal/*/*_test.
 | `h3xinfra-private` | The `tf` tests (`tests/run-all.sh`) |
 | `h3xinfra-apps` | The `apps` tests (DT-05) |
 
-Go build tags select the levels: no tag for `go`, `integration` for `pg`, `kind` for `kind`, and `cluster` for `h3x`. The `h3x` tests read the sandbox repository names and the API key from their environment. They never run in the CI of a pull request.
+Go build tags select the levels: no tag for `go`, `integration` for `pg`, `kind` for `kind`, and `cluster` for `h3x`. The `h3x` tests read the sandbox repository names and the API key from their environment. They never run in the CI of a pull request. The CI only compiles them (`go vet -tags cluster ./test/cluster/`). The directory `test/cluster` holds the `h3x` tests. `test/cluster/README.md` gives the environment variables and the owner procedures for the checks that are not Go tests: ET-02, ET-03, ET-06, the step of ET-01 with a configuration that is not valid, and the change steps of ET-11.
+
+Each job of the CI of `coderpunch/plumbline` runs on the runner of the repository variable `CI_RUNNER`, else on the GitHub-hosted runner `ubuntu-24.04` ([Section 12.8.4](12-h3xinfra-deployment.md)). The `kind` job uses the same rule.
 
 Each CLI update runs CT-07 in CI and ET-12 on h3xinfra before the default pool changes ([Section 10.7.3](10-operations.md)).
 
-Sources: OD-1; design.md Part D.0; ctx (Kata hardening `vmx` off); P1 §8.3; r3 §5.8; prototype:internal/app/e2e_test.go:L1-L20, L73-L120, L271-L286; prototype:internal/dbtest/dbtest.go:L1-L83; prototype:internal/*/*_test.go (90 test functions at 9a1b608); Section 1.3, Section 1.4, Section 2.8.4, Section 3.3.8, Section 3.7, Section 7.11, Section 10.7.3, Section 10.9.
+Sources: OD-1; ADR-025, ADR-027, ADR-031, ADR-035; design.md Part D.0; ctx (Kata hardening `vmx` off); P1 §8.3; r3 §5.8; prototype:internal/app/e2e_test.go:L1-L20, L73-L120, L271-L286; prototype:internal/dbtest/dbtest.go:L1-L83; prototype:internal/*/*_test.go (90 test functions at 9a1b608); Section 1.3, Section 1.4, Section 2.8.4, Section 3.3.8, Section 3.7, Section 7.11, Section 10.7.3, Section 10.9; Section 12.8.4.
 
 ## 13.2 Test catalogue
 
@@ -166,20 +169,25 @@ The columns of the catalogue tables are these:
 | --- | --- | --- | --- | --- | --- |
 | T1 | Kata Pod start time | Use the kubelet histograms for `kata-ci` and runc. For each job, record `creationTimestamp`, `PodScheduled`, container `startedAt` and the first `Renovate started` line. Record p50 and p95. | `h3x` | M0 | NFR-PERF-004 |
 | T2 | OOM reports of runtime-rs | Run a Pod with a 512Mi limit that allocates more memory. Expect `OOMKilled` and exit 137. Run a child OOM with a parent that continues. Read the status two times. | `h3x` | M0 | FR-EXEC-020 |
-| T3 | Deadline and grace | Run a Pod with `activeDeadlineSeconds: 60` and a long sleep. Expect `DeadlineExceeded`. The wrapper must upload the partial log within 30 s. | `h3x` | M0 | FR-EXEC-015, FR-EXEC-017, FR-EXEC-020 |
+| T3 | Deadline and grace | Run a Pod with `activeDeadlineSeconds: 60` and a long sleep. Expect `DeadlineExceeded`. The wrapper must upload the partial log within 30 s. The upload goes to the stub job API of Section 13.1.3, because the job API comes in M1. | `h3x` | M0 | FR-EXEC-015, FR-EXEC-017, FR-EXEC-020 |
 | T4 | Disk limits on block-plain volumes | Write past `sizeLimit`. Record which comes first: the kubelet eviction or a full guest ext4. Record the ext4 size that the guest sees. | `h3x` | M0 | FR-EXEC-020 |
 | T5 | `fsGroup` on block-plain emptyDir | Run a Pod with `fsGroup: 12021`. If the mount root has group 12021 and group write, the init container can go and PSA can enforce `restricted`. | `h3x` | M0 | NFR-ISO-004 |
 | T6 | Cilium `toFQDNs` from a Kata Pod | An allowed name must connect. Other names must time out. Record the DNS latency of 100 lookups. | `h3x` | M0 | NFR-ISO-003 |
 | T7 | IPv6 DAD time | Record the time from the container start until `/proc/net/if_inet6` has no tentative flag. | `h3x` | M0 | FR-EXEC-013 |
-| T8 | Real VM overhead | Compare `memory.peak` of the Pod cgroup with the guest peak, as the spike procedure of layer 34 does. Update the overhead copy of layer 35 if it differs. | `h3x` | M0 | FR-EXEC-012, FR-OPS-012, NFR-SCALE-004 |
-| T9 | Job time, memory and disk | Record `durationMs`, the guest memory peak and the emptyDir use of each repository. Sample the emptyDir use during the run, for example each 10 s, and compare the peak with the end value `job_result.disk_used_bytes` of the wrapper. The end value is a lower bound, because the CLI deletes its clone before the wrapper measures ([Section 5.3.5](05-execution.md)). The dry-run stage of Section 12.9 gives the runs. Set the classes from the results. | `h3x` | M2 | FR-EXEC-015, FR-OPS-012, NFR-SCALE-004 |
+| T8 | Real VM overhead | Compare `memory.peak` of the Pod cgroup with the guest peak, as the spike procedure of layer 34 does. Update the overhead copy of layer 35 if it differs. Confirm that the kubelet gives `container_cpu_usage_seconds_total` and `container_memory_working_set_bytes` with `container=""` for a Kata Pod ([Section 10.4.9](10-operations.md)). | `h3x` | M0 | FR-EXEC-012, FR-OPS-012, NFR-SCALE-004 |
+| T9 | Job time, memory and disk | Record `durationMs`, the peak of the memory working set of the Pod sandbox and the emptyDir use of each repository. The memory value comes from the kubelet series ([Section 10.4.9](10-operations.md)). It contains the VM overhead. Version 1 has no source for the guest memory peak. Sample the emptyDir use during the run, for example each 10 s, and compare the peak with the end value `job_result.disk_used_bytes` of the wrapper. The end value is a lower bound, because the CLI deletes its clone before the wrapper measures ([Section 5.3.5](05-execution.md)). The dry-run stage of Section 12.9 gives the runs. Set the classes from the results. | `h3x` | M2 | FR-EXEC-015, FR-OPS-012, NFR-SCALE-004 |
 | T10 | Log size | Record the bytes of stdout at `info` and of the debug file of each job. Read one report line through the Pod log API. | `h3x` | M0 | FR-EXEC-024 |
 | T11 | Tool install cost | Record the time of `install-tool` in each job, with and without `depot-http`. | `h3x` | M2 | NFR-RATE-004 |
-| T12 | Read-only root file system | Run each manager in use (npm, pip, Go, Helm, Docker, regex) with `readOnlyRootFilesystem: true`. List each write failure. | `h3x` | M0 | FR-EXEC-022 |
-| T13 | Token scope | Run a job with a token for one repository. The Dependency Dashboard, vulnerability alerts, automerge after `ci-ok` and a workflow file update must work. Read a private preset with the second token. | `h3x` | M0 | FR-EXEC-007, FR-JOBCFG-007, FR-JOBCFG-011, FR-PLAT-006, NFR-SEC-003 |
+| T12 | Read-only root file system | Run each manager in use (npm, pip, Go, Helm, Docker, regex) with `readOnlyRootFilesystem: true`. List each write failure. The wrapper sets `HOME` to a directory in the `/tmp` volume ([Section 5.3](05-execution.md)). The fallback for a path that still fails is a symlink into `/tmp` in a new image release, and no new volume (ADR-033). | `h3x` | M0 | FR-EXEC-022 |
+| T13 | Token scope | Run a job with a token for one repository. The Dependency Dashboard, vulnerability alerts, automerge after `ci-ok` and a workflow file update must work. Read a preset in another private repository with the second token of `tenants[].presetRepositories` ([Section 5.5](05-execution.md)). Check the host rule of the preset token: the CLI must use the preset token for the API paths of that repository and the job token for all other paths. The job token alone must not read that repository. | `h3x` | M0 | FR-EXEC-007, FR-JOBCFG-007, FR-JOBCFG-011, FR-PLAT-006, NFR-SEC-003 |
 | T14 | Revoke | Call `DELETE /installation/token`. A push from the Pod after the revoke must fail with `401`. | `h3x` | M0 | FR-EXEC-008, NFR-SEC-003 |
 
 [Section 5.15](05-execution.md) names the values that each test sets. Section 13.3.2 gives the record of each value. T9 and T11 use the dry runs and the moves of M2. The other tests run in M0 in the namespace `plumbline-spike`.
+
+Two tests have a fallback rule (ADR-031):
+
+- T1: the warm pool has no design. If T1 shows a start time that the owner does not accept, a new ADR and a design task come before the M1 exit. The estimate does not contain this work.
+- T13: if the read of the private preset with the second token fails, the key `tenants[].presetRepositories` stays refused at start. `FR-JOBCFG-011` is then not accepted, ET-06 runs only the public preset, and a new ADR decides.
 
 ### 13.2.3 Valkey and `depot-http` tests (V1 to V3, D1 to D4)
 
@@ -194,7 +202,7 @@ The columns of the catalogue tables are these:
 | D1 | Redirects and the original URL | Two jobs install the same tool from a GitHub release. The second request must be a hit. The store key must be the original URL. | `h3x` | M2 | FR-DEPOT-006, FR-DEPOT-007, NFR-RATE-004 |
 | D2 | Single flight against the download time | Time the largest tool download through `depot-http`. Ten parallel clients must cause one upstream request in each replica. | `h3x` | M2 | FR-DEPOT-006 |
 | D3 | Budgets count misses only | Send a load of hits and misses. Count the upstream requests. Hits must take no token of the host budget. | `pg` | M2 | FR-DEPOT-009 |
-| D4 | No store of credentialed requests | Send a request with `Authorization`. The result must be `bypass`, and the store must have no entry. | `pg` | M2 | FR-DEPOT-008 |
+| D4 | No store of credentialed requests | Send a request with `Authorization`. The answer must be `400` with `credentials-not-allowed`. The result must be `refused`. `depot-http` must send no upstream request, and the store must have no entry. | `pg` | M2 | FR-DEPOT-008 |
 
 P3 §10.6 wrote D1 to D4 for an nginx `depot-http`. ADR-009 chose a Go role. The tests keep their IDs and their questions. The methods use the Go role.
 
@@ -208,9 +216,9 @@ Other sections name these checks with "verify", "check in M0" or "the M1 test".
 | SP-02 | GitHub App events without a subscription | Check that `installation` and `installation_repositories` reach the App without a subscription. Check the event for a new repository with "All repositories". | `h3x` | M0 | FR-DISC-008 |
 | SP-03 | GHCR read with an installation token | Read a private `ghcr.io/coderpunch` package with a token for one repository. If it works, the GHCR token can leave the VM (design.md Part F, item 5). | `h3x` | M0 | FR-JOBCFG-009 |
 | SP-04 | `GOPROXY` against the `gomod` environment | Set `GOPROXY` through `customEnvVariables`. Record which value the child `go` command uses (r2 §10 question 3). | `h3x` | M0 | FR-DEPOT-006 |
-| SP-05 | OSV split format and proxy | Check if the `index.json` of `osv-offline` has absolute GitHub URLs. Check if the client honors the depot URL (r2 §10 question 4). | `h3x` | M0 | FR-SUB-001, NFR-RATE-004 |
+| SP-05 | OSV split format and proxy | Check if the `index.json` of `osv-offline` has absolute GitHub URLs. Check if the client honors the depot URL (r2 §10 question 4). Confirm the OSV export URL `https://osv-vulnerabilities.storage.googleapis.com/<ECOSYSTEM>/all.zip` and its download through `depot-http` ([Section 6.6](06-depot.md), [Section 4.11](04-discovery-scheduling.md)). M0 has no `depot-http`. Thus, M0 confirms the URL with a direct download, and IT-13 checks the download through `depot-http` in M2. | `h3x` | M0 | FR-SUB-001, NFR-RATE-004 |
 | SP-06 | Authorized `304` and secondary limits | Record the secondary-limit answers during cycle B. No source gives a limit value (r2 §10 question 10). Thus, the record is the result. | `h3x` | M2 | NFR-RATE-002 |
-| SP-07 | Wrapper tools in the base image | Check that the pinned Renovate image has `curl`, `gzip` and GNU `df` (Section 5.15). | `go` | M0 | FR-EXEC-013 |
+| SP-07 | Wrapper tools in the base image | Check that the pinned Renovate image has `curl`, `gzip` and GNU `df` (Section 5.15). Check that it has `renovate-config-validator` on `PATH`, for the mode `validate` (Section 5.16). | `go` | M0 | FR-EXEC-013 |
 | SP-08 | Owner reference on an immutable Secret | Patch `metadata.ownerReferences` of an immutable Secret. The patch must pass (Section 5.2.5). | `kind` | M1 | FR-EXEC-002 |
 | SP-09 | Clients on `429` | Let `depot-http` answer `429` with `Retry-After`. Record the behavior of Containerbase and `osv-offline` (Section 6.6). | `h3x` | M2 | FR-DEPOT-009 |
 | SP-10 | Base path of the Merge Confidence endpoint | Run the job image with `mergeConfidenceEndpoint: https://<test server>/mc/` and the placeholder host rule. The test server must get `GET /mc/api/mc/availability` and `GET /mc/api/mc/json/...`, so `url-join` keeps the base path ([Section 6.12](06-depot.md)). | `img` | M5 | FR-SUB-010 |
@@ -220,9 +228,11 @@ Other sections name these checks with "verify", "check in M0" or "the M1 test".
 | SP-14 | Pod overhead in the request series | Compare one Kata runner Pod with the PromQL formula of Section 5.12.4. Record if kube-state-metrics adds the overhead. | `h3x` | M0 | NFR-SCALE-004 |
 | SP-15 | OpenAPI 3.1 validator | Select the validator library. Check that `license: {}` of `getStatus` passes the OA schema (ADR-011). | `go` | M0 | FR-API-002 |
 | SP-16 | Declared assignment before App Sync | Declare an assignment for a repository that the installation does not have. Add the repository. Its first job must use the declared queue. | `kind` | M1 | FR-QUEUE-010, FR-QUEUE-013 |
-| SP-17 | No writes in `dryRun: full` | Run a job of a pool with the pool key `dryRun: full` ([Section 12.9.3](12-h3xinfra-deployment.md)) on a sandbox repository. `config.json` must have `dryRun: full`. The repository must show no branch, pull request, issue or status of the Plumbline bot. | `h3x` | M1 | FR-QUEUE-014 |
+| SP-17 | No writes in `dryRun: full` | Run a job of a pool with the pool key `dryRun: full` ([Section 12.9.3](12-h3xinfra-deployment.md)) on a sandbox repository. `config.json` must have `dryRun: full`. The repository must show no branch, pull request, issue or status of the Plumbline bot. The test runs in M2, before the dry-run stage, because M2 delivers the pool key (ADR-031). | `h3x` | M2 | FR-QUEUE-014 |
 | SP-18 | kind on the CI runner | Start a kind cluster on the CI runner of `coderpunch/plumbline`. Record the start time. The `kind` tests need it. | `kind` | M0 | FR-EXEC-001 |
 | SP-19 | Fractional `maxRequestsPerSecond` | Run the job image with a host rule `maxRequestsPerSecond: 0.25` for a local test host. The configuration check must pass, and two requests to the host must be 4 s or more apart. Record the result. Until it passes, Plumbline writes only integers ([Section 6.7](06-depot.md)). (Inference from the code: the number check refuses only negative values, renovate/lib/config/validation-helpers/utils.ts:L36-L58, and the interval is `Math.ceil(1000 / maxRequestsPerSecond)` ms, renovate/lib/util/http/rate-limits.ts:L98-L105.) | `img` | M2 | FR-GOV-002, NFR-RATE-003 |
+| SP-20 | Workflow change against the `ci-ok` ruleset | Use a sandbox repository with the `main` ruleset and the `CODEOWNERS` file of [Section 12.8](12-h3xinfra-deployment.md): `ci-ok`, a pull request, a review from the code owners, and no bypass. Mint a token for this repository with the permissions of [Section 5.5](05-execution.md). With only this token, push a branch whose workflow makes `ci-ok` pass, open a pull request and try the merge. The merge must fail, because the review of the code owner is absent. A change of `/.github/CODEOWNERS` must fail in the same way. A direct push of the checked commit to `main` must fail. A pull request that changes no file of `CODEOWNERS` must merge after `ci-ok` without a review. Then remove the code owner rule and record if the merge of the workflow change passes ([Section 11.5](11-security.md), ADR-034). If the control fails, a new ADR decides before the pilot. | `h3x` | M0 | NFR-SEC-003 |
+| SP-21 | Permission lookup with a user token | With a fine-grained token and a classic token of a test user, call the collaborator-permission operation for the same user and `GET /repos/{owner}/{repo}`. Use one repository with `read`, one with `write` and one without access. Record each status and the `permissions` object. The result selects the lookup method of [Section 8.4](08-auth-rbac-ui.md) before the RBAC work of M3 (ADR-034). | `h3x` | M2 | FR-AUTH-007 |
 
 ### 13.2.5 Unit tests (UT)
 
@@ -233,7 +243,7 @@ Other sections name these checks with "verify", "check in M0" or "the M1 test".
 | UT-03 | Reasons, priorities and claim order | Check the ADR-021 table, the overrides, the queue type of each reason and the claim order of U-23. | `go` | M1 | FR-SCHED-010, FR-SCHED-011, FR-DISP-003, FR-QUEUE-010, FR-QUEUE-006 |
 | UT-04 | GitHub event map | Port the 23 hook tests of the prototype and change the expected reasons to the EE reasons. Add one case for each row of the event map of Section 4.5. | `go` | M1 | FR-HOOK-004, FR-HOOK-005, FR-HOOK-006, FR-HOOK-007, FR-HOOK-008, FR-HOOK-009, FR-HOOK-013, FR-DISC-008, FR-SCHED-009, FR-SUB-007 |
 | UT-05 | Webhook intake handler | Port `TestVerifySignature`. Check the HMAC, the delivery ID, the 25 MB cap, the `202` answer and the dev-mode switch. | `go` | M1 | FR-HOOK-002, FR-HOOK-003 |
-| UT-06 | Job configuration builder | Build `config.json` and `env` for each pool and rule case. Compare with golden files. No layer can change a fixed key. | `go` | M1 | FR-JOBCFG-001, FR-JOBCFG-002, FR-JOBCFG-004, FR-JOBCFG-009, FR-JOBCFG-010, FR-EXEC-023, FR-DEPOT-014, FR-GOV-001, FR-GOV-002, FR-SUB-003, FR-SUB-010, FR-SUB-016, FR-PLAT-008, FR-PLAT-011 |
+| UT-06 | Job configuration builder | Build `config.json` and `env` for each pool and rule case. Compare with golden files. No layer can change a fixed key. The job Secret must have the key `ca.crt` with the PEM text of the internal CA file, also with two certificates. The check Secret of Section 5.16 must have no `ca.crt`. A pool `env` with `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE` or `NODE_EXTRA_CA_CERTS` must stop the load ([Section 5.3](05-execution.md), ADR-027). | `go` | M1 | FR-JOBCFG-001, FR-JOBCFG-002, FR-JOBCFG-004, FR-JOBCFG-009, FR-JOBCFG-010, FR-EXEC-023, FR-DEPOT-014, FR-GOV-001, FR-GOV-002, FR-SUB-003, FR-SUB-010, FR-SUB-016, FR-PLAT-008, FR-PLAT-011 |
 | UT-07 | Status classifier | Feed each rule of Section 5.9.3 as a Pod status, an exit code and a log line. Check the outcome, the EE value and the repository status. | `go` | M1 | FR-EXEC-020, FR-EXEC-021 |
 | UT-08 | Job image version check | Feed image labels with a supported and an unsupported CLI version and job protocol. The dispatcher must refuse the second. | `go` | M1 | FR-DISP-006, FR-EXEC-011 |
 | UT-09 | Component logs and redaction | Check the JSON fields, the default level and the replacement of the exact secret bytes in stdout chunks. | `go` | M1 | FR-OPS-009, FR-EXEC-025, NFR-SEC-007, NFR-OBS-002 |
@@ -243,13 +253,13 @@ Other sections name these checks with "verify", "check in M0" or "the M1 test".
 | UT-13 | Report model | Feed recorded reports. Check the LibYears sums, the `ignored` count, `isStale` and the status counts. Check the dashboard map of the 11 lists ([Section 7.6](07-api-reporting-events.md)) and the pattern redaction of artifact errors. | `go` | M3 | FR-RPT-002, FR-RPT-004, FR-RPT-007, FR-RPT-010, FR-RPT-011, FR-RPT-012 |
 | UT-14 | GraphQL limits and filters | Check the depth limit, the cost limit, the filter rules and the cursor of each result type. | `go` | M5 | FR-PKG-005, FR-PKG-006 |
 | UT-15 | Event types and sink settings | Check the fields of each typed event, the sink values, `file://` and `base64://`, and the map of the Kafka keys. | `go` | M5 | FR-EVT-003, FR-EVT-006, FR-EVT-007, FR-EVT-009 |
-| UT-16 | `depot-http` cache core | Check the store key, the TTL classes, the negative entries and the bypass headers. Also check the redirect allowlist, the budgets and the single flight. | `go` | M2 | FR-DEPOT-006, FR-DEPOT-007, FR-DEPOT-008, FR-DEPOT-009, FR-DEPOT-010 |
+| UT-16 | `depot-http` cache core | Check the store key, the TTL classes and the negative entries. Check that a request with a credential header gets `400` `credentials-not-allowed` (ADR-030). Also check the redirect allowlist, the budgets and the single flight. | `go` | M2 | FR-DEPOT-006, FR-DEPOT-007, FR-DEPOT-008, FR-DEPOT-009, FR-DEPOT-010 |
 | UT-17 | Merge Confidence proxy | Check the two allowed paths, the key header and the refusal of other paths. Also check the single flight, the absence of a store and the status pass-through. | `go` | M5 | FR-SUB-008, FR-SUB-009, FR-SUB-011, FR-SUB-012 |
 | UT-18 | OSV matcher | Check the severity rule, the ecosystem map, the name rules and the minimum severity of each organization. | `go` | M5 | FR-SUB-001, FR-SUB-004, FR-SUB-005 |
 | UT-19 | Health endpoints | Check `/livez`, `/readyz` and `/health` with a database that is up, down and on an old schema. | `go` | M1 | FR-API-023, FR-UI-014 |
 | UT-20 | Platform adapter and GitHub client | Run the adapter interface with the fake GitHub of the prototype. The bot user lookup must use an installation token. Check the user agent. | `go` | M1 | FR-PLAT-001, FR-PLAT-007, FR-PLAT-010 |
 | UT-21 | Metric names and labels | Check that each metric has the `plumbline_` prefix and only the allowed labels. Check the EE names only in the recording rules. | `go` | M1 | FR-OPS-011, NFR-OBS-001, NFR-BRAND-003 |
-| UT-22 | TLS listener and client options | Check the Go subset of `ServerHttpsConfig`, the refusal of Node.js options, the switch for plain HTTP and the CA rules. | `go` | M6 | FR-OPS-013, FR-OPS-014, FR-OPS-015, FR-OPS-017 |
+| UT-22 | TLS listener and client options | Check the Go subset of `ServerHttpsConfig`, the refusal of Node.js options, the switch for plain HTTP and the CA rules. The test is due in M4, because the UI TLS of EE-210 uses these options (ADR-031). | `go` | M4 | FR-OPS-013, FR-OPS-014, FR-OPS-015, FR-OPS-017 |
 | UT-23 | GHE.com and GHES token mint | Run the ported `internal/ghapp` client against the fake GitHub with the endpoints `https://api.<subdomain>.ghe.com/` and `https://<host>/api/v3/`. The App JWT, the installation list, the mint for one repository, the revoke and the bot lookup must use the right base URL. The git host must be `<subdomain>.ghe.com` or `<host>` ([Section 4.1.3](04-discovery-scheduling.md); prototype:internal/config/config_test.go:L109-L116, L182-L183). | `go` | M7 | FR-PLAT-001, FR-PLAT-003 |
 
 ### 13.2.6 Integration tests (IT)
@@ -259,16 +269,16 @@ Other sections name these checks with "verify", "check in M0" or "the M1 test".
 | IT-01 | Migrations and schema versions | Port `TestEnsureSchemaIsIdempotentAndConcurrent`. Run two migrators at the same time: the advisory lock must let one apply each file one time. Change one applied file: the checksum compare must stop the start ([Section 3.7.2](03-data-model.md)). Run binary N-1 against schema N. Refuse an old schema. | `pg` | M1 | FR-OPS-006, FR-OPS-025, NFR-DATA-003 |
 | IT-02 | Controller against the fake GitHub | Run App Sync, the token mint, the revoke and the redelivery against the fake GitHub, also through a test proxy. The fake checks the mint body. | `pg` | M1 | FR-PLAT-001, FR-PLAT-005, FR-PLAT-011, FR-DISC-001, FR-DISC-004, FR-DISC-007, FR-EXEC-007, FR-EXEC-008 |
 | IT-03 | Database connection rules | Start each role with good and bad `PG*` values. `PGPASSWORD` and a weak `PGSSLMODE` must stop the start. | `pg` | M1 | FR-OPS-005 |
-| IT-04 | Queue SQL | Port the queue tests of the prototype (Section 13.1.4). Check the enqueue classes `inserted`, `updated` and `unchanged` with the `checkedBranches` union. Check the claim order of U-23 and the follow-up entry of [Section 3.3.4](03-data-model.md). Check both retry cases of [Section 3.3.8](03-data-model.md). Case A puts the same job ID back to `pending` with a new `job_attempt` row. Case B merges the job into the follow-up entry with the higher priority. Add the active-entry index, `not_before`, the purge and the task queue. | `pg` | M1 | FR-QUEUE-001, FR-QUEUE-002, FR-QUEUE-003, FR-QUEUE-004, FR-QUEUE-005, FR-QUEUE-006, FR-QUEUE-007, FR-QUEUE-010, FR-DISP-001, FR-DISP-003, FR-EXEC-019 |
+| IT-04 | Queue SQL | Port the queue tests of the prototype (Section 13.1.4). Check the enqueue classes `inserted`, `updated` and `unchanged` with the `checkedBranches` union. Check the claim order of U-23 and the follow-up entry of [Section 3.3.4](03-data-model.md). Check both retry cases of [Section 3.3.8](03-data-model.md). Case A puts the same job ID back to `pending` with a new `job_attempt` row. Case B merges the job into the follow-up entry with the higher priority. Add the active-entry index, `not_before`, the purge and the task queue. Check the release of a claim ([Section 3.3.14](03-data-model.md)): the row goes back to `pending`, `attempts` goes down by one, the `job_attempt` row goes, and the `job_token` row is revoked. With a follow-up entry, the release must use retry case B. | `pg` | M1 | FR-QUEUE-001, FR-QUEUE-002, FR-QUEUE-003, FR-QUEUE-004, FR-QUEUE-005, FR-QUEUE-006, FR-QUEUE-007, FR-QUEUE-010, FR-DISP-001, FR-DISP-003, FR-EXEC-019 |
 | IT-05 | Leader lease and fencing | Run two controllers. A write with an old epoch must fail (the fence of [Section 3.4.3](03-data-model.md)). The start-up tasks must run one time. At each lease take, the new leader must adopt the active rows ([Section 3.4.6](03-data-model.md)). A row without a Pod goes through the retry rule. The leader deletes a Pod without a row. Port `TestStopWaitsForInFlightClaim`. | `pg` | M1 | FR-OPS-001, FR-OPS-002, FR-OPS-003, FR-DISP-001, FR-DISC-003 |
 | IT-06 | Scheduler fires | Fire each scheduler with a fake clock. Check the fire record, the replay of one missed fire, the spread and a rule override. | `pg` | M1 | FR-SCHED-006, FR-SCHED-008, FR-SCHED-012 |
-| IT-07 | Webhook to inbox to job | Port the prototype scenarios: a wrong signature, a bot skipped by ID, a check suite and the history. Add the debounce and the last valid webhook time. | `pg` | M1 | FR-HOOK-004, FR-HOOK-010, FR-HOOK-011, NFR-SEC-005, FR-HOOK-001, FR-HOOK-005 |
-| IT-08 | Redelivery after an intake outage | Fail the inbox for a period. The next App Sync must list the failed deliveries and ask the fake GitHub to send them again. | `pg` | M1 | FR-HOOK-012 |
+| IT-07 | Webhook to inbox to job | Port the prototype scenarios: a wrong signature, a bot skipped by ID, a check suite and the history. Add the debounce and the last valid webhook time. Check the suspect push rule of [Section 4.5](04-discovery-scheduling.md). A direct push of the bot to the default branch must count in `plumbline_suspect_push_total` after the second check. A push whose `after` commit is the merge commit of a merged pull request of the bot must not count, in both orders of the two deliveries. | `pg` | M1 | FR-HOOK-004, FR-HOOK-010, FR-HOOK-011, NFR-SEC-005, FR-HOOK-001, FR-HOOK-005 |
+| IT-08 | Redelivery after an intake outage | Fail the inbox for a period. The next App Sync must list the failed deliveries and ask the fake GitHub to send them again. Check the redelivery order of [Section 4.2](04-discovery-scheduling.md): the oldest GUID first, each GUID one time at most, a stop after 100 (initial), and the `delivered_at` of the last examined GUID in `platform.redelivery_after`. | `pg` | M1 | FR-HOOK-012 |
 | IT-09 | Job API | Call each job API path of [Section 7.5](07-api-reporting-events.md) with a good, a foreign and an expired token. Check the size caps, the header `Plumbline-Content-SHA256`, the two cache generations and the refusal of an empty upload. A repository cache upload of an attempt that is not the newest must get `409` `attempt-not-active`. An upload after a `job_cancel` row must get `409` `job-cancelled`. A repository cache upload without the header `Plumbline-Content-SHA256`, or with a wrong value, must get `422` `content-sha256-mismatch` and store nothing. A call 61 s after the Pod end must get `401` (`limits.jobTokenGrace`). | `pg` | M1 | FR-API-022, FR-DEPOT-004, FR-DEPOT-005, FR-EXEC-005, FR-EXEC-006, FR-EXEC-024, NFR-SEC-003, FR-OPS-016 |
 | IT-10 | Credential leak scan | Run jobs with known fake secrets. Scan all tables, stdout chunks and component logs for the bytes. The scan must find no match. | `pg` | M1 | FR-EXEC-009, FR-RPT-016, NFR-SEC-006, NFR-SEC-007 |
 | IT-11 | Tenant files in the job configuration | Mount test tenant files. Check the `npmrc`, `privateKey` and host-rule values in `config.json`. | `pg` | M1 | FR-JOBCFG-005, FR-JOBCFG-006, FR-JOBCFG-009 |
 | IT-12 | `depot-kv` ACL users | Use a Valkey container with TLS. Create, use and delete job users. Check the prefix, the read-only user and the cross-tenant refusal. | `pg` | M2 | FR-DEPOT-001, FR-DEPOT-002, FR-DEPOT-003, NFR-ISO-005, NFR-SEC-003 |
-| IT-13 | `depot-http` admin and metrics | Run two replicas. Check the delete of one URL and of one host. Check the metrics by host and result, and the counts of each job. Check the three other depot operations of [Section 7.4](07-api-reporting-events.md). `POST /plumbline/v1/depot/kv/purge` must make one controller task `depot-kv-purge`, and the task must delete only the keys of its prefix. The repository cache roll back must delete the newest generation. The repository cache delete must delete all generations. Each operation needs `system` ([Section 8.4](08-auth-rbac-ui.md)) and writes one audit row. Check the OSV `latest` URL with two redirects to the same host (Section 6.6). | `pg` | M2 | FR-DEPOT-011, FR-DEPOT-013, NFR-OBS-004 |
+| IT-13 | `depot-http` admin and metrics | Run two replicas. Check the delete of one URL and of one host. Check the metrics by host and result, and the counts of each job. Check the three other depot operations of [Section 7.4](07-api-reporting-events.md). `POST /plumbline/v1/depot/kv/purge` must make one controller task `depot-kv-purge`, and the task must delete only the keys of its prefix. The repository cache roll back must delete the newest generation. The repository cache delete must delete all generations. Each operation needs `system` ([Section 8.4](08-auth-rbac-ui.md)) and writes one audit row. Check the OSV `latest` URL with two redirects to the same host (Section 6.6). Get one OSV export file of the form `/m/osv-vulnerabilities.storage.googleapis.com/<ECOSYSTEM>/all.zip` from a test upstream through port 8443 (SP-05). | `pg` | M2 | FR-DEPOT-011, FR-DEPOT-013, NFR-OBS-004 |
 | IT-14 | Rate governance | Feed `GET /rate_limit` answers from the fake GitHub. Check the stale read, the hold at 10 %, the refresh, the cold-L1 rule and the content counter. | `pg` | M2 | FR-GOV-003, FR-GOV-004, FR-GOV-005, FR-GOV-006, FR-GOV-007 |
 | IT-15 | Metrics and probes of the roles | Scrape port 9090 of each role. Check the EE path `GET /metrics` with its switch on and off. | `pg` | M1 | FR-API-019, FR-API-023, FR-OPS-010, FR-UI-014, NFR-OBS-001 |
 | IT-16 | Result ingest | Feed the reports and repository caches of the pinned CLI through the ingest steps of [Section 7.6](07-api-reporting-events.md). Check the stored rows, `job_result.http_requests`, `job_result.content_created`, the aggregates, the repair task and the pull request updates. Check the derivation of `repo.effective_branch_prefix`, because the CLI report has no `branchPrefix` field (Section 7.6). | `pg` | M3 | FR-RPT-001, FR-RPT-003, FR-RPT-006 |
@@ -281,18 +291,18 @@ Other sections name these checks with "verify", "check in M0" or "the M1 test".
 | IT-23 | Web UI server | Use a test OIDC provider. Check the sessions, gateway mode, the group map, the CSRF token and the API calls with the user identity. A `github` session with a user token that expires before `created_at` + `ui.sessionAge` must end at the token expiry ([Section 8.5](08-auth-rbac-ui.md)). The task `session-expire` must delete expired rows. Each session row must have the `mode` of its sign-in. | `pg` | M4 | FR-UI-001, FR-UI-002, FR-UI-004, FR-UI-005, FR-UI-006, NFR-SEC-004, FR-OPS-017 |
 | IT-24 | OSV `remediate` scan | Feed a test OSV file through a test `depot-http`. Check the matches, the `remediate` jobs and the `security_advisory` trigger. | `pg` | M5 | FR-SUB-001, FR-SUB-002, FR-SUB-007 |
 | IT-25 | Merge Confidence pass-through | Use a fake Mend server. Check the job keys, the key header upstream, the single flight and the status pass-through. Stop the `/mc/` listener. Record the error kind of the CLI, `ECONNREFUSED` or `ETIMEDOUT`. The first gives `neutral`, the second stops the run ([Section 6.9](06-depot.md)). | `pg` | M5 | FR-SUB-008, FR-SUB-009, FR-SUB-010, FR-SUB-011, FR-SUB-012 |
-| IT-26 | Platform adapters of M7 | Run the adapter suite against fake GitLab and Bitbucket Data Center servers. Check the webhook repair at App Sync and the Bitbucket RBAC. | `pg` | M7 | FR-PLAT-009, FR-AUTH-005, FR-AUTH-008 |
+| IT-26 | Platform adapters of M7 | Run the adapter suite against fake GitLab and Bitbucket Data Center servers. Check the webhook repair at App Sync and the Bitbucket RBAC. Check the calls and the payload fields of Section 4.1.7, Section 4.2.9 and Section 4.5.10: the organizations, the discovery and the event maps. Section 4 marks these fields as inferences, and the fakes use the same fields. Check the job credential of [Section 5.5](05-execution.md) (ADR-032). With the default `platform.jobCredential: project-token`, the controller must make a token for the one project of each job, with an expiry of one day, and revoke it at the job end. A token create that the fake refuses must give `access-token-error`, with no change to the bot token. With `bot-token`, the job Secret must hold the bot user token. Both tokens must be in the `redact` list. | `pg` | M7 | FR-PLAT-009, FR-AUTH-005, FR-AUTH-008 |
 | IT-27 | Restore drill | Dump a seeded database with the excluded tables of [Section 3.8](03-data-model.md). Restore it. Start the controller with dispatch off. The counts must agree. CI runs it at each change; ET-16 is the restore test on h3xinfra. | `pg` | M6 | NFR-DATA-001, NFR-DATA-002 |
 
 ### 13.2.7 End-to-end tests on kind (KT)
 
 | ID | Test | Method and pass condition | Env | M | Requirements |
 | --- | --- | --- | --- | --- | --- |
-| KT-01 | Job lifecycle with the stub job image | Run the stub image with each exit code and log line of Section 5.9.3. Check the Pod, the Secret, the adoption, the cancel, the retry and the object count. | `kind` | M1 | FR-EXEC-001, FR-EXEC-002, FR-EXEC-003, FR-EXEC-004, FR-EXEC-012, FR-EXEC-016, FR-EXEC-019, FR-EXEC-020, FR-EXEC-026, FR-OPS-007, NFR-HA-004, NFR-ISO-002, NFR-SCALE-002, FR-EXEC-018, FR-OPS-012 |
-| KT-02 | Dispatcher caps, spread and `maxPending` | Use three labelled nodes. Check the caps and the start rate. Cordon one node. Then check the spread: with `nodeTaintsPolicy: Honor`, the two other nodes must take 2 jobs each, not 1 ([Section 10.2](10-operations.md)). Check the queue list of a pool and a Pod that stays `Pending`. | `kind` | M1 | FR-DISP-002, FR-DISP-004, FR-DISP-005, FR-DISP-007, FR-QUEUE-014, FR-QUEUE-015, NFR-SCALE-003 |
-| KT-03 | Wrapper with a fake CLI | Run the wrapper with a fake CLI. Check the DAD wait, the cache restore, the disk report, the uploads, `SIGTERM` and the upload rule of the cache. Check that the uploaded debug log and report show `**redacted**` for each line of the Secret key `redact`. Check that `RENOVATE_NODE_OPTIONS` reaches the CLI process as `NODE_OPTIONS` (Section 5.3.3). | `kind` | M1 | FR-EXEC-013, FR-EXEC-014, FR-EXEC-017, FR-DEPOT-005 |
+| KT-01 | Job lifecycle with the stub job image | Run the stub image with each exit code and log line of Section 5.9.3. Check the Pod, the Secret, the adoption, the cancel, the retry and the object count. Run the configuration check job of [Section 5.16](05-execution.md) with the stub image in the mode `validate`. Exit 0 must give `passed`, exit 1 must give `failed` with the message, and each other end of a Pod that ran must give `error` with its retries. A create that the quota or the API server refuses must keep the row `pending`, and the controller must try again. The Pod must have the name, the label and the Secret of Section 5.16, and no token. A restart with the same checksum and a `passed` row must start no new check. The adoption must watch a validate Pod with a `running` row and delete one without a row. | `kind` | M1 | FR-EXEC-001, FR-EXEC-002, FR-EXEC-003, FR-EXEC-004, FR-EXEC-012, FR-EXEC-016, FR-EXEC-019, FR-EXEC-020, FR-EXEC-026, FR-OPS-007, NFR-HA-004, NFR-ISO-002, NFR-SCALE-002, FR-EXEC-018, FR-OPS-012 |
+| KT-02 | Dispatcher caps, spread and `maxPending` | Use three labelled nodes. Check the caps and the start rate. Cordon one node. Then check the spread: with `nodeTaintsPolicy: Honor`, the two other nodes must take 2 jobs each, not 1 ([Section 10.2](10-operations.md)). Check the queue list of a pool and a Pod that stays `Pending`. Check the gate `config-check` ([Section 4.9](04-discovery-scheduling.md)): a pool must start no job while its check is `pending`, `running`, `failed` or `error`, and it must start jobs after `passed`. The other pools must continue. Fill the ResourceQuota. The API answer of a refused create must be `403` with the text `exceeded quota` ([Section 5.1](05-execution.md)). The controller must then release the claim: the row goes back to `pending`, `attempts` does not grow, the gate `quota` closes, and it opens when the quota has room. | `kind` | M1 | FR-DISP-002, FR-DISP-004, FR-DISP-005, FR-DISP-007, FR-QUEUE-014, FR-QUEUE-015, NFR-SCALE-003 |
+| KT-03 | Wrapper with a fake CLI | Run the wrapper with a fake CLI. Check the DAD wait, the cache restore, the disk report, the uploads, `SIGTERM` and the upload rule of the cache. In `kind`, a job Pod has no tentative address. The shell test of the wrapper (`images/job/test/wrapper_test.sh`) checks the DAD wait with a test copy of `/proc/net/if_inet6`: no wait without a tentative address, a wait until DAD ends, and the warning after 10 s. Check that the uploaded debug log and report show `**redacted**` for each line of the Secret key `redact`. Check that `RENOVATE_NODE_OPTIONS` reaches the CLI process as `NODE_OPTIONS` (Section 5.3.3). Check the run-time CA: the wrapper must write `/tmp/plumbline-ca-bundle.crt` from the system bundle and the Secret key `ca.crt`, and it must export the five CA names of [Section 5.3](05-execution.md) before its first connection. Its `curl` must complete the TLS handshake with the job API (ADR-027). | `kind` | M1 | FR-EXEC-013, FR-EXEC-014, FR-EXEC-017, FR-DEPOT-005 |
 | KT-04 | Live stdout capture | Print lines from the stub job. Each line must be in a stored chunk within 1 s (target). Check the replacement of the secret bytes. | `kind` | M1 | FR-EXEC-025 |
-| KT-05 | Browser tests of the Web UI | Drive a pinned headless browser. Check each screen, `Run job`, `Create/Rebase`, the live log, dark mode, the documentation link, the RBAC filter and the CSP. | `kind` | M4 | FR-UI-007, FR-UI-008, FR-UI-009, FR-UI-010, FR-UI-011, FR-UI-012, FR-UI-015 |
+| KT-05 | Browser tests of the Web UI | Drive a pinned headless browser. Check each screen, `Run job`, `Create/Rebase`, the live log, dark mode, the documentation link, the RBAC filter and the CSP. Check the sign-out in the modes `oidc` and `gateway`. The browser must follow the redirect to the identity provider (`form-action` of [Section 8.7](08-auth-rbac-ui.md)). | `kind` | M4 | FR-UI-007, FR-UI-008, FR-UI-009, FR-UI-010, FR-UI-011, FR-UI-012, FR-UI-015 |
 | KT-06 | Depot gates in kind | Stop the `depot-http` readiness: dispatch must hold. Restart `depot-kv`: the restart must lose only cache data, and the cold-L1 rule must apply. | `kind` | M2 | FR-DEPOT-012, FR-GOV-006, NFR-DATA-004 |
 | KT-07 | Controller failover in kind | Delete the leader Pod while stub jobs run. Restart both controllers. Restart the PostgreSQL container. Each job must keep its row, and the stub job Pods must continue. | `kind` | M1 | NFR-HA-001, NFR-HA-002, NFR-HA-003 |
 
@@ -303,8 +313,8 @@ Other sections name these checks with "verify", "check in M0" or "the M1 test".
 | CT-01 | Platform adapter conformance | Run one case list against each adapter with a fake platform server (Section 4.1). GitHub in M1, the other platforms in M7. | `pg` | M1 | FR-PLAT-001, FR-PLAT-003 |
 | CT-02 | Cron conformance list | Run the list of Section 4.4 against the parser. Compare each result with `croner`. The parser must refuse a form with a different result. | `go` | M0 | FR-SCHED-004, FR-SCHED-005 |
 | CT-03 | Repository filter vectors | Run the test vectors of `renovate/lib/util/string-match` against the Go filter. | `go` | M1 | FR-DISC-005 |
-| CT-04 | OpenAPI conformance | Run the method of Section 7.11 for the 35 operations in `ee` and `strict` mode against a seeded database. Each answer must match OA, except the listed differences. | `pg` | M3 | FR-API-001, FR-API-002, FR-API-004, FR-API-005, FR-API-006, FR-API-007, FR-API-010, FR-API-011, FR-API-012, FR-API-013, FR-API-014, FR-API-015, FR-API-016, FR-API-017, FR-API-018, FR-QUEUE-003, FR-QUEUE-004, FR-QUEUE-008, FR-QUEUE-009, FR-QUEUE-011, FR-QUEUE-012, FR-QUEUE-013, FR-SCHED-007, FR-SCHED-009, FR-RPT-004, FR-RPT-005, FR-RPT-006, FR-RPT-008, FR-RPT-009, FR-RPT-011, FR-RPT-013, FR-EXEC-021, FR-AUTH-002, FR-AUTH-011, FR-PKG-007, NFR-GITOPS-001, NFR-BRAND-003 |
-| CT-05 | Extension API conformance | Run the same method against the OpenAPI file of `/plumbline/v1/`. | `pg` | M3 | FR-API-020, FR-EXEC-026 |
+| CT-04 | OpenAPI conformance | Run the method of Section 7.11 in `ee` and `strict` mode against a seeded database. Each answer must match OA, except the listed differences. At the M3 exit, the test must pass for the 30 operations that exist at M3. At the M5 exit, it must pass for all 35 operations, with the 5 package operations of M5 (EE-117, EE-118, EE-135, EE-136, EE-137) (ADR-031). | `pg` | M3 | FR-API-001, FR-API-002, FR-API-004, FR-API-005, FR-API-006, FR-API-007, FR-API-010, FR-API-011, FR-API-012, FR-API-013, FR-API-014, FR-API-015, FR-API-016, FR-API-017, FR-API-018, FR-QUEUE-003, FR-QUEUE-004, FR-QUEUE-008, FR-QUEUE-009, FR-QUEUE-011, FR-QUEUE-012, FR-QUEUE-013, FR-SCHED-007, FR-SCHED-009, FR-RPT-004, FR-RPT-005, FR-RPT-006, FR-RPT-008, FR-RPT-009, FR-RPT-011, FR-RPT-013, FR-EXEC-021, FR-AUTH-002, FR-AUTH-011, FR-PKG-007, NFR-GITOPS-001, NFR-BRAND-003 |
+| CT-05 | Extension API conformance | Run the same method against the OpenAPI file of `/plumbline/v1/`. Compare the contract file `api/plumbline-v1.yaml` with the server ([Section 7.4](07-api-reporting-events.md)). | `pg` | M3 | FR-API-020, FR-EXEC-026 |
 | CT-06 | GraphQL conformance | Compare the introspection result with the MIT SDL files. Run the EE example queries. Check the limits. | `pg` | M5 | FR-PKG-003, FR-PKG-004, FR-PKG-005, FR-PKG-006 |
 | CT-07 | CLI contract at each CLI update | Check the report shape, the `Repository finished` line and the fixed keys for the new pin. Also check the list of global options that let code run. | `go` | M1 | FR-JOBCFG-001, FR-JOBCFG-003, FR-RPT-001, FR-EXEC-011 |
 | CT-08 | Conformance of the M1 System operations | Run the method of Section 7.11 for `getStatus`, `requestAppSync`, `enqueueRepoJob`, `getTaskQueue`, `getJobQueue`, `downloadJobLogs` and `getPrometheusMetrics`. | `pg` | M1 | FR-SCHED-007, FR-API-004, FR-API-013, FR-API-014, FR-API-019, FR-RPT-013, FR-QUEUE-003, FR-QUEUE-004 |
@@ -313,23 +323,23 @@ Other sections name these checks with "verify", "check in M0" or "the M1 test".
 
 | ID | Test | Method and pass condition | Env | M | Requirements |
 | --- | --- | --- | --- | --- | --- |
-| ET-01 | First run on a sandbox repository | Push to a sandbox repository. The webhook must give a job, a Kata VM and a pull request. Loki must have the job stdout with the job ID as a JSON field. | `h3x` | M1 | FR-PLAT-002, FR-HOOK-001, FR-EXEC-001, FR-EXEC-003, FR-OPS-016, NFR-ISO-001, NFR-OBS-002, FR-PLAT-006 |
+| ET-01 | First run on a sandbox repository | Push to a sandbox repository. The webhook must give a job, a Kata VM and a pull request. Loki must have the job stdout with the job ID as a JSON field. Before the job, the configuration check Pod of the pool must run as a Kata Pod and give `passed`. With a configuration that is not valid, `pool_check.message` must hold the output of the validator. Thus, the write to `/dev/termination-log` works in a Kata Pod with a read-only root (Section 5.16). The uploads of the job must arrive at the job API. Thus, the wrapper completes the TLS handshake with the run-time CA in a Kata Pod. | `h3x` | M1 | FR-PLAT-002, FR-HOOK-001, FR-EXEC-001, FR-EXEC-003, FR-OPS-016, NFR-ISO-001, NFR-OBS-002, FR-PLAT-006 |
 | ET-02 | Private GHCR lookup | Run a sandbox repository with a private `ghcr.io/coderpunch` dependency. The lookup must use the tenant host rule. | `h3x` | M1 | FR-JOBCFG-009 |
 | ET-03 | Automerge after `ci-ok` in a window | Open a patch update with `automergeSchedule`. A passed `ci-ok` must give an `automerge` job that merges inside the window. | `h3x` | M1 | FR-HOOK-005, FR-SCHED-012 |
 | ET-04 | Cancel of a live Kata job | Cancel a job through the extension API. The controller must revoke the token. The VM must stop, and the outcome must be `cancelled`. | `h3x` | M1 | FR-EXEC-008, FR-EXEC-026 |
 | ET-05 | Placement and caps on the Kata nodes | Start 8 jobs. At most 2 run on each node. Cordon one node: the cap must drop to 4. The controller must run on arm64 nodes. | `h3x` | M1 | FR-DISP-005, NFR-SEC-009, NFR-SCALE-003 |
-| ET-06 | Preset resolution | Run a repository that extends `github>mend/herodevs-replacements:all` and a preset in a private repository of the organization. | `h3x` | M1 | FR-JOBCFG-007, FR-JOBCFG-011 |
-| ET-07 | Depot path of a live job | Run two jobs of one tenant. The second must hit `depot-kv`, `depot-http` and `depot-state`. | `h3x` | M2 | FR-DEPOT-001, FR-DEPOT-004, NFR-RATE-004 |
+| ET-06 | Preset resolution | Run a repository that extends `github>mend/herodevs-replacements:all` and a preset in a private repository of the organization. The private repository is in `tenants[].presetRepositories` ([Section 5.5](05-execution.md)). | `h3x` | M1 | FR-JOBCFG-007, FR-JOBCFG-011 |
+| ET-07 | Depot path of a live job | Run two jobs of one tenant. The second must hit `depot-kv`, `depot-http` and `depot-state`. The job image has no CA of the deployment. Thus, the hits show the TLS handshake with the run-time CA for the CLI (`depot-kv`), a tool install of Containerbase and the `osv-offline` download (`depot-http`). Check one hit of each of the three clients in the metrics ([Section 11.8](11-security.md), ADR-027). ET-14 does the same for the Merge Confidence path. | `h3x` | M2 | FR-DEPOT-001, FR-DEPOT-004, NFR-RATE-004 |
 | ET-08 | Dashboard model | Compare the dashboard model of a sandbox repository (the map of [Section 7.6](07-api-reporting-events.md)) with its Dependency Dashboard issue. The 11 lists must be equal. | `h3x` | M3 | FR-RPT-007 |
 | ET-09 | RBAC with real GitHub tokens | Call the API with a fine-grained token and a classic token of a test user. Use one repository with `read` and one with `write`. | `h3x` | M3 | FR-AUTH-005, FR-AUTH-009 |
 | ET-10 | UI sign-in through the Gateway | Sign in through Envoy Gateway and Keycloak as a member and as a non-member of `k8s-admins`. Only the member gets the UI. | `h3x` | M4 | FR-UI-003, FR-UI-005, FR-UI-006 |
 | ET-11 | Configuration change and update order | Change one value. Apply layer 35. Then merge the `h3xinfra-apps` change. All roles must restart one after the other and report the same configuration hash in `plumbline_config_info`. Between the two steps, `PlumblineConfigMismatch` must not fire within its 1 h window ([Section 10.5](10-operations.md)). | `h3x` | M1 | FR-CFG-006, FR-OPS-025 |
 | ET-12 | Canary pool | Set a new job image digest on the canary pool. One canary job must pass before the default pool changes. | `h3x` | M2 | FR-OPS-026 |
 | ET-13 | `remediate` on a sandbox repository | Add a dependency with a known advisory of severity `HIGH`. A `remediate` job with priority 85 must open the fix pull request. | `h3x` | M5 | FR-SUB-002, FR-SUB-003 |
-| ET-14 | Merge Confidence through the proxy | Point the proxy to a stub Mend server in a test namespace. `matchConfidence` and the status check must work without a CLI change. | `h3x` | M5 | FR-SUB-010, FR-SUB-014 |
+| ET-14 | Merge Confidence through the proxy | Point the proxy to a stub Mend server in a test namespace. `matchConfidence` and the status check must work without a CLI change. The CLI must complete the TLS handshake with the path `/mc/` of `depot-http` with the run-time CA (ADR-027). | `h3x` | M5 | FR-SUB-010, FR-SUB-014 |
 | ET-15 | Backup of `plumbline-pg` | Run the layer 30 Job. The set must hold `plumbline` without the data of the excluded tables. | `h3x` | M2 | NFR-DATA-001 |
 | ET-16 | Restore test | Run the restore test of [Section 3.8.3](03-data-model.md) into a scratch database with dispatch off. The counts must agree. Run it in M6. After M6, run it each quarter (target). Record each run as the layer 30 records do. | `h3x` | M6 | NFR-DATA-002 |
-| ET-17 | Other platforms | Run one test instance for GitHub Enterprise Server, GitLab and Bitbucket Data Center. Check the short-lived job tokens first. | `h3x` | M7 | FR-PLAT-003, FR-PLAT-008, FR-PLAT-012, FR-AUTH-005, FR-OPS-005 |
+| ET-17 | Other platforms | Run one test instance for GitHub Enterprise Server, GitLab and Bitbucket Data Center. On GitLab and Bitbucket Data Center, a job must run with the default `platform.jobCredential: project-token` (ADR-032, [Section 5.5](05-execution.md)). The controller must make a GitLab project access token or a Bitbucket HTTP access token of the repository, for the one project and with an expiry of one day. The job must push with it. After the revoke at the job end, a push with the token must fail. The token must not work on a second project. Confirm the roles that the bot needs for this. Run one job with `bot-token` also. Compare the real calls and payload fields with Section 4.1.7, Section 4.2.9 and Section 4.5.10, which are inferences. Record each difference, and correct the adapter and the fakes of IT-26. | `h3x` | M7 | FR-PLAT-003, FR-PLAT-008, FR-PLAT-012, FR-AUTH-005, FR-OPS-005 |
 | ET-18 | GHE.com and GHES token mint | Install a test App on the GHES test instance of ET-17 and on a GHE.com enterprise with data residency. For each, the controller mints a token for one repository, a job pushes with it, and the revoke makes the next push fail. If the owner has no GHE.com enterprise, the record says so, and UT-23 is the only GHE.com test (OD-2). | `h3x` | M7 | FR-PLAT-003 |
 | ET-19 | Manual `depot-kv` purge | Run the manual purge of [Section 10.10.16](10-operations.md) on h3xinfra with a test prefix. Read the admin password from the Secret into `VALKEYCLI_AUTH`. The password must not be on the command line or in the shell history, and only the keys of the prefix must go. | `h3x` | M2 | FR-DEPOT-001 |
 
@@ -343,7 +353,7 @@ Other sections name these checks with "verify", "check in M0" or "the M1 test".
 | MT-04 | Dispatcher pass | Seed 10,000 `pending` entries. Time one pass. Target: below 1 s. | `pg` | M6 | NFR-PERF-005 |
 | MT-05 | EE list operations | Seed 10,000 repositories. Load the list operations. Target: p95 below 500 ms. | `pg` | M6 | NFR-PERF-006 |
 | MT-06 | `searchUsages` | Seed 1 million usages. Query with `first: 50`. Target: p95 below 1 s. | `pg` | M6 | NFR-PERF-007 |
-| MT-07 | Control-plane scale | Seed 5,000 repositories and 20 installations. Run 100 stub jobs on kind. Record the object counts and the database load. | `kind` | M6 | NFR-SCALE-001, NFR-SCALE-002 |
+| MT-07 | Control-plane scale | Seed 5,000 repositories and 20 installations. Run 100 stub jobs on kind. Record the object counts and the database load. Record the time of each lease renewal at 6 and at 50 active stub jobs that print log lines (RISK-24, [Section 3.4](03-data-model.md)). Each renewal must end before the leader steps down. | `kind` | M6 | NFR-SCALE-001, NFR-SCALE-002 |
 | MT-08 | Depot cycles Z, A and B | Run the plan of Section 6.10 as dry runs over the 7 repositories of stage 2 of [Section 12.9.2](12-h3xinfra-deployment.md). `warren` can join through a temporary assignment to `dryrun`. Compute the request ratios, the budget ratios, the L1 memory and the Docker Hub pulls. A dry run saves no repository cache, so MT-08 does not measure L3 (MT-13 does). | `h3x` | M2 | NFR-RATE-001, NFR-RATE-004, NFR-RATE-005, FR-DEPOT-013, NFR-OBS-004 |
 | MT-09 | Safe K | Raise the tenant cap from 1 to 6 during the normal schedules. The jobs must get no secondary-limit answer and no `Retry-After` of a host with a documented limit. Record the highest safe cap. | `h3x` | M2 | NFR-RATE-002, NFR-RATE-003, NFR-SCALE-004 |
 | MT-10 | Kata node capacity | Run the PromQL query of Section 5.12.4 before the pilot. Record the free memory and disk of each Kata node. | `h3x` | M1 | NFR-SCALE-004 |
@@ -385,7 +395,7 @@ The failover targets of [Section 10.1.1](10-operations.md) have these tests:
 
 ### 13.2.12 Security tests (ST)
 
-ST-01 to ST-19 are the rows with "New" of the table in [Section 11.14](11-security.md), in the same order. The other rows of that table are T5, T6, T12, T13, T14, V1, V3 and D4.
+ST-01 to ST-19 are the rows with "New" of the table in [Section 11.14](11-security.md), in the same order. The other rows of that table are T5, T6, T12, T13, T14, V1, V3, D4, SP-20 and IT-07.
 
 | ID | Test | Method and pass condition | Env | M | Requirements |
 | --- | --- | --- | --- | --- | --- |
@@ -395,16 +405,16 @@ ST-01 to ST-19 are the rows with "New" of the table in [Section 11.14](11-securi
 | ST-04 | Secrets at start | Start each role without a secret, with a secret shorter than 32 bytes, and with `abc123`, `renovate` or `renovate-api-secret`. Each role must refuse to start. | `go` | M1 | NFR-SEC-002, FR-AUTH-001 |
 | ST-05 | Gateway mode | Send a plain user header without a valid ID token. The answer must be `401`. Also send ID tokens with a wrong signature, issuer or audience. Send a token with an algorithm outside `ui.gateway.signingAlgorithms`, and a token that expired more than `ui.gateway.clockSkew` ago. Each must get `401` ([Section 8.5](08-auth-rbac-ui.md)). | `pg` | M4 | FR-UI-005 |
 | ST-06 | UI session | The cookies must have `HttpOnly`, `Secure` and `SameSite=Lax`. A `POST`, `PUT`, `PATCH` or `DELETE` under `/ui` or `/oauth` without the CSRF token must get `403`. The `Content-Security-Policy` header must have the values of [Section 8.7](08-auth-rbac-ui.md), and the pages must load no script from another origin. | `kind` | M4 | FR-UI-004, FR-UI-015 |
-| ST-07 | Admission policy | Create the exact Pod and one Pod for each refused rule, in the style of `tests/helm/test_gitops_pods.py`. The policy must refuse each Pod except the exact Pod. | `kind` | M1 | NFR-ISO-001, NFR-ISO-004, NFR-SEC-008, FR-EXEC-015, FR-EXEC-022, FR-OPS-019 |
+| ST-07 | Admission policy | Create the exact Pod and one Pod for each refused rule, in the style of `tests/helm/test_gitops_pods.py`. The policy must refuse each Pod except the exact Pod. Do the same for the exact validate Pod of [Section 5.16](05-execution.md) and for a validate Pod with another command, `env` or Secret. The test installs the policy from the chart `plumbline-job-namespace`. | `kind` | M1 | NFR-ISO-001, NFR-ISO-004, NFR-SEC-008, FR-EXEC-015, FR-EXEC-022, FR-OPS-019 |
 | ST-08 | Kubernetes RBAC | Run `kubectl auth can-i --as` for each ServiceAccount. Each one must have only the rights of Section 11.4.2. | `h3x` | M1 | NFR-SEC-005, NFR-OPS-004 |
-| ST-09 | Database grants | Use `ConnAs` of [Section 3.7.8](03-data-model.md) for each role. The webhook role and the controller role can read only the columns of `webhook_inbox` that Section 3.2.12 grants (`SELECT (delivery_id)`), never `payload`. The row-level security of [Section 3.2.12](03-data-model.md) must stop two writes of the API role. It cannot move a job out of `pending`. It cannot change the lease row `controller`. | `pg` | M1 | NFR-SEC-005 |
+| ST-09 | Database grants | Use `ConnAs` of [Section 3.7.8](03-data-model.md) for each role. The webhook role and the controller role can read only the columns of `webhook_inbox` that Section 3.2.12 grants (`SELECT (delivery_id)`), never `body`. The row-level security of [Section 3.2.12](03-data-model.md) must stop two writes of the API role. It cannot move a job out of `pending`. It cannot change the lease row `controller`. | `pg` | M1 | NFR-SEC-005 |
 | ST-10 | Network policy from a Kata job Pod | Probe the allowed targets and the LAN, node, Pod, Service and metadata addresses from a Kata job Pod. The allowed targets must connect, and the other addresses must time out. | `h3x` | M1 | NFR-ISO-003, FR-API-021, FR-EVT-008 |
 | ST-11 | Cross-tenant Valkey access | A job user of tenant A must get `NOPERM` on a key of tenant B. | `pg` | M2 | NFR-ISO-005 |
 | ST-12 | `depot-http` refusals | Ask for a host outside the allowlist, an internal address and a redirect to a host outside the allowlist. Each must get a refusal. | `pg` | M2 | FR-DEPOT-007 |
 | ST-13 | Job API scope | The token of job A must not read or write the cache of job B. An upload above the cap must get `413`. | `pg` | M1 | FR-API-022, FR-EXEC-006 |
 | ST-14 | Hostile report | Upload reports with wrong types and with data of another repository. The API must refuse them, and the stored data must not change. | `pg` | M3 | FR-RPT-001, NFR-SEC-001 |
 | ST-15 | Import boundary of the controller | A Go test must fail if the controller package imports the ingest or the webhook decoders. | `go` | M1 | NFR-SEC-001 |
-| ST-16 | Log redaction | A job prints its token, its Valkey password and its job API token. The stored chunks must show `**redacted**` in place of each value. The uploaded debug log and report must also show `**redacted**` for each value of the Secret key `redact` (Section 5.3.3). | `kind` | M1 | NFR-SEC-007, FR-EXEC-025 |
+| ST-16 | Log redaction | A job prints its token, its Valkey password (M2, [Section 6.3](06-depot.md)) and its job API token. The stored chunks must show `**redacted**` in place of each value. The uploaded debug log and report must also show `**redacted**` for each value of the Secret key `redact` (Section 5.3.3). | `kind` | M1 | NFR-SEC-007, FR-EXEC-025 |
 | ST-17 | TLS options and job `env` names | A client setting with `rejectUnauthorized: false` or a job `env` with `NODE_TLS_REJECT_UNAUTHORIZED` must stop the start. A pool `env` or a tenant `jobEnvFile` with each converted `RENOVATE_X_*` name of [Section 9.2](09-configuration.md), for example `RENOVATE_X_MERGE_CONFIDENCE_API_BASE_URL`, must also stop the start. | `go` | M1 | FR-JOBCFG-008, FR-OPS-015 |
 | ST-18 | Merge Confidence proxy | The proxy must refuse other paths and never forward the client `Authorization`. The Mend key must not be in a job Secret. | `pg` | M5 | FR-SUB-008, FR-SUB-009, NFR-SEC-006 |
 | ST-19 | Pool and queue rule | An API assignment of a repository to a queue of a command pool must get `409`. | `pg` | M3 | FR-JOBCFG-003, FR-QUEUE-011 |
@@ -413,15 +423,15 @@ ST-01 to ST-19 are the rows with "New" of the table in [Section 11.14](11-securi
 
 | ID | Test | Method and pass condition | Env | M | Requirements |
 | --- | --- | --- | --- | --- | --- |
-| DT-01 | Image build checks | In the CI of `coderpunch/plumbline`, check the base digest, the CA, the wrapper and the variables. Also check the labels, the user 12021, the license files and the attestation. | `img` | M1 | FR-EXEC-010, FR-EXEC-011, FR-OPS-016, FR-OPS-020, NFR-SEC-008, NFR-LIC-005 |
+| DT-01 | Image build checks | In the CI of `coderpunch/plumbline`, check the base digest, the wrapper and the variables. Also check the labels, the user 12021, the license files and the attestation. The image must have no CA of a deployment (ADR-027). The release workflow must refuse to push an image with the label `plumbline.h3x.cat/stub="true"` (ADR-035). Run the image with a test CA in the Secret key `ca.crt` against a local TLS test server and a local Valkey with TLS. The `curl` of the wrapper and the CLI client of `depot-kv` (Node.js, `rediss://`) must complete the TLS handshake. Without `ca.crt`, both must fail. At a deploy, the CI gates of `h3xinfra-private` and `h3xinfra-apps` must verify the attestation of each Plumbline image digest of the change. These are the controller image, each job image of `plumbline-config.yaml` and the images of `apps/plumbline` ([Section 11.10](11-security.md), [Section 12.2.6](12-h3xinfra-deployment.md), ADR-034). A digest without an attestation must fail the gate. | `img` | M1 | FR-EXEC-010, FR-EXEC-011, FR-OPS-016, FR-OPS-020, NFR-SEC-008, NFR-LIC-005 |
 | DT-02 | CLI version alignment | In the CI of `h3xinfra-private`, compare `RENOVATE_VERSION` with the version label of the default pool image. They must be equal (R8). | `tf` | M2 | FR-EXEC-011 |
 | DT-03 | Server-side dry run of the job Pod | Send the exact Pod with `--dry-run=server` to `plumbline-jobs` on h3xinfra. It must pass after the RuntimeClass and the toleration plugins. | `h3x` | M1 | FR-EXEC-001, NFR-ISO-001, NFR-ISO-004 |
-| DT-04 | Chart render tests | Render the chart for each role. Check the secret mounts, the security context and the checksum annotation. Check that no PDB and no shared PVC exist. Check the schema of the values. | `go` | M1 | FR-PLAT-005, FR-OPS-010, FR-OPS-019, FR-OPS-021, FR-OPS-022, FR-AUTH-012, FR-UI-001, FR-CFG-006, NFR-SEC-001, NFR-SEC-004, NFR-SEC-006, NFR-HA-005 |
-| DT-05 | `h3xinfra-apps` render and contract | Run `scripts/render.sh` and `scripts/check-apps.py` for `apps/plumbline`. Check the kinds, the route, the SealedSecrets and the Pod count. Only the `depot-http` Pod template may name the Secret `plumbline-mc-key` ([Section 12.4.2](12-h3xinfra-deployment.md)). `depot-kv` and `depot-http` must have the preferred node affinity away from `h3xinfra.io/kata-ci=true`. | `apps` | M1 | FR-HOOK-001, FR-OPS-004, FR-OPS-022, NFR-GITOPS-002, NFR-GITOPS-004, NFR-HA-005 |
-| DT-06 | Network policy renders | Render the policies of layer 35 and of `apps/plumbline`. Check each allowed peer and port against [Section 12.4.5](12-h3xinfra-deployment.md). Prometheus must reach TCP 9090 of each role. The `depot-http` egress on TCP 443 must be only the `toFQDNs` names of `depotHttp.egressHosts`, with `developer.mend.io`. | `tf` | M1 | FR-API-021, FR-EVT-008, NFR-ISO-003 |
+| DT-04 | Chart render tests | Render the chart for each role. Check the secret mounts, the security context and the checksum annotation. Check that no PDB and no shared PVC exist. The PVC rule covers the claims that the chart makes. The filesystem log store with `logStore.sharedVolume: true` uses a ReadWriteMany claim that exists (`api.logStoreClaim`). Check the schema of the values. Check that the chart value `controller.strategy` renders as the `strategy` of the controller Deployment, and that the default render has no `strategy` field. Render the chart `plumbline-job-namespace` also, and check its objects against Section 5.8, Section 5.12 and Section 5.16 ([Section 10.9](10-operations.md), ADR-027). | `go` | M1 | FR-PLAT-005, FR-OPS-010, FR-OPS-019, FR-OPS-021, FR-OPS-022, FR-AUTH-012, FR-UI-001, FR-CFG-006, NFR-SEC-001, NFR-SEC-004, NFR-SEC-006, NFR-HA-005 |
+| DT-05 | `h3xinfra-apps` render and contract | Run `scripts/render.sh` and `scripts/check-apps.py` for `apps/plumbline`. Check the kinds, the route, the SealedSecrets and the Pod count. Only the `depot-http` Pod template may name the Secret `plumbline-mc-key` ([Section 12.4.2](12-h3xinfra-deployment.md)). `depot-kv` and `depot-http` must have the preferred node affinity away from `h3xinfra.io/kata-ci=true`. In M1, the depot parts are off, and the checks of the depot Pods apply from M2. | `apps` | M1 | FR-HOOK-001, FR-OPS-004, FR-OPS-022, NFR-GITOPS-002, NFR-GITOPS-004, NFR-HA-005 |
+| DT-06 | Network policy renders | Render the policies of layer 35 and of `apps/plumbline`. Check each allowed peer and port against [Section 12.4.5](12-h3xinfra-deployment.md). Prometheus must reach TCP 9090 of each role. The `depot-http` egress on TCP 443 must be only the `toFQDNs` names of `depotHttp.egressHosts`, with `developer.mend.io`. The depot checks apply from M2, when `apps/plumbline` turns the depot on. The policy for validate Pods must deny all egress (Section 5.16). | `tf` | M1 | FR-API-021, FR-EVT-008, NFR-ISO-003 |
 | DT-07 | Layer `32-gitops` tests | Check the project `plumbline`, the AppProject kind list, the namespace labels and the quotas in `tests/helm/test_gitops.py` and `gitops.tftest.hcl`. | `tf` | M1 | NFR-GITOPS-002 |
-| DT-08 | Alert rule tests | Run `promtool test rules` for each alert of the PrometheusRule `plumbline` (Section 10.5), also `PlumblineDepotUpstreamErrors`, `PlumblineDepotKvEvictions`, `PlumblineEventsDropped` and `PlumblineConfigMismatch`. Run it also for each rule of the PrometheusRule `plumbline-ee-metric-names` (Section 10.4.8). Both render into the namespace `monitoring`. `PlumblineDepotHttpDown` reads `up{job="depot-http"}` (Section 10.5). Thus the render check also asserts the Service name `depot-http` and a ServiceMonitor without `jobLabel`. | `tf` | M1 | FR-HOOK-010, FR-QUEUE-015, FR-EXEC-019, FR-OPS-011, NFR-OBS-003 |
-| DT-09 | Layer `35-plumbline` tests | Run `terraform test` and `tests/terraform/test_plumbline_layer.py`. Check the objects of Section 12.2, the write-only data and the copies of the layer 34 values. Run `plumbline config check` on `plumbline-config.yaml` with the server image of `plumbline_image` ([Section 12.2.6](12-h3xinfra-deployment.md)). | `tf` | M1 | NFR-GITOPS-003, NFR-GITOPS-004, NFR-SEC-009, FR-CFG-006 |
+| DT-08 | Alert rule tests | Run `promtool test rules` for each alert of the PrometheusRule `plumbline` (Section 10.5), also `PlumblineDepotUpstreamErrors`, `PlumblineDepotKvEvictions`, `PlumblineEventsDropped` and `PlumblineConfigMismatch`. Run it also for each rule of the PrometheusRule `plumbline-ee-metric-names` (Section 10.4.8). Both render into the namespace `monitoring`. `PlumblineDepotHttpDown` reads `up{job="depot-http"}` (Section 10.5). Thus the render check also asserts the Service name `depot-http` and a ServiceMonitor without `jobLabel`. Test also `PlumblineConfigCheckFailed`, `PlumblineJobPodCreateDenied` and `PlumblineSuspectPush`, the rule group `plumbline-depot`, and a `plumbline_mc_proxy_requests_total` series that starts with the value 1. The rule group `plumbline-job-resources` is an M2 deliverable. Thus, its tests apply from M2. | `tf` | M1 | FR-HOOK-010, FR-QUEUE-015, FR-EXEC-019, FR-OPS-011, NFR-OBS-003 |
+| DT-09 | Layer `35-plumbline` tests | Run `terraform test` and `tests/terraform/test_plumbline_layer.py`. Check the objects of Section 12.2, the write-only data and the copies of the layer 34 values. Run `plumbline config check` on `plumbline-config.yaml` with the server image of `plumbline_image` ([Section 12.2.6](12-h3xinfra-deployment.md)). Check that the objects of `plumbline-jobs` are the rendered output of the chart `plumbline-job-namespace`. Check that the controller release sets `controller.strategy` to `maxSurge: 0` and `maxUnavailable: 1` (Section 12.2.8). Check that the ConfigMap `plumbline-ca` has the layer file `plumbline-ca.crt`. Run the attestation check of DT-01 for the controller image and each job image. | `tf` | M1 | NFR-GITOPS-003, NFR-GITOPS-004, NFR-SEC-009, FR-CFG-006 |
 | DT-10 | Layers 22 and 30 tests | Check that the CNPG PodMonitor lists `plumbline-system`. Check the backup target `plumbline` ([Section 12.7.5](12-h3xinfra-deployment.md)): the Pod allowlist `plumbline-pg-1` to `plumbline-pg-3` and the Secret `plumbline-pg-migrate`. Check `--exclude-table-data` for `job_log_chunk`, `job_artifact_part` and `repo_cache`. | `tf` | M2 | NFR-DATA-001 |
 | DT-11 | Renovate rules of the deployment | Check that no `renovate.json` automerges a `ghcr.io/coderpunch/plumbline` or `plumbline-job` digest. | `tf` | M2 | FR-OPS-026 |
 
@@ -431,7 +441,7 @@ ST-01 to ST-19 are the rows with "New" of the table in [Section 11.14](11-securi
 | --- | --- | --- | --- | --- | --- |
 | IN-01 | Scope and shape | Check one binary, one server image, one chart, one YAML file, no CRD and PostgreSQL only. | `rev` | M1 | NFR-OPS-001, FR-OPS-008 |
 | IN-02 | Runbooks and the TLS example | Check one runbook for each row of the failure table of Section 10.1 and the cert-manager example. | `rev` | M6 | NFR-OPS-005, FR-OPS-018 |
-| IN-03 | GitHub App registration | Compare the App settings with Section 12.8: permissions, events, name and bot login. | `rev` | M1 | FR-PLAT-006, NFR-BRAND-002 |
+| IN-03 | GitHub App registration | Compare the App settings with Section 12.8: permissions, events, name and bot login. For each repository of the installation, check the ruleset with the code owner review and the `CODEOWNERS` file of Section 12.8.3. Do this check again each time a repository joins the installation (ADR-034). | `rev` | M1 | FR-PLAT-006, NFR-BRAND-002 |
 | IN-04 | API version policy | Check each change of the REST API and the Package API against SemVer and the beta rule. | `rev` | M3 | FR-API-009, FR-PKG-008 |
 | IN-05 | Release policy | Check the OCI chart on GHCR, the equal chart and application versions, and SemVer tags. | `rev` | M1 | FR-OPS-023, FR-OPS-024 |
 | IN-06 | Simplicity review | The owner checks that the automation is plain and uses schema checks, not large validator programs. | `rev` | M1 | NFR-OPS-002 |
@@ -463,7 +473,7 @@ Other sections name a rule and say that "Section 13 gives the test". This table 
 | Restore test: M6, then each quarter (target) | [Section 3.8.3](03-data-model.md), [Section 10.8.3](10-operations.md) | IT-27, ET-16 | NFR-DATA-002 |
 | The 19 new security tests | [Section 11.14](11-security.md) | ST-01 to ST-19, in the order of Section 11.14 | Section 13.2.12 |
 | HA and failover targets | [Section 10.1.1](10-operations.md) | XT-01, XT-02, XT-03, XT-07, XT-10, XT-11 (map in Section 13.2.11) | NFR-HA-001, NFR-HA-002, NFR-HA-003 |
-| OpenAPI conformance run (35 operations, `ee` and `strict`) | [Section 7.11](07-api-reporting-events.md) | CT-04; CT-08 for the M1 subset; CT-05 for the extension API | FR-API-001, FR-API-002 |
+| OpenAPI conformance run (`ee` and `strict`; 30 operations at M3, all 35 at M5) | [Section 7.11](07-api-reporting-events.md) | CT-04; CT-08 for the M1 subset; CT-05 for the extension API | FR-API-001, FR-API-002 |
 | Result ingest | [Section 7.6](07-api-reporting-events.md) | IT-16, UT-13, ST-14 | FR-RPT-001, FR-RPT-003 |
 | Dashboard map | Section 7.6 | UT-13, ET-08 | FR-RPT-007 |
 | Event sinks | [Section 7.9](07-api-reporting-events.md) | UT-15, IT-20, IT-21, XT-09 | FR-EVT-003, FR-EVT-004, FR-EVT-005 |
@@ -487,8 +497,14 @@ Other sections name a rule and say that "Section 13 gives the test". This table 
 | V1 to V3 | Section 6.2, [Section 6.3](06-depot.md) | V1, V2, V3 | Section 13.2.3 |
 | GHE.com and GHES token mint (OD-2) | [Section 4.1.3](04-discovery-scheduling.md) | UT-23, ET-18 | FR-PLAT-003 |
 | `dryRun: full` pool key | [Section 12.9.3](12-h3xinfra-deployment.md) | SP-17 | FR-QUEUE-014 |
+| Configuration check job and the gate `config-check` | [Section 5.16](05-execution.md), [Section 4.9](04-discovery-scheduling.md) | KT-01, KT-02, ST-07 | Section 13.2.7, Section 13.2.12 |
+| Run-time CA of the job and the TLS handshake of each client | [Section 5.3](05-execution.md), [Section 11.8](11-security.md) | UT-06, KT-03, DT-01 and ET-01 (M1: the job API and the `depot-kv` client); ET-07 (M2: the `depot-http` clients); ET-14 (M5: the Merge Confidence path) | FR-OPS-016 |
+| Attestation check at a deploy | [Section 11.10](11-security.md), [Section 12.2.6](12-h3xinfra-deployment.md) | DT-01, DT-09 | NFR-SEC-008 |
+| Workflow change against the `ci-ok` ruleset (TM-28) | [Section 11.5](11-security.md), Section 11.7 | SP-20 | NFR-SEC-003 |
+| Permission lookup with a user token | [Section 8.4](08-auth-rbac-ui.md) | SP-21 | FR-AUTH-007 |
+| Lease renewal time under load (RISK-24) | [Section 3.4](03-data-model.md) | MT-07 | NFR-SCALE-001 |
 
-Sources: r3 §7; P3 §10.6; ADR-009; OD-2; design.md Part D.0, Part F; renovate/lib/config/validation-helpers/utils.ts:L36-L58; renovate/lib/util/http/rate-limits.ts:L98-L105; prototype:internal/config/config_test.go:L109-L116, L182-L183; https://docs.k3s.io/upgrades/killall (accessed 2026-11-28); Section 3.2.12, Section 3.3, Section 3.4, Section 3.7, Section 3.8.3, Section 4.1.3, Section 4.4, Section 4.5, Section 4.11, Section 5.15, Section 6.6, Section 6.7, Section 6.10, Section 6.12, Section 7.5, Section 7.6, Section 7.9, Section 7.11, Section 8.4, Section 8.5, Section 8.7, Section 9.8, Section 10.1, Section 10.5, Section 11.14, Section 12.
+Sources: r3 §7; P3 §10.6; ADR-009, ADR-025, ADR-026, ADR-027, ADR-031, ADR-032, ADR-033, ADR-034, ADR-035; OD-2; Section 3.3.14, Section 4.1.7, Section 4.2, Section 4.2.9, Section 4.5.10, Section 5.1, Section 11.8, Section 12.8; Section 5.3, Section 5.5, Section 5.16, Section 8.6, Section 10.9, Section 11.7, Section 11.10; design.md Part D.0, Part F; renovate/lib/config/validation-helpers/utils.ts:L36-L58; renovate/lib/util/http/rate-limits.ts:L98-L105; prototype:internal/config/config_test.go:L109-L116, L182-L183; https://docs.k3s.io/upgrades/killall (accessed 2026-11-28); Section 3.2.12, Section 3.3, Section 3.4, Section 3.7, Section 3.8.3, Section 4.1.3, Section 4.4, Section 4.5, Section 4.11, Section 5.15, Section 6.6, Section 6.7, Section 6.10, Section 6.12, Section 7.5, Section 7.6, Section 7.9, Section 7.11, Section 8.4, Section 8.5, Section 8.7, Section 9.8, Section 10.1, Section 10.5, Section 11.14, Section 12.
 
 ## 13.3 Acceptance criteria
 
@@ -498,7 +514,7 @@ The owner accepts a requirement at the exit of its milestone (column M of Sectio
 
 | Kind | Rule |
 | --- | --- |
-| `pass` | Each listed test passes its condition of Section 13.2. |
+| `pass` | Each listed test that is due at this milestone or earlier (column M of Section 13.2) passes its condition of Section 13.2. |
 | `target` | The listed tests ran, and the milestone record has the measured value. The value meets the target of [Section 1.4](01-requirements.md), or the owner accepts the measured value in the record. |
 | `measure` | The listed tests ran, and the record has the value. The owner set the value that depends on it (Section 13.3.2). |
 | `review` | The owner checked the items of each listed IN test and signed the record. |
@@ -509,6 +525,8 @@ More rules:
 - Each test with the environment `go`, `pg`, `kind`, `img`, `tf` or `apps` runs again in CI at each later change. Thus, a later milestone cannot break an earlier requirement without a failed check.
 - An `h3x` test runs again when a change touches its component, and at the exit of M6.
 - A requirement of a later milestone can have a test of an earlier milestone. The owner accepts the requirement only at its own milestone.
+- A requirement can also have a test of a later milestone (ADR-031). The owner accepts the requirement at its own milestone with the listed tests that are due then. Each requirement has one or more such tests. A later test must pass at its own milestone. If it fails there, the requirement goes back to open, and the milestone of the test cannot exit until a fix passes.
+- The same rule applies to the kinds `target`, `measure` and `review`.
 - A target that the measured value misses blocks the milestone exit, until the owner accepts the value or a fix meets the target.
 
 ### 13.3.2 Values that a measurement sets
@@ -525,18 +543,20 @@ More rules:
 | The RuntimeClass overhead and the quota sums | `500m`, `640Mi` | T8 | [Section 12.6](12-h3xinfra-deployment.md) |
 | The size classes and `pools[].jobTimeoutMinutes` | Section 5.6; 50 min in each coderpunch pool (the product default of `limits.jobTimeoutMinutes` is 30 min) | T9 | Section 5.6, Section 12.10 |
 | The upload caps | 128Mi log, 16Mi report, 32Mi repository cache (`depot.state.maxBytes`) | T10, MT-12 | [Section 7.5](07-api-reporting-events.md) |
-| Extra writable volumes | None | T12 | Section 5.2 |
+| Symlinks into `/tmp` for paths that a package manager still writes | None. No new volume. | T12 | Section 5.2 |
 | The permission list; the second token for presets | Section 5.5.2 | T13 | Section 5.5 |
 | `depot.kv.jobCommands` | None | V1 | [Section 6.3](06-depot.md) |
 | The fail-open rule for `depot-kv` | Section 6.9 | V2 | Section 6.9 |
 | `depot-kv` `maxmemory`; the `depot-http` volume and store sizes | 1gb; 20Gi and 16Gi | MT-08, D2 | Section 6.2, Section 6.6 |
-| The acceptance ratio ρ of `NFR-RATE-001` | None: the owner sets it after the first measurement (P1 §8.3 G7) | MT-08 | Section 6.10 |
+| The acceptance ratio ρ of `NFR-RATE-001` | 0.5 (initial): a warm run makes at most half of the upstream requests of a cold run. The owner tunes it after MT-08 (P1 §8.3 G7). | MT-08 | Section 6.10 |
 | A Docker Hub credential | None | MT-08 (a `429` answer) | Section 12.9.6 |
 | The GHCR token in the VM | Present | SP-03 | Section 12.9.6 |
+| The rule against a workflow change that makes `ci-ok` pass | The ruleset with the code owner review and the `CODEOWNERS` file of Section 12.8 (ADR-034). SP-20 confirms the control. | SP-20 | [Section 11.5](11-security.md) |
+| The permission lookup method of the GitHub RBAC | Section 8.4 | SP-21 | [Section 8.4](08-auth-rbac-ui.md) |
 | The caps: cluster, node, tenant, start rate | 6, 2, 2, 2 for each minute (Q16) | T8, T9, MT-09 | Section 5.12.2 |
 | The Go module mirror of Phase 1b | Not built | SP-04 | Section 6.11 |
 | Fractional `maxRequestsPerSecond` values | Integers only | SP-19 | Section 6.7 |
-| The OSV URL rewrite | None | SP-05 | Section 6.8 |
+| The OSV URL rewrite | None | SP-05 | Section 6.6, Section 6.8 |
 | The cron parser and the forms it accepts | `netresearch/go-cron` v0.19.0 (candidate) | CT-02 | [Section 4.4](04-discovery-scheduling.md) |
 | The OpenAPI validator library | None | SP-15 | [Section 7.11](07-api-reporting-events.md) |
 | The resources of the control-plane Pods | Section 12.2.8, Section 12.4.2 | M1 pilot metrics, MT-10 | Section 12.4.2 |
@@ -555,20 +575,32 @@ The script `coverage.py` checks this section against the requirements file and S
 6. Each test ID in the index of Section 13.2.15 exists in the catalogue.
 7. ST-01 to ST-19 are the "New" rows of the table of [Section 11.14](11-security.md), with the same names and in the same order.
 
-The result of the last run (2026-11-28, after the addition of the tests MT-13, XT-12 and ET-19) is this:
+The repository has the structure check `tools/spec_check.py` (ADR-028). Run it with `python3 tools/spec_check.py` from the repository root. It checks the headings, the section references, the links, the ID families, the "Sources:" lines and the parity counts. For this section, it makes three checks. Each FR and NFR of Section 1 has a mention here. No file cites a requirement that does not exist. Each cited test ID has a row here. Thus, it does the work of checks 2 and 6 and a part of check 1. It does not do checks 3, 4, 5 and 7.
+
+The repository has `tools/coverage.py` (Section 13.4.2). It makes the checks that `tools/spec_check.py` does not do: checks 1, 3, 4, 5 and 7, and check 8 below. Run it with `python3 -I tools/coverage.py` from the repository root. The CI job `spec` runs it and its tests `tools/coverage_test.py` at each change.
+
+These scripts ran on 2026-11-28 and 2026-11-30:
+
+- `coverage.py` ran last before the review changes, after the addition of the tests MT-13, XT-12 and ET-19. It gave 196 tests, 74 test IDs in the index and 0 failed checks.
+- The review changes (ADR-031) then added SP-20 and SP-21, moved tests and requirements between milestones and added eight test IDs to the index. `coverage.py` did not run after these changes.
+- `tools/spec_check.py` ran after the review changes.
+- A separate count, not `coverage.py`, gave the values below for checks 1, 2, 4, 5, 6, 7 and 8 after the review changes. Check 3 has no new run. The line for it keeps the result of the last `coverage.py` run.
+- `tools/coverage.py` ran on 2026-11-30, after the M1 changes of 2026-11-29 and 2026-11-30. It gave 324 of 324 for checks 1, 3, 4 and 8, the kept IDs present, 19 security tests equal to ST-01 to ST-19 in order, and 0 failed checks.
 
 ```text
 requirements in Section 1: 324 (260 FR, 64 NFR)
-tests in the catalogue: 196
+tests in the catalogue: 198
 requirements with one or more tests: 324 of 324
 requirements with a test at their verification level: 324 of 324
 requirements in the matrix, equal to the catalogue: 324 of 324
 tests per requirement: minimum 1, maximum 6
 kept IDs T1 to T14, V1 to V3, D1 to D4: present
-test IDs in the index of Section 13.2.15: 74, all in the catalogue: yes
+test IDs in the index of Section 13.2.15: 82, all in the catalogue: yes
 new security tests of Section 11.14: 19, equal to ST-01 to ST-19 in order: yes
 failed checks: 0
 ```
+
+ADR-031 adds check 8 to `tools/coverage.py`: each requirement has one or more listed tests that are due at its milestone or earlier. The separate count of 2026-11-28 gave 324 of 324.
 
 ### 13.3.4 Requirement matrix
 
@@ -713,7 +745,7 @@ Each row gives the milestone of the requirement, its kind (Section 13.3.1) and i
 | FR-JOBCFG-005 | M1 | pass | IT-11 |
 | FR-JOBCFG-006 | M1 | pass | IT-11 |
 | FR-JOBCFG-007 | M1 | pass | T13, ET-06 |
-| FR-JOBCFG-008 | M6 | pass | UT-01, ST-17 |
+| FR-JOBCFG-008 | M4 | pass | UT-01, ST-17 |
 | FR-JOBCFG-009 | M1 | pass | SP-03, UT-06, IT-11, ET-02 |
 | FR-JOBCFG-010 | M1 | pass | UT-06 |
 | FR-JOBCFG-011 | M1 | pass | T13, ET-06 |
@@ -753,7 +785,7 @@ Each row gives the milestone of the requirement, its kind (Section 13.3.1) and i
 
 | Requirement | M | Kind | Tests |
 | --- | --- | --- | --- |
-| FR-API-001 | M3 | pass | CT-04 |
+| FR-API-001 | M5 | pass | CT-04 |
 | FR-API-002 | M3 | pass | SP-15, CT-04 |
 | FR-API-003 | M1 | pass | UT-01 |
 | FR-API-004 | M1 | pass | CT-04, CT-08 |
@@ -836,7 +868,7 @@ Each row gives the milestone of the requirement, its kind (Section 13.3.1) and i
 | FR-AUTH-004 | M3 | pass | UT-11, IT-22 |
 | FR-AUTH-005 | M7 | pass | IT-22, IT-26, ET-09, ET-17 |
 | FR-AUTH-006 | M3 | pass | UT-11 |
-| FR-AUTH-007 | M3 | pass | SP-13, UT-11 |
+| FR-AUTH-007 | M3 | pass | SP-13, SP-21, UT-11 |
 | FR-AUTH-008 | M7 | pass | UT-11, IT-26 |
 | FR-AUTH-009 | M3 | pass | IT-22, ET-09 |
 | FR-AUTH-010 | M3 | pass | UT-11 |
@@ -892,10 +924,10 @@ Each row gives the milestone of the requirement, its kind (Section 13.3.1) and i
 | FR-OPS-009 | M1 | pass | UT-09 |
 | FR-OPS-010 | M1 | pass | IT-15, DT-04 |
 | FR-OPS-011 | M1 | pass | UT-21, DT-08 |
-| FR-OPS-012 | M1 | pass | T8, T9, KT-01 |
-| FR-OPS-013 | M6 | pass | UT-22 |
-| FR-OPS-014 | M6 | pass | UT-22 |
-| FR-OPS-015 | M6 | pass | UT-22, ST-17 |
+| FR-OPS-012 | M2 | pass | T8, T9, KT-01 |
+| FR-OPS-013 | M4 | pass | UT-22 |
+| FR-OPS-014 | M4 | pass | UT-22 |
+| FR-OPS-015 | M4 | pass | UT-22, ST-17 |
 | FR-OPS-016 | M1 | pass | IT-09, ET-01, DT-01 |
 | FR-OPS-017 | M4 | pass | UT-22, IT-23 |
 | FR-OPS-018 | M6 | review | IN-02 |
@@ -935,7 +967,7 @@ Each row gives the milestone of the requirement, its kind (Section 13.3.1) and i
 | --- | --- | --- | --- |
 | NFR-SEC-001 | M1 | pass | ST-14, ST-15, DT-04 |
 | NFR-SEC-002 | M1 | pass | UT-01, ST-04 |
-| NFR-SEC-003 | M2 | pass | T13, T14, V1, IT-09, IT-12 |
+| NFR-SEC-003 | M2 | pass | T13, T14, V1, SP-20, IT-09, IT-12 |
 | NFR-SEC-004 | M4 | pass | IT-23, DT-04 |
 | NFR-SEC-005 | M1 | pass | IT-07, ST-08, ST-09 |
 | NFR-SEC-006 | M5 | pass | IT-10, ST-18, DT-04 |
@@ -1058,7 +1090,7 @@ Each row gives the milestone of the requirement, its kind (Section 13.3.1) and i
 | NFR-DOC-002 | M6 | review | IN-13 |
 | NFR-DOC-003 | M6 | review | IN-14 |
 
-Sources: P1 §8.3 (G7); design.md Part E.1; owner-decisions.md (Q16); Section 1.3, Section 1.4, Section 4.4, Section 5.1 to Section 5.12, Section 6.2 to Section 6.11, Section 7.5, Section 7.11, Section 11.14, Section 12.6, Section 12.9, Section 12.10; script `evidence/2026-11-28-plumbline-design/tools/coverage.py` (the durable copy of `scratchpad/plumbline/reconcile/F5/coverage.py`, which adds checks 6 and 7 to `scratchpad/plumbline/write/deployment-testing/coverage.py`).
+Sources: P1 §8.3 (G7); design.md Part E.1; owner-decisions.md (Q16); ADR-028, ADR-031; Section 1.3, Section 1.4, Section 4.4, Section 5.1 to Section 5.12, Section 6.2 to Section 6.11, Section 7.5, Section 7.11, Section 11.14, Section 12.6, Section 12.9, Section 12.10; script `evidence/2026-11-28-plumbline-design/tools/coverage.py` (the durable copy of `scratchpad/plumbline/reconcile/F5/coverage.py`, which adds checks 6 and 7 to `scratchpad/plumbline/write/deployment-testing/coverage.py`).
 
 ## 13.4 Milestones M0 to M7
 
@@ -1073,15 +1105,23 @@ No source gives a new estimate for these changes. Thus, the table keeps the valu
 
 | M | Goal | Requirements accepted | Tests first due | Estimate (person-weeks) | Cumulative |
 | --- | --- | --- | --- | --- | --- |
-| M0 | Measurements and spikes | 1 | 25 | 2 (1.5 to 3) | 2 |
-| M1 | Core run path for GitHub.com; pilot on one repository | 169 | 77 | 8 (7 to 10) | 10 |
-| M2 | Depot and rate governance; cut-over of the 8 repositories | 38 | 30 | 5 (4 to 6) | 15 |
-| M3 | EE API completion, RBAC, reports | 40 | 14 | 6 (5 to 7) | 21 |
-| M4 | Web UI | 17 | 5 | 5 (4 to 6) | 26 |
-| M5 | Package index, GraphQL, events, OSV `remediate`, Merge Confidence pass-through | 34 | 18 | 7.5 (6 to 9) | 33.5 |
-| M6 | Hardening | 18 | 23 | 3.5 (3 to 4) | 37 |
+| M0 | Measurements and spikes | 1 | 26 | 2 (1.5 to 3) | 2 |
+| M1 | Core run path for GitHub.com; pilot on one repository | 168 | 76 | 8 (7 to 10) | 10 |
+| M2 | Depot and rate governance; cut-over of the 8 repositories | 39 | 32 | 5 (4 to 6) | 15 |
+| M3 | EE API completion, RBAC, reports | 39 | 14 | 6 (5 to 7) | 21 |
+| M4 | Web UI and the TLS options | 21 | 6 | 5 (4 to 6) | 26 |
+| M5 | Package index, GraphQL, events, OSV `remediate`, Merge Confidence pass-through | 35 | 18 | 7.5 (6 to 9) | 33.5 |
+| M6 | Hardening | 14 | 22 | 3.5 (3 to 4) | 37 |
 | M7 | Other EE platforms; GHE.com and GHES acceptance (OD-2) | 7 | 4 | 7 (6 to 8) | 44 |
-| | **Total** | **324** | **196** | **44 (36.5 to 53)** | |
+| | **Total** | **324** | **198** | **44 (36.5 to 53)** | |
+
+The columns have these meanings (ADR-031):
+
+- "Requirements accepted" counts the requirements with this milestone in column M of Section 13.3.4. The owner accepts each one with its tests that are due at this milestone or earlier (Section 13.3.1).
+- 37 of the 324 requirements also list a test of a later milestone: 31 of M1, 4 of M2, 1 of M3 and 1 of M5. Their acceptance stays open to that test. If the test fails at its own milestone, the requirement goes back to open.
+- "Tests first due" counts the tests with this milestone in column M of Section 13.2.
+
+ADR-031 moved requirements and tests between the milestones. No source gives a new estimate for these moves. Thus, the estimates do not change. The TLS options moved from M6 to M4 without a change of the two estimates. (Inference: this work is small.)
 
 The cut-over comes after M0 to M2, at approximately 15 person-weeks (Estimate). M0, M1 and M2 come in this order. M3 must come before M4, because the UI shows the RBAC view. M5 needs M3. Parts of M6 can come after each milestone (P2 §12). M7 needs M3, because it adds the Bitbucket RBAC.
 
@@ -1098,9 +1138,14 @@ The full lists of tests and requirements are in Section 13.2 (column M) and Sect
 Deliverables:
 
 - The private repository `coderpunch/plumbline` with the MIT license, `THIRD_PARTY_NOTICES.md` and CI (Q11, Q12, ADR-018). The owner adds it to the runner group `h3xinfra` ([Section 12.8.4](12-h3xinfra-deployment.md)).
-- The port of `internal/ghapp`, `internal/httpx` and `internal/dbtest` (OD-1). A small tool mints a token for one repository for T13 and T14.
-- The stub job image and the first job image.
-- The GitHub App `coderpunch-plumbline`, installed only on the sandbox repositories (Section 12.8.2).
+- The build inputs in the repository (ADR-028):
+  - The vendored Mend files in `third_party/mend/`, from `renovate-ce-ee` at `e0b0aba1cf7c`: `openapi-enterprise.yaml`, `packages.graphql`, `repository-packages.graphql`, `package-api.md`, `events.md`, the MIT `LICENSE` and the file `SOURCE` with the commit and the SHA-256 of each file. The generators and the conformance tests read only these copies ([Section 7.11](07-api-reporting-events.md)). The files are in the repository since Draft 0.2. M0 checks their SHA-256 values against `SOURCE`.
+  - The script `tools/coverage.py`, with the checks of Section 13.3.3 that `tools/spec_check.py` does not do. The style checker `ste_check.py` and `STYLE.md` stay in the `h3xinfra` repository. The product repository links to them and has no copy. IN-12 uses the checker from there.
+  - The port needs the prototype checkout of the owner at `9a1b608` as an input ([Section 2.8](02-architecture.md)).
+- The port of `internal/ghapp`, `internal/httpx` and `internal/dbtest` (OD-1). A small tool mints a token for one repository for T13, T14 and SP-20.
+- The comparison of the package-file pattern table and of list D of [Section 4.5](04-discovery-scheduling.md) with the prototype and the mogenius code. An ADR records each difference (ADR-028).
+- The stub job image and the first job image. The job image has no CA of a deployment, so its build needs no CA ([Section 11.8](11-security.md), ADR-027). The stub job API of T3 (Section 13.1.3).
+- The GitHub App `coderpunch-plumbline`, installed only on the sandbox repositories (Section 12.8.2). Before this step, the owner confirms or changes the placeholder names of [Section 12](12-h3xinfra-deployment.md).
 - Layer `35-plumbline` with `spike_enabled = true` and only the namespace `plumbline-spike`.
 - The cron conformance list, the OpenAPI harness and the choice of the validator (CT-02, SP-15).
 
@@ -1113,7 +1158,9 @@ Exit criteria:
   - The `allowlist` profile (T6).
   - The GHCR token in the VM (SP-03).
   - The Go module mirror (SP-04).
-- `NFR-PERF-004` has its target from T1.
+  - The preset token of `tenants[].presetRepositories` (T13, with the fallback of Section 13.2.2).
+  - The ruleset with the code owner review for the workflow files: SP-20 confirmed it, or a new ADR decided ([Section 11.5](11-security.md)).
+- `NFR-PERF-004` has its target from T1. If the owner does not accept the start time, the warm pool needs a new ADR and a design task before the M1 exit (Section 13.2.2).
 
 Estimate: 2 person-weeks (1.5 to 3).
 
@@ -1123,19 +1170,22 @@ Deliverables (design.md Part D.0, with the ports of OD-1):
 
 - The configuration loader and its schema; the PostgreSQL schema and the migrations; the leader lease and the fire records; App Sync.
 - The queue with the enqueue, the follow-up, the debounce and the claim (the queue SQL of the prototype); HOT, COLD, CAPPED and ALL.
-- The webhook intake and the event map (the webhook map of the prototype); the dispatcher with its caps.
+- The webhook intake and the event map (the webhook map of the prototype); the dispatcher with its caps. The inbox map has the suspect push rule with the counter `plumbline_suspect_push_total` and the alert `PlumblineSuspectPush` ([Section 11.5](11-security.md), ADR-034).
 - The token mint and revoke; the job image and the wrapper; the Pod and Secret life, the adoption and the cancel.
-- The job API with all paths of [Section 7.5](07-api-reporting-events.md); the status map; the logs (store `postgres`); the live capture.
+- The configuration check job and the gate `config-check` ([Section 5.16](05-execution.md), ADR-025).
+- The job API with all paths of [Section 7.5](07-api-reporting-events.md); the status map; the logs (stores `postgres` and `filesystem`); the live capture. IT-17 tests the `filesystem` store with the `s3` store in M3, under the rule of Section 13.3.1.
 - The code of the repository cache paths `GET` and `PUT /job/v1/repo-cache` and of the cache restore and upload in the wrapper. The CI tests IT-09 and KT-03 check this code in M1. On h3xinfra, the M1 file sets `depot.state.enabled: false` ([Section 12.10](12-h3xinfra-deployment.md)). Thus, the jobs of M1 run without a stored repository cache. M2 turns `depot-state` on (Section 13.4.4).
 - The minimal System API: status, sync, job add and queue, tasks, logs. The metrics of all roles.
-- Layer `32-gitops` changes, layer `35-plumbline` without the depot, `apps/plumbline` with `depotKv` and `depotHttp` off, and the admission policy.
+- The extension operations that [Section 7.4](07-api-reporting-events.md) gives to M1: the OpenAPI file, the job detail and the cancel. The contract file `api/plumbline-v1.yaml` starts in M1 and grows with each operation. The extension API comes operation by operation: the cancel and the job detail in M1, the depot operations in M2, the live log stream in M4 and the other operations in M3 (ADR-031).
+- The two charts `plumbline` and `plumbline-job-namespace` ([Section 10.9](10-operations.md), ADR-027).
+- Layer `32-gitops` changes, layer `35-plumbline` without the depot, `apps/plumbline` with `depotKv` and `depotHttp` off, and the admission policy from the chart `plumbline-job-namespace`.
 - The pilot: `warren` moves (Section 12.9.4).
 
 Owner deploy steps: Section 12.1.3, steps 1 to 4. Then the move of `warren` (Section 12.9.5).
 
 Exit criteria:
 
-- All tests of M1 pass, also on h3xinfra: ET-01 to ET-06, ET-11, ST-03, ST-08, ST-10 and DT-03.
+- All tests of M1 pass, also on h3xinfra: ET-01 to ET-06, ET-11, ST-03, ST-08, ST-10, DT-03 and MT-10.
 - The pilot ran 7 days (initial, P1 §10.6). It got one or more runs in each hour. It passed CO-06 to CO-11 (Section 13.5).
 - No `PlumblineJobInfraFailuresRepeated` or `PlumblineTokenRevokeFailed` alert fired without a known cause.
 
@@ -1150,13 +1200,15 @@ Deliverables:
 - The depot operations of the extension API: statistics, the L2 purge, the L1 prefix delete and the L3 roll back and delete ([Section 7.4](07-api-reporting-events.md)). The measurement plan uses the L1 prefix delete.
 - The computed host rules, the `GET /rate_limit` hold, the start spread and the content-creation counter.
 - `apps/plumbline` with `depotKv` and `depotHttp` on; the changes of layers 22 and 30 (Section 12.7).
-- The pool key `dryRun: full` (Section 12.9.3). The dry-run stage and the measurements of Section 12.9.3: T9, T11, MT-08 and SP-19. MT-09, MT-12 and MT-13 run after the moves, during the normal schedules, because a dry run saves no repository cache.
+- The pool key `dryRun: full` (Section 12.9.3). SP-17 must pass before the dry-run stage starts. The dry-run stage and the measurements of Section 12.9.3: T9, T11, MT-08 and SP-19.
+- The job resource series of `FR-OPS-012` from the kubelet series ([Section 10.4](10-operations.md), ADR-031). T9 uses them.
+- SP-21, before the RBAC work of M3. MT-09, MT-12 and MT-13 run after the moves, during the normal schedules, because a dry run saves no repository cache.
 - The moves of the other 7 repositories (Section 12.9.4).
 
 Exit criteria:
 
 - All tests of M2 pass.
-- The owner set the acceptance ratio ρ of `NFR-RATE-001` from MT-08, and cycle B meets it.
+- Cycle B of MT-08 meets the acceptance ratio ρ of `NFR-RATE-001` (0.5, initial). Else, the owner sets another value from MT-08 in the record, and cycle B meets it.
 - The backup of layer 30 has a set with the database `plumbline` (ET-15).
 - All 8 repositories moved and passed the fleet acceptance of Section 13.5.3.
 
@@ -1166,13 +1218,13 @@ Estimate: 5 person-weeks (4 to 6). Cumulative: approximately 15.
 
 Deliverables:
 
-- All other EE operations, the worker queue API, GitHub RBAC with its caches and the Plumbline API keys.
+- All other EE operations except the 5 package operations of M5, the worker queue API, GitHub RBAC with its caches and the Plumbline API keys.
 - The report ingest: pull requests, dashboard lists, LibYears and aggregates.
-- The log store `s3`, the purge and the extension API.
+- The log store `s3`, the purge and the other operations of the extension API. The cancel and the job detail came in M1, and the depot operations came in M2. The live log stream comes in M4.
 
 Exit criteria:
 
-- All tests of M3 pass. CT-04 passes for all 35 operations in `ee` and `strict` mode (OD-3).
+- All tests of M3 pass. CT-04 passes in `ee` and `strict` mode for the 30 operations that exist at M3 (OD-3, ADR-031). The 5 package operations come in M5.
 - ET-08 shows equal dashboard lists for each sandbox repository.
 
 Estimate: 6 person-weeks (5 to 7).
@@ -1181,8 +1233,9 @@ Estimate: 6 person-weeks (5 to 7).
 
 Deliverables:
 
-- The UI pages, gateway mode, the OIDC sign-in, the GitHub sign-in, the live log, the Dependency Dashboard actions and dark mode.
+- The UI pages, gateway mode, the OIDC sign-in, the GitHub sign-in, the live log with the live log stream of the extension API ([Section 7.4](07-api-reporting-events.md)), the Dependency Dashboard actions and dark mode.
 - The UI route, the SecurityPolicy and the Keycloak client of [Section 12.5](12-h3xinfra-deployment.md), deployed.
+- The server HTTPS listener options and the client HTTPS options of [Section 11.8](11-security.md) (EE-206 to EE-208, `FR-OPS-013` to `FR-OPS-015` and `FR-JOBCFG-008`). The UI TLS of EE-210 uses the listener options. Thus, they come in M4 and not in M6 (ADR-031). UT-22 tests them.
 - The browser tests (KT-05).
 
 Exit criteria:
@@ -1204,6 +1257,7 @@ Deliverables:
 Exit criteria:
 
 - All tests of M5 pass. ET-14 uses the stub Mend server, because the owner has no Mend key (OD-4).
+- CT-04 passes for all 35 operations in `ee` and `strict` mode (OD-3). The owner then accepts `FR-API-001` (ADR-031).
 - ST-18 shows that no job Secret contains the Mend key.
 
 Estimate: 7.5 person-weeks (6 to 9).
@@ -1212,8 +1266,8 @@ Estimate: 7.5 person-weeks (6 to 9).
 
 Deliverables:
 
-- The chaos tests XT-01 to XT-11 and the performance and scale measurements MT-04 to MT-07.
-- The TLS listener options, the restore test, the runbooks, the STE documentation and the page about personal data.
+- The chaos tests XT-01 to XT-12 and the performance and scale measurements MT-04 to MT-07. MT-07 also records the lease renewal time for RISK-24.
+- The TLS example of EE-211, the restore test, the runbooks, the STE documentation and the page about personal data. The TLS options came in M4.
 
 Exit criteria:
 
@@ -1234,12 +1288,12 @@ Deliverables:
 Exit criteria:
 
 - All tests of M7 pass. The owner chooses the test instance of each platform (P3 §12.1).
-- ET-17 shows short-lived job tokens for one project on GitLab and Bitbucket Data Center. Else, the owner accepts the long-lived bot token in the record (ADR-017, `FR-PLAT-012`).
+- IT-26 and ET-17 show that a job on GitLab and on Bitbucket Data Center runs with a short-lived token for its one project, the default `platform.jobCredential: project-token` (ADR-032, ADR-017, `FR-PLAT-012`). If a test instance or the role of the bot cannot make such a token, the record says so, and the owner sets `bot-token` for that platform. [Section 11.7](11-security.md) records the residual risk of `bot-token`.
 - UT-23 and ET-18 show the token mint for GHE.com and GHES (OD-2). M1 to M6 test only GitHub.com.
 
 Estimate: 7 person-weeks (6 to 8).
 
-Sources: design.md Part D.0; P2 §12; P1 §10.6, §12; P3 §12.1; OD-1 to OD-4; ADR-017, ADR-018, ADR-024; Q5, Q11, Q12; Section 12.1.3, Section 12.5, Section 12.7, Section 12.8, Section 12.9.
+Sources: design.md Part D.0; P2 §12; P1 §10.6, §12; P3 §12.1; OD-1 to OD-4; ADR-017, ADR-018, ADR-024, ADR-025, ADR-027, ADR-028, ADR-031, ADR-032; Q5, Q11, Q12; Section 2.8, Section 5.16, Section 7.4, Section 7.11, Section 10.4, Section 10.9, Section 11.7, Section 11.8, Section 12.1.3, Section 12.2.5, Section 12.5, Section 12.7, Section 12.8, Section 12.9.
 
 ## 13.5 Cut-over acceptance
 
@@ -1250,7 +1304,7 @@ Sources: design.md Part D.0; P2 §12; P1 §10.6, §12; P3 §12.1; OD-1 to OD-4; 
 | Check | Condition |
 | --- | --- |
 | CO-01 | The tests of the current milestone that the move needs pass. For the pilot, these are all tests of M1. For a move in M2, these are also the tests of the depot (ET-07, KT-06). |
-| CO-02 | The rows of Section 12.8.3 for the repository are done: the ruleset with `ci-ok`, the actor check, the portal texts. |
+| CO-02 | The rows of Section 12.8.3 for the repository are done: the ruleset with `ci-ok`, the actor check, the portal texts. The ruleset of the default branch requires a pull request and a review from the code owners, without a bypass for the Plumbline App. `.github/CODEOWNERS` gives `/.github/workflows/` and `/.github/CODEOWNERS` to the owner (ADR-034). A repository without these two items does not move. |
 | CO-03 | From the second move: the backup of layer 30 has a set with the database `plumbline` from the last 24 h. |
 | CO-04 | The alerts of [Section 10.5](10-operations.md) are live. DT-08 passes. |
 | CO-05 | The owner did the rollback steps of Section 12.9.7 one time on a sandbox repository. |
@@ -1274,7 +1328,7 @@ The cut-over is complete at the exit of M2 when these conditions are true:
 
 1. All 8 repositories moved and passed CO-06 to CO-11.
 2. 14 days (initial) passed after the last move without a rollback.
-3. MT-08 ran, and the owner set the ratio ρ.
+3. MT-08 ran, and the owner confirmed or changed the ratio ρ (0.5, initial).
 4. The owner did the close steps of Section 12.9.7:
    - The owner uninstalled the Mend App and deleted the portal rule.
    - The owner revoked the old token.
@@ -1294,7 +1348,7 @@ The cut-over is complete at the exit of M2 when these conditions are true:
 
 A rollback keeps the data of Plumbline. The owner analyzes the job logs, the reports and the history before the next try.
 
-Sources: ADR-008, ADR-022; Renovate spec Section 10.4 (R1, R3, R7); P1 §10.6; P2 §10.6; Section 10.5, Section 11.3.3, Section 12.8, Section 12.9.
+Sources: ADR-008, ADR-022, ADR-034; Renovate spec Section 10.4 (R1, R3, R7); P1 §10.6; P2 §10.6; Section 6.10, Section 10.5, Section 11.3.3, Section 12.8, Section 12.9.
 
 ## 13.6 Risk register
 
@@ -1302,10 +1356,10 @@ The register merges the risks of the three proposals and the risks of this speci
 
 | ID | Risk | Effect | Mitigation | Tests | Proposal IDs |
 | --- | --- | --- | --- | --- | --- |
-| RISK-01 | The Kata start time is large (not measured) | Webhook jobs feel slow; lower throughput | Measure T1. The warm pool (r3 model 2) is the fallback (ADR-006). | T1, MT-03 | R-2, K1, #4 |
+| RISK-01 | The Kata start time is large (not measured) | Webhook jobs feel slow; lower throughput | Measure T1. The warm pool (r3 model 2) is the only fallback (ADR-006), and it has no design. If T1 fails, a new ADR and a design task come before the M1 exit. The estimate does not contain it (ADR-031). | T1, MT-03 | R-2, K1, #4 |
 | RISK-02 | One installation token limits a run to 50 minutes | Large repositories end with `timeout` | Size classes; `l` class; measure T9 (Q9) | T9 | R-3, K2, #5 |
 | RISK-03 | A false entry in `depot-kv` inside one trust domain | A false digest or version in a pull request | Per-job users, read-only rules, CI on each bot pull request, no automerge without `ci-ok` (Q6) | V3, ST-11, IT-12 | R-5, K3, #8 |
-| RISK-04 | The Renovate Redis client needs other commands, or blocks when Valkey is down | Jobs fail or hang | V1 and V2 before M2; static users of r2 I2 as a fallback | V1, V2, V3 | R-1, K4 |
+| RISK-04 | The Renovate Redis client needs other commands, or blocks when Valkey is down | Jobs fail or hang | V1 and V2 before M2. The fallback for V1 is the static scheme of r2 I2: one ACL user for each trust domain, with a password from a Secret, in place of one user for each job. This scheme has no design in this specification. If V1 fails, a new ADR comes before the `depot-kv` work of M2 (ADR-031). For V2, step 2 of [Section 6.9](06-depot.md) makes the job fail open. | V1, V2, V3 | R-1, K4 |
 | RISK-05 | The Go code differs from the CLI or from EE: filter syntax, cron forms, dashboard lists | Wrong repositories, wrong fire times, wrong lists | Test vectors from the CLI and the croner documentation. A comparison with real Dependency Dashboard issues. | CT-02, CT-03, ET-08 | R-10, K5 |
 | RISK-06 | Renovate changes its report, repository cache or log lines | Ingest or metrics break after a CLI update | One pinned CLI for each release; the CLI contract test; the canary pool | CT-07, ET-12 | R-9, K6, #9 |
 | RISK-07 | An EE client depends on an EE behavior that the sources leave open | A client sees a difference | The rules of [Appendix A](appendix-a-ee-parity.md); `ee` mode | CT-04 | K7 |
@@ -1325,5 +1379,6 @@ The register merges the risks of the three proposals and the risks of this speci
 | RISK-21 | kind does not start on the CI runner | No `kind` tests in CI | SP-18 in M0; GitHub-hosted runners for the `kind` job if needed | SP-18 | — |
 | RISK-22 | An inference about a platform field is wrong. Examples: the Pod Security level of the CNPG Pods, the admission plugins, Valkey with a read-only root file system, the `cmp` probe of `depot-kv`. | A failed first deploy | The M1 render tests and the server-side dry run. The CNPG certificate fields and the non-root Valkey start now have sources (Section 12.2.5, Section 12.4.2). | DT-03, DT-04, DT-09 | — |
 | RISK-23 | A dry-run job writes to a repository that Mend still serves | Two bots write to one repository (Renovate spec Section 10.4 R1) | The pool key `dryRun: full` of the measurement pools; the default pool serves only `main`, not `all` ([Section 12.10](12-h3xinfra-deployment.md)); test SP-17 before the dry-run stage | SP-17, SP-16 | — |
+| RISK-24 | A long chain of fenced transactions delays the lease renewal of the leader ([Section 3.4](03-data-model.md)) | The leader steps down while it is in good condition; dispatch stops until the next lease take | The log flush batches 1 s or more for each job. MT-07 measures the renewal time at 6 and at 50 active jobs (ADR-031). | MT-07, IT-05 | — |
 
-Sources: P1 §13.1; P2 §13.1; P3 §13.1; ADR-006, ADR-018, ADR-019, ADR-024; OD-4; Q6, Q7, Q9; r2 §8.2 (I2); r3 §4; Renovate spec Section 10.4 (R1); Section 6.7, Section 12.2.5, Section 12.2.6, Section 12.4.2, Section 12.9.3, Section 12.9.5, Section 12.10.
+Sources: P1 §13.1; P2 §13.1; P3 §13.1; ADR-006, ADR-018, ADR-019, ADR-024, ADR-031; OD-4; Q6, Q7, Q9; r2 §8.2 (I2); r3 §4; Renovate spec Section 10.4 (R1); Section 3.4, Section 6.7, Section 6.9, Section 12.2.5, Section 12.2.6, Section 12.4.2, Section 12.9.3, Section 12.9.5, Section 12.10.

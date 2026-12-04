@@ -29,12 +29,10 @@ Rules:
 | `github`, `gitlab`, `bitbucket` | — | identity calls only | yes | — |
 | `sync`, `schedulers`, `tenants`, `pools`, `repositoryRules`, `limits`, `rateLimits` | — | read-only views | yes | — |
 | `webhook` | yes | event map | — | — |
-| `queues`, `assignments` | — | yes | yes (reconcile at start) | — |
-| `depot` | — | `depot.http` administration part | `depot.kv`, `depot.state`, URLs | `depot.http`, `depot.mergeConfidence` |
+| `queues`, `assignments` | — | yes | yes (reconcile at each lease take) | — |
+| `depot` | — | `depot.http` administration part | `depot.kv`, `depot.state`, URLs, `depot.http.replicaService`, `depot.http.replicas` | `depot.http`, `depot.mergeConfidence` |
 | `api`, `rbac`, `ui`, `events` | — | yes | — | — |
 | `logStore`, `retention` | — | yes | yes | — |
-
-The role `ui` (EE-178) uses the sections of `plumbline-api`, without `events` and the job API keys.
 
 ### Code reuse from the owner's prototype (OD-1)
 
@@ -55,7 +53,7 @@ The owner decided on 2026-11-28 to reuse the code of the prototype `h3xcat/renov
 | `TRIGGER_TOKEN` | Drop: the server API secret and API keys ([Section 8.2](08-auth-rbac-ui.md)). |
 | `SCHEDULE_EVERY_MINUTES`, `RUN_FULL_ON_STARTUP`, `WORKER_CONCURRENCY`, `JOB_TIMEOUT_MINUTES` | Drop: `schedulers`, `sync.enqueueOnStartup`, `limits`. |
 
-Sources: ADR-011; ADR-013; ADR-016; OD-1; P2 Appendix B.1; prototype:internal/config/config.go:L1-L471; design.md Part C.5.
+Sources: ADR-011; ADR-013; ADR-016; ADR-027; OD-1; P2 Appendix B.1; prototype:internal/config/config.go:L1-L471; design.md Part C.5.
 
 ## 9.2 YAML file schema
 
@@ -123,6 +121,7 @@ retention: {}
 | `platform.type` | `enum(github, gitlab, bitbucket-server)` | `github` | `PLUMBLINE_PLATFORM` | EE values (EE-002). Before M7, only `github` starts (OD-2). |
 | `platform.endpoint` | `url` | `https://api.github.com/` | `PLUMBLINE_ENDPOINT` | Must end with `/` (EE-002). GHES: `https://<host>/api/v3/` (M7). |
 | `platform.webUrl` | `url` | Derived from `platform.endpoint` | — | Base of the platform links in the UI. The prototype rule `DeriveGitHost` derives it. |
+| `platform.jobCredential` | `enum(project-token, bot-token)` | `project-token` | `PLUMBLINE_PLATFORM_JOB_CREDENTIAL` | M7. Only for `gitlab` and `bitbucket-server`; GitHub ignores it. `project-token`: for each job, the controller makes a short-lived token for the one project and revokes it at the job end. If the platform or the role of the bot cannot make the token, the job ends with `access-token-error`. Plumbline does not fall back by itself. `bot-token`: the job gets the token of the bot user, as in EE ([Section 5.5](05-execution.md), ADR-032). |
 
 ### `github`
 
@@ -138,9 +137,9 @@ retention: {}
 
 | Key | Type | Default | Environment | Rule |
 | --- | --- | --- | --- | --- |
-| `gitlab.patFile` | `path` | `""` | `PLUMBLINE_GITLAB_PAT_FILE` | GitLab bot token (EE-008). M7 must check short-lived tokens first (ADR-017). |
+| `gitlab.patFile` | `path` | `""` | `PLUMBLINE_GITLAB_PAT_FILE` | GitLab bot token (EE-008). With `platform.jobCredential: project-token`, only the controller uses it, to make and revoke the token of each job. With `bot-token`, each job gets it (ADR-032). |
 | `bitbucket.user` | `string` | `""` | `PLUMBLINE_BITBUCKET_USER` | Bitbucket Data Center bot user (EE-009) |
-| `bitbucket.patFile` | `path` | `""` | `PLUMBLINE_BITBUCKET_PAT_FILE` | HTTP token of the bot user (EE-009) |
+| `bitbucket.patFile` | `path` | `""` | `PLUMBLINE_BITBUCKET_PAT_FILE` | HTTP token of the bot user (EE-009). The rule of `gitlab.patFile` for `platform.jobCredential` applies (ADR-032). |
 
 ### `server`
 
@@ -151,16 +150,16 @@ retention: {}
 | `server.httpDisabled` | `bool` | `false` | `PLUMBLINE_HTTP_SERVER_DISABLED` | `true` needs an HTTPS configuration (EE-207, U-45) |
 | `server.httpsConfigFile` | `path` | `""` | `PLUMBLINE_SERVER_HTTPS_CONFIG_PATH` | JSON subset of the EE `ServerHttpsConfig` (Section 11.8). `PLUMBLINE_SERVER_HTTPS_CONFIG` wins over it (Section 9.3). |
 | `server.clientHttpsConfigFile` | `path` | `""` | `PLUMBLINE_CLIENT_HTTPS_CONFIG_PATH` | JSON subset of `ClientHttpsOptions`. It adds CAs to the system list (EE-208). `PLUMBLINE_CLIENT_HTTPS_CONFIG` wins over it. |
-| `server.internalCaFile` | `path` | `/etc/plumbline/ca/ca.crt` | `PLUMBLINE_SERVER_INTERNAL_CA_FILE` | The internal CA of `depot-kv`, `depot-http` and the job API (Q14) |
+| `server.internalCaFile` | `path` | `/etc/plumbline/ca/ca.crt` | `PLUMBLINE_SERVER_INTERNAL_CA_FILE` | The internal CA of `depot-kv`, `depot-http` and the job API (Q14). The file can hold more than one certificate, for a CA change. The controller writes its PEM text into each job Secret as the key `ca.crt` (ADR-027, [Section 5.2](05-execution.md)). |
 | `server.metricsPort` | `int` | `9090` | `PLUMBLINE_SERVER_METRICS_PORT` | Each role ([Section 10.4](10-operations.md)) |
 | `server.jobApiPort` | `int` | `8444` | `PLUMBLINE_SERVER_JOB_API_PORT` | `plumbline-api`, TLS only ([Section 7.5](07-api-reporting-events.md)) |
 | `server.jobApiCertFile` | `path` | `/etc/plumbline/tls/job-api/tls.crt` | `PLUMBLINE_SERVER_JOB_API_CERT_FILE` | Certificate of the job API |
 | `server.jobApiKeyFile` | `path` | `/etc/plumbline/tls/job-api/tls.key` | `PLUMBLINE_SERVER_JOB_API_KEY_FILE` | Key of the job API |
-| `server.jobApiUrl` | `url` | `https://plumbline-api.plumbline.svc:8444` | `PLUMBLINE_SERVER_JOB_API_URL` | The value of `job-api` in each job Secret (I-01) |
+| `server.jobApiUrl` | `url` | `https://plumbline-api.plumbline.svc:8444` | `PLUMBLINE_SERVER_JOB_API_URL` | The value of `job-api` in each job Secret (I-01), without a trailing `/`. The URL has no path, query or fragment: the wrapper adds the paths `/job/v1/...` of Section 7.5. |
 | `server.requestLogger` | `bool` | `false` | `PLUMBLINE_REQUEST_LOGGER_ENABLED` | Each inbound API request at level `debug`, without credentials (EE-101) |
 | `server.leaderLease.ttl` | `duration` | `15s` (initial) | `PLUMBLINE_SERVER_LEADER_LEASE_TTL` | ADR-005, U-18 |
 | `server.leaderLease.renewEvery` | `duration` | `5s` (initial) | `PLUMBLINE_SERVER_LEADER_LEASE_RENEW_EVERY` | Must be less than half of `ttl` |
-| `server.shutdownGrace` | `duration` | `20s` (initial) | `PLUMBLINE_SERVER_SHUTDOWN_GRACE` | Time to finish open HTTP requests after `SIGTERM`. Job Pods do not depend on it (U-15). |
+| `server.shutdownGrace` | `duration` | `20s` (initial) | `PLUMBLINE_SERVER_SHUTDOWN_GRACE` | Time to finish open HTTP requests after `SIGTERM`. It includes the drain delay of Section 10.1.4. Job Pods do not depend on it (U-15). |
 
 ### `database`
 
@@ -232,6 +231,7 @@ A tenant is one trust domain: one set of organizations with the same credentials
 | `maxConcurrentJobs` | `int` | `2` | Cap of active jobs of the tenant (Q16, [Section 4.9](04-discovery-scheduling.md)) |
 | `hostRulesFile` | `path` | `""` | JSON array of Renovate host rules with credentials, for example the read-only GHCR token (ADR-008, Q8; Renovate spec Section 10.4 R5) |
 | `renovateSecretsFile` | `path` | `""` | JSON object for the Renovate option `secrets` (Renovate spec Section 10.4) |
+| `presetRepositories` | `list<string>` | `[]` | At most 5 values of the form `<owner>/<repo>`. Each `<owner>` must be an organization in `orgs` of the tenant. The controller mints the preset token with read access for these repositories ([Section 5.5.8](05-execution.md), ADR-008). If test T13 fails, the configuration load refuses the key at start. |
 | `privateKeyFile` | `path` | `""` | `privateKey` for `encrypted` values (EE-237) |
 | `npmrcFile` | `path` | `""` | `npmrc` (EE-230) |
 | `jobEnvFile` | `path` | `""` | `KEY=VALUE` lines with secret values. Only the names `PIP_INDEX_URL` and `RENOVATE_X_*` (EE-231). |
@@ -250,13 +250,13 @@ A pool runs jobs in Kata microVMs. It replaces the EE Worker subscription (EE-05
 | `name` | `string` (`^[a-z0-9-]{1,32}$`) | required | Unique. Pod label `plumbline.h3x.cat/pool`. |
 | `queues` | `list<string>` | `[main]` | Queue names, or `all` for every queue (EE-055). A name that is not `main`, `all` or a declared queue gives a warning, because the API can make it later. An exec pool (Section 9.5) can list only queues of the `queues` section of this file, not `main` and not `all` (TM-23, [Section 11.5](11-security.md)). |
 | `class` | `enum(s, m, l)` | `limits.defaultClass` | Size class ([Section 5.6](05-execution.md)) |
-| `image` | `string` | required | `ghcr.io/coderpunch/plumbline-job:<version>@sha256:<64 hex>`. Must match the admission pattern ([Section 5.8](05-execution.md)). The controller refuses an image with an unsupported CLI version label (EE-061, U-38). |
+| `image` | `string` | required | `ghcr.io/coderpunch/plumbline-job:<version>@sha256:<64 hex>`. Must match the admission pattern ([Section 5.8](05-execution.md)). The controller refuses an image with an unsupported CLI version label (EE-061, U-38). Version 1 needs an image that the controller and the kubelet can read without credentials, as the public `ghcr.io/coderpunch/plumbline-job`. No key holds a registry token (design decision, ADR-035). A later version can add registry credentials with their own design. |
 | `imageVariant` | `enum(slim, full)` | `slim` | `full` needs the second admission pattern and gives `binarySource: global` (EE-071, ADR-007, Section 5.4) |
 | `maxConcurrentJobs` | `int` | `limits.clusterMaxJobs` | Cap of active jobs of the pool |
 | `packageIndex` | `bool` | `true` | Index the packages of each job of the pool (EE-156) |
 | `jobTimeoutMinutes` | `int` (1 to 50) | `limits.jobTimeoutMinutes` | EE-064, Section 5.6 |
 | `renovateConfig` | `object` | `{}` | Pool layer. The only layer that can hold the exec options (Section 9.5). |
-| `env` | `map<string,string>` | `{}` | Non-secret values for the job `env` file. Names: `RENOVATE_X_*`, `NODE_OPTIONS`, `RENOVATE_NODE_OPTIONS`, `PIP_INDEX_URL` (I-01, EE-070) |
+| `env` | `map<string,string>` | `{}` | Non-secret values for the job `env` file. Names: `RENOVATE_X_*`, `NODE_OPTIONS`, `RENOVATE_NODE_OPTIONS`, `RENOVATE_NODE_ARGS`, `PIP_INDEX_URL` (I-01, EE-070, ADR-033) |
 | `depot.kv` | `enum(rw, ro, off)` | `rw` | Access to `depot-kv`. A pool with exec options must set `ro` or `off` (ADR-009, Q6, [Section 6.8](06-depot.md)). |
 | `depot.http` | `bool` | `true` | `URL_REPLACE_*` and OSV through `depot-http` (Section 6.8) |
 | `depot.state` | `bool` | `true` | Restore and upload of the repository cache (Section 6.8) |
@@ -267,7 +267,9 @@ A pool runs jobs in Kata microVMs. It replaces the EE Worker subscription (EE-05
 
 Plumbline refuses the names `RENOVATE_X_EXEC_GPID_HANDLE` and `RENOVATE_X_MERGE_CONFIDENCE_API_BASE_URL` in `env`. The job image sets the first one (ADR-007). The controller sets the Merge Confidence endpoint (ADR-024).
 
-Plumbline also refuses, in `env` and in `tenants[].jobEnvFile`, each `RENOVATE_X_*` name that the pinned CLI converts to a configuration option. In the current CLI, these names are `RENOVATE_X_AUTODISCOVER_REPO_SORT`, `RENOVATE_X_AUTODISCOVER_REPO_ORDER`, `RENOVATE_X_DOCKER_MAX_PAGES`, `RENOVATE_X_DELETE_CONFIG_FILE`, `RENOVATE_X_S3_ENDPOINT`, `RENOVATE_X_S3_PATH_STYLE`, `RENOVATE_X_MERGE_CONFIDENCE_API_BASE_URL`, `RENOVATE_X_MERGE_CONFIDENCE_SUPPORTED_DATASOURCES` and `RENOVATE_X_REPO_CACHE_FORCE_LOCAL` (renovate/lib/workers/global/config/parse/env.ts:L159-L189). The reason: the CLI merges the environment configuration over the file configuration (renovate/lib/workers/global/config/parse/index.ts:L109-L123). Thus, such a name can change a key of `config.json` that Section 5.4 fixes. Set such an option in `pools[].renovateConfig` instead, if Section 9.5 allows it. The CI test of Section 9.5 checks the list at each CLI update.
+The wrapper sets five names for the internal CA at run time: `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS` (ADR-027, [Section 5.3](05-execution.md)). They are fixed names of the wrapper. They are not on the allowlist, so `env` and `tenants[].jobEnvFile` cannot set them.
+
+Plumbline also refuses, in `env` and in `tenants[].jobEnvFile`, each `RENOVATE_X_*` name that the pinned CLI converts to a configuration option. In the current CLI, these names are `RENOVATE_X_AUTODISCOVER_REPO_SORT`, `RENOVATE_X_AUTODISCOVER_REPO_ORDER`, `RENOVATE_X_DOCKER_MAX_PAGES`, `RENOVATE_X_DELETE_CONFIG_FILE`, `RENOVATE_X_S3_ENDPOINT`, `RENOVATE_X_S3_PATH_STYLE`, `RENOVATE_X_MERGE_CONFIDENCE_API_BASE_URL`, `RENOVATE_X_MERGE_CONFIDENCE_SUPPORTED_DATASOURCES` and `RENOVATE_X_REPO_CACHE_FORCE_LOCAL` (renovate/lib/workers/global/config/parse/env.ts:L159-L189). The reason: the CLI merges the environment configuration over the file configuration (renovate/lib/workers/global/config/parse/index.ts:L109-L123). Thus, such a name can change a key of `config.json` that Section 5.4 fixes. Set such an option in `pools[].renovateConfig` instead, if Section 9.5 allows it. `tools/renovate-schema` reads these names from `dist/workers/global/config/parse/env.js` of the pinned CLI image into `internal/config/renovate/cli-names-extract.json`. CI makes the file again and fails on a difference, and a test fails when the refused list does not match it.
 
 ### `queues`
 
@@ -321,7 +323,9 @@ Rules change settings for a set of repositories (ADR-016). For each field, the r
 | `depot.kv.coldStart.maxWait` | `duration` | `15m` (initial) | `PLUMBLINE_DEPOT_KV_COLD_START_MAX_WAIT` | Section 6.7 |
 | `depot.http.enabled` | `bool` | `true` | `PLUMBLINE_DEPOT_HTTP_ENABLED` | L2 mirror cache |
 | `depot.http.url` | `url` | `https://depot-http.plumbline.svc:8443` | `PLUMBLINE_DEPOT_HTTP_URL` | Mirror base URL for `URL_REPLACE_*` (Section 6.8) |
-| `depot.http.adminUrl` | `url` | `https://depot-http.plumbline.svc:8445` | `PLUMBLINE_DEPOT_HTTP_ADMIN_URL` | I-04 |
+| `depot.http.adminUrl` | `url` | `https://depot-http.plumbline.svc:8445` | `PLUMBLINE_DEPOT_HTTP_ADMIN_URL` | I-04. The load-balanced URL, for a call that one replica can answer. |
+| `depot.http.replicaService` | `string` | `depot-http-headless` | `PLUMBLINE_DEPOT_HTTP_REPLICA_SERVICE` | Name of the headless Service of `depot-http`, in the namespace of `depot.http.adminUrl`. `plumbline-api` and the controller find each replica through its DNS records (ADR-027, Section 6.6). |
+| `depot.http.replicas` | `int` (1 to 9) | `2` | `PLUMBLINE_DEPOT_HTTP_REPLICAS` | Number of `depot-http` replicas that `plumbline-api` and the controller expect: the ordinals 0 to N-1 of the StatefulSet. The chart sets it from the chart value `depotHttp.replicas` (ADR-027, Section 6.6). |
 | `depot.http.adminTokenFile` | `path` | `/etc/plumbline/secrets/depot-http/admin-token` | `PLUMBLINE_DEPOT_HTTP_ADMIN_TOKEN_FILE` | `plumbline-api` and `depot-http` |
 | `depot.http.mirrorPort` | `int` | `8443` | `PLUMBLINE_DEPOT_HTTP_MIRROR_PORT` | `depot-http` role ([Section 6.6](06-depot.md)) |
 | `depot.http.adminPort` | `int` | `8445` | `PLUMBLINE_DEPOT_HTTP_ADMIN_PORT` | `depot-http` role |
@@ -336,12 +340,12 @@ Rules change settings for a set of repositories (ADR-016). For each field, the r
 | `depot.http.upstreamHeaderTimeout` | `duration` | `30s` (initial) | `PLUMBLINE_DEPOT_HTTP_UPSTREAM_HEADER_TIMEOUT` | Section 6.6 |
 | `depot.http.upstreamIdleTimeout` | `duration` | `60s` (initial) | `PLUMBLINE_DEPOT_HTTP_UPSTREAM_IDLE_TIMEOUT` | Section 6.6 |
 | `depot.http.defaultBudget` | `object` | `{concurrency: 16}` | — | Per-host budget if a host entry has none |
-| `depot.http.hosts` | `list<object>` | The list of the release | — | Allowlist entries `{host, replace, rules, otherPaths, redirectTargets, budget}` (Section 6.6) |
+| `depot.http.hosts` | `list<object>` | The list of the release: `github.com`, `containerbase.github.io`, `nodejs.org` and `osv-vulnerabilities.storage.googleapis.com` | — | Allowlist entries `{host, replace, rules, otherPaths, redirectTargets, budget}` (Section 6.6) |
 | `depot.http.forwardProxy.enabled` | `bool` | `false` | — | Phase 2 only ([Section 6.11](06-depot.md)) |
 | `depot.state.enabled` | `bool` | `true` | `PLUMBLINE_DEPOT_STATE_ENABLED` | L3 repository cache |
 | `depot.state.maxBytes` | `quantity` | `32Mi` (initial) | `PLUMBLINE_DEPOT_STATE_MAX_BYTES` | Body cap of `PUT /job/v1/repo-cache` (Section 7.5) |
-| `depot.state.restoreTimeout` | `duration` | `30s` (initial) | `PLUMBLINE_DEPOT_STATE_RESTORE_TIMEOUT` | Section 6.2 |
-| `depot.state.uploadAttempts` | `int` | `3` (initial) | `PLUMBLINE_DEPOT_STATE_UPLOAD_ATTEMPTS` | Section 6.2 |
+| `depot.state.restoreTimeout` | `duration` | `30s` (initial) | `PLUMBLINE_DEPOT_STATE_RESTORE_TIMEOUT` | Section 6.2. The job gets it as `PLUMBLINE_CACHE_RESTORE_TIMEOUT` ([Section 5.3](05-execution.md)). |
+| `depot.state.uploadAttempts` | `int` | `3` (initial) | `PLUMBLINE_DEPOT_STATE_UPLOAD_ATTEMPTS` | Section 6.2. The job gets it as `PLUMBLINE_CACHE_UPLOAD_ATTEMPTS` ([Section 5.3](05-execution.md)). |
 | `depot.mergeConfidence.enabled` | `bool` | `false` | `PLUMBLINE_DEPOT_MERGE_CONFIDENCE_ENABLED` | Global switch of the pass-through to Mend (OD-4, ADR-024). Off unless set (U-50). |
 | `depot.mergeConfidence.upstream` | `url` | `https://developer.mend.io/` | `PLUMBLINE_MERGE_CONFIDENCE_ENDPOINT` | The CLI default endpoint (renovate/lib/config/options/index.ts:L163-L170) |
 | `depot.mergeConfidence.keyFile` | `path` | `/etc/plumbline/mc/key` | `PLUMBLINE_MC_KEY_FILE` | The Mend key of the owner. Only `depot-http` mounts it. It never enters a job VM (OD-4). |
@@ -380,7 +384,7 @@ The controller writes the Merge Confidence keys into `config.json` only if three
 | `limits.clusterMaxJobs` | `int` | `6` | `PLUMBLINE_LIMITS_CLUSTER_MAX_JOBS` | Q16. The cap is the minimum of this value and ready Kata nodes x `perNodeMaxJobs` (ADR-006, Section 4.9). |
 | `limits.perNodeMaxJobs` | `int` | `2` | `PLUMBLINE_LIMITS_PER_NODE_MAX_JOBS` | Q16 |
 | `limits.tenantStartsPerMinute` | `int` | `2` | `PLUMBLINE_LIMITS_TENANT_STARTS_PER_MINUTE` | Q16 |
-| `limits.jobPriorities` | `map<string,int>` | `{}` | `PLUMBLINE_JOB_PRIORITY_OVERRIDES` (JSON) | Job reason to priority. An unknown reason stops the start (ADR-021, Section 4.6). |
+| `limits.jobPriorities` | `map<string,int>` | `{}` | `PLUMBLINE_JOB_PRIORITY_OVERRIDES` (JSON) | Job reason to priority. An unknown reason stops the start (ADR-021, Section 4.6). Each value 0 to 1000000 (CHK-18). |
 | `limits.maxPending` | `duration` | `300s` (initial) | `PLUMBLINE_LIMITS_MAX_PENDING` | Time limit for a job Pod to start (ADR-006, [Section 5.1](05-execution.md)) |
 | `limits.jobTimeoutMinutes` | `int` (1 to 50) | `30` | `PLUMBLINE_JOB_EXECUTION_TIMEOUT` | `activeDeadlineSeconds` = minutes x 60. A value above 50 stops the start, and the error names the token lifetime (EE-064, ADR-008, Q9, Section 5.6). |
 | `limits.jobTerminationGrace` | `duration` | `30s` (initial) | `PLUMBLINE_LIMITS_JOB_TERMINATION_GRACE` | `terminationGracePeriodSeconds` of the job Pod. The admission maximum is `60s` (Section 5.8). |
@@ -447,7 +451,7 @@ The admission policy caps each Pod at the `l` values. A larger class needs a cha
 | `ui.publicUrl` | `url` | `""`; required with a mode | `PLUMBLINE_UI_PUBLIC_URL` | Must start with `https://`, except in dev mode (Section 8.7) |
 | `ui.sessionAge` | `duration` (`15m` to `24h`) | `12h` | `PLUMBLINE_UI_SESSION_AGE_OVERRIDE` | EE-192, U-35 |
 | `ui.sessionKeyFile` | `path` | `/etc/plumbline/secrets/ui/session-key` | `PLUMBLINE_SESSION_KEY_FILE` | 64 hexadecimal characters |
-| `ui.encryptionKeyFile` | `path` | `/etc/plumbline/secrets/ui/encryption-key` | `PLUMBLINE_ENCRYPTION_KEY_FILE` | 64 hexadecimal characters |
+| `ui.encryptionKeyFile` | `path` | `/etc/plumbline/secrets/ui/encryption-key` | `PLUMBLINE_ENCRYPTION_KEY_FILE` | One or two lines of 64 hexadecimal characters. Line 1 encrypts, both lines decrypt ([Section 8.5](08-auth-rbac-ui.md), ADR-034). |
 | `ui.pageSize` | `int` (1 to 100) | `20` | `PLUMBLINE_UI_PAGE_SIZE` | EE-185, EE-192 |
 | `ui.enableRunJob` | `bool` | `true` | `PLUMBLINE_UI_ENABLE_RUN_JOB` | EE-186, EE-192 |
 | `ui.enableAlternativeAvatars` | `bool` | `false` | `PLUMBLINE_UI_ENABLE_ALTERNATIVE_AVATARS` | EE-192, U-45 |
@@ -536,13 +540,13 @@ The key names and the aliases are those of the `librdkafka` configuration list (
 
 [Section 3.6](03-data-model.md) gives the cleanup of each table.
 
-Sources: ADR-004 to ADR-011; ADR-013; ADR-015; ADR-016; ADR-017; ADR-021; ADR-023; ADR-024; OD-1; OD-2; OD-4; Q5; Q6; Q8; Q9; Q14; Q16; Q17; TM-23; P2 §3.5, Appendix B; r2 §4, §8.2; r3 §5.5; Renovate spec Appendix C; renovate/lib/config/options/index.ts:L163-L182; renovate/lib/util/merge-confidence/index.ts:L37-L51; renovate/lib/config/presets/internal/merge-confidence.preset.ts:L3-L11; renovate/lib/workers/repository/process/vulnerabilities.ts:L764-L796; renovate/lib/workers/global/config/parse/env.ts:L159-L189; renovate/lib/workers/global/config/parse/index.ts:L109-L123; renovate-ce-ee/docs/events.md:L20-L58; https://raw.githubusercontent.com/confluentinc/librdkafka/6d8ce88c6a2d02881e6c93f405c4518dcec9570a/CONFIGURATION.md (accessed 2026-11-28); https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api (accessed 2026-11-28); Section 3.2; Section 3.3; Section 3.5; Section 5.3; Section 5.6; Section 6.3; Section 7.5; Section 7.9.
+Sources: ADR-004 to ADR-011; ADR-013; ADR-015; ADR-016; ADR-017; ADR-021; ADR-023; ADR-024; ADR-027; ADR-032; ADR-033; ADR-034; OD-1; OD-2; OD-4; Q5; Q6; Q8; Q9; Q14; Q16; Q17; TM-23; P2 §3.5, Appendix B; r2 §4, §8.2; r3 §5.5; Renovate spec Appendix C; renovate/lib/config/options/index.ts:L163-L182; renovate/lib/util/merge-confidence/index.ts:L37-L51; renovate/lib/config/presets/internal/merge-confidence.preset.ts:L3-L11; renovate/lib/workers/repository/process/vulnerabilities.ts:L764-L796; renovate/lib/workers/global/config/parse/env.ts:L159-L189; renovate/lib/workers/global/config/parse/index.ts:L109-L123; renovate-ce-ee/docs/events.md:L20-L58; https://raw.githubusercontent.com/confluentinc/librdkafka/6d8ce88c6a2d02881e6c93f405c4518dcec9570a/CONFIGURATION.md (accessed 2026-11-28); https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api (accessed 2026-11-28); Section 3.2; Section 3.3; Section 3.5; Section 5.3; Section 5.6; Section 6.3; Section 7.5; Section 7.9.
 
 ## 9.3 Environment variables and secret files
 
 ### Name rule
 
-Each scalar key of Section 9.2 has exactly one environment name. The tables of Section 9.2 are normative. These rules give the names:
+Each scalar key of Section 9.2 has at most one environment name. A key whose row shows "—" has no environment name. Only the YAML file sets such a key (ADR-034). The tables of Section 9.2 are normative. These rules give the names of the other keys:
 
 1. If an EE variable has the same concept, the name is `PLUMBLINE_<EE suffix>`. For example, `MEND_RNV_CRON_APP_SYNC` gives `PLUMBLINE_CRON_APP_SYNC` (ADR-016). A secret adds `_FILE`, for example `PLUMBLINE_API_SERVER_SECRET_FILE`.
 2. For an EE Web UI variable (Renovate spec Appendix C.13), the name is `PLUMBLINE_UI_<EE suffix>`. A suffix that starts with `UI_` keeps one `UI_` only, for example `PLUMBLINE_UI_ENABLE_RUN_JOB`.
@@ -568,7 +572,7 @@ Names of rule 3:
 | `PLUMBLINE_MC_KEY_FILE` | `depot.mergeConfidence.keyFile` | ADR-024 |
 | `PLUMBLINE_EVENTS_KAFKA_TOPIC_NAME`, `PLUMBLINE_EVENTS_KAFKA_PARTITION_KEY_CANDIDATES` | `events.kafka.*` | [Section 7.9](07-api-reporting-events.md) |
 
-A name that is not in the tables of this part and starts with `PLUMBLINE_` stops the start. This catches a wrong name. Names that start with `PLUMBLINE_TEST_` are for tests only, and the roles ignore them ([Section 3.7](03-data-model.md)). The job names below exist only in the job VM, and the roles never read them.
+A name that is not in the tables of this part and starts with `PLUMBLINE_` stops the start. This catches a wrong name. It also refuses a name that rule 4 gives for a key with "—" in its row. Names that start with `PLUMBLINE_TEST_` are for tests only, and the roles ignore them ([Section 3.7](03-data-model.md)). The job names below exist only in the job VM, and the roles never read them.
 
 Test-only variables:
 
@@ -576,11 +580,12 @@ Test-only variables:
 | --- | --- | --- |
 | `PLUMBLINE_TEST_DATABASE_URL` | The Go test helper (port of `prototype:internal/dbtest`) | URL of the PostgreSQL test server. In CI, the tests fail if it is absent. Local runs skip the tests ([Section 3.7](03-data-model.md), [Section 13.1](13-testing-milestones.md)). |
 
-Job names. The controller writes them into the job Pod or into the `env` file of the job Secret. The wrapper reads them. They are not settings of the Plumbline roles. The table of job-internal `PLUMBLINE_*` names in [Section 5.2.5](05-execution.md) owns them and their values. This copy is for the search only.
+Job names. The controller writes them into the job Pod or into the `env` file of the job Secret. The wrapper reads them. They are not settings of the Plumbline roles. `PLUMBLINE_RELEASE` is a build argument of the job image. It is not a runtime variable of a role or of a job. The table of job-internal `PLUMBLINE_*` names in [Section 5.2.5](05-execution.md) owns them and their values. This copy is for the search only.
 
 | Name | Where | Source of the value |
 | --- | --- | --- |
-| `PLUMBLINE_JOB_DIR` | Pod `env`, the only entry | Fixed path of the Secret volume |
+| `PLUMBLINE_JOB_DIR` | Pod `env`, the only entry of a job Pod | Fixed path of the Secret volume |
+| `PLUMBLINE_MODE` | Pod `env` of a configuration check Pod, not a line of the `env` file | `validate` selects the check mode of the wrapper ([Section 5.16](05-execution.md), ADR-025). A job Pod does not have the name, and the wrapper then uses the mode `job`. |
 | `PLUMBLINE_JOB_ID` | `env` file | The job ID |
 | `PLUMBLINE_RELEASE` | Build argument and label of the job image, not an `env` line | The Plumbline release |
 | `PLUMBLINE_REPORT_FILE` | `env` file | Fixed path of the CLI report |
@@ -588,6 +593,8 @@ Job names. The controller writes them into the job Pod or into the `env` file of
 | `PLUMBLINE_LOG_MAX_BYTES` | `env` file | `limits.uploads.logMaxBytes` |
 | `PLUMBLINE_REPORT_MAX_BYTES` | `env` file | `limits.uploads.reportMaxBytes` |
 | `PLUMBLINE_CACHE_MAX_BYTES` | `env` file | `depot.state.maxBytes` (`33554432` for `32Mi`) |
+| `PLUMBLINE_CACHE_RESTORE_TIMEOUT` | `env` file | `depot.state.restoreTimeout` in seconds; not set with `pools[].depot.state: false` |
+| `PLUMBLINE_CACHE_UPLOAD_ATTEMPTS` | `env` file | `depot.state.uploadAttempts`; not set with `pools[].depot.state: false` |
 | `PLUMBLINE_DISK_WARN_THRESHOLD` | `env` file | `limits.diskUsage.warnThresholdPercent` |
 | `PLUMBLINE_DISK_FILTERS` | `env` file | `limits.diskUsage.filter`, separated by spaces |
 
@@ -597,10 +604,10 @@ The kubelet adds `{SVCNAME}_SERVICE_HOST`, `{SVCNAME}_SERVICE_PORT` and more var
 
 | Name | Default | Roles | Rule |
 | --- | --- | --- | --- |
-| `PLUMBLINE_ROLE` | required | all | `webhook`, `api`, `ui`, `controller` or `depot-http` (design.md Part C.5; `ui` from EE-178) |
+| `PLUMBLINE_ROLE` | required | all | `webhook`, `api`, `controller` or `depot-http` (design.md Part C.5) |
 | `PLUMBLINE_CONFIG_FILE` | `/etc/plumbline/config.yaml` | all | Path of the YAML file |
 | `PLUMBLINE_DISPATCH_ENABLED` | `true` | controller | `false` stops new dispatch. Active jobs continue. The owner uses it for restore and incident steps ([Section 10.8](10-operations.md), [Section 11.3](11-security.md)). |
-| `PLUMBLINE_SERVER_HTTPS_CONFIG` | not set | webhook, api, ui | JSON `ServerHttpsConfig`. It wins over `server.httpsConfigFile`. The `key` value must be a `file://` value (Section 11.8). |
+| `PLUMBLINE_SERVER_HTTPS_CONFIG` | not set | webhook, api | JSON `ServerHttpsConfig`. It wins over `server.httpsConfigFile`. The `key` value must be a `file://` value (Section 11.8). |
 | `PLUMBLINE_CLIENT_HTTPS_CONFIG` | not set | all | JSON `ClientHttpsOptions`. It wins over `server.clientHttpsConfigFile` (Section 11.8). |
 | `PLUMBLINE_DEV_MODE` | `false` | all | `true` allows `http://` URLs, `webhook.skipSignatureVerification` and a `PGSSLMODE` without verification. The process logs one warning each minute. The chart must not set it. |
 | `PLUMBLINE_LOG_LEVEL` | `info` | all | `debug`, `info`, `warn` or `error`. Component logs only ([Section 10.6](10-operations.md)). |
@@ -617,12 +624,12 @@ All secrets come from files. No environment variable and no YAML key holds a sec
 | GitHub App key | `github.appKeyFile` | `PLUMBLINE_GITHUB_APP_KEY_FILE` | controller | PEM RSA key | Terraform |
 | Webhook secret | `webhook.secretFile` | `PLUMBLINE_WEBHOOK_SECRET_FILE` | webhook | 32 bytes or more | SealedSecret |
 | Server API secret | `api.serverSecretFile` | `PLUMBLINE_API_SERVER_SECRET_FILE` | api | One or two lines of 32 bytes or more | SealedSecret |
-| Session key | `ui.sessionKeyFile` | `PLUMBLINE_SESSION_KEY_FILE` | api, ui | 64 hexadecimal characters | SealedSecret |
-| Encryption key | `ui.encryptionKeyFile` | `PLUMBLINE_ENCRYPTION_KEY_FILE` | api, ui | 64 hexadecimal characters | SealedSecret |
-| OIDC client secret | `ui.oidc.clientSecretFile` | `PLUMBLINE_OIDC_CLIENT_SECRET_FILE` | api, ui | String | SealedSecret |
-| GitHub OAuth client secret | `ui.github.clientSecretFile` | `PLUMBLINE_UI_GITHUB_CLIENT_SECRET_FILE` | api, ui | String | SealedSecret |
+| Session key | `ui.sessionKeyFile` | `PLUMBLINE_SESSION_KEY_FILE` | api | 64 hexadecimal characters | SealedSecret |
+| Encryption key | `ui.encryptionKeyFile` | `PLUMBLINE_ENCRYPTION_KEY_FILE` | api | One or two lines of 64 hexadecimal characters | SealedSecret |
+| OIDC client secret | `ui.oidc.clientSecretFile` | `PLUMBLINE_OIDC_CLIENT_SECRET_FILE` | api | String | SealedSecret |
+| GitHub OAuth client secret | `ui.github.clientSecretFile` | `PLUMBLINE_UI_GITHUB_CLIENT_SECRET_FILE` | api | String | SealedSecret |
 | Valkey admin password | `depot.kv.adminPasswordFile` | `PLUMBLINE_VALKEY_ADMIN_PASSWORD_FILE` | controller | String | Terraform |
-| depot-http admin token | `depot.http.adminTokenFile` | `PLUMBLINE_DEPOT_HTTP_ADMIN_TOKEN_FILE` | api, depot-http | 32 bytes or more | SealedSecret |
+| depot-http admin token | `depot.http.adminTokenFile` | `PLUMBLINE_DEPOT_HTTP_ADMIN_TOKEN_FILE` | api, depot-http | One or two lines of 32 bytes or more. `plumbline-api` sends line 1. `depot-http` accepts each line (ADR-034). | SealedSecret |
 | Mend Merge Confidence key | `depot.mergeConfidence.keyFile` | `PLUMBLINE_MC_KEY_FILE` | depot-http | String | SealedSecret, after the owner adds a key (OD-4) |
 | Tenant files | `tenants[].hostRulesFile`, `renovateSecretsFile`, `privateKeyFile`, `npmrcFile`, `jobEnvFile`; `repositoryRules[].hostRulesFiles` | — | controller | JSON or text | Terraform |
 | S3 keys | `logStore.s3.accessKeyIdFile`, `secretAccessKeyFile` | `PLUMBLINE_S3_ACCESS_KEY_ID_FILE`, `PLUMBLINE_S3_SECRET_ACCESS_KEY_FILE` | api | String | SealedSecret |
@@ -633,9 +640,9 @@ All secrets come from files. No environment variable and no YAML key holds a sec
 
 The TLS files `server.jobApiCertFile`, `server.jobApiKeyFile`, `depot.http.tlsCertFile` and `depot.http.tlsKeyFile` come from cert-manager certificates of the internal CA (Q14). The CA file `server.internalCaFile` is not secret.
 
-Make a key for `ui.sessionKeyFile` or `ui.encryptionKeyFile` with `openssl rand -hex 32`. A new session key ends all UI sessions ([Section 8.5](08-auth-rbac-ui.md)).
+Make a key for `ui.sessionKeyFile` or `ui.encryptionKeyFile` with `openssl rand -hex 32`. A new session key ends all UI sessions ([Section 8.5](08-auth-rbac-ui.md)). The encryption key file can hold the new key in line 1 and the old key in line 2 for a change without a sign-out (Section 8.5, ADR-034).
 
-Sources: ADR-011; ADR-012; ADR-013; ADR-016; ADR-020; ADR-024; OD-4; Q14; design.md Part B, C.5; P2 Appendix B.1; r1 EE-012, EE-092, EE-178; Renovate spec Section 10.4; https://kubernetes.io/docs/concepts/services-networking/service/ (accessed 2026-11-28); prototype:charts/renovate-orchestrator/values.yaml:L386-L393; Section 3.7; Section 5.2; Section 5.3; Section 13.1.
+Sources: ADR-011; ADR-012; ADR-013; ADR-016; ADR-020; ADR-024; ADR-025; ADR-027; ADR-034; OD-4; Q14; design.md Part B, C.5; P2 Appendix B.1; r1 EE-012, EE-092, EE-178; Renovate spec Section 10.4; https://kubernetes.io/docs/concepts/services-networking/service/ (accessed 2026-11-28); prototype:charts/renovate-orchestrator/values.yaml:L386-L393; Section 3.7; Section 5.2; Section 5.3; Section 13.1.
 
 ## 9.4 Map of the Mend variables to Plumbline names
 
@@ -724,7 +731,7 @@ This table is a reference for migration only. Plumbline does not read the Mend n
 | `MEND_RNV_NODE_OPTIONS` | EE-070 | Not applicable | — | No Node.js wrapper |
 | `NODE_OPTIONS` | EE-070 | `pools[].env.NODE_OPTIONS` | — | Job `env` file |
 | `RENOVATE_NODE_OPTIONS` | EE-070 | `pools[].env.RENOVATE_NODE_OPTIONS` | — | Job `env` file |
-| `RENOVATE_NODE_ARGS` | EE-070 | Not applicable | — | Chart value of the EE wrapper. Use `pools[].env.NODE_OPTIONS`. |
+| `RENOVATE_NODE_ARGS` | EE-070 | `pools[].env.RENOVATE_NODE_ARGS` | — | Job `env` file. The wrapper exports it to the launcher ([Section 5.3](05-execution.md), ADR-033). |
 | `MEND_RNV_DISABLE_GLOBAL_AGENT` | EE-012 | Not applicable | — | Node.js agent of the Mend services. The Go roles use the standard proxy names. |
 | `MEND_RNV_ENABLE_HTTP2` | EE-012 | `hostRules[].enableHttp2` in a `renovateConfig` | — | A host-rule option of the CLI (renovate/lib/config/options/index.ts:L3362-L3369) |
 | `NODE_TLS_REJECT_UNAUTHORIZED` | EE-235 | Not applicable | — | Refused: not in the `env` allowlist (EE-235) |
@@ -877,7 +884,7 @@ This table is a reference for migration only. Plumbline does not read the Mend n
 | `MC_API_SECRET_STATIC` | EE-254 | Not applicable | — | Removed by Mend |
 | `WS_HOST_RULES_PRIVATE_KEY` | EE-254 | `tenants[].privateKeyFile` | — | — |
 
-Sources: Renovate spec Appendix C.1 to C.16; r1 §1 rows named in the table; ADR-007; ADR-008; ADR-011; ADR-016; ADR-018; ADR-019; ADR-023; OD-4; design.md Part C.6, D.3; renovate/lib/config/options/index.ts:L203-L211, L3362-L3369.
+Sources: Renovate spec Appendix C.1 to C.16; r1 §1 rows named in the table; ADR-007; ADR-008; ADR-011; ADR-016; ADR-018; ADR-019; ADR-023; ADR-033; OD-4; design.md Part C.6, D.3; renovate/lib/config/options/index.ts:L203-L211, L3362-L3369.
 
 ## 9.5 Renovate configuration layers of the jobs
 
@@ -909,10 +916,14 @@ The configuration in the repository (for example `renovate.json`) applies after 
 | --- | --- | --- |
 | A fixed key of Section 5.4 | Refused in every layer | design.md Part C.6 |
 | `redisUrl`, `autodiscoverFilter`, `containerbaseDir`, `dryRun`, `writeDiscoveredRepos`, `dockerSidecarImage` | Refused in every layer | Section 5.4 |
+| `globalExtends` | Refused in every layer. The CLI reads its presets as global configuration, so the content of the preset repository could set exec options and internal-host grants past the pool-only rule (Section 11.2.1, TM-23). | Design decision |
+| `inheritConfigTrusted` | Refused in every layer. The host rules of the inherited configuration repository could then grant internal hosts against the fixed key `internalHostAccess: block` (Section 5.4.4, ADR-010). | Design decision |
 | `allowedCommands`, `allowShellExecutorForPostUpgradeCommands`, `allowScripts`, `allowPlugins`, `allowedUnsafeExecutions`, `exposeAllEnv`, `allowedEnv`, `customEnvVariables`, `detectHostRulesFromEnv`, `allowCustomCrateGitRegistries`, `allowCustomJuliaRegistries` | Pool layer only (exec options) | ADR-016; Section 5.4 |
-| `token`, `password` or `username` in a `hostRules` entry | Refused in every layer. Credentials come from the files of Section 9.3. | Section 5.4 |
-| `secrets`, `privateKey`, `privateKeyOld`, `npmToken`, `npmrc` | Refused in every layer. Use the tenant files. | Design decision: the ConfigMap is not secret. |
+| `token`, `password`, `username` or `httpsPrivateKey` in a `hostRules` entry | Refused in every layer. Credentials come from the files of Section 9.3. | Section 5.4 |
+| `secrets`, `privateKey`, `privateKeyOld`, `npmToken`, `npmrc`, `gitPrivateKey`, `gitPrivateKeyPassphrase` | Refused in every layer. Use the tenant files. | Design decision: the ConfigMap is not secret. |
 | `binarySource` | Fixed by the pool image: `install`, or `global` for `imageVariant: full` | Section 5.4 |
+
+No tenant file holds `gitPrivateKey` in version 1, so commit signing is not available in version 1. A later version can add a tenant file for it with its own design. (Design decision.)
 
 A pool with `allowedCommands` or `allowedUnsafeExecutions` that is not empty, or with `allowScripts: true` or `allowPlugins: true`, is an exec pool. It must set `depot.kv` to `ro` or `off` (ADR-009, Q6, Section 5.4).
 
@@ -920,9 +931,9 @@ A CI test of the Plumbline repository compares the list of exec options with the
 
 ### Checks
 
-1. **Structure.** Plumbline checks each `renovateConfig` against `renovate-global-schema.json` of the CLI version of the release. Renovate generates this file (renovate/tools/generate-schema.ts:L24-L27). Plumbline uses it as data (ADR-018).
+1. **Structure.** Plumbline checks each `renovateConfig` against `renovate-global-schema.json` of the CLI version of the release. Renovate generates this file (renovate/tools/generate-schema.ts:L24-L27). Plumbline uses it as data (ADR-018). The check covers the top-level options, their types and their enums, and the keys inside `force`. It refuses an unknown option, because the root of the schema has no `additionalProperties: false`. The server embeds only a derived extract of the file. The extract has the JSON types and the enum of each top-level option. It also marks each option whose value is a whole configuration (`force`). A script in `tools/` makes the extract from the pinned job base image, and CI fails on a difference ([Section 5.3.6](05-execution.md)). The same script also writes `cli-names-extract.json`, which holds the datasource names (keys of `dist/modules/datasource/api.js`) and the converted `RENOVATE_X_*` names. (Design decision.)
 2. **Policy.** Plumbline applies the table above.
-3. **Meaning.** After each start with a new configuration checksum, the controller leader runs one job of mode `validate` for each pool. The job runs `renovate-config-validator` on the merged configuration without credentials (ADR-002, Section 5.4). A failed check holds the dispatch of that pool and raises an alert ([Section 10.5](10-operations.md)).
+3. **Meaning.** The configuration check job of [Section 5.16](05-execution.md) runs `renovate-config-validator` for each pool (ADR-025, ADR-002). Section 5.16 owns the check configuration, the pool checksum, the states and the retries. This part does not copy them. The gate `config-check` holds a pool until the check of its current checksum has the state `passed`. The states `failed` and `error` raise the alert `PlumblineConfigCheckFailed` ([Section 10.5](10-operations.md)).
 
 ### Example
 
@@ -945,7 +956,7 @@ tenants:
 
 Take a job of `coderpunch/h3xinfra-apps` as an example. `onboarding` comes from the pool, and the `packageRules` entry comes from the tenant. The GHCR host rule comes from the file, and `token` comes from the controller.
 
-Sources: ADR-002; ADR-009; ADR-016; ADR-018; ADR-024; Q6; design.md Part C.6; P1 §9.4; P2 §5.5; renovate/lib/config/options/index.ts:L136-L1305, L3788; renovate/lib/config/utils.ts:L7-L47; renovate/tools/generate-schema.ts:L24-L27.
+Sources: ADR-002; ADR-009; ADR-016; ADR-018; ADR-024; ADR-025; Q6; design.md Part C.6; P1 §9.4; P2 §5.5; renovate/lib/config/options/index.ts:L136-L1305, L3788; renovate/lib/config/utils.ts:L7-L47; renovate/tools/generate-schema.ts:L24-L27.
 
 ## 9.6 Declared and API-managed objects
 
@@ -960,13 +971,13 @@ Sources: ADR-002; ADR-009; ADR-016; ADR-018; ADR-024; Q6; design.md Part C.6; P1
 
 ### Reconcile at start
 
-The controller leader does these steps after the migrations, at each start with a new configuration checksum:
+The controller leader does these steps at each lease take (ADR-025). The migrations ran before, at the start of the process. A step that finds no difference writes nothing:
 
 1. Upsert each declared queue with its `description` and `locked`, and set `declared = true`. A queue with the same name that the API made becomes declared. The file wins.
 2. Upsert each declared assignment, and set `declared = true`.
 3. For a queue that has `declared = true` but is not in the file: delete it if the EE delete rules allow it (U-21). Else set `declared = false`, keep it, and log a warning. Plumbline never deletes `main`.
 4. Delete each assignment that has `declared = true` but is not in the file.
-5. Write one audit row for each change.
+5. Write one audit row for each change ([Section 8.3](08-auth-rbac-ui.md), "Audit catalogue").
 
 ### API rules
 
@@ -985,7 +996,7 @@ The controller leader does these steps after the migrations, at each start with 
 - A queue with open jobs and no pool raises the alert of EE-057 ([Section 10.5](10-operations.md)).
 - Kata runs only on the three amd64 MS-01 nodes (context.md). Thus, each pool of the h3xinfra deployment runs on those nodes.
 
-Sources: ADR-004; ADR-016; TM-23 (Section 11.5); r1 EE-050 to EE-057, EE-123 to EE-130, U-21, U-22, U-24; P1 §3.3 (rule O3 idea); P2 §4.7; renovate-ce-ee/docs/openapi-enterprise.yaml:L2344-L2390; context.md.
+Sources: ADR-004; ADR-016; ADR-025; TM-23 (Section 11.5); r1 EE-050 to EE-057, EE-123 to EE-130, U-21, U-22, U-24; P1 §3.3 (rule O3 idea); P2 §4.7; renovate-ce-ee/docs/openapi-enterprise.yaml:L2344-L2390; context.md.
 
 ## 9.7 Example: the coderpunch values
 
@@ -1078,12 +1089,14 @@ Sources: design.md Part C.5, F; owner-decisions.md (OD-4, Q5 to Q17); ADR-016; A
 - The scheduler value `off` is a string. Quote cron values, because they contain `*`.
 - A duplicate key, an anchor or an alias stops the start.
 - An unknown key stops the start, at every level (ADR-016). The free-form values are the `object` keys and these maps: `limits.jobPriorities`, `rbac.oidcGroups`, `assignments.*`, `schedulers.remediate.orgs`, `events.kafka.producerGlobalConfig` and `events.kafka.topicConfig`. These maps have their own key rules.
+- The file holds one YAML document. A second document stops the start, also an empty one after `---`. (Design decision.)
 
 ### Schema
 
 - The Plumbline repository has one JSON Schema of the file, `config.schema.json`. It sets `additionalProperties: false` on each object except the free-form values.
 - The chart has a `values.schema.json`. Its `config` property is a copy of `config.schema.json`. A CI test makes sure that the two copies are equal.
-- Thus, `helm template` in CI refuses a wrong value before Argo CD applies it (P1 §3.2). The binary checks the same schema at start.
+- The copy adds two chart keys to `config`: `existingConfigMap` and `checksum` ([Section 10.9](10-operations.md), ADR-027). The chart removes them before it writes `config.yaml`. They are not keys of the YAML file.
+- Thus, `helm template` in CI refuses a wrong value before Argo CD applies it (P1 §3.2). The binary checks the same schema at start. It does not read `config.schema.json`. It uses the Go types that `config.schema.json` comes from. A CI test keeps the two equal. (Design decision.)
 - `plumbline config check --file <path>` runs all checks without the secret files. Use it in the CI of the deployment repository.
 
 ### Rules across keys
@@ -1096,29 +1109,34 @@ Sources: design.md Part C.5, F; owner-decisions.md (OD-4, Q5 to Q17); ADR-016; A
 | CHK-04 | `api.serverSecretFile`, if present: one or two lines; each line 32 bytes or more; not `abc123`, `renovate` or `renovate-api-secret` ([Section 8.2](08-auth-rbac-ui.md)) |
 | CHK-05 | `webhook.secretFile`: 32 bytes or more; not `renovate` |
 | CHK-06 | `limits.jobTimeoutMinutes`, `pools[].jobTimeoutMinutes` and `repositoryRules[].jobTimeoutMinutes` from 1 to 50 |
-| CHK-07 | Each organization in one tenant only. Each tenant, pool and rule name unique. |
+| CHK-07 | Each organization in one tenant only. Each tenant, pool and rule name unique. Each `tenants[].presetRepositories` list has at most 5 values of the form `<owner>/<repo>`, and each `<owner>` is in `orgs` of the same tenant (Section 5.5.8). |
 | CHK-08 | Each `pools[].image` matches the digest pattern. Each `pools[].env` name is on the allowlist and is not a refused `RENOVATE_X_*` name (Section 9.2). |
 | CHK-09 | Each `renovateConfig` and each `preset` passes the checks of Section 9.5 |
 | CHK-10 | An exec pool does not have `depot.kv: rw`. Its `queues` list has only queues of the `queues` section, not `main` and not `all` (TM-23). |
-| CHK-11 | `ui.signInModes`: `gateway` alone; the keys of each mode set; `ui.publicUrl` with `https://` |
+| CHK-11 | `ui.signInModes`: `gateway` alone; the keys of each mode set; `ui.publicUrl` with `https://`. With a mode, `ui.sessionKeyFile` has one line and `ui.encryptionKeyFile` has one or two lines, each of 64 hexadecimal characters. |
 | CHK-12 | `ui.csp.*` values without `*`, `'unsafe-inline'` or `'unsafe-eval'` (Section 8.7) |
 | CHK-13 | `rbac.oidcGroups` values are `admin`, `operator` or `viewer`. The `rbac.cacheTtl` values are below the maximum. |
-| CHK-14 | `server.httpDisabled: true` needs an HTTPS configuration |
+| CHK-14 | `server.httpDisabled: true` needs an HTTPS configuration in the `webhook` and `api` roles: `server.httpsConfigFile` or `PLUMBLINE_SERVER_HTTPS_CONFIG` (Section 9.3). The other roles do not run the check. `plumbline config check` cannot see the environment of the roles. Without `server.httpsConfigFile`, it gives a warning. (Design decision.) |
 | CHK-15 | `events.sinks` with `kafka` needs `metadata.broker.list` or its alias `bootstrap.servers`. Each key of the two Kafka maps is in the table of Section 9.2. With `http`, it needs `events.http.url` and the key file. |
 | CHK-16 | `depot.mergeConfidence.enabled: true` needs the key file in the `depot-http` role |
 | CHK-17 | `PGSSLMODE` is `verify-full` or `verify-ca`. The environment has no `PGPASSWORD`. |
-| CHK-18 | `limits.jobPriorities` keys are job reasons of ADR-021 |
+| CHK-18 | `limits.jobPriorities` keys are job reasons of ADR-021. Each value is from 0 to 1000000. (Design decision: `job.priority` is a PostgreSQL `integer`, and Section 4.6 adds the rule offset and the boost.) |
 | CHK-19 | `assignments` use declared queues, or `main` for a repository |
 | CHK-20 | A repository rule with `schedule` has a `name` that matches `^[a-z][a-z-]{0,30}$` ([Section 4.4](04-discovery-scheduling.md)) |
-| CHK-21 | Controller only. Each tenant secret value for the job Secret key `redact` has 8 characters or more. The values are each host-rule `token` and `password` (`tenants[].hostRulesFile`, `repositoryRules[].hostRulesFiles`) and each value of `renovateSecretsFile` and `jobEnvFile`. The wrapper does not redact a shorter value ([Section 5.3.4](05-execution.md), [Section 11.7](11-security.md)). |
+| CHK-21 | Controller only. Each tenant secret value for the job Secret key `redact` has 8 characters or more. The values are each host-rule `token`, `password` and `httpsPrivateKey` (`tenants[].hostRulesFile`, `repositoryRules[].hostRulesFiles`) and each value of `renovateSecretsFile` and `jobEnvFile`. The `redact` key has one line for each line of an `httpsPrivateKey`, so CHK-21 checks each of these lines. An `httpsPrivateKey` must be a string. (Design decision.) The wrapper does not redact a shorter value ([Section 5.3.4](05-execution.md), [Section 11.7](11-security.md)). |
 
 CHK-21 needs the tenant files. Thus `plumbline config check` without the secret files does not run it. The controller reads the tenant files again at each dispatch (Section 9.3). CHK-21 thus sees a rotated value only at the next start of the controller. Use 8 characters or more for each rotated tenant secret value. (Design decision.)
+
+The loader parses each cron with the parser of the schedulers. A step that is not less than the size of its range (for example `*/60` or `0 */24 * * *`) stops the start. Each `sync.autodiscoverFilter` and `repositoryRules[].match` pattern must compile as in Section 4.3.1. A numeric brace range of more than 1000 values stops the start.
 
 Warnings that do not stop the start:
 
 - `rateLimits.github.holdEnabled: true` with `monitoringEnabled: false`. The hold has no data then.
 - A pool queue that is not `main`, `all` or a declared queue.
 - A `MEND_RNV_*` variable in the environment (Section 9.1).
+- `server.httpDisabled: true` without `server.httpsConfigFile` in `plumbline config check`. The `webhook` and `api` roles then need `PLUMBLINE_SERVER_HTTPS_CONFIG`.
+- `schedulers.remediate.enabled: true` in a release before M5. The OSV scheduler comes in M5 ([Section 13.4.7](13-testing-milestones.md)). Until then, no OSV scan and no `remediate` job runs. But the `remediate` presets enter the check configuration and the checksum of each pool ([Section 5.16.2](05-execution.md), layer 5). Thus, a preset that the check refuses stops the dispatch of each pool. (Design decision.)
+- `tenants[].remediate.enabled: true` in a release before M5. Until then, the key has no effect. (Design decision.)
 
 ### Report
 
@@ -1139,7 +1157,7 @@ type Problem struct {
 func Load(path string, getenv func(string) string, role Role) (*Config, []Problem)
 ```
 
-Sources: ADR-002; ADR-016; ADR-021; TM-23; r1 §4, EE-243; P1 §3.2; prototype:internal/config/config.go:L221-L235, L394-L424; https://raw.githubusercontent.com/go-yaml/yaml/v3.0.1/README.md (accessed 2026-11-28); Section 4.4; Section 7.9.
+Sources: ADR-002; ADR-008; ADR-016; ADR-021; ADR-027; TM-23; r1 §4, EE-243; P1 §3.2; prototype:internal/config/config.go:L221-L235, L394-L424; https://raw.githubusercontent.com/go-yaml/yaml/v3.0.1/README.md (accessed 2026-11-28); Section 4.4; Section 7.9; Section 4.11, Section 13.4.7.
 
 ## 9.9 Product defaults for undocumented EE defaults (U-45)
 
@@ -1152,9 +1170,21 @@ Sources: ADR-002; ADR-016; ADR-021; TM-23; r1 §4, EE-243; P1 §3.2; prototype:i
 | `MEND_RNV_UI_ENABLE_ALTERNATIVE_AVATARS` | `ui.enableAlternativeAvatars` | `false` | GitHub.com avatars need no authentication (r1 EE-192 note) | `false` |
 | `MEND_RNV_GITHUB_REBASE_PAGINATION_LINKS` | `github.rebasePaginationLinks` | `false` | Only GHES needs it (EE-006) | `false` |
 
-The other defaults of Section 9.2 are the EE defaults where EE has one, with one exception. `rateLimits.github.monitoringEnabled` is `true`, but the EE default is `false` (Renovate spec Appendix C.10). The dispatch hold needs the snapshots ([Section 6.7](06-depot.md)). The tables mark a value without a source as "initial".
+The other defaults of Section 9.2 are the EE defaults where EE has one. This table lists the known differences (ADR-033). A new difference must get a row here.
 
-Sources: r1 U-45, EE-006, EE-013, EE-170, EE-192, EE-207; design.md Part C.5, D.3; Renovate spec Appendix C.3, C.5, C.6, C.10, C.13.
+| Plumbline key or rule | Plumbline | EE | Reason |
+| --- | --- | --- | --- |
+| `rateLimits.github.monitoringEnabled` | `true` | `false` (Renovate spec Appendix C.10) | The dispatch hold needs the snapshots ([Section 6.7](06-depot.md)). |
+| `limits.jobTimeoutMinutes` | `30`, maximum `50` | `60` | The job token lives 1 hour (EE-064, ADR-008, Q9). |
+| `ui.sessionAge` | `12h`; no `0` value | `0`, which is "disabled" | U-35 ([Section 8.5](08-auth-rbac-ui.md)) |
+| `rbac.cacheTtl.rbacIdentity` | `1h` | `8h` | U-54 ([Section 8.4](08-auth-rbac-ui.md)) |
+| `events.kafka.topic` | `plumbline-events` | `mend-renovate-ee` (Renovate spec Appendix C.12) | The name must not look like a Mend product (ADR-019). |
+| `logStore.filesystem.dir` | `/var/lib/plumbline/logs` | `/tmp/renovate` (Renovate spec Appendix C.9) | A volume path of Plumbline, not a temporary directory (EE-098) |
+| Removal of a user from `rbac.systemAllowedUsers` or `rbac.bypassUsers` | Takes effect at the rolling restart of the configuration change | Takes effect immediately | The lists are configuration, and Plumbline has no hot reload (ADR-016, Section 8.4). |
+
+The tables mark a value without a source as "initial".
+
+Sources: ADR-008; ADR-016; ADR-019; ADR-033; r1 U-35, U-45, U-54, EE-006, EE-013, EE-064, EE-098, EE-170, EE-175, EE-192, EE-195, EE-207; design.md Part C.5, D.3; Renovate spec Appendix C.3, C.5, C.6, C.9, C.10, C.12, C.13.
 
 ## 9.10 Requirements trace
 

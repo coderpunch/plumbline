@@ -113,6 +113,8 @@ Sources: ADR-008, ADR-010, ADR-012, ADR-013, ADR-014; Q15; r1 EE-177; P1 §9.2; 
 | Per-job Valkey password | The CLI; the controller makes it. Valkey gets only its SHA-256 hash (`#<hash>`, [Section 6.3](06-depot.md)). | Job Secret, `RENOVATE_REDIS_URL` in the `env` file (I-01) | Until the job ends. The controller then deletes the ACL user (ADR-009). | Yes |
 | Valkey admin password | Controller. `depot-kv` gets only its SHA-256 hash in `users.acl`. | Terraform Secrets: `plumbline-depot-kv-admin` in `plumbline-system`, `plumbline-depot-kv-acl` (hash only) in `plumbline` ([Section 12.2.4](12-h3xinfra-deployment.md)) | Until the owner changes it | No |
 | Tenant host-rule secrets: the GHCR read-only token; a Docker Hub token only after a measurement shows `429` (Q8) | Controller; the CLI | Terraform Secret in `plumbline-system`; copied into each job `config.json` | Until the owner changes it. The owner sets the interval. | Yes (Q8) |
+| Job token for one project on GitLab or Bitbucket Data Center (M7; `platform.jobCredential: project-token`, the default; ADR-032) | Controller (it makes the token for each job and revokes it at the job end); the CLI | Job Secret, key `config.json`; in the `redact` list | Until the job ends. The platform expiry is one day ([Section 5.5](05-execution.md)). | Yes |
+| Bot user token of the platform connection on GitLab or Bitbucket Data Center (M7, ADR-032) | Controller. The CLI only with the explicit setting `platform.jobCredential: bot-token`. | Terraform Secret (`gitlab.patFile`, `bitbucket.patFile`, [Section 9.3](09-configuration.md)). With `bot-token`, the controller copies it into each job `config.json` of that platform and into the `redact` list. | Until the owner changes it | No with `project-token`. Yes with `bot-token` (Section 11.7). |
 | `privateKey` (only if the owner uses `encrypted` values) | Controller; the CLI | Terraform Secret; job `config.json` | Until the owner changes it. Use `privateKeyOld` during a change (Renovate spec Section 5.4). | Yes (EE-237) |
 | Webhook secret | `plumbline-webhook` | SealedSecret `plumbline-webhook-secret` in `plumbline`; the App settings | Until the owner changes it | No |
 | EE API secret | `plumbline-api` | SealedSecret `plumbline-api-secrets`, a file (`PLUMBLINE_API_SERVER_SECRET_FILE`) | Until the owner changes it | No |
@@ -124,13 +126,13 @@ Sources: ADR-008, ADR-010, ADR-012, ADR-013, ADR-014; Q15; r1 EE-177; P1 §9.2; 
 | `depot-http` admin token | `plumbline-api`, `depot-http` | SealedSecret `plumbline-depot-http-admin` | Until the owner changes it | No |
 | Mend Merge Confidence key | `depot-http` only | SealedSecret `plumbline-mc-key` in `plumbline`, a file mounted only into `depot-http` (`depot.mergeConfidence.keyFile`, `PLUMBLINE_MC_KEY_FILE`, Section 11.12) | Until the owner changes it | No |
 | PostgreSQL role passwords | Each role | The SOPS file of layer `35-plumbline`. Terraform writes the CNPG role Secrets and one `pgpass` Secret for each role ([Section 12.2.4](12-h3xinfra-deployment.md), ADR-020). | Until the owner changes them | No |
-| Internal CA private key | cert-manager | The SOPS file of layer `35-plumbline` (key `ca.key`); the Secret `plumbline-internal-ca` in `cert-manager`, which only cert-manager reads (Section 11.8.5) | The CA lifetime | No. Only the CA certificate is in the job image. |
+| Internal CA private key | cert-manager | The SOPS file of layer `35-plumbline` (key `ca.key`); the Secret `plumbline-internal-ca` in `cert-manager`, which only cert-manager reads (Section 11.8.5) | The CA lifetime | No. Only the CA certificate is in the job Secret, as the key `ca.crt`. |
 | S3 credentials, event sink credentials (optional) | `plumbline-api` | SealedSecret | Until the owner changes them | No (EE-099) |
 
 ### 11.3.2 Rules for secrets
 
 1. Each secret reaches a process as a file. The configuration names the file with a `*_FILE` variable ([Section 9.3](09-configuration.md)). No Pod spec has a secret in `env`.
-2. The job Pod spec has one `env` entry, `PLUMBLINE_JOB_DIR` (ADR-007). The job Secret is mounted read-only at `/plumbline/job` (I-01).
+2. The job Pod spec has one `env` entry, `PLUMBLINE_JOB_DIR` (ADR-007). The job Secret is mounted read-only at `/plumbline/job` (I-01). The Pod of the configuration check job has a second `env` entry, `PLUMBLINE_MODE=validate`, which is not a secret ([Section 5.16](05-execution.md), ADR-025).
 3. No secret is in a ConfigMap, in the YAML configuration file or in Helm values. PostgreSQL holds only hashes (API keys, job API tokens) and AES-GCM ciphertext (tokens of UI users).
 4. The job installation token is never in PostgreSQL (ADR-008).
 5. The token request always sends `repositories` and `permissions` (ADR-008). The prototype sends no request body (prototype:internal/ghapp/ghapp.go:L244-L246). Without `repositories` and `permissions`, the token gets all repositories and all permissions of the installation (GitHub documentation). The port must add the body (OD-1).
@@ -170,9 +172,26 @@ Change of other secrets:
 | GHCR read-only token | Make a new token with package read access only. Change the Terraform Secret. Wait until the controller uses the new value. The kubelet updates the mounted file, and the controller reads the tenant files at each dispatch ([Section 5.5.1](05-execution.md)). Then revoke the old token. | Jobs that started before the change use the old token until they end. A job that starts after the revoke with the old value gets `401` from GHCR. |
 | Valkey admin password | Change `depot_kv.admin_password` in the SOPS file. Apply layer `35-plumbline`, which writes both Secrets. Restart `depot-kv`. Then restart the controller. | Cold L1 ([Section 10.1.3](10-operations.md)). |
 | Session key | Change the SealedSecret. Restart `plumbline-api`. | All users sign in again. |
+| UI encryption key | The file `ui.encryptionKeyFile` can have two lines. Line 1 encrypts, and both lines decrypt ([Section 8.5](08-auth-rbac-ui.md), ADR-034). Put the new key in line 1 and the old key in line 2. After the maximum session age, remove line 2. | None. Without line 2, each stored GitHub token of a UI user is lost, and these users sign in again. |
+| PostgreSQL role passwords | Steps below. | New connections of a role fail between the CNPG change and the restart of that role. |
+| `depot-http` admin token | The file can have two lines. `depot-http` accepts each line, and `plumbline-api` sends line 1. Step 1: add the new value as line 2. Step 2: put the new value in line 1 and the old value in line 2. Step 3: remove the old value. The checksum annotations restart both roles after each step. | Both values work during the change. |
+| OIDC client secret (mode `gateway`) | Change `oidc.client_secret` in the SOPS file. Run the Keycloak standup, which reads this key ([Section 12.5.3](12-h3xinfra-deployment.md)). Then increase `oidc_secret_revision` and apply layer `35-plumbline`. | Between the two steps, a new sign-in fails. (Inference: a session that exists continues until its next token refresh.) |
+| Leaf certificate of the internal CA | cert-manager renews each leaf 30 days before its end, with a new key (`rotationPolicy: Always`). To replace a leaf early, run `cmctl renew <certificate>` in its namespace. The roles load the new file as Section 11.8.5 gives. | None for the Go roles and PostgreSQL. `depot-kv` restarts and starts cold. |
 | Mend key | Section 11.12. | — |
 
-Sources: ADR-006, ADR-007, ADR-008, ADR-009, ADR-012, ADR-020, ADR-023; OD-1, OD-4; Q8; r1 EE-099, EE-237, U-35, §4; P1 §4.1; P2 §3.2, §9.2; P3 §9.4; Sections 3.2.6, 5.11.1, 6.3, 7.6, 8.2, 8.5, 9.3, 12.2.4, 12.4.4; I-01 (Section 2.5); Renovate spec Section 5.4; `renovate-ce-ee/helm-charts/mend-renovate-ee/values.yaml:L141` (`abc123`); `renovate-ce-ee/docs/configuration-options.md:L156` (`renovate`); `renovate-ce-ee/docs/openapi-enterprise.yaml:L1566-L1568` (`renovate-api-secret`); GitHub documentation: an installation token expires after 1 hour; `repositories` and `permissions` limit it (https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app, accessed 2026-11-28); prototype:internal/ghapp/ghapp.go:L244-L246; prototype:internal/httpserver/httpserver.go:L34-L47, L100-L113; prototype:internal/runner/runner.go:L114-L128; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L598-L621.
+Change of the PostgreSQL role passwords (ADR-034):
+
+1. Change the keys `postgres.<role>` in the SOPS file of layer `35-plumbline`. Increase `postgres_passwords_revision`.
+2. Apply layer `35-plumbline`. It writes the CNPG role Secrets and the `pgpass` Secrets ([Section 12.2.4](12-h3xinfra-deployment.md)).
+3. CNPG sets the new password of each managed role. The four roles, also `plumbline_migrate`, are managed roles ([Section 12.2.7](12-h3xinfra-deployment.md)).
+4. Restart `plumbline-controller`, `plumbline-api` and `plumbline-webhook`. Each role reads its `pgpass` file at start ([Section 9.3](09-configuration.md)).
+5. Check that each role is ready and that the migration connection of the controller works.
+
+Do this change outside the automerge windows of the repositories. If CNPG does not set the password of `plumbline_migrate`, run `ALTER ROLE plumbline_migrate PASSWORD` with `kubectl cnpg psql` before step 4.
+
+The internal CA has no revocation list. Thus, a leaf certificate with a leaked key stays valid until its end. If a leaf key possibly leaked, change the CA with the steps of Section 11.8.5.
+
+Sources: ADR-006, ADR-007, ADR-008, ADR-009, ADR-012, ADR-020, ADR-023, ADR-025, ADR-032, ADR-034; OD-1, OD-4; Q8; r1 EE-099, EE-237, U-35, §4; P1 §4.1; P2 §3.2, §9.2; P3 §9.4; Sections 3.2.6, 5.11.1, 5.16, 6.3, 7.6, 8.2, 8.5, 9.3, 11.8.5, 12.2.4, 12.2.7, 12.4.4, 12.5.3; I-01 (Section 2.5); Renovate spec Section 5.4; `renovate-ce-ee/helm-charts/mend-renovate-ee/values.yaml:L141` (`abc123`); `renovate-ce-ee/docs/configuration-options.md:L156` (`renovate`); `renovate-ce-ee/docs/openapi-enterprise.yaml:L1566-L1568` (`renovate-api-secret`); GitHub documentation: an installation token expires after 1 hour; `repositories` and `permissions` limit it (https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app, accessed 2026-11-28); prototype:internal/ghapp/ghapp.go:L244-L246; prototype:internal/httpserver/httpserver.go:L34-L47, L100-L113; prototype:internal/runner/runner.go:L114-L128; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L598-L621.
 
 ## 11.4 Database roles, Kubernetes RBAC and Pod security
 
@@ -198,7 +217,7 @@ Table owners normally bypass row-level security, unless the table has `FORCE ROW
 
 | ServiceAccount | Namespace | Rights | Token mounted |
 | --- | --- | --- | --- |
-| `plumbline-controller` | `plumbline-system` | Role in `plumbline-jobs`: `pods` `create`, `get`, `list`, `watch`, `delete`; `secrets` the same and `patch`, for the ownerReference of step 7 of [Section 5.1](05-execution.md); `pods/log` `get`. ClusterRole: `nodes` `get`, `list`, `watch`, for the cluster cap and the node loss (ADR-006). Nothing else. [Section 5.8.3](05-execution.md) owns the Role. | Yes |
+| `plumbline-controller` | `plumbline-system` | Role in `plumbline-jobs`: `pods` `create`, `get`, `list`, `watch`, `delete`; `secrets` the same and `patch`, for the ownerReference of step 7 of [Section 5.1](05-execution.md); `pods/log` `get`; `resourcequotas` `get`, `list`, `watch`, for the gate `quota`. ClusterRole: `nodes` `get`, `list`, `watch`, for the cluster cap and the node loss (ADR-006); `namespaces` `get` for the one name `plumbline-jobs`, for the probe of the gate `kube-api` ([Section 4.9](04-discovery-scheduling.md), ADR-026). Nothing else. [Section 5.8.3](05-execution.md) owns the Role. | Yes |
 | `plumbline-api` | `plumbline` | None | No |
 | `plumbline-webhook` | `plumbline` | None | No |
 | `depot-kv`, `depot-http` | `plumbline` | None | No |
@@ -223,6 +242,9 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     verbs: [create, get, list, watch, delete, patch]
+  - apiGroups: [""]
+    resources: [resourcequotas]           # gate quota (Section 4.9)
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -232,9 +254,26 @@ rules:
   - apiGroups: [""]
     resources: [nodes]
     verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [namespaces]               # probe of the gate kube-api (Section 4.9)
+    resourceNames: [plumbline-jobs]
+    verbs: [get]
 ```
 
 The ValidatingAdmissionPolicy `plumbline-job-pods` applies to each Pod create and update in `plumbline-jobs` and to `pods/ephemeralcontainers`, from all clients, also from the controller (r3 §5.8). [Section 5.8](05-execution.md) gives its rules. They pin `runtimeClassName: kata-ci`, the digest pattern of the job image, the command, the single `env` entry and the volume list. They refuse ephemeral containers and `io.katacontainers.` annotations. `failurePolicy` is `Fail`.
+
+The same policy object allows a second shape, for the Pod of the configuration check job ([Section 5.16](05-execution.md), ADR-025). No second policy object exists. This Pod has the label `plumbline.h3x.cat/kind: validate`. A job Pod has the label `plumbline.h3x.cat/kind: job`. The CEL variable `validate` of the policy selects the shape (Section 5.8.1). The second shape pins these items:
+
+- The same RuntimeClass, security contexts, image rule and commands as a job Pod.
+- The name `plumbline-validate-<16 hex characters>` and exactly four labels, with the class `s`.
+- Two `env` entries in this order: `PLUMBLINE_JOB_DIR`, then `PLUMBLINE_MODE=validate`.
+- A deadline of 300 s at most and the limits of class `s` at most.
+- The two work disks and only the Secret with the name of the Pod.
+- No ServiceAccount token.
+
+The policy refuses a Pod that has neither shape. The Secret of a validate Pod holds no secret value: each value is the fixed text `redacted`. The NetworkPolicy `plumbline-jobs-validate` selects this Pod and has no rule. Thus, it denies all ingress and all egress of this Pod, also DNS ([Section 5.7](05-execution.md)). The Pod gets no token, no Valkey user and no host rule with a credential.
+
+The product repository ships the admission policy, the Role, the ResourceQuota, the PriorityClass and the network policies of the job namespace as the chart `plumbline-job-namespace` ([Section 10.9](10-operations.md), ADR-027). On h3xinfra, layer `35-plumbline` applies the rendered output of this chart ([Section 12.6](12-h3xinfra-deployment.md)).
 
 ### 11.4.3 Pod security (EE-213)
 
@@ -252,7 +291,7 @@ The EE chart sets `runAsNonRoot`, `RuntimeDefault` seccomp, user `12021`, no pri
 | Pod Security of the namespace | — | `restricted` for `plumbline-system` and `plumbline` | Enforce `baseline`, warn and audit `restricted`. `baseline` allows the capability `CHOWN` and a root user. Enforce `restricted` after T5 removes the init container. |
 | Admission | — | The GitOps Pod policies for the Argo CD parts ([Section 12.3](12-h3xinfra-deployment.md)) | VAP `plumbline-job-pods` |
 
-Sources: ADR-006, ADR-007, ADR-013, ADR-020; r1 EE-212, EE-213, U-39; r3 §2.2, §5.8; r4 §2.13; P1 §9.3; P2 §5.9, §9.3; P3 §9.3 (TM-9); Sections 3.2.12, 3.3.11, 5.1, 5.8, 12.2.5; `renovate-ce-ee/helm-charts/mend-renovate-ee/values.yaml:L340-L351` (EE security context); PostgreSQL documentation for `INSERT` privileges (https://www.postgresql.org/docs/18/sql-insert.html, accessed 2026-11-28); PostgreSQL documentation for row security (https://www.postgresql.org/docs/18/ddl-rowsecurity.html, accessed 2026-11-28); Kubernetes Pod Security Standards, `baseline` capabilities (https://kubernetes.io/docs/concepts/security/pod-security-standards/, accessed 2026-11-28).
+Sources: ADR-006, ADR-007, ADR-013, ADR-020, ADR-025, ADR-026, ADR-027; r1 EE-212, EE-213, U-39; r3 §2.2, §5.8; r4 §2.13; P1 §9.3; P2 §5.9, §9.3; P3 §9.3 (TM-9); Sections 3.2.12, 3.3.11, 4.9, 5.1, 5.7, 5.8, 5.16, 10.9, 12.2.5, 12.6; `renovate-ce-ee/helm-charts/mend-renovate-ee/values.yaml:L340-L351` (EE security context); PostgreSQL documentation for `INSERT` privileges (https://www.postgresql.org/docs/18/sql-insert.html, accessed 2026-11-28); PostgreSQL documentation for row security (https://www.postgresql.org/docs/18/ddl-rowsecurity.html, accessed 2026-11-28); Kubernetes Pod Security Standards, `baseline` capabilities (https://kubernetes.io/docs/concepts/security/pod-security-standards/, accessed 2026-11-28).
 
 ## 11.5 Threats and mitigations
 
@@ -275,7 +314,7 @@ Section 11.14 maps the threats to the tests.
 | --- | --- | --- | --- | --- |
 | TM-01 | S | A forged delivery adds jobs or changes pull request records. | HMAC-SHA256 of the raw body against `X-Hub-Signature-256`, in constant time (prototype:internal/httpserver/httpserver.go:L34-L47). No default secret. The skip switch exists only in development mode (EE-038). | A leaked secret allows load, not code. The caps limit the load. |
 | TM-02 | T, R | An attacker sends a captured delivery again. | `X-GitHub-Delivery` is unique in `webhook_inbox`. GitHub sends the same ID in a redelivery (P1 §4.3; GitHub webhook documentation). | After the 7-day inbox retention, a replay can add one job. |
-| TM-03 | D | A flood of requests or of large bodies | Body cap 25 MiB (`25 << 20` bytes). GitHub caps payloads at 25 MB and does not send a larger payload (prototype:internal/httpserver/httpserver.go:L32; GitHub documentation). The role only adds a row. One `pending` job for each repository and a 10 s debounce (ADR-004). Alert `PlumblineWebhookInboxBacklog`. | Load on PostgreSQL |
+| TM-03 | D | A flood of requests or of large bodies | Body cap 25 MiB (`25 << 20` bytes). A `Content-Length` above the cap gets `413` before the read. A body budget of 64 MiB for each process limits the bodies in memory at the same time; a request that waits more than 2 s for the budget gets `503` (Section 4.5.1). GitHub caps payloads at 25 MB and does not send a larger payload (prototype:internal/httpserver/httpserver.go:L32; GitHub documentation). The role only adds a row. One `pending` job for each repository and a 10 s debounce (ADR-004). Alert `PlumblineWebhookInboxBacklog`. | Load on PostgreSQL; a flood can make genuine deliveries get `503`. GitHub does not send them again by itself. App Sync redelivery (Section 4.2.6) and the schedules find the changes later. |
 | TM-04 | E, I | The public route reaches the API (EE-177). | Only `/webhook` on the public route (Section 11.2.3). The role serves only `/webhook`, `/livez` and `/readyz`. It has no Kubernetes rights and only `INSERT` on the inbox (ADR-013). | — |
 | TM-05 | I | An error answer shows internal data. | No database error text in answers (prototype:internal/httpserver/httpserver.go:L88-L89). | — |
 
@@ -322,7 +361,7 @@ Section 11.14 maps the threats to the tests.
 
 | ID | STRIDE | Threat | Mitigation | Residual risk |
 | --- | --- | --- | --- | --- |
-| TM-25 | E, I | The controller makes a job Pod with more rights or with a wrong Secret, through a bug or an attacker. | The VAP `plumbline-job-pods` checks each Pod from all clients (Section 11.4.2). It pins the image digest, `kata-ci`, the command and the single `env` entry. It allows no ServiceAccount token and only the Secret with the name of the Pod. The controller never writes the App key into a job Secret ([Section 2.3](02-architecture.md)). | The VAP cannot check the content of the job Secret. |
+| TM-25 | E, I | The controller makes a job Pod with more rights or with a wrong Secret, through a bug or an attacker. | The VAP `plumbline-job-pods` checks each Pod from all clients (Section 11.4.2). It pins the image digest, `kata-ci`, the command and the single `env` entry. It allows no ServiceAccount token and only the Secret with the name of the Pod. For a validate Pod, it allows only the second shape of Section 11.4.2. The controller never writes the App key into a job Secret ([Section 2.3](02-architecture.md)). | The VAP cannot check the content of the job Secret. |
 | TM-26 | T | Two runs on one repository: two leaders, or two bots | A lease with holder and epoch; one active job for each repository (unique index); the fixed Pod name; revoke before a re-queue. The cut-over removes each repository from the Mend App first (Renovate spec Section 10.4, R1). | — |
 
 ### 11.5.7 TB-7: job VM to GitHub and the upstreams
@@ -330,8 +369,27 @@ Section 11.14 maps the threats to the tests.
 | ID | STRIDE | Threat | Mitigation | Residual risk |
 | --- | --- | --- | --- | --- |
 | TM-27 | I | Code in a job sends repository data or secrets to a public host. | Egress only to public TCP 443. The network policy denies all private ranges (ADR-010). The token has one repository and at most 1 h. | Q7: any public 443 host. A FQDN allowlist comes after test T6. |
-| TM-28 | E | Code in a job uses the token to push to the default branch or to change workflows. | One repository; explicit permissions; revoke at the end. `allowScripts: false`; empty `allowedCommands` and `allowedUnsafeExecutions` ([Section 5.4](05-execution.md)). Rulesets that require `ci-ok` on all 8 repositories, without a bypass for the Plumbline App (r3 §6; [Section 12.8](12-h3xinfra-deployment.md)). | The job can push to the branches of its repository until it ends. |
+| TM-28 | E | Code in a job uses the token to push to the default branch or to change workflows. | One repository; explicit permissions; revoke at the end. `allowScripts: false`; empty `allowedCommands` and `allowedUnsafeExecutions` ([Section 5.4](05-execution.md)). Rulesets that require `ci-ok` on all 8 repositories, without a bypass for the Plumbline App (r3 §6; [Section 12.8](12-h3xinfra-deployment.md)). This ruleset stops a direct push without a passed check. The same ruleset requires a pull request and a review from the code owners, and the owner is the code owner of the workflow files (the rule below this table, ADR-034). Thus, the token cannot merge a workflow change. Test SP-20 confirms it. The alert `PlumblineSuspectPush` detects a direct push of the bot to the default branch. | The job can push to the branches of its repository until it ends. The code owner review covers only the paths of `CODEOWNERS`. Code in a job can still merge a change of another file, if `ci-ok` passes for it. A repository without the ruleset has no control for the workflow path (Section 11.7). |
 | TM-29 | E | Repository configuration names an internal host (`registryUrls`, presets). | Network policy denies private ranges. `internalHostAccess: block`, a global-only option of the CLI with the values `allow`, `warn` (default) and `block`. The CLI marks it `experimental` (`renovate/lib/config/options/index.ts:L184-L193`; Renovate spec Section 5.8). | The option can change between CLI versions. The network policy is the main control. |
+
+Control of the pull request path for TM-28 (design decision, ADR-034). The token has Contents and Workflows write. Without this control, code in a job can open a pull request with a workflow that makes `ci-ok` pass, and then merge it. (Inference. Test SP-20 records if this works without the ruleset.)
+
+- Each repository that Plumbline serves must have a ruleset on the default branch that requires a pull request and a review from the code owners. This is a deployment prerequisite ([Section 12.8](12-h3xinfra-deployment.md)).
+- Each such repository must have a `CODEOWNERS` file with the owner as the code owner of `/.github/workflows/` and of `/.github/CODEOWNERS`.
+- The Plumbline App is not a code owner and not a bypass actor of the ruleset.
+- Effect: a pull request that changes a workflow file waits for an approval of the owner. This applies also to a GitHub Actions update of Renovate. Other pull requests automerge as before.
+- The job token keeps its Workflows permission. Thus, Renovate can still open these pull requests.
+- Test SP-20 confirms in M0 that a job token cannot merge a change of a workflow file with the ruleset.
+- The owner can add more paths to `CODEOWNERS`, for example a script that `ci-ok` runs.
+
+Detection of a direct push for TM-28 (design decision, ADR-034):
+
+- The detection covers the direct push path: a push of the bot to the default branch. The ruleset above closes the pull request path for the workflow files.
+- The audit source is the `push` events of GitHub in `webhook_inbox` ([Section 4.5](04-discovery-scheduling.md)). The App receives each push of an installed repository.
+- A suspect push is a `push` event on the default branch with the Plumbline bot as the sender. Its `after` commit is not the merge commit of a merged pull request of the bot.
+- `plumbline-api` must count each suspect push in the counter `plumbline_suspect_push_total`. The alert `PlumblineSuspectPush` of [Section 10.5](10-operations.md) must fire on the first one.
+- A branch automerge (`automergeType: branch`) also gives this event. The owner then checks the commit.
+- The Activity view of the repository in GitHub shows the same pushes. The owner uses it for the review of step 4 of Section 11.3.3.
 
 ### 11.5.8 TB-8: Kata VM to its node
 
@@ -369,7 +427,7 @@ Section 11.14 maps the threats to the tests.
 | --- | --- | --- | --- | --- |
 | TM-40 | I | Event data or logs leak at a sink. | Sinks are off by default (`none` for coderpunch, Q17). TLS; an HMAC signature for `http`; S3 credentials only in the API (EE-099). | The owner of the sink controls its access. |
 
-Sources: ADR-004, ADR-006, ADR-008 to ADR-014, ADR-016, ADR-020, ADR-023; Q6, Q7, Q15, Q17, Q18; r1 EE-002, EE-038, EE-099, EE-105, EE-164, EE-172, EE-177, U-33, U-34, U-54; r2 §5, §7.6, §8.2; r3 §5.9, §5.11, §6; r4 §2.13; P1 §4.3, §9.5; P2 §3.5, §9.4; P3 §9.3; Renovate spec Sections 5.8, 5.10, 5.14, 10.4; `renovate/lib/config/options/index.ts:L184-L193`, `:L213`, `:L1273-L1290`, `:L3788` (the options that allow code to run are global-only); prototype:internal/httpserver/httpserver.go:L32-L47, L88-L89; GitHub webhook documentation: payload cap 25 MB, the same `X-GitHub-Delivery` in a redelivery, a `2XX` answer within 10 s (https://docs.github.com/en/webhooks/webhook-events-and-payloads and https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks, accessed 2026-11-28).
+Sources: ADR-004, ADR-006, ADR-008 to ADR-014, ADR-016, ADR-020, ADR-023, ADR-025, ADR-034; Section 4.5, Section 10.5, Section 12.8, Section 13.2 (SP-20); Q6, Q7, Q15, Q17, Q18; r1 EE-002, EE-038, EE-099, EE-105, EE-164, EE-172, EE-177, U-33, U-34, U-54; r2 §5, §7.6, §8.2; r3 §5.9, §5.11, §6; r4 §2.13; P1 §4.3, §9.5; P2 §3.5, §9.4; P3 §9.3; Renovate spec Sections 5.8, 5.10, 5.14, 10.4; `renovate/lib/config/options/index.ts:L184-L193`, `:L213`, `:L1273-L1290`, `:L3788` (the options that allow code to run are global-only); prototype:internal/httpserver/httpserver.go:L32-L47, L88-L89; GitHub webhook documentation: payload cap 25 MB, the same `X-GitHub-Delivery` in a redelivery, a `2XX` answer within 10 s (https://docs.github.com/en/webhooks/webhook-events-and-payloads and https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks, accessed 2026-11-28).
 
 ## 11.6 What Kata does not protect
 
@@ -407,7 +465,7 @@ Sources: ADR-009, ADR-010; Q6, Q7, Q18; J §4.4; r3 §2.1, §2.2, §5.9, §6; Re
 
 ## 11.7 Residual risks accepted by the owner
 
-On 2026-11-28 the owner kept the recommended defaults of the open questions Q6 to Q18. The owner thus accepted these risks. The owner can change each default.
+On 2026-11-28 the owner kept the recommended defaults of the open questions Q6 to Q18. The owner thus accepted these risks. The owner can change each default. The review defaults ADR-032 and ADR-034 of the same day change two rows. They add the row about the bot user token and the row about a repository without the ruleset. They change the row about the pushes of a job.
 
 | Risk | Why the design accepts it | Decision | Later reduction |
 | --- | --- | --- | --- |
@@ -416,7 +474,9 @@ On 2026-11-28 the owner kept the recommended defaults of the open questions Q6 t
 | The GHCR read-only token is in each VM. | `depot-http` injects no upstream credentials (r2 I7), and Renovate spec Section 10.4 R5 needs the token. | Q8: a narrow, rotated token; no Docker Hub token until a measurement shows `429` | Open technical item 5: a one-repository installation token can maybe read GHCR. |
 | `privateKey` is in the VM if the owner uses `encrypted` values. | The CLI needs it to decrypt (EE-237). | Not used today: the 8 configurations contain no `{{ secrets.` (Renovate spec Section 10.4). | Use per-repository `secrets` instead. |
 | Guest seccomp is off. | The VM is the boundary (r3 §6). | Q18: the Kata default for v1 | A separate h3xinfra change after tests with the ARC runners |
-| A job can push to the branches of its repository until it ends. | Renovate needs Contents write. | ADR-008 | Rulesets with `ci-ok` and no bypass (TM-28) |
+| A job can push to the branches of its repository until it ends. Code in a job can also merge a change of a file outside the `CODEOWNERS` paths, if `ci-ok` passes for it. | Renovate needs Contents write, and Workflows write for workflow updates. Automerge needs a merge without a review. | ADR-008 | The ruleset with `ci-ok` stops a direct push without a passed check. The code owner review of Section 11.5.7 stops the merge of a workflow change (ADR-034). The alert `PlumblineSuspectPush` detects a direct push of the bot to the default branch. The owner can add paths to `CODEOWNERS`. |
+| A repository that Plumbline serves has no ruleset with the code owner review of Section 11.5.7. Code in a job can then merge a pull request whose workflow makes `ci-ok` pass. | The ruleset and the `CODEOWNERS` file are in GitHub, outside Plumbline. Plumbline cannot set them. | ADR-034: the ruleset is a deployment prerequisite for each repository | The check CO-02 before each move and the test SP-20 ([Section 13.5](13-testing-milestones.md), [Section 12.8](12-h3xinfra-deployment.md)). A repository that joins later needs the same check. |
+| Only with the explicit setting `platform.jobCredential: bot-token` on GitLab or Bitbucket Data Center (M7): the job VM holds the bot user token. It is not for one project, and it has no short life. Code in a job can use it for each repository that the bot user can reach, until the owner changes the token. | EE uses this credential. An instance or a bot role that cannot make a token for one project needs it. | ADR-032: the default is `project-token`, a short-lived token for the one project of the job. Plumbline never changes to `bot-token` by itself: a job that cannot get its token fails with `access-token-error`. | Use the default `project-token`. IT-26 and ET-17 confirm it in M7 ([Section 13.2](13-testing-milestones.md)). The token is in the `redact` list. |
 | A crash between the mint and the Secret create leaves a token for at most 1 h. | No safe revoke exists without the token. | ADR-008 | — |
 | A VM escape exposes the tokens of the other VMs on that node. | QEMU runs as root. | r3 §6 | Test `rootless` later (r3 §6). |
 | The EE API secret has full System API access. | EE wire compatibility (ADR-011) | OD-3 | Scoped API keys |
@@ -429,7 +489,7 @@ On 2026-11-28 the owner kept the recommended defaults of the open questions Q6 t
 
 The ACR lifetime is approximately 3 hours (prototype:internal/acr/acr.go:L38). Microsoft documents 3 hours for the token of `az acr login` (https://learn.microsoft.com/en-us/azure/container-registry/container-registry-authentication, accessed 2026-11-28). (Inference: that token is the ACR refresh token. Test: decode the `exp` claim of a token from `/oauth2/exchange`.)
 
-Sources: ADR-008, ADR-009, ADR-010, ADR-011; OD-1, OD-3, OD-4; Q6, Q7, Q8, Q18; r1 EE-237; r2 I7, §8.8; r3 §6; P3 §9.4; Renovate spec Section 10.4; Sections 5.3.4, 6.3, 6.12, 9.8, 11.6, 12.4.3; renovate/lib/util/host-rules.ts:L268-L275; renovate/lib/config/secrets.ts:L72-L77; prototype:internal/acr/acr.go:L8, L38-L41.
+Sources: ADR-008, ADR-009, ADR-010, ADR-011, ADR-032, ADR-034; OD-1, OD-3, OD-4; Q6, Q7, Q8, Q18; r1 EE-237; r2 I7, §8.8; r3 §6; P3 §9.4; Renovate spec Section 10.4; Sections 5.3.4, 6.3, 6.12, 9.8, 11.5.7, 11.6, 12.4.3, 13.2; renovate/lib/util/host-rules.ts:L268-L275; renovate/lib/config/secrets.ts:L72-L77; prototype:internal/acr/acr.go:L8, L38-L41.
 
 ## 11.8 TLS: listeners, client options and the internal CA
 
@@ -487,8 +547,8 @@ EE-235 has the status "not covered" by design. EE has chart switches that turn o
 
 ### 11.8.4 Job, UI and example (EE-209 to EE-211)
 
-- EE-209 (substitute): the job API on port 8444 always uses TLS. The job image adds the internal CA with `update-ca-certificates` and sets `NODE_EXTRA_CA_CERTS` (ADR-007). The wrapper and the CLI verify the certificates of the job API, `depot-kv` and `depot-http`. No job VM holds an orchestrator-wide secret (EE-060).
-- EE-210: the UI is part of `plumbline-api` (ADR-014). It uses the server HTTPS options of Section 11.8.2. A UI on its own Deployment (EE-178) uses the same variables. Plumbline has no separate names for the EE UI variables `MEND_RNV_HTTPS_ENABLED`, `MEND_RNV_CERT_FILE`, `MEND_RNV_KEY_FILE` and `MEND_RNV_CLIENT_CA_CERT`. Thus one name exists for each setting (r1 §4).
+- EE-209 (substitute): the job API on port 8444 always uses TLS. The job gets the internal CA at run time, as the key `ca.crt` of the job Secret. The wrapper adds it to the CA bundle of the job and sets `NODE_EXTRA_CA_CERTS` (Section 11.8.5, ADR-027). The wrapper and the CLI verify the certificates of the job API, `depot-kv` and `depot-http`. These clients need the CA: the wrapper (`curl` to the job API), the CLI (`depot-kv` and the Merge Confidence path of `depot-http`), the tool installs of Containerbase and the `osv-offline` download. The tests of [Section 13.2](13-testing-milestones.md) show that each one completes the TLS handshake with the run-time CA. If a client ignores the settings, a new image release adds the setting of that client to the wrapper. (Design decision.) No job VM holds an orchestrator-wide secret (EE-060).
+- EE-210: the UI is part of `plumbline-api` (ADR-014). It uses the server HTTPS options of Section 11.8.2. Version 1 has no separate UI role ([Section 8.6](08-auth-rbac-ui.md), ADR-034). Plumbline has no separate names for the EE UI variables `MEND_RNV_HTTPS_ENABLED`, `MEND_RNV_CERT_FILE`, `MEND_RNV_KEY_FILE` and `MEND_RNV_CLIENT_CA_CERT`. Thus one name exists for each setting (r1 §4).
 - EE-211: the documentation gives a cert-manager example instead of the EE script:
 
 ```yaml
@@ -528,19 +588,19 @@ Layer `35-plumbline` makes a new cert-manager CA issuer, the `ClusterIssuer` `pl
 1. The owner keeps the CA private key in the SOPS file of layer `35-plumbline`. In the cluster, only cert-manager can read it, in the Secret `cert-manager/plumbline-internal-ca`. No Plumbline ServiceAccount can read it.
 2. The CA lifetime is 5 years (initial). Leaf certificates last 90 days and renew 30 days before the end (initial).
 3. The Go roles read a certificate file again when it changes. They need no restart. This rule is for TLS files only. The controller also reads the tenant files again at each dispatch ([Section 5.5.1](05-execution.md)). The configuration file and the other secret files need a restart (ADR-016). `depot-kv` reads its certificate only at start. Its liveness probe restarts it after each renewal ([Section 12.4.2](12-h3xinfra-deployment.md), [Section 10.10.12](10-operations.md)). Valkey 9.1.0 and later have the directive `tls-auto-reload-interval` (default `0`, no reload). With a pin of 9.1 or later and a value above `0`, the restart can go ([Section 12.2.5](12-h3xinfra-deployment.md)).
-4. The job image contains the CA certificate (ADR-007). The controller and the API get the CA certificate from a mounted file.
+4. The job image has no CA of a deployment. One image works for each deployment (ADR-027). The controller and the API get the CA certificate from a mounted file (`server.internalCaFile`). The file can hold more than one certificate. The controller writes its PEM text into each job Secret as the key `ca.crt`. Before its first connection, the wrapper makes the bundle `/tmp/plumbline-ca-bundle.crt` from the system bundle and `ca.crt`. It exports `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO` and `REQUESTS_CA_BUNDLE` with the bundle path, and `NODE_EXTRA_CA_CERTS` with the path of `ca.crt` ([Section 5.3](05-execution.md)). `pools[].env` cannot set these five names. `ca.crt` is public data. The check Pod of Section 5.16 has no network and gets no `ca.crt`.
 5. `plumbline_tls_certificate_expiry_timestamp_seconds` reports each certificate in use ([Section 10.4.2](10-operations.md)).
 
 To change the CA, do these steps in this order:
 
 1. Make the new CA in layer `35-plumbline`. Keep the old CA.
-2. Build a job image that contains both CA certificates. Deploy it to all pools.
-3. Give both CA certificates to the controller and the API.
-4. Switch the issuer to the new CA. Let cert-manager issue new leaf certificates.
+2. Put the old and the new CA certificate into the CA file of layer 35.
+3. Apply layer 35. It gives this file to the controller and the API. Each new job then gets both certificates in `ca.crt`. The change needs no image build.
+4. Wait until each job that started before step 3 ended. Then switch the issuer to the new CA. Let cert-manager issue new leaf certificates.
 5. Restart `depot-kv`.
-6. Remove the old CA certificate from the next job image. Then delete the old CA.
+6. Remove the old CA certificate from the file and apply layer 35. Then delete the old CA.
 
-Sources: ADR-007, ADR-009, ADR-014, ADR-016; Q14; r1 EE-060, EE-178, EE-206 to EE-211, EE-235, U-45, §4; Renovate spec Sections 6.12, 7.3; I-01; Sections 9.2, 9.3, 12.2.5; `renovate-ce-ee/docs/tls.md` (variables, precedence of the JSON variables, `ServerHttpsConfig`, `file://` and `base64://`, the `ca` caution); `renovate-ce-ee/docs/web-ui.md:L124-L130` (UI TLS variables); `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/_worker-pod.tpl:L199-L206`.
+Sources: ADR-007, ADR-009, ADR-014, ADR-016, ADR-027; Q14; r1 EE-060, EE-178, EE-206 to EE-211, EE-235, U-45, §4; Renovate spec Sections 6.12, 7.3; I-01; Sections 5.3, 5.16, 9.2, 9.3, 12.2.5, 13.2; `renovate-ce-ee/docs/tls.md` (variables, precedence of the JSON variables, `ServerHttpsConfig`, `file://` and `base64://`, the `ca` caution); `renovate-ce-ee/docs/web-ui.md:L124-L130` (UI TLS variables); `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/_worker-pod.tpl:L199-L206`.
 
 ## 11.9 Privacy and personal data
 
@@ -569,7 +629,7 @@ Sources: OD-4; Q17; r1 EE-102, U-30, U-35; P2 §3.5, §9.5; Renovate spec Sectio
 | --- | --- | --- |
 | Build | CI of `coderpunch/plumbline` builds `ghcr.io/coderpunch/plumbline` and `ghcr.io/coderpunch/plumbline-job` on the ARC Kata runners. | ADR-007 |
 | Attestation | CI makes a GitHub artifact attestation for each image digest. | ADR-007; EE-238 |
-| Check before a deploy | The CI of `h3xinfra-apps` checks the attestation of each Plumbline image digest before `ci-ok` passes. The attestation must come from the image workflow of `coderpunch/plumbline`. The runner image has the same rule: `ci-ok` needs a GitHub build provenance attestation on the image digest (h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L262-L270; `scripts/check-runner-image.sh` of `h3xinfra-apps`). | Design decision |
+| Check before a deploy | The CI of `h3xinfra-apps` checks the attestation of each Plumbline image digest before `ci-ok` passes. The CI of `h3xinfra-private` does the same before a change merges. It checks the controller image digest of layer `35-plumbline` and each job image digest of `plumbline-config.yaml` ([Section 12.2.6](12-h3xinfra-deployment.md), ADR-034; test DT-01). The attestation must come from the image workflow of `coderpunch/plumbline`. The runner image has the same rule: `ci-ok` needs a GitHub build provenance attestation on the image digest (h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L262-L270; `scripts/check-runner-image.sh` of `h3xinfra-apps`). | Design decision |
 | Pins | The chart values pin `<tag>@sha256:<index digest>`. The VAP requires `@sha256:` on the job image (r3 §5.8, P2 §5.9). | ADR-007 |
 | Base of the job image | `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>` | ADR-007 |
 | Signature of the base image | The Renovate release signs the digest of each image variant (`slim`, `full`) on GHCR and Docker Hub with keyless `cosign sign`. The release job attests the same digests with `actions/attest`. A failed signature or attestation does not stop the release (`continue-on-error: true`; an error annotation for the signature). Thus the Plumbline CI must verify both and stop the build without them. | Renovate spec Sections 5.1, 5.15; `renovate/tools/semantic-release-plugin.ts:L88-L124`; `renovate/tools/utils/docker.ts:L96-L117`; `renovate/.github/workflows/build.yml:L1043-L1078` |
@@ -602,11 +662,11 @@ gh attestation verify "oci://ghcr.io/renovatebot/renovate@sha256:<index digest>"
 2. The owner holds the copyright of the prototype. Thus its port needs no license step beyond the Plumbline license (OD-1).
 3. `THIRD_PARTY_NOTICES.md` keeps the MIT texts of the mogenius parts and of the Mend OpenAPI and GraphQL files (ADR-001, ADR-018). Generated code keeps the source notice.
 4. The server never imports, links or bundles Renovate code. Configuration checks use the published JSON schema as data and the validator program inside a job (ADR-018).
-5. The job image redistributes the AGPL-3.0 CLI unchanged. It keeps the upstream license files and the label `org.opencontainers.image.licenses=AGPL-3.0-only`. The label `org.opencontainers.image.source` points to the upstream source. The Dockerfile and the wrapper source are public (ADR-018).
+5. The job image redistributes the AGPL-3.0 CLI unchanged. It keeps the upstream license files and the label `org.opencontainers.image.licenses=AGPL-3.0-only`. The label `org.opencontainers.image.source` points to the upstream source. The Dockerfile and the wrapper source are available to each person who can pull the image. While the repository `coderpunch/plumbline` and the image are private, these persons are the members with access. The files become public when the owner makes the repository public (Q12, ADR-018, ADR-034).
 6. If Plumbline ever needs a Renovate patch, the owner publishes the patch under AGPL-3.0 (ADR-018).
 7. Plumbline contains no Mend proprietary code (ADR-001).
 
-Sources: ADR-001, ADR-007, ADR-014, ADR-018; OD-1; Q11; r3 §5.8; r4 §2.15; P2 §5.9, §9.4 (S16); P3 §9.3 (TM-12); Renovate spec Sections 5.1, 5.15; context.md; `renovate/tools/docker/Dockerfile:L86-L89`; `renovate/tools/semantic-release-plugin.ts:L88-L124`; `renovate/.github/workflows/build.yml:L1043-L1078`; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L262-L270; https://cli.github.com/manual/gh_attestation_verify (accessed 2026-11-28).
+Sources: ADR-001, ADR-007, ADR-014, ADR-018, ADR-034; OD-1; Q11, Q12; Section 12.2.6; r3 §5.8; r4 §2.15; P2 §5.9, §9.4 (S16); P3 §9.3 (TM-12); Renovate spec Sections 5.1, 5.15; context.md; `renovate/tools/docker/Dockerfile:L86-L89`; `renovate/tools/semantic-release-plugin.ts:L88-L124`; `renovate/.github/workflows/build.yml:L1043-L1078`; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L262-L270; https://cli.github.com/manual/gh_attestation_verify (accessed 2026-11-28).
 
 ## 11.11 Depot poisoning and tenant isolation
 
@@ -625,7 +685,7 @@ A trust domain is the set of repositories that run with the same administrator c
 | I7 | `depot-http` injects no upstream credentials into mirror requests. | The Mend key of Section 11.12 is the only upstream secret. It never goes to a mirror upstream. The Merge Confidence path has no store by default (OD-4). |
 | I8 | `depot-http` is not an open proxy. | Allowlist of hosts and paths, and the Mend base URL. Refusal of internal and metadata addresses, also as a redirect target. |
 | I9 | The repository cache is per repository. | Only the job API reads and writes it, with a token for one job and one repository (ADR-009). |
-| I10 | Network | `depot-kv` accepts only job Pods and the controller. Port 8443 of `depot-http` accepts only job Pods and the health check of the controller. Port 8445 accepts only `plumbline-api` (ADR-010, Section 6.3). |
+| I10 | Network | `depot-kv` accepts only job Pods and the controller. Port 8443 of `depot-http` accepts only job Pods, the health check of the controller and `plumbline-api` (the OSV export for the `remediate` scan). Port 8445 accepts only `plumbline-api` (ADR-010, Section 6.3). |
 
 ### 11.11.2 Poisoning for each layer
 
@@ -736,7 +796,7 @@ Sources: r1 §4, EE-244, EE-246; ADR-011, ADR-012, ADR-015, ADR-016; `renovate-c
 
 ## 11.14 Security tests
 
-The tests below check the controls of this section. Tests with an ID in the last column exist in r3 §7 or P3 §10.6. [Section 13.2](13-testing-milestones.md) gives the IDs of the new tests.
+The tests below check the controls of this section. Tests with a T, V or D ID in the last column exist in r3 §7 or P3 §10.6. [Section 13.2](13-testing-milestones.md) defines SP-20 and IT-07, and it gives the IDs of the rows with "New".
 
 | Test | What it checks | Threats | ID |
 | --- | --- | --- | --- |
@@ -747,16 +807,16 @@ The tests below check the controls of this section. Tests with an ID in the last
 | Read-only root file system | Each manager in use works with `readOnlyRootFilesystem: true`. | TM-30 | T12 |
 | Valkey ACL command list | A job with the minimal command list shows no `NOPERM`. | TM-13, TM-16 | V1 |
 | Read-only tier | A job with a `%R~` user only warns. | TM-16 | V3 |
-| No cache of credentialed requests | A request with `Authorization` gets `bypass` and no stored entry. | TM-18 | D4 |
+| No cache of credentialed requests | A mirror request with `Authorization` gets `400` `credentials-not-allowed` (result `refused`). `depot-http` sends no upstream request. | TM-18 | D4 |
 | Webhook signature | A delivery with a false or absent signature gets `401` and no inbox row. A body above 25 MiB gets `413`. | TM-01, TM-03 | New |
 | Webhook replay | The same delivery ID two times gives one inbox row. | TM-02 | New |
 | Public route | Requests to `/api`, `/system`, `/plumbline` and `/metrics` through the public host get no Plumbline answer. | TM-04, TM-10 | New |
 | Secrets at start | A role without a secret, with a secret shorter than 32 bytes, or with `abc123`, `renovate` or `renovate-api-secret` does not start. | TM-06 | New |
 | Gateway mode | A request with a plain user header and without a valid ID token gets `401`. | TM-07 | New |
 | UI session | Cookies have `HttpOnly`, `Secure`, `SameSite=Lax`. A form without the CSRF token gets `403`. | TM-09 | New |
-| Admission policy | The VAP refuses a Pod with another image or RuntimeClass. It also refuses `valueFrom` in `env`, ephemeral containers, Kata annotations and the Secret of another job. The tests follow `tests/helm/test_gitops_pods.py` (r3 §5.8). | TM-25, TM-30, TM-33 | New |
+| Admission policy | The VAP refuses a Pod with another image or RuntimeClass. It also refuses `valueFrom` in `env`, ephemeral containers, Kata annotations and the Secret of another job. It accepts the exact validate Pod of Section 5.16 and refuses a validate Pod with another command, `env` or Secret. The tests follow `tests/helm/test_gitops_pods.py` (r3 §5.8). | TM-25, TM-30, TM-33 | New |
 | Kubernetes RBAC | `kubectl auth can-i --as` for each ServiceAccount gives only the rights of Section 11.4.2. | TM-33 | New |
-| Database grants | The webhook role cannot read the column `payload` of `webhook_inbox`. The API role cannot change the lease row `controller`. | TM-22 | New |
+| Database grants | The webhook role cannot read the column `body` of `webhook_inbox`. The API role cannot change the lease row `controller`. | TM-22 | New |
 | Network policy from a Kata job Pod | The allowed targets connect. LAN, node, Pod, Service and metadata addresses time out. The ARC spike did the same probes (r3 §2.1). | TM-27, TM-29 | New |
 | Cross-tenant Valkey access | A job user of tenant A gets `NOPERM` on a key of tenant B. | TM-17 | New |
 | `depot-http` refusals | A host outside the allowlist, an internal address, and a redirect to a host outside the allowlist all get a refusal. | TM-19 | New |
@@ -767,8 +827,10 @@ The tests below check the controls of this section. Tests with an ID in the last
 | TLS options and job `env` names | A client configuration with `rejectUnauthorized: false`, or a job `env` with `NODE_TLS_REJECT_UNAUTHORIZED`, stops the start. The CLI converts some `RENOVATE_X_*` names to options, for example `RENOVATE_X_MERGE_CONFIDENCE_API_BASE_URL`. Such a name in a pool `env` or a tenant `jobEnvFile` also stops the start ([Section 9.2](09-configuration.md)). | EE-235, TM-38 | New |
 | Merge Confidence proxy | The proxy refuses other paths with `404` and other methods with `405`. It never forwards a header of the client. The Mend key is in no job Secret and in no Pod other than `depot-http`. | TM-21, TM-37 | New |
 | Pool and queue rule | An assignment through the API to a queue of a command pool gets `409`. | TM-23 | New |
+| Workflow change against the `ci-ok` ruleset | With only a job token, try to merge a pull request whose workflow makes `ci-ok` pass. With the ruleset and the code owner review of Section 11.5.7, the merge must fail. The test also records the result without the ruleset. | TM-28 | SP-20 |
+| Suspect push | A direct push of the bot to the default branch counts in `plumbline_suspect_push_total`. The merge commit of a merged pull request of the bot does not count. | TM-28 | IT-07 |
 
-Sources: r3 §2.1, §5.8, §7; P3 §10.6; Section 13.4 (M6 threat-model tests).
+Sources: r3 §2.1, §5.8, §7; P3 §10.6; ADR-025; Section 5.16; Section 13.4 (M6 threat-model tests).
 
 ## 11.15 Parity rows of this section
 
@@ -779,8 +841,8 @@ This section owns these EE rows. Appendix A gives the full map.
 | EE-177 | API exposure warning | covered | Public route for `/webhook` only; the UI behind OIDC; the machine API in the cluster or on the LAN | 11.2.3 |
 | EE-206 | Server HTTPS listener | partial | Go subset of `ServerHttpsConfig`; Node.js-only options refused | 11.8.2 |
 | EE-207 | Plain HTTP off | covered | `PLUMBLINE_HTTP_SERVER_DISABLED` | 11.8.2 |
-| EE-208 | Client HTTPS options | covered | CAs added to the system roots; `replaceSystemCAs` gives the EE behavior | 11.8.3 |
-| EE-209 | Worker to Server TLS | substitute | Job API over TLS with the internal CA in the job image | 11.8.4 |
+| EE-208 | Client HTTPS options | partial | CAs added to the system roots; `replaceSystemCAs` gives the EE behavior; `rejectUnauthorized` only `true`, `passphrase` and `pfx` refused (ADR-033) | 11.8.3 |
+| EE-209 | Worker to Server TLS | substitute | Job API over TLS with the internal CA, which the job gets at run time | 11.8.4 |
 | EE-210 | Web UI TLS | covered | The UI uses the server HTTPS options | 11.8.4 |
 | EE-211 | TLS example | covered | cert-manager example | 11.8.4 |
 | EE-213 | Pod security defaults | covered | Stricter defaults; the VAP for job Pods | 11.4.3 |

@@ -1,0 +1,26 @@
+{{- /* Spec 5.12.3, Spec 12.6.3: the ResourceQuota plumbline-jobs (the chart
+value quota) and the PriorityClass plumbline-job. A job never preempts
+another Pod. */ -}}
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: plumbline-jobs
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "jobns.labels" . | nindent 4 }}
+spec:
+  hard:
+    {{- range $k, $v := .Values.quota }}
+    {{ $k }}: {{ $v | toString | quote }}
+    {{- end }}
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: plumbline-job
+  labels:
+    {{- include "jobns.labels" . | nindent 4 }}
+value: {{ .Values.priorityClass.value }}
+preemptionPolicy: Never
+globalDefault: false
+description: "Plumbline job Pods: never preempt other Pods."

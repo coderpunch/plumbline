@@ -1,0 +1,78 @@
+# Spec 12.4.2: apps/plumbline/values.yaml, the values of the dependency
+# plumbline (the content of the key plumbline:). The placeholders have test
+# values.
+releaseName: plumbline
+fullnameOverride: plumbline
+image:
+  repository: ghcr.io/coderpunch/plumbline
+  tag: 0.1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+config:
+  existingConfigMap: plumbline-config          # layer 35 writes it (Section 12.2.6)
+  checksum: 3f1d5e0c2b4a69788f0e1d2c3b4a5968778695a4b3c2d1e0f9e8d7c6b5a49382
+caConfigMap: plumbline-ca
+controller: {enabled: false}                   # layer 35
+podDisruptionBudget: {enabled: false}          # h3xinfra rule (EE-244)
+serviceMonitors: {enabled: false}              # not an AppProject kind; layer 35 has them
+prometheusRules: {enabled: false}
+priorityClassName: h3xinfra-app-background
+preferNonKataNodes: true                       # all four components: preferred node affinity NotIn h3xinfra.io/kata-ci=true
+api:
+  enabled: true
+  replicas: 2
+  resources:                                   # initial; the pilot measures them
+    requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 64Mi}
+    limits: {cpu: "1", memory: 1Gi, ephemeral-storage: 512Mi}
+  secretMounts:
+    pgpass: plumbline-pgpass-api
+    apiSecrets: plumbline-api-secrets
+    jobApiTls: plumbline-job-api-tls
+    depotHttpAdmin: plumbline-depot-http-admin
+  podAnnotations:
+    checksum/sealedsecret-plumbline-api-secrets: "1111111111111111111111111111111111111111111111111111111111111111"
+    checksum/sealedsecret-plumbline-depot-http-admin: "2222222222222222222222222222222222222222222222222222222222222222"
+webhook:
+  enabled: true
+  replicas: 2
+  resources:
+    requests: {cpu: 50m, memory: 64Mi, ephemeral-storage: 16Mi}
+    limits: {cpu: 500m, memory: 256Mi, ephemeral-storage: 64Mi}
+  secretMounts:
+    pgpass: plumbline-pgpass-webhook
+    webhookSecret: plumbline-webhook-secret
+  podAnnotations:
+    checksum/sealedsecret-plumbline-webhook-secret: "3333333333333333333333333333333333333333333333333333333333333333"
+depotKv:
+  enabled: true
+  image:
+    repository: docker.io/valkey/valkey
+    tag: 9.0.8@sha256:4444444444444444444444444444444444444444444444444444444444444444
+  maxmemory: 1gb                               # initial (Section 6.2); L1 memory measurement
+  resources:
+    requests: {cpu: 100m, memory: 1280Mi}
+    limits: {cpu: "1", memory: 1536Mi}
+  aclSecret: plumbline-depot-kv-acl
+  tlsSecret: plumbline-depot-kv-tls
+  restartOnCertificateChange: true             # liveness probe below; Valkey reads its certificate only at start
+depotHttp:
+  enabled: true
+  replicas: 2
+  storage: {storageClass: longhorn, size: 20Gi}   # initial (Section 6.6)
+  resources:
+    requests: {cpu: 100m, memory: 128Mi, ephemeral-storage: 64Mi}
+    limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 256Mi}
+  secretMounts:
+    tls: plumbline-depot-http-tls
+    adminToken: plumbline-depot-http-admin
+    mergeConfidenceKey: ""                     # empty: no Mend key (OD-4); later plumbline-mc-key
+  egressHosts:                                 # toFQDNs list of Section 12.4.5
+    - github.com
+    - release-assets.githubusercontent.com
+    - objects.githubusercontent.com
+    - containerbase.github.io
+    - nodejs.org
+    - osv-vulnerabilities.storage.googleapis.com   # OSV export for the remediate scan (Section 4.11)
+    - developer.mend.io                        # Merge Confidence upstream (ADR-024)
+  podAnnotations:
+    checksum/sealedsecret-plumbline-depot-http-admin: "2222222222222222222222222222222222222222222222222222222222222222"
+webhookRoute:
+  enabled: false                               # plain YAML in apps/plumbline/templates/ (Section 12.4.1)

@@ -1,0 +1,117 @@
+{{- /* Spec 5.7, Spec 12.6.4 (ADR-010, ADR-025): the base policy of each Pod that
+is not a configuration check Pod, the policy plumbline-jobs-validate without
+a rule (no egress and no ingress, DNS also), the profile public443, and the
+profile allowlist only with networkProfiles.allowlist.enabled. The
+policies are the YAML of Spec 5.7 with the chart values apiNamespace,
+publicEgressExceptCidrs, sitePublicIPv4 and siteIPv6Prefix. */ -}}
+{{- $v4 := list -}}
+{{- $v6 := list -}}
+{{- range .Values.publicEgressExceptCidrs -}}
+{{- if contains ":" . -}}{{- $v6 = append $v6 . -}}{{- else -}}{{- $v4 = append $v4 . -}}{{- end -}}
+{{- end -}}
+{{- with .Values.sitePublicIPv4 -}}{{- $v4 = append $v4 (printf "%s/32" .) -}}{{- end -}}
+{{- with .Values.siteIPv6Prefix -}}{{- $v6 = append $v6 . -}}{{- end -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: plumbline-jobs-base
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "jobns.labels" . | nindent 4 }}
+spec:
+  podSelector:                         # each Pod that is not a configuration check Pod
+    matchExpressions:
+      - {key: plumbline.h3x.cat/kind, operator: NotIn, values: [validate]}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ .Values.apiNamespace }}}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: depot-kv}
+      ports:
+        - {port: 6379, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ .Values.apiNamespace }}}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: depot-http}
+      ports:
+        - {port: 8443, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ .Values.apiNamespace }}}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: plumbline-api}
+      ports:
+        - {port: 8444, protocol: TCP}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: plumbline-jobs-validate
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "jobns.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {plumbline.h3x.cat/kind: validate}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: plumbline-jobs-public443
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "jobns.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {plumbline.h3x.cat/egress: public443}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: {{ toJson $v4 }}
+        - ipBlock:
+            cidr: ::/0
+            except: {{ toJson $v6 }}
+      ports:
+        - {port: 443, protocol: TCP}
+{{- if .Values.networkProfiles.allowlist.enabled }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: plumbline-jobs-allowlist
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "jobns.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels: {plumbline.h3x.cat/egress: allowlist}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports: [{port: "53", protocol: ANY}]
+          rules:
+            dns: [{matchPattern: "*"}]
+    - toFQDNs:
+        - matchName: api.github.com
+        - matchName: github.com
+        # plus the registry hosts of the pilot logs (Renovate HTTP statistics, Hubble flows)
+      toPorts:
+        - ports: [{port: "443", protocol: TCP}]
+{{- end }}

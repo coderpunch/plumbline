@@ -1,0 +1,10 @@
+# The chart defaults with only the two required values (Spec 10.9.4): the
+# image tag with its digest and the CA ConfigMap. The depot components are
+# on by default and need more required values (depotKv.image.tag,
+# depotKv.aclSecret, depotKv.tlsSecret, depotHttp.egressHosts); this file
+# turns them off, as the M1 releases do (Spec 13.4.3).
+image:
+  tag: 0.1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+caConfigMap: plumbline-ca
+depotKv: {enabled: false}
+depotHttp: {enabled: false}

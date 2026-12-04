@@ -37,7 +37,7 @@ EE elects a primary Server through the database and repeats the check every 30 s
 5. The holder value is the Pod name and a random value from the process start. A restarted process thus never reuses an old holder value.
 6. The job Pod and the job Secret have the fixed name `plumbline-job-<jobId>` (ADR-006). A second create for one job gets `AlreadyExists` from Kubernetes. Thus two leaders cannot start two VMs for one job. (Inference from the fixed name.)
 7. After a take, the new leader lists the job Pods by label and attaches to each Pod (U-14). It replays a missed cron fire one time if the fire is younger than one interval of that cron. Then it starts dispatch.
-8. Start-up tasks (`sync.onStartup` and `sync.enqueueOnStartup`, the EE `MEND_RNV_SYNC_ON_STARTUP` and `MEND_RNV_ENQUEUE_JOBS_ON_STARTUP`) run at the first lease take after a process start (EE-016, EE-019). Thus more than one replica is safe, and the EE caution for more than one Server does not apply (Renovate spec Section 7.6).
+8. Start-up tasks (`sync.onStartup` and `sync.enqueueOnStartup`, the EE `MEND_RNV_SYNC_ON_STARTUP` and `MEND_RNV_ENQUEUE_JOBS_ON_STARTUP`) run at the first lease take after a process start (EE-016, EE-019). They run only if no other replica held the lease in the last lease TTL. Thus a failover or a rolling update does not run them again. More than one replica is safe, and the EE caution for more than one Server does not apply (Renovate spec Section 7.6).
 
 ```mermaid
 flowchart LR
@@ -65,18 +65,20 @@ Failover targets (no measurement exists; [Section 13](13-testing-milestones.md) 
 | --- | --- | --- | --- | --- |
 | One webhook or API replica stops | None | The Service uses the other replica. | Kubernetes restarts the Pod. | `KubePodNotReady` (chart rule) |
 | Both webhook replicas stop, or the Gateway is down | GitHub deliveries fail. | No intake. Schedules continue. | App Sync lists the failed deliveries and asks GitHub to send them again (I-10, P1 §4.1). The next schedule fire covers the rest. | `PlumblineNoValidWebhook` |
-| Both API replicas stop | No UI, no API, no job API. | The job wrapper retries its uploads with back-off until the grace period of [Section 5.10](05-execution.md) ends. After 60 s without ingest, the controller maps the status from Kubernetes data and the exit code (ADR-013). | Kubernetes restarts the Pods. The stored repository cache of those jobs stays at the old copy (r2 §7.6). | `KubeDeploymentReplicasMismatch` (chart rule) |
+| Both API replicas stop | No UI, no API, no job API. | The job wrapper retries its uploads with back-off until the upload deadline of [Section 5.3](05-execution.md) (300 s, or 20 s after SIGTERM). After 60 s without ingest, the controller maps the status from Kubernetes data and the exit code (ADR-013). | Kubernetes restarts the Pods. The stored repository cache of those jobs stays at the old copy (r2 §7.6). | `KubeDeploymentReplicasMismatch` (chart rule) |
 | The controller leader stops | No dispatch and no fires for at most the lease TTL | The standby takes the lease (Section 10.1.1). | Automatic. | `PlumblineNoLeader` after 2 min |
 | Both controller replicas stop | No dispatch, no fires, no token revoke | Job VMs continue until they end or reach their deadline. Their tokens expire within 1 h (ADR-008). | At start, the new leader adopts the Pods. It revokes the tokens of Pods that ended (r3 §5.13). | `PlumblineNoLeader` |
 | The PostgreSQL primary fails | Writes fail until CNPG promotes the replica. | `/readyz` fails on all roles. Envoy Gateway then returns `503` to GitHub. The leader stops (rule 3). Job VMs continue. | CNPG promotes the replica. The roles connect again. | CNPG alerts of `22-monitoring` (Section 10.5) |
 | Both PostgreSQL instances fail | As above, for longer | As above | Restore from the backup (Section 10.8). | CNPG alerts |
-| The Kubernetes API or etcd is down | No new Pods | The dispatch gate `kube-api` holds. The queue stays in PostgreSQL. Job Pods continue on their nodes. (Inference of r3 and P1 §8.1: a kubelet keeps its Pods while the API server is down.) | The leader adopts the Pods after the recovery. | `KubeAPIServerQuorumLost` (`22-monitoring`) |
+| The Kubernetes API or etcd is down | No new Pods | A Pod or Secret create that gets a timeout, a connection error, `429` or `5xx` releases the claim (ADR-026). The entry goes back to `pending` without a history row. If a follow-up entry exists, the release uses case B of the retry with the outcome `infra-failure` and writes a history row ([Section 5.1](05-execution.md)). After 3 failed calls in a row, the dispatch gate `kube-api` holds ([Section 4.9](04-discovery-scheduling.md)). The queue stays in PostgreSQL. Job Pods continue on their nodes. (Inference of r3 and P1 §8.1: a kubelet keeps its Pods while the API server is down.) | The gate opens after one good probe. The leader adopts the Pods after the recovery. | `KubeAPIServerQuorumLost` (`22-monitoring`); `PlumblineDispatchHeld` after 30 min |
+| The ResourceQuota refuses a job Pod | The create gets `403` with the quota reason. | The controller releases the claim in the same way: no history row and no failure (ADR-026). The exception for a follow-up entry applies here also. The dispatch gate `quota` holds each entry whose size class does not fit the free quota (Section 4.9). A configuration check Pod that the quota or the API server refuses is not an `error`: its `pool_check` row stays `pending`, and the controller tries again every 30 s (initial), without a retry count (ADR-025). | Automatic when the quota status shows room. | `PlumblineDispatchHeld` after 30 min |
+| An admission policy denies a job Pod, or the object is not valid (`422`) | The job does not start. | The controller revokes the token and deletes the Valkey user and the Secret. The outcome is `infra-failure` (ADR-026, [Section 5.1](05-execution.md)). | A denial is a Plumbline bug. Correct the Pod template or the policy. | `PlumblineJobPodCreateDenied` |
 | The Pi-side switch link goes down | The controller runs on arm64 nodes ([Section 2.2](02-architecture.md)). It loses the API server and PostgreSQL. | No leader, no dispatch. Job VMs continue. | Automatic after the link comes back. | `PlumblineNoLeader` |
 | A Kata node goes down | The node loses its job Pods. | Revoke, then re-queue one time with the old priority (`infra-failure`, ADR-022). The cluster cap drops by the per-node cap. | Automatic. | `PlumblineJobInfraFailuresRepeated` |
 | A node drain (kured) | The job gets `SIGTERM`. kured gives each Pod 180 s (`drain_grace_period`), not the 30 s of the job Pod spec (`limits.jobTerminationGrace`). | The wrapper uploads a partial log and exits with 143. The outcome is `infra-failure`, and the job goes back to the queue with its old priority (U-15, [Section 5.10.3](05-execution.md)). A cordoned node leaves the cluster cap. | Automatic. | None |
 | `depot-kv` is down or restarts | The package cache is empty or absent. | Fail open: jobs start without `RENOVATE_REDIS_URL`. The controller uses half of the tenant cap, at least 1 ([Section 6.9](06-depot.md)). After a restart, the cold-L1 rule applies (ADR-009). | The controller sees a new `run_id` and creates the ACL users of the active jobs again (Section 10.1.3). | `PlumblineDepotKvDown` |
 | The memory of `depot-kv` is full | Valkey deletes old keys (`allkeys-lru`). | Lower L1 hit ratio. Jobs continue. | Raise `maxmemory` and the memory limit after a measurement. | `PlumblineDepotKvEvictions` |
-| Both `depot-http` replicas are down | Tool and OSV downloads fail. | Fail closed: the dispatch gate `depot-http` holds (ADR-009). | Kubernetes restarts the Pods. | `PlumblineDepotHttpDown` |
+| Both `depot-http` replicas are down | Tool and OSV downloads fail. | Fail closed. The gate `depot-http` closes only when all replicas fail 3 `/readyz` checks in a row (ADR-009, ADR-027). | Kubernetes restarts the Pods. | `PlumblineDepotHttpDown` |
 | One upstream of `depot-http` fails | Tool installs or OSV downloads from that host fail. | Stale entries inside `stale-if-error`, else `502` or `504` to the client (Section 6.9). | Wait for the upstream, or remove the host from the allowlist. | `PlumblineDepotUpstreamErrors` |
 | GitHub API errors | Token mint fails. | `access-token-error`, one retry after 60 s (ADR-022, [Section 5.10.2](05-execution.md)). | Automatic. | `PlumblineJobFailureRatioHigh` |
 | The roles read different configuration files | Roles with different settings, for example during the two update steps of [Section 12.2.6](12-h3xinfra-deployment.md) | Each role exports the SHA-256 of its file (`plumbline_config_info`). | Finish the update order of Section 10.7.1. | `PlumblineConfigMismatch` |
@@ -94,14 +96,16 @@ Rule U-19 (design decision): all periodic tasks start on the controller leader. 
 | Task | Runs on | Schedule | Default | Source |
 | --- | --- | --- | --- | --- |
 | App Sync, and the request for failed webhook deliveries | Controller leader | Cron | `0 0,4,8,12,16,20 * * *` | EE-015; P1 §4.1 |
-| Start-up sync and start-up enqueue | Controller leader | First lease take after a process start | `sync.onStartup: true`; `sync.enqueueOnStartup: discovered` | EE-016, EE-019 |
+| Start-up sync and start-up enqueue | Controller leader | First lease take after a process start, if no other replica held the lease in the last lease TTL | `sync.onStartup: true`; `sync.enqueueOnStartup: discovered` | EE-016, EE-019 |
+| Reconcile of the declared queues and assignments ([Section 9.6](09-configuration.md)) | Controller leader | Each lease take | — | ADR-016 |
+| Configuration check of each pool ([Section 5.16](05-execution.md)) | Controller leader | When a pool has a checksum without a result (Section 5.16). Retries of an `error` after 1, 5 and 15 min (initial). A Pod create that the quota or the API server refuses tries again every 30 s (initial). | One check at a time for each pool | ADR-025 |
 | HOT, COLD, CAPPED, ALL | Controller leader | Cron | `0 * * * *`, `10 0 * * *`, `20 0 * * 0`, `30 0 1 * *`. The coderpunch COLD value is `5 * * * *`. | EE-024 to EE-027; ADR-021 |
 | Dispatcher | Controller leader | `NOTIFY plumbline_jobs`, and a poll each 5 s | — | ADR-004 |
 | Pod watch, adoption and stdout capture | Controller leader | Continuous | — | ADR-006, ADR-023 |
-| Token revoke retry | Controller leader | After a failed revoke, until the token expires | — | ADR-008 |
+| Token revoke retry | Controller replica that made the first try (started by the leader) | After a failed revoke, until the token expires or the process stops. It goes on after a lease loss (Section 10.4.5). | — | ADR-008 |
 | Valkey ACL reconcile | Controller leader | Each 30 s (initial) | Delete the users of ended jobs. Create the users of active jobs again after a `run_id` change. | Design decision of this section; ADR-009 |
 | Valkey `INFO` read | Controller leader | Each 30 s (initial) | Feeds the `plumbline_depot_kv_*` metrics and the cold-L1 rule. | Design decision of this section; I-03 |
-| GitHub `GET /rate_limit` snapshot | Controller leader | After each job. Also each 5 min (initial) while a hold is active. | — | ADR-009 |
+| GitHub `GET /rate_limit` snapshot | Controller leader | After each job. Also each 5 min (initial) while a hold is active. In M1, one snapshot of each organization each `rateLimits.github.staleAfter` ([Section 6.7](06-depot.md), design decision). | — | ADR-009 |
 | Log cleanup (`log-cleanup`), all log stores | Leader adds the task `log-expire`, an API replica runs it | `0 0 * * *` | TTL 30 days | EE-102, U-26; [Section 3.6.4](03-data-model.md) |
 | History cleanup (`history-cleanup`) | Controller leader (task `retention`). It then adds the API task `session-expire`. | `0 0 * * *` | TTL 120 days | EE-103; Section 3.6.4 |
 | Other retention ([Section 3.6](03-data-model.md)) | Controller leader | With the history cleanup | — | P2 §3.5 |
@@ -124,6 +128,7 @@ EE needs a load balancer for more than one Server (EE-089). Plumbline uses Kuber
 | `plumbline-webhook` | 8080 | Envoy Gateway route `/webhook` only (EE-177, [Section 12.5](12-h3xinfra-deployment.md)) |
 | `plumbline-api` | 8080 (API, UI), 8444 (job API, TLS) | Envoy Gateway UI route; API clients that the network policy names, or a LAN route ([Section 12.4.5](12-h3xinfra-deployment.md)); job Pods (8444 only) |
 | `depot-http` | 8443 (mirror, TLS), 8445 (admin, TLS) | Job Pods (8443), `plumbline-controller` (8443, health check), `plumbline-api` (8443 for OSV, 8445) |
+| `depot-http-headless` (headless, `depot.http.replicaService`) | 8443, 8445 | `plumbline-api` and `plumbline-controller`. Its DNS records give the address of each replica for the purge, the statistics and the health check of each replica (ADR-027, [Section 6.6](06-depot.md)). |
 | `depot-kv` | 6379 (TLS) | Job Pods, `plumbline-controller` |
 | Each role | 9090 (metrics) | Prometheus |
 
@@ -131,7 +136,7 @@ Probes (U-44 gives the endpoint rules; [Section 7.10](07-api-reporting-events.md
 
 | Role | Liveness | Readiness |
 | --- | --- | --- |
-| `plumbline-webhook`, `plumbline-api` | `/livez`: the process is alive. | `/readyz`: the database answers in 2 s and the schema is current. `plumbline-api` also serves `/health` on port 8080 with the same check, for the EE probe path (EE-111). |
+| `plumbline-webhook`, `plumbline-api` | `/livez`: the process is alive. | `/readyz`: the database answers in 2 s and the schema is current. `plumbline-api` and `plumbline-webhook` also serve `/health` on port 8080 with the same check, for the EE probe path (EE-111, ADR-033). |
 | `plumbline-controller` | `/livez` | `/readyz`: the database answers. A standby is also ready. |
 | `depot-http` | `/livez` | `/readyz`: the cache volume is mounted and writable. Upstream state does not change readiness. |
 | `depot-kv` | Exec check `cmp -s /tls/tls.crt /run/depot-kv/tls.crt.loaded` each 60 s, `failureThreshold: 3`. It fails after a certificate renewal, and the kubelet restarts the container ([Section 12.4.2](12-h3xinfra-deployment.md)). | TCP check on 6379 |
@@ -145,9 +150,13 @@ Probe periods of the chart (initial; [Section 7.10](07-api-reporting-events.md) 
 | Liveness (`/livez`; `depot-kv` uses the exec check above with a period of 60 s) | 10 s | 2 s | 3 |
 | Readiness (`/readyz`, or TCP for `depot-kv`) | 5 s | 3 s | 2 |
 
+With `server.httpDisabled: true`, the probes of `plumbline-webhook` and `plumbline-api` use the port `https` with the scheme `HTTPS`. An HTTPS configuration adds the port `https` to the container, the Service and the network policy ([Section 9.2](09-configuration.md)). (Design decision.)
+
 The readiness timeout is longer than the 2 s database ping, so a slow database gives `503` and not a probe timeout. The HTTP server of each role starts before the migrations of the controller. Thus `/livez` answers during the migrations, and `/readyz` fails until they end. (Design decision.)
 
-Sources: ADR-003, ADR-004, ADR-005, ADR-006, ADR-008, ADR-009, ADR-013, ADR-015, ADR-020, ADR-021, ADR-022, ADR-023; OD-1; Q5; r1 EE-010, EE-015, EE-016, EE-019, EE-024 to EE-027, EE-085 to EE-089, EE-102, EE-103, EE-111, U-14, U-15, U-18, U-19, U-26, U-44, U-49; r2 §7.6; r3 §5.13; P1 §4.1, §8.1; P2 §3.4, §3.5, §8.1; P3 §8.1; Renovate spec Sections 5.12, 7.6; Sections 3.6.4, 3.9.2, 5.10, 6.9, 7.10; `renovate-ce-ee/docs/high-server-availability.md:L26-L27`; `renovate-ce-ee/docs/configuration-options.md:L286`, `:L298`; prototype:internal/httpserver/httpserver.go:L68-L86; prototype:internal/app/app.go:L193-L203; `h3xinfra/inventory/production/host_vars/k8s/kured.yml:L22`; h3xinfra@d70d0fb:playbooks/10-kured/standup.yml:L81; kured flag `--drain-grace-period` (https://kured.dev/docs/configuration/, accessed 2026-11-28); r4 §5 (LAN outages of 2026-09-09 and 2026-11-17); I-03, I-07, I-10 (Section 2.5).
+After `SIGTERM`, readiness goes off. The webhook and api roles keep accepting new connections for the drain delay, min(5 s, `server.shutdownGrace`/4), so the endpoint removal reaches kube-proxy or Cilium and the gateway. Then the listeners drain the open requests until `server.shutdownGrace` after `SIGTERM`. The controller has no drain delay. (Design decision.)
+
+Sources: ADR-003, ADR-004, ADR-005, ADR-006, ADR-008, ADR-009, ADR-013, ADR-015, ADR-016, ADR-020, ADR-021, ADR-022, ADR-023, ADR-025, ADR-026, ADR-027, ADR-033; OD-1; Q5; r1 EE-010, EE-015, EE-016, EE-019, EE-024 to EE-027, EE-085 to EE-089, EE-102, EE-103, EE-111, U-14, U-15, U-18, U-19, U-26, U-44, U-49; r2 §7.6; r3 §5.13; P1 §4.1, §8.1; P2 §3.4, §3.5, §8.1; P3 §8.1; Renovate spec Sections 5.12, 7.6; Sections 3.6.4, 3.9.2, 5.10, 6.9, 7.10; `renovate-ce-ee/docs/high-server-availability.md:L26-L27`; `renovate-ce-ee/docs/configuration-options.md:L286`, `:L298`; prototype:internal/httpserver/httpserver.go:L68-L86; prototype:internal/app/app.go:L193-L203; `h3xinfra/inventory/production/host_vars/k8s/kured.yml:L22`; h3xinfra@d70d0fb:playbooks/10-kured/standup.yml:L81; kured flag `--drain-grace-period` (https://kured.dev/docs/configuration/, accessed 2026-11-28); r4 §5 (LAN outages of 2026-09-09 and 2026-11-17); I-03, I-07, I-10 (Section 2.5).
 
 ## 10.2 Scaling and capacity on h3xinfra
 
@@ -174,7 +183,7 @@ The default values are the defaults of Q16. They are initial values. Tune them a
 | GitHub budget hold | Hold at or below 10 % of `core` or `graphql` | `rateLimits.github.lowPercent`, `rateLimits.github.holdEnabled` | Dispatch gate `rate-hold` (EE-013, ADR-009) |
 | GitHub content creation | 80 each minute, 500 each hour | `rateLimits.github.contentCreation.perMinute`, `.perHour` | Dispatch gate `content-limit` (ADR-009, r2 §4) |
 | Supported job image | The pool image has a supported CLI version label (U-38) | Pool image | Dispatch gate `job-image` |
-| Configuration check | The `validate` job of the pool passed ([Section 9.5](09-configuration.md)) | Fixed | Dispatch gate `config-check` |
+| Configuration check | The configuration check job of the pool has the state `passed` ([Section 5.16](05-execution.md), [Section 9.5](09-configuration.md), ADR-025) | Fixed | Dispatch gate `config-check` |
 | Pods that wait for a node | 300 s | `limits.maxPending` | Controller: `infra-failure` after the limit (ADR-006) |
 
 Note on the topology spread: the field `nodeTaintsPolicy` has the default `Ignore`. Then the scheduler counts a cordoned Kata node in the skew, because it ignores the `node.kubernetes.io/unschedulable` taint. That node has 0 job Pods, so the other nodes can get only 1 job Pod each. The cap of the dispatcher (2 nodes x 2) is then larger than the room that the scheduler gives, and Pods wait until `maxPending`. The job Pod template must thus set `nodeTaintsPolicy: Honor` ([Section 5.2](05-execution.md)). The admission policy of Section 5.8 checks only `maxSkew`, `topologyKey` and `whenUnsatisfiable`, so it allows the field. (Inference from the Kubernetes documentation of `nodeTaintsPolicy`, GA in 1.33. Test: cordon one Kata node and start 4 jobs. Then 2 jobs must run on each other node.)
@@ -253,7 +262,7 @@ min by (nodename) (
 histogram_quantile(0.95, sum by (le, class) (rate(plumbline_job_peak_disk_bytes_bucket[7d])))
 ```
 
-Sources: ADR-004, ADR-006, ADR-009; Q16; r1 EE-013, EE-044, EE-090, EE-099; r2 §4, §9; r3 §2.1, §4.4, §5.5, §5.10, §5.14; P2 §3.3, §8.2, §8.4; context.md; Sections 5.2, 5.8, 6.7, 9.2, 12.6.3; h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L51; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/locals.tf:L66, L80-L100; private `origin/main` `ed707d8` `terraform/layers/22-monitoring/node-health-rules.yaml:L50-L70`; `renovate/lib/util/http/rate-limits.ts:L7-L24` (default concurrency 16); Kubernetes documentation of topology spread constraints, `nodeTaintsPolicy` (https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/, accessed 2026-11-28).
+Sources: ADR-004, ADR-006, ADR-009, ADR-025, ADR-027; Q16; r1 EE-013, EE-044, EE-090, EE-099; r2 §4, §9; r3 §2.1, §4.4, §5.5, §5.10, §5.14; P2 §3.3, §8.2, §8.4; context.md; Sections 5.2, 5.8, 6.7, 9.2, 12.6.3; h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L51; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/locals.tf:L66, L80-L100; private `origin/main` `ed707d8` `terraform/layers/22-monitoring/node-health-rules.yaml:L50-L70`; `renovate/lib/util/http/rate-limits.ts:L7-L24` (default concurrency 16); Kubernetes documentation of topology spread constraints, `nodeTaintsPolicy` (https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/, accessed 2026-11-28).
 
 ## 10.3 Performance targets
 
@@ -287,9 +296,11 @@ Sources: ADR-005; r3 §4.4, §7; P1 §4.3, §8.3; P2 §8.3; P3 §8.3; Section 13
 - `api.enablePrometheusMetrics: true` (`PLUMBLINE_API_ENABLE_PROMETHEUS_METRICS`) also serves the same registry at `GET /metrics` on API port 8080 (EE-198, EE-113). The product default is `false`, as in EE. EE serves this path without authentication (Renovate spec Section 6.11; the EE OpenAPI file gives `security: []` for `/metrics`). Keep it inside the cluster.
 - The chart can render a ServiceMonitor for the roles. The EE chart has none (EE-198). The h3xinfra deployment uses one ServiceMonitor `plumbline` of the controller release for all four roles with a metrics port ([Section 12.7.1](12-h3xinfra-deployment.md)).
 - The Go runtime and process metrics of `prometheus/client_golang` (`go_*`, `process_*`) replace the Node.js runtime metrics of the EE Server (EE-199).
-- Per-job resource metrics replace the Worker runtime metrics (EE-200). Job VMs serve no metrics, because they accept no ingress (ADR-010).
-- No metric has a repository label or a job label. Logs carry these values (Section 10.6). Plumbline allows the `org` label, because the number of installations is small.
-- A `host` or `registry_host` label has only the hosts of the `depot-http` allowlist, `api.github.com` and `github.com`. All other hosts become `other`. A `datasource` label has only the datasource names of the pinned CLI. Thus a job cannot add label values.
+- Per-job resource metrics replace the Worker runtime metrics (EE-200). Job VMs serve no metrics, because they accept no ingress (ADR-010). The CPU and the memory of each job come from the kubelet series of the job Pod through recording rules (Section 10.4.9, ADR-031).
+- No metric has a repository label. Only `plumbline_job_info` has a job label. It has one series for each active job (Section 10.4.5). Logs carry these values (Section 10.6). Plumbline allows the `org` label, because the number of installations is small.
+- Each counter whose label values are a fixed set exists with the value 0 for each label set. A role makes these series at its start. The controller makes its leader series at each lease take. Thus `increase()` sees the first event. (Design decision.)
+- A fixed set is a set that the code or the YAML file gives: for example `op` and `result`, the pool names and the configured sinks. A label such as `code` or `host` is an open set. An alert on such a counter uses the first-event form of Section 10.5.2.
+- A `host` or `registry_host` label has only the hosts of the `depot-http` allowlist, `api.github.com` and `github.com`. All other hosts become `other`. A `datasource` label has only the datasource names of the pinned CLI. The datasource names of the pinned CLI come from the extract `internal/config/renovate/cli-names-extract.json` ([Section 5.3.6](05-execution.md)). Thus a job cannot add label values.
 - Durations are in seconds. Sizes are in bytes. The five EE metrics keep the EE base names with the `plumbline_` prefix ([Appendix A](appendix-a-ee-parity.md)).
 
 ### 10.4.2 Metrics of all roles
@@ -298,7 +309,7 @@ Sources: ADR-005; r3 §4.4, §7; P1 §4.3, §8.3; P2 §8.3; P3 §8.3; Section 13
 | --- | --- | --- | --- |
 | `plumbline_build_info` | gauge (1) | `role`, `version`, `revision`, `go_version` | Version of the binary |
 | `plumbline_config_info` | gauge (1) | `role`, `config_sha256` | SHA-256 of the configuration file that the role read at start. All roles must show the same value ([Section 12.2.6](12-h3xinfra-deployment.md)). |
-| `plumbline_http_requests_total` | counter | `role`, `listener`, `route`, `method`, `code` | HTTP requests. `route` is the route template, not the path. |
+| `plumbline_http_requests_total` | counter | `role`, `listener`, `route`, `method`, `code` | HTTP requests. `route` is the route template, not the path. `method` is `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS` or `other`; a client cannot add a value (Section 10.4.1). |
 | `plumbline_http_request_duration_seconds` | histogram | `role`, `listener`, `route`, `method` | HTTP request time |
 | `plumbline_db_pool_connections` | gauge | `role`, `state` | Database connections (`idle`, `used`) |
 | `plumbline_db_errors_total` | counter | `role`, `kind` | Database errors (`connect`, `query`, `serialization`) |
@@ -314,7 +325,8 @@ Sources: ADR-005; r3 §4.4, §7; P1 §4.3, §8.3; P2 §8.3; P3 §8.3; Section 13
 | Metric | Type | Labels | Meaning | EE row |
 | --- | --- | --- | --- | --- |
 | `plumbline_webhook_deliveries_total` | counter | `platform`, `event`, `result` | Deliveries by result: `accepted`, `duplicate`, `bad-signature`, `too-large`, `bad-request`, `unavailable` | EE-043 |
-| `plumbline_webhook_last_valid_timestamp_seconds` | gauge | `platform` | Time of the last delivery with a valid signature | EE-043 |
+
+The time of the last valid delivery, `plumbline_webhook_last_valid_timestamp_seconds`, is a metric of `plumbline-api` (Section 10.4.4). The webhook role cannot read the table `platform`, and a value in its memory does not survive a restart.
 
 ### 10.4.4 Metrics of `plumbline-api`
 
@@ -328,15 +340,18 @@ The API replicas compute the queue gauges from the database at each scrape, with
 | `plumbline_worker_queue_max_wait` | gauge | `queue`, `schedule` | Age in seconds of the oldest `pending` job by worker queue and queue type | EE-204 |
 | `plumbline_worker_queue_pools` | gauge | `queue` | Number of pools that list the queue. 0 means that no pool serves it. | EE-057 |
 | `plumbline_repositories` | gauge | `status` | Repositories by status, with the internal status `new` | EE-080 |
+| `plumbline_webhook_last_valid_timestamp_seconds` | gauge | `platform` | Time of the last delivery with a valid signature: `platform.last_valid_webhook_at`, read with the queue gauges ([Section 4.5](04-discovery-scheduling.md)). The series is absent while the column is `NULL`. | EE-043 |
 | `plumbline_webhook_inbox_backlog` | gauge | — | Inbox rows without `processed_at` | EE-037 |
 | `plumbline_webhook_inbox_oldest_seconds` | gauge | — | Age of the oldest inbox row without `processed_at` | EE-037 |
 | `plumbline_task_queue_size` | gauge | `type`, `executor` | Tasks that wait | EE-048 |
-| `plumbline_tasks_total` | counter | `type`, `result` | Tasks by result: `success`, `failed` and `cancelled` as in `task_history.result` ([Section 3.2](03-data-model.md)), and `retried` for a failure that is not final | EE-048 |
-| `plumbline_task_duration_seconds` | histogram | `type` | Task run time | — |
-| `plumbline_ingest_total` | counter | `kind`, `result` | Job uploads. `kind`: `log`, `report`, `repo-cache`, `stats`. `result`: `stored`, `kept-old`, `too-large` (`413`), `invalid` (`400`, `415`, `422`), `unauthorized` (`401`), `conflict` (`409`, for example `attempt-not-active`), `error`. [Section 7.5](07-api-reporting-events.md) gives the codes. | EE-063 |
+| `plumbline_tasks_total` | counter | `type`, `action`, `result` | Tasks by result: `success`, `failed` and `cancelled` as in `task_history.result` ([Section 3.2](03-data-model.md)), and `retried` for a failure that is not final. `type` is `task.type` and `action` is `task.action` ([Section 4.10](04-discovery-scheduling.md)) | EE-048 |
+| `plumbline_task_duration_seconds` | histogram | `type`, `action` | Task run time | — |
+| `plumbline_retention_deleted_total` | counter | `target` | Rows or log objects that a cleanup of `plumbline-api` deleted. `target`: `log` (the log objects of the task `log-expire`), `ui_session` and `api_key` (the task `session-expire`), `webhook_inbox` (the inbox cleanup of [Section 3.6](03-data-model.md)). The series of each target exists with 0 from the start. | EE-102, EE-103 |
+| `plumbline_retention_last_success_timestamp_seconds` | gauge | `task` | End of the last cleanup of this replica without errors. `task`: `log-expire`, `session-expire`, `inbox-cleanup` (the hourly delete of the inbox worker, which has no task row). The series of a task is absent until the first such cleanup of the replica. | EE-102, EE-103 |
+| `plumbline_ingest_total` | counter | `kind`, `result` | Job uploads. `kind`: `log`, `report`, `repo-cache`, `stats`. `result`: `stored`, `kept-old`, `too-large` (`413` `upload-too-large`), `invalid` (`400` `invalid-body`, `415`, and `422` `content-sha256-mismatch`), `unauthorized` (`401`), `conflict` (`409`, for example `attempt-not-active`), `error`. [Section 7.5](07-api-reporting-events.md) gives the codes. | EE-063 |
 | `plumbline_ingest_bytes_total` | counter | `kind` | Bytes of the accepted uploads | — |
 | `plumbline_repo_cache_requests_total` | counter | `result` | Repository cache reads of jobs (`hit`, `miss`) | EE-233 |
-| `plumbline_job_peak_memory_bytes` | histogram | `class` | Not exported in version 1. The wrapper reports no memory value, and no trusted input gives the guest peak (`job_history.peak_memory_bytes` is `NULL`, [Section 3.2.6](03-data-model.md)). Test T8 decides the source, for example the cgroup peak of the Pod on the node. | EE-200 |
+| `plumbline_job_peak_memory_bytes` | histogram | `class` | Not exported in version 1. The wrapper reports no memory value, and `job_history.peak_memory_bytes` stays `NULL` ([Section 3.2.6](03-data-model.md)). The recording rules of Section 10.4.9 give the memory and the CPU of each job from the kubelet series of the Pod (ADR-031). | EE-200 |
 | `plumbline_job_peak_disk_bytes` | histogram | `class` | Work disk use at the end of the run: `job_result.disk_used_bytes`, the largest `usedBytes` of the stats upload. `plumbline-api` observes it at the upload ([Section 7.5](07-api-reporting-events.md)). It is a lower bound of the peak, because the CLI deletes its clone before the wrapper measures ([Section 5.3.5](05-execution.md)). | EE-068 |
 | `plumbline_job_disk_warnings_total` | counter | `class` | Disk use above the warning threshold | EE-068 |
 | `plumbline_job_upstream_requests_total` | counter | `host` | Upstream requests that the CLI statistics report, by host (I-08) | — |
@@ -352,13 +367,16 @@ The API replicas compute the queue gauges from the database at each scrape, with
 | `plumbline_events_dropped_total` | counter | `stream`, `sink` | Lost events of the raw stream: chunks with `raw_pending` that the publisher skips after the 7-day bound (`stream="raw"`). The controller counts the typed stream (Section 10.4.5). | ADR-015 |
 | `plumbline_events_sink_errors_total` | counter | `sink`, `code` | Failed deliveries to a sink | EE-195 |
 | `plumbline_remediate_scans_total` | counter | `result` | Results of the `remediate-scan` tasks | EE-214 |
+| `plumbline_suspect_push_total` | counter | — | Suspect pushes that the inbox worker saw: a push of the Plumbline bot to a default branch that is not the merge of a pull request of the bot ([Section 11.5](11-security.md), [Section 4.5](04-discovery-scheduling.md), ADR-034). The series exists with 0 from the start. | — |
 
 The two job statistics histograms use data from the VM. A job can send false values. Use them only to size the classes. (Design decision.)
 
 The ingest field checks of [Section 7.6](07-api-reporting-events.md) write warnings to the log of `plumbline-api` only. No metric counts them. A refused upload counts in `plumbline_ingest_total` with its `result`. (Design decision.)
+
+The two retention metrics have the names and the labels of Section 10.4.5. `plumbline-api` exports the targets and the tasks of its own cleanups. The controller exports the targets and the task of its task `retention`. Thus each target and each task comes from one role only. A run of the task `log-expire` or `session-expire` runs on one API replica at a time. Each API replica runs `inbox-cleanup` (its inbox worker). Use `sum by (target)` for the deleted rows and `max by (task)` over the replicas for the last success. (Design decision.)
 ### 10.4.5 Metrics of `plumbline-controller`
 
-The leader exports the job and dispatch metrics. A standby exports only the metrics of all roles and `plumbline_leader`.
+The leader exports the job and dispatch metrics. A standby exports only the metrics of all roles, `plumbline_leader` and `plumbline_token_operations_total`.
 
 | Metric | Type | Labels | Meaning | EE row |
 | --- | --- | --- | --- | --- |
@@ -366,23 +384,28 @@ The leader exports the job and dispatch metrics. A standby exports only the metr
 | `plumbline_leader_changes_total` | counter | `lease` | Lease takes by this replica | U-18 |
 | `plumbline_scheduler_fires_total` | counter | `scheduler`, `result` | Cron fires. `result`: `fired`, `duplicate`, `replayed`, `skipped`. | EE-031, EE-032 |
 | `plumbline_scheduler_next_fire_timestamp_seconds` | gauge | `scheduler` | Next due time of each cron | EE-031 |
-| `plumbline_app_sync_last_success_timestamp_seconds` | gauge | — | End of the last App Sync without errors | EE-014 |
+| `plumbline_app_sync_last_success_timestamp_seconds` | gauge | — | End of the last App Sync without errors. At each lease take, the leader sets it from the newest `app-sync` row with result `success` in `task_history`. The start-up App Sync also writes such a row ([Section 4.2.7](04-discovery-scheduling.md)). | EE-014 |
 | `plumbline_app_sync_duration_seconds` | histogram | `mode` | App Sync time (`bulk`, `batch`) | EE-017 |
+| `plumbline_appsync_unassigned_installations` | gauge | — | Installations of the last App Sync of the current lease term whose account is in no `tenants[].orgs` list. App Sync makes no `org` row for them (ADR-026, [Section 4.2](04-discovery-scheduling.md)). The gauge has no series until the first App Sync of the term. | EE-014 |
 | `plumbline_job_wait_time` | summary | — | Seconds from enqueue to the claim. Quantiles 0.5, 0.9, 0.99. | EE-205 |
 | `plumbline_job_wait_seconds` | histogram | `pool`, `queue_type` | Same value as a histogram | EE-205 |
-| `plumbline_dispatch_total` | counter | `pool`, `result` | Dispatch steps (`claimed`, `pod-created`, `create-failed`) | EE-059 |
+| `plumbline_dispatch_total` | counter | `pool`, `result` | Dispatch steps: `claimed`, `pod-created`, `released` (a quota refusal or an API server that is not available) and `create-failed` (an admission denial or an object that is not valid). Section 10.1.2 gives the three create cases (ADR-026). | EE-059 |
 | `plumbline_dispatch_held` | gauge (0 or 1) | `gate` | 1 while a gate holds dispatch. Gates: `cluster-cap`, `pool-cap`, `tenant-cap`, `start-rate`, `rate-hold`, `content-limit`, `depot-http`, `depot-kv-cold`, `job-image`, `config-check`, `kube-api`, `quota`, `paused`. | EE-013 |
+| `plumbline_config_check_state` | gauge (0 or 1) | `pool`, `state` | State of the configuration check of the current checksum of each pool ([Section 5.16](05-execution.md), ADR-025). One series for each pool and state. The series of the current state is 1. | — |
 | `plumbline_job_capacity` | gauge | — | Effective cluster cap | EE-090 |
 | `plumbline_kata_nodes` | gauge | `state` | Kata nodes (`ready`, `schedulable`) | EE-090 |
 | `plumbline_jobs_active` | gauge | `pool`, `state` | Active jobs (`claimed`, `starting`, `running`, `finishing`) | EE-076 |
 | `plumbline_jobs_oldest_active_seconds` | gauge | — | Age of the oldest active job | EE-075 |
 | `plumbline_job_pod_pending_seconds` | histogram | `pool` | Pod create to container start (T1) | — |
 | `plumbline_job_startup_seconds` | histogram | `pool` | Pod create to the first CLI log line (T1) | — |
+| `plumbline_job_info` | gauge (1) | `job_pod`, `job_id`, `class` | One series for each active job that has a Pod. `job_pod` is the name of the job Pod. The series ends when the job ends. The recording rules of Section 10.4.9 join it with the kubelet series of the Pod (ADR-031). | EE-200 |
 | `plumbline_jobs_total` | counter | `pool`, `reason`, `outcome` | Finished jobs. `outcome` is the Plumbline outcome of [Section 5.9](05-execution.md). | EE-077 |
+| `plumbline_job_flags_total` | counter | `flag` | Finished jobs that have an outcome flag: `child-oom`, `logged-errors`, `ingest-timeout`, `no-report` (ADR-026, Section 5.9). A job with two flags counts in two series. | EE-077 |
 | `plumbline_job_duration_seconds` | histogram | `pool`, `class`, `outcome` | Job run time | — |
+| `plumbline_job_wrapper_input_refused_total` | counter | `pool` | Jobs whose wrapper refused the job input with exit code 80 (rule 10 of [Section 5.9.3](05-execution.md), ADR-035). The series of each pool exists with 0 from the start. | — |
 | `plumbline_job_retries_total` | counter | `pool`, `cause` | Retries (`infra-failure`, `access-token-error`) | EE-075 |
 | `plumbline_repo_infra_failure_repeats_total` | counter | `pool` | One increase each time a repository gets its second infrastructure failure in a row (ADR-022) | — |
-| `plumbline_token_operations_total` | counter | `op`, `result` | Token mint and revoke (`mint`, `revoke`; `ok`, `expired`, `error`) | EE-003 |
+| `plumbline_token_operations_total` | counter | `op`, `result` | Token mints and revokes of this process (`mint`, `revoke`; `ok`, `expired`, `error`). Each replica exports it, also without the lease. The series exist with 0 from the start of the role. | EE-003 |
 | `plumbline_github_rate_remaining` | gauge | `org`, `resource` | Last `GET /rate_limit` value (`core`, `graphql`) | EE-013 |
 | `plumbline_github_rate_limit` | gauge | `org`, `resource` | Limit of the same snapshot | EE-013 |
 | `plumbline_github_rate_reset_timestamp_seconds` | gauge | `org`, `resource` | Reset time of the same snapshot | EE-013 |
@@ -401,12 +424,16 @@ The leader exports the job and dispatch metrics. A standby exports only the metr
 | `plumbline_depot_kv_restarts_total` | counter | — | Changes of the Valkey `run_id` | ADR-009 |
 | `plumbline_depot_kv_acl_users` | gauge | — | Per-job ACL users | ADR-009 |
 | `plumbline_depot_kv_acl_operations_total` | counter | `op`, `result` | ACL operations (`create`, `delete`, `recreate`) | ADR-009 |
-| `plumbline_retention_deleted_total` | counter | `target` | Rows or log objects that a cleanup deleted | EE-102, EE-103 |
-| `plumbline_retention_last_success_timestamp_seconds` | gauge | `task` | End of the last cleanup without errors | EE-102, EE-103 |
+| `plumbline_retention_deleted_total` | counter | `target` | Rows that the task `retention` deleted. `target`: the tables of the controller cleanups of [Section 3.6](03-data-model.md). Section 10.4.4 gives the targets of `plumbline-api`. | EE-102, EE-103 |
+| `plumbline_retention_last_success_timestamp_seconds` | gauge | `task` | End of the last cleanup without errors. `task`: `retention`. Section 10.4.4 gives the tasks of `plumbline-api`. | EE-102, EE-103 |
+| `plumbline_tasks_total` | counter | `type`, `action`, `result` | Tasks of the executor `controller` by action and result. Examples of `action` are `app-sync`, `schedule-fire` and `retention` ([Section 4.10](04-discovery-scheduling.md)). The names, the labels and the values are those of Section 10.4.4. | EE-048 |
+| `plumbline_task_duration_seconds` | histogram | `type`, `action` | Run time of the tasks of the executor `controller`, as in Section 10.4.4 | — |
 | `plumbline_events_dropped_total` | counter | `stream`, `sink` | Lost events of the typed stream: `event_outbox` rows that the history cleanup deleted while they still named the sink in `pending_sinks` (`stream="typed"`, [Section 3.6](03-data-model.md)) | ADR-015 |
 | `plumbline_db_table_bytes` | gauge | `table` | `pg_total_relation_size` of each table of the schema `plumbline`, read each 10 min (initial) with the query of [Section 3.9.2](03-data-model.md) | EE-092 |
 
-The controller reads Valkey `INFO` itself with its admin connection (I-03). Plumbline thus needs no separate Valkey exporter image. (Design decision of this section.)
+`plumbline_token_operations_total` counts the token operations of the process, not of the lease term. A revoke in back-off goes on after a lease loss until the token expires or the process stops ([Section 5.5](05-execution.md)). Its tries still count, and the replica exports them without the lease. Thus each controller replica exports the counter, and the alert `PlumblineTokenRevokeFailed` takes the sum of the replicas (Section 10.5). (Design decision.)
+
+The controller reads Valkey `INFO` itself with its admin connection (I-03). Plumbline thus needs no separate Valkey exporter image. (Design decision of this section.) The `plumbline_depot_kv_*` gauges have no series before the first `INFO` read. (Design decision.)
 
 ### 10.4.6 Metrics of `depot-http`
 
@@ -414,7 +441,7 @@ The controller reads Valkey `INFO` itself with its admin connection (I-03). Plum
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `plumbline_depot_http_requests_total` | counter | `host`, `result` | Client requests. `result`: `hit`, `miss`, `revalidated`, `stale`, `coalesced`, `bypass`, `negative`, `refused`, `error`. `error` is a client request that ended with `502` or `504` ([Section 6.10](06-depot.md)). |
+| `plumbline_depot_http_requests_total` | counter | `host`, `result` | Client requests. `result`: `hit`, `miss`, `revalidated`, `stale`, `coalesced`, `bypass`, `negative`, `refused`, `error`. `error` is a client request that ended with `502` or `504` ([Section 6.10](06-depot.md)). `refused` also counts a request with a credential header, which gets `400` `credentials-not-allowed` (ADR-030). |
 | `plumbline_depot_http_bytes_total` | counter | `host`, `result` | Bytes sent to clients |
 | `plumbline_depot_http_upstream_requests_total` | counter | `host`, `code` | Requests to upstreams |
 | `plumbline_depot_http_upstream_duration_seconds` | histogram | `host` | Upstream request time |
@@ -432,13 +459,16 @@ The controller reads Valkey `INFO` itself with its admin connection (I-03). Plum
 
 | Label | Values |
 | --- | --- |
-| `role` | `webhook`, `api`, `controller`, `depot-http`; `ui` if the chart runs the optional UI role |
+| `role` | `webhook`, `api`, `controller`, `depot-http` |
 | `listener` | `api` (8080), `job-api` (8444), `https` (EE-206 listener), `mirror` (8443), `admin` (8445), `metrics` (9090) |
 | `queue_type`, `schedule` | `schedule-all`, `schedule-hot`, `schedule-cold`, `schedule-capped`, `requested` (EE-035). The four `schedule-*` reasons map to their own value. All other reasons map to `requested`. |
 | `queue` | Worker queue names ([Section 4.8](04-discovery-scheduling.md)); the effective queue of each job (U-24) |
 | `pool`, `class` | Pool names of the YAML file; `s`, `m`, `l` |
 | `reason` | The 23 job reasons of EE-033 |
 | `outcome` | The Plumbline outcome values of Section 5.9 |
+| `flag` | `child-oom`, `logged-errors`, `ingest-timeout`, `no-report` (ADR-026) |
+| `state` of `plumbline_config_check_state` | `pending`, `running`, `passed`, `failed`, `error` (Section 5.16) |
+| `job_pod`, `job_id` | Only on `plumbline_job_info`: the Pod name and the job ID of an active job |
 | `scheduler` | The `scheduler_state.name` values of [Section 3.2.8](03-data-model.md): `app-sync`, `schedule-hot`, `schedule-cold`, `schedule-capped`, `schedule-all`, `log-cleanup`, `history-cleanup`, `rollup-repair`, `remediate-scan`, and the rule schedulers `<scheduler>-<rule name>` of [Section 4.4](04-discovery-scheduling.md) |
 | `table` | Table names of the schema `plumbline` ([Section 3.2](03-data-model.md)) |
 
@@ -447,7 +477,7 @@ The controller reads Valkey `INFO` itself with its admin connection (I-03). Plum
 | `plumbline_job_duration_seconds` | 30, 60, 120, 300, 600, 900, 1200, 1800, 2400, 3000 |
 | `plumbline_job_wait_seconds` | 1, 5, 10, 30, 60, 300, 900, 1800, 3600, 7200, 14400 |
 | `plumbline_job_pod_pending_seconds`, `plumbline_job_startup_seconds` | 1, 2, 5, 10, 20, 30, 60, 120, 300 |
-| `plumbline_job_peak_memory_bytes` (after test T8 gives a source) | 512Mi, 1Gi, 2Gi, 3Gi, 4Gi, 6Gi, 8Gi |
+| `plumbline_job_peak_memory_bytes` (not exported in version 1; kept for a later version) | 512Mi, 1Gi, 2Gi, 3Gi, 4Gi, 6Gi, 8Gi |
 | `plumbline_job_peak_disk_bytes` | 1Gi, 2Gi, 4Gi, 8Gi, 12Gi, 18Gi, 24Gi |
 | All other duration histograms | The default buckets of `prometheus/client_golang` |
 
@@ -492,7 +522,64 @@ spec:
 
 The h3xinfra values put the rule in the namespace `monitoring` with the labels of the `22-monitoring` rules (`terraform/layers/22-monitoring/gha-runners-monitoring.tf:L5-L14`). The Prometheus of the cluster selects all PrometheusRules (`ruleSelectorNilUsesHelmValues: false`, `terraform/layers/22-monitoring/kube-prometheus-stack-values.yaml:L299`).
 
-Sources: ADR-010, ADR-011, ADR-015, ADR-022, ADR-023; OD-4; Appendix A; I-03, I-08 (Section 2.5); r1 EE-013, EE-033, EE-035, EE-043, EE-068, EE-092, EE-113, EE-198 to EE-205, U-24; r2 §7.5; r3 §5.11, §7; P1 §7.8; P2 §6.8, §7.11; Renovate spec Section 6.11; Sections 3.2.8, 3.6, 3.9.2, 6.10, 7.6, 7.9, 12.2.6, 12.7.1; `renovate-ce-ee/docs/prometheus-metrics.md:L1-L154`; `renovate-ce-ee/docs/openapi-enterprise.yaml:L59-L71` (`/metrics` without security); `renovate-ce-ee/docs/openapi-enterprise.yaml:L2528-L2553` (23 job reasons); `terraform/layers/22-monitoring/gha-runners-monitoring.tf:L1-L24`; `terraform/layers/22-monitoring/kube-prometheus-stack-values.yaml:L287-L300`.
+### 10.4.9 CPU and memory of each job (EE-200, ADR-031)
+
+Plumbline gives the resource use of each job from three sources (design decision):
+
+| Value | Source | Where |
+| --- | --- | --- |
+| CPU | The kubelet cAdvisor series `container_cpu_usage_seconds_total` of the Pod sandbox | Recording rules of this section |
+| Memory | The kubelet cAdvisor series `container_memory_working_set_bytes` of the Pod sandbox | Recording rules of this section |
+| Disk | The stats upload of the wrapper | `plumbline_job_peak_disk_bytes` (Section 10.4.4) |
+
+- The Pod sandbox series is the series of the Pod with the label `container=""`. For a Kata Pod, its cgroup holds the VM process. Thus the values contain the VM overhead. (Inference. Test T8 confirms the series and its labels for Kata Pods.)
+- The values come from the node, not from the job VM. A job cannot change them.
+- `plumbline_job_info` gives the job ID and the size class of each Pod (Section 10.4.5). Its label for the Pod name is `job_pod`, not `pod`.
+- The reason: Prometheus sets the target label `pod` to the controller Pod. With `honorLabels: false`, a metric label `pod` becomes `exported_pod`, and a join on `pod` matches nothing.
+- The metric label `endpoint` of Section 10.4.2 has the same collision: the Prometheus Operator sets the target label `endpoint` to the port name `metrics`. The ServiceMonitor `plumbline` therefore has two `metricRelabelings`. The first copies `exported_endpoint` into `endpoint` (regex `(.+)`); the second drops `exported_endpoint`. A series without the label keeps the target value.
+- The rules copy `job_pod` into `pod` with `label_replace`. Then they join the two series by the label `pod`.
+- `job_history.peak_memory_bytes` stays `NULL` in version 1 ([Section 3.2.6](03-data-model.md)). Prometheus holds the history of the series.
+- Each job adds one series to each of the first three rules. Not measured: the series count at the design ceiling of Section 10.2.3.
+
+The PrometheusRule `plumbline` of the chart has this group (Section 10.9.2). The namespace of the job Pods is `plumbline-jobs` (ADR-019).
+
+```yaml
+groups:
+  - name: plumbline-job-resources
+    interval: 30s
+    rules:
+      # CPU cores that each active job uses now.
+      - record: plumbline:job_cpu_usage_cores:rate5m
+        expr: |
+          sum by (job_id, class) (
+            max by (pod) (rate(container_cpu_usage_seconds_total{namespace="plumbline-jobs", container=""}[5m]))
+            * on (pod) group_left (job_id, class)
+              max by (pod, job_id, class) (label_replace(plumbline_job_info, "pod", "$1", "job_pod", "(.+)"))
+          )
+      # CPU seconds that each job used since its Pod started.
+      - record: plumbline:job_cpu_seconds
+        expr: |
+          sum by (job_id, class) (
+            max by (pod) (container_cpu_usage_seconds_total{namespace="plumbline-jobs", container=""})
+            * on (pod) group_left (job_id, class)
+              max by (pod, job_id, class) (label_replace(plumbline_job_info, "pod", "$1", "job_pod", "(.+)"))
+          )
+      # Memory working set of each active job.
+      - record: plumbline:job_memory_working_set_bytes
+        expr: |
+          max by (job_id, class) (
+            max by (pod) (container_memory_working_set_bytes{namespace="plumbline-jobs", container=""})
+            * on (pod) group_left (job_id, class)
+              max by (pod, job_id, class) (label_replace(plumbline_job_info, "pod", "$1", "job_pod", "(.+)"))
+          )
+      # Largest memory working set of the active jobs of each size class.
+      - record: plumbline:job_memory_working_set_bytes:max_by_class
+        expr: max by (class) (plumbline:job_memory_working_set_bytes)
+```
+
+The memory peak of one job is `max_over_time(plumbline:job_memory_working_set_bytes{job_id="<jobId>"}[1h])`. The working set is a sample each 30 s. A short peak between two samples does not show. Use these values to size the classes, together with the outcome `kernel-out-of-memory`.
+
+Sources: ADR-010, ADR-011, ADR-015, ADR-019, ADR-022, ADR-023, ADR-025, ADR-026, ADR-030, ADR-031, ADR-034; OD-4; Appendix A; I-03, I-08 (Section 2.5); r1 EE-013, EE-033, EE-035, EE-043, EE-068, EE-092, EE-113, EE-198 to EE-205, U-24; r2 §7.5; r3 §5.11, §7; P1 §7.8; P2 §6.8, §7.11; Renovate spec Section 6.11; Sections 3.2.8, 3.6, 3.9.2, 5.5.3, 6.10, 7.6, 7.9, 12.2.6, 12.7.1; `renovate-ce-ee/docs/prometheus-metrics.md:L1-L154`; `renovate-ce-ee/docs/openapi-enterprise.yaml:L59-L71` (`/metrics` without security); `renovate-ce-ee/docs/openapi-enterprise.yaml:L2528-L2553` (23 job reasons); `terraform/layers/22-monitoring/gha-runners-monitoring.tf:L1-L24`; `terraform/layers/22-monitoring/kube-prometheus-stack-values.yaml:L287-L300`.
 
 ## 10.5 Alerts
 
@@ -506,11 +593,13 @@ The thresholds and `for` values are initial. The owner sets the final values (P2
 | `PlumblineDispatchHeld` | A gate other than a capacity cap holds dispatch for 30 min. | warning | Section 10.10.2 |
 | `PlumblineQueueMaxWaitHigh` | The oldest entry of a queue type waits more than 2 h for 15 min. | warning | Section 10.10.2 |
 | `PlumblineQueueWithoutPool` | A worker queue has `pending` jobs and no pool lists it, for 15 min (EE-057). | warning | Section 10.10.2 |
+| `PlumblineConfigCheckFailed` | The configuration check of a pool has the state `failed` or `error` for 10 min ([Section 5.16](05-execution.md), ADR-025). The pool starts no job. | warning | Section 10.10.2 |
 | `PlumblineNoValidWebhook` | No delivery with a valid signature for 24 h. The owner sets N (EE-043). | warning | Section 10.10.3 |
 | `PlumblineWebhookInboxBacklog` | The oldest inbox row waits more than 5 min, for 10 min. | warning | Section 10.10.3 |
 | `PlumblineSchedulerLate` | A cron fire is more than 10 min late, for 5 min. | warning | Section 10.10.4 |
 | `PlumblineAppSyncStale` | No App Sync without errors for 9 h (two EE intervals and 1 h). | warning | Section 10.10.4 |
 | `PlumblineJobInfraFailuresRepeated` | A repository got two infrastructure failures in a row (ADR-022). | warning | Section 10.10.5 |
+| `PlumblineJobPodCreateDenied` | An admission policy denied a job Pod, or the API server refused the object as not valid, in the last 15 min (ADR-026). | warning | Section 10.10.5 |
 | `PlumblineJobStuck` | An active job is older than 3900 s (3000 s deadline, 300 s `maxPending`, 600 s margin), for 5 min. | warning | Section 10.10.5 |
 | `PlumblineJobFailureRatioHigh` | More than half of the jobs of a pool in 6 h end without `success`, `cancelled` or `purged`, with 4 jobs or more. | warning | Section 10.10.6 |
 | `PlumblineTokenRevokeFailed` | A token revoke failed in the last 15 min. | warning | Section 10.10.7 |
@@ -525,6 +614,8 @@ The thresholds and `for` values are initial. The owner sets the final values (P2
 | `PlumblineTlsCertificateExpiring` | A Plumbline TLS certificate expires in less than 14 days, for 1 h. | warning | Section 10.10.12 |
 | `PlumblineMergeConfidenceErrors` | The Mend API gave a `403` or a `5xx` through the proxy in the last 15 min. | warning | Section 10.10.13 |
 | `PlumblineJobApiAuthFailures` | More than 10 failed job-token checks in 15 min ([Section 11.5](11-security.md)). | warning | Section 10.10.14 |
+| `PlumblineSuspectPush` | The Plumbline bot pushed to a default branch without a merged pull request of the bot, in the last 1 h (TM-28, Section 11.5, ADR-034). The alert fires on the first push. It is the detection for the direct push path. The ruleset of Section 11.5 closes the pull request path: a change of a workflow file needs a review of the owner. | critical | Section 10.10.18 |
+| `PlumblineWrapperInputRefused` | The wrapper of a job refused its input with exit code 80, in the last 15 min ([Section 5.9](05-execution.md), ADR-035). | warning | Section 10.10.19 |
 
 These current alerts of the cluster also cover Plumbline. Plumbline adds no copy of them:
 
@@ -543,7 +634,24 @@ These current alerts of the cluster also cover Plumbline. Plumbline adds no copy
 
 The owner can test the rules with `promtool test rules` in the style of `tests/monitoring/backup.test.yaml` (test DT-08, [Section 12.7.1](12-h3xinfra-deployment.md)).
 
-The rule `PlumblineDepotHttpDown` reads `up{job="depot-http"}`. The Prometheus Operator sets `job` to the name of the Service when the ServiceMonitor has no `jobLabel`. (Inference: the chart names the Service `depot-http`. DT-08 checks the label with a rendered ServiceMonitor.)
+The rule `PlumblineDepotHttpDown` reads `up{job="depot-http"}`. The Prometheus Operator sets `job` to the name of the Service when the ServiceMonitor has no `jobLabel`. (Inference: the chart names the Service `depot-http`. DT-08 checks the label with a rendered ServiceMonitor.) The headless Service `depot-http-headless` has no port `metrics`. Thus the ServiceMonitor makes no second target for a replica, and each replica has this `job` value.
+
+Alerts on the first event (design decision):
+
+- An alert of the form `increase(<counter>[w]) > 0` needs two samples of the series. A series that starts with the value 1 does not fire it.
+- The counters of these alerts have fixed label sets, so each series exists with 0 from the start (Section 10.4.1): `PlumblineJobInfraFailuresRepeated`, `PlumblineJobPodCreateDenied`, `PlumblineTokenRevokeFailed`, `PlumblineEventsDropped`, `PlumblineJobApiAuthFailures`, `PlumblineSuspectPush` and `PlumblineWrapperInputRefused`.
+- `PlumblineMergeConfidenceErrors` reads a counter with the open label `code`. It uses the first-event form: the value of a series that did not exist one window before, else the increase.
+
+```promql
+# First-event form for a counter m with an open label set and a window w.
+sum(
+  (m unless m offset w)
+  or
+  increase(m[w])
+) > 0
+```
+
+The PrometheusRule `plumbline` has three groups: `plumbline.rules` (the alerts of this section), `plumbline-depot` (the recording rules of [Section 6.10](06-depot.md)) and `plumbline-job-resources` (Section 10.4.9). The YAML after this paragraph shows the first group.
 
 ```yaml
 apiVersion: monitoring.coreos.com/v1
@@ -591,6 +699,13 @@ spec:
           annotations:
             summary: Plumbline worker queue {{ $labels.queue }} has jobs and no pool
             description: 'No pool lists this queue, so its jobs never start. Runbook: Section 10.10.2.'
+        - alert: PlumblineConfigCheckFailed
+          expr: max by (pool, state) (plumbline_config_check_state{state=~"failed|error"}) == 1
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: The configuration check of pool {{ $labels.pool }} has the state {{ $labels.state }}
+            description: 'The pool starts no job until its check passes. Runbook: Section 10.10.2.'
         - alert: PlumblineNoValidWebhook
           expr: time() - max(plumbline_webhook_last_valid_timestamp_seconds) > 86400
           for: 15m
@@ -625,6 +740,12 @@ spec:
           annotations:
             summary: A repository of pool {{ $labels.pool }} failed twice in a row for infrastructure reasons
             description: 'The controller log names the repository. Runbook: Section 10.10.5.'
+        - alert: PlumblineJobPodCreateDenied
+          expr: sum by (pool) (increase(plumbline_dispatch_total{result="create-failed"}[15m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: The cluster refused a job Pod of pool {{ $labels.pool }}
+            description: 'An admission policy denied the Pod, or the object is not valid. Runbook: Section 10.10.5.'
         - alert: PlumblineJobStuck
           expr: max(plumbline_jobs_oldest_active_seconds) > 3900
           for: 5m
@@ -716,7 +837,14 @@ spec:
             summary: The TLS certificate of {{ $labels.endpoint }} expires in less than 14 days
             description: 'Runbook: Section 10.10.12.'
         - alert: PlumblineMergeConfidenceErrors
-          expr: sum(increase(plumbline_mc_proxy_requests_total{code=~"403|5.."}[15m])) > 0
+          # First-event form: the label code is an open set.
+          expr: |
+            sum(
+              (plumbline_mc_proxy_requests_total{code=~"403|5.."}
+                unless plumbline_mc_proxy_requests_total{code=~"403|5.."} offset 15m)
+              or
+              increase(plumbline_mc_proxy_requests_total{code=~"403|5.."}[15m])
+            ) > 0
           labels: {severity: warning}
           annotations:
             summary: The Mend Merge Confidence API returned errors
@@ -727,9 +855,21 @@ spec:
           annotations:
             summary: The Plumbline job API refused many job tokens
             description: 'Code in a job VM can probe the job API. Runbook: Section 10.10.14.'
+        - alert: PlumblineSuspectPush
+          expr: sum(increase(plumbline_suspect_push_total[1h])) > 0
+          labels: {severity: critical}
+          annotations:
+            summary: The Plumbline bot pushed to a default branch without a merged pull request
+            description: 'A job token can be in wrong hands, or a branch automerge ran. The alert covers the direct push path. The ruleset of Section 11.5 closes the pull request path. Runbook: Section 10.10.18.'
+        - alert: PlumblineWrapperInputRefused
+          expr: sum by (pool) (increase(plumbline_job_wrapper_input_refused_total[15m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: The job wrapper of pool {{ $labels.pool }} refused its input
+            description: 'The controller and the job image have different job protocols, or someone changed a job Secret. Runbook: Section 10.10.19.'
 ```
 
-Sources: ADR-009, ADR-013, ADR-015, ADR-022; OD-4; r1 EE-043, EE-057; r3 §5.5; P1 §10.4; P2 §10.5; P3 §10.5; Renovate spec Section 10.1; Sections 6.9, 6.10, 12.2.6, 12.7.1; `terraform/layers/22-monitoring/gha-runners-rules.yaml:L1-L12`, `cnpg-replication-rules.yaml`, `cnpg-monitoring.tf:L1-L40`, `postgres-backup-rules.yaml`, `backup-rules.yaml`, `platform-health-rules.yaml`, `node-health-rules.yaml`; `tests/monitoring/backup.test.yaml`; ServiceMonitor `jobLabel` default (https://docs.okd.io/4.12/rest_api/monitoring_apis/servicemonitor-monitoring-coreos-com-v1.html, accessed 2026-11-28).
+Sources: ADR-009, ADR-013, ADR-015, ADR-022, ADR-025, ADR-026, ADR-034, ADR-035; OD-4; r1 EE-043, EE-057; r3 §5.5; P1 §10.4; P2 §10.5; P3 §10.5; Renovate spec Section 10.1; Sections 6.9, 6.10, 12.2.6, 12.7.1; `terraform/layers/22-monitoring/gha-runners-rules.yaml:L1-L12`, `cnpg-replication-rules.yaml`, `cnpg-monitoring.tf:L1-L40`, `postgres-backup-rules.yaml`, `backup-rules.yaml`, `platform-health-rules.yaml`, `node-health-rules.yaml`; `tests/monitoring/backup.test.yaml`; ServiceMonitor `jobLabel` default (https://docs.okd.io/4.12/rest_api/monitoring_apis/servicemonitor-monitoring-coreos-com-v1.html, accessed 2026-11-28).
 
 ## 10.6 Component logs (EE-101)
 
@@ -748,7 +888,7 @@ Rules (design decision):
 2. Each line has these fields: `time` (UTC), `level`, `msg`, `role`, `version`, `replica`. A line for one object adds the applicable fields: `job_id`, `repo`, `org`, `tenant`, `pool`, `delivery_id`, `task_id`, `lease_epoch`, `error`.
 3. The request logger writes one `debug` line for each request: method, route template, status, duration and the kind of caller. It never writes header values, query values or bodies.
 4. At start, each role logs the SHA-256 of its configuration file and the paths of the secret files that it read. It also exports the SHA-256 in `plumbline_config_info` (Section 10.4.2). It never logs a secret value or the full configuration.
-5. A log handler replaces the exact bytes of each known secret with `**redacted**`, the text that the CLI and the stdout capture use ([Section 5.11](05-execution.md)). Known secrets are the secret files of the role and the job secrets that the controller made (ADR-023).
+5. A log handler replaces the exact bytes of each known secret with `**redacted**`, the text that the CLI and the stdout capture use ([Section 5.11](05-execution.md)). Known secrets are the secret files of the role and the job secrets that the controller made (ADR-023). The controller adds each line of the redact key of a job to this handler at each start and at each adoption, so a tenant value that the operator rotated after the process start is redacted too (Section 9.3).
 6. A role logs a database error. It never sends the error text in an HTTP answer, because driver errors can contain the host, the user and the database name (prototype:internal/httpserver/httpserver.go:L88-L89).
 
 Job logs have two streams (ADR-023):
@@ -770,6 +910,9 @@ Examples of LogQL queries:
 {namespace="plumbline-jobs", app="plumbline-job"} | json
   | repository="coderpunch/h3xinfra-apps" | msg="Repository finished"
 
+# A configuration check Pod has the same app value. Select it, or leave it out, by the Pod name.
+{namespace="plumbline-jobs", app="plumbline-job", pod=~"plumbline-validate-.+"}
+
 # Lease changes of the controller.
 {namespace="plumbline-system", app="plumbline-controller"} | json | msg=~"lease.*"
 ```
@@ -783,10 +926,12 @@ Sources: ADR-023; OD-1; r1 EE-101, EE-102, §4; r3 §5.12; Renovate spec Section
 The schema rules are in [Section 3.7](03-data-model.md) (U-39): forward-only migrations, expand and contract, and a binary that refuses a schema older than it needs. A binary works with a schema one version newer. The owner does all deploys (context.md).
 
 1. Read the release notes of the new version. Check the migration notes and the CLI version.
-2. Apply Terraform layer `35-plumbline` with the new controller image ([Section 12.2](12-h3xinfra-deployment.md)). The rolling update starts one new controller Pod. It runs the migrations at start, under an advisory lock that lives only for the migration (U-39).
+2. Apply Terraform layer `35-plumbline` with the new controller image ([Section 12.2](12-h3xinfra-deployment.md)). On h3xinfra, the rolling update stops one controller Pod and then starts its replacement (the strategy after this list). The new Pod runs the migrations at start, under an advisory lock that lives only for the migration (U-39). Then the update does the same for the second Pod.
 3. Wait until both controller Pods are ready. Check `plumbline_schema_version` on all roles.
 4. Merge the update of the Argo CD application `apps/plumbline` in `h3xinfra-apps`. Argo CD then updates `plumbline-api`, `plumbline-webhook` and `depot-http` with a rolling update (ADR-020).
 5. Check the alerts of Section 10.5 and one job of the canary pool.
+
+Controller update strategy (ADR-027): the chart value `controller.strategy` gives the `strategy` of the controller Deployment (Section 10.9.4). Its default is the Kubernetes default rolling update. The chart sets no fixed `maxSurge: 0`. A deployment that has a required anti-affinity and only as many nodes for the controller as replicas must set `maxSurge: 0` and `maxUnavailable: 1`. Else a surge Pod has no node, and the update cannot finish. h3xinfra sets these values in the release of layer 35 ([Section 12.2](12-h3xinfra-deployment.md)). With these values, one replica runs during the update. If the update stops the leader, the other replica takes the lease (Section 10.1.1). The other Deployments keep the Kubernetes default strategy.
 
 A rolling update of the controller does not stop job VMs (U-15). The new leader adopts the job Pods (Section 10.1.1).
 
@@ -831,10 +976,10 @@ To roll back a CLI version, set the old digest on the pool again. The owner can 
 
 | Image | Rebuild when | How |
 | --- | --- | --- |
-| `ghcr.io/coderpunch/plumbline-job` | A new CLI version; a new digest of the same base tag; a new wrapper in a Plumbline version; a new internal CA certificate | CI of `coderpunch/plumbline` on the ARC Kata runners (ADR-007). Renovate tracks the `FROM` digest. |
+| `ghcr.io/coderpunch/plumbline-job` | A new CLI version; a new digest of the same base tag; a new wrapper in a Plumbline version | CI of `coderpunch/plumbline` on the ARC Kata runners (ADR-007). Renovate tracks the `FROM` digest. |
 | `ghcr.io/coderpunch/plumbline` | A Plumbline version; a Go update; a module update with a security fix; a new base image digest | Same CI. Multi-arch index for amd64 and arm64 (ADR-007). |
 
-The internal CA certificate is in the job image (ADR-007). Thus a CA change needs a new job image. [Section 11.8](11-security.md) gives the CA change order.
+The job image has no CA of a deployment (ADR-027). One image works for each deployment. The controller writes the PEM text of its internal CA file into each job Secret as the key `ca.crt`, and the wrapper makes the CA bundle at run time ([Section 5.3](05-execution.md)). Thus a CA change needs no image build. The owner puts the old and the new certificate into the CA file of the controller, changes the leaf certificates and then removes the old certificate. [Section 11.8](11-security.md) gives the CA change order.
 
 ### 10.7.5 Updates of the platform parts
 
@@ -846,7 +991,7 @@ The internal CA certificate is in the job image (ADR-007). Thus a CA change need
 | PostgreSQL major version | PostgreSQL 19 is blocked on this cluster (context.md). | Plumbline v1 stays on PostgreSQL 18.x. |
 | k3s, Cilium, Envoy Gateway | A node reboot is a drain (Section 10.1.2). | Normal cluster procedure. kured drains with a 180 s grace for each Pod (`drain_grace_period`, `h3xinfra/inventory/production/host_vars/k8s/kured.yml:L22`). This value replaces the grace of the Pod spec (kured `--drain-grace-period`). |
 
-Sources: ADR-007, ADR-016, ADR-020; r1 EE-061, EE-073, U-15, U-38, U-39; P1 §10.5, §13.1; P2 §3.6, §10.7; Renovate spec Sections 5.15, 10.4 (R8); h3xinfra-private@ed707d8:tests/tool-versions.env:L28; h3xinfra-private@ed707d8:renovate.json:L17; `h3xinfra/inventory/production/host_vars/k8s/kured.yml:L22`; h3xinfra@d70d0fb:playbooks/10-kured/standup.yml:L81; h3xinfra@6e60d6a:playbooks/01-k3s/kata-ci.yml; https://kured.dev/docs/configuration/ (accessed 2026-11-28); context.md.
+Sources: ADR-007, ADR-016, ADR-020, ADR-027; r1 EE-061, EE-073, U-15, U-38, U-39; P1 §10.5, §13.1; P2 §3.6, §10.7; Renovate spec Sections 5.15, 10.4 (R8); h3xinfra-private@ed707d8:tests/tool-versions.env:L28; h3xinfra-private@ed707d8:renovate.json:L17; `h3xinfra/inventory/production/host_vars/k8s/kured.yml:L22`; h3xinfra@d70d0fb:playbooks/10-kured/standup.yml:L81; h3xinfra@6e60d6a:playbooks/01-k3s/kata-ci.yml; https://kured.dev/docs/configuration/ (accessed 2026-11-28); context.md.
 
 ## 10.8 Backup and restore
 
@@ -870,16 +1015,38 @@ After a restore, these data are not there: the stdout chunks, the debug logs of 
 
 ### 10.8.2 Restore order for the owner
 
-WARNING: A restore over the live database deletes the changes since the backup. Restore into a new database first. Delete the old cluster only after you verify the restored data.
+WARNING: A restore over the live database deletes the changes since the backup. Restore into a new database first. Delete the old database or the old cluster only after the check of step 6 passes.
 
-1. Stop dispatch. Set `PLUMBLINE_DISPATCH_ENABLED=false` on the controller through the variable `dispatch_enabled` of Terraform layer `35-plumbline` ([Section 9.3](09-configuration.md), [Section 12.2.2](12-h3xinfra-deployment.md)).
-2. Stop `plumbline-api` and `plumbline-webhook` through the Argo CD values.
-3. Decrypt the backup set with the age identity of the owner.
-4. Do the restore steps of [Section 3.8.3](03-data-model.md).
-5. Start one controller with dispatch off. Let it check the schema, adopt or delete Pods and run App Sync.
-6. Check `plumbline_schema_version` and the row counts of Section 3.8.3.
-7. Set `PLUMBLINE_DISPATCH_ENABLED=true`. Then start the other roles.
-8. Check one job of the canary pool.
+This is the one restore procedure. [Section 3.8](03-data-model.md) cites it. The names of the chart values are in Section 10.9.4.
+
+1. Stop the roles.
+   - Set `PLUMBLINE_DISPATCH_ENABLED=false` through the variable `dispatch_enabled` of Terraform layer `35-plumbline` ([Section 9.3](09-configuration.md), [Section 12.2.2](12-h3xinfra-deployment.md)).
+   - Scale `plumbline-controller` to 0 (`controller.replicas: 0`).
+   - Stop `plumbline-api` and `plumbline-webhook` through the Argo CD values (`api.replicas: 0`, `webhook.replicas: 0`).
+   - A job VM that still runs ends by itself. Its uploads fail, and its GitHub token expires within 1 h (Section 10.1.2).
+2. Make the target database with layer `35-plumbline`.
+   - Make a new CNPG cluster with an empty database `plumbline`. Or make a new empty database with a new name in the current cluster, for example `plumbline_restore`.
+   - Do not use the live database `plumbline` of the current cluster as the target. Keep it until the check of step 6 passes.
+   - Make the four login roles in it: `plumbline_migrate`, `plumbline_controller`, `plumbline_api` and `plumbline_webhook` ([Section 3.2](03-data-model.md)). The dump has grants for these roles, so they must exist before the restore.
+3. Restore the data.
+   - Decrypt the backup set with the age identity of the owner.
+   - Run `pg_restore` as `plumbline_migrate`, the owner of the schema, into the empty target database of step 2.
+   - Run the statement of [Section 3.8.3](03-data-model.md) as `plumbline_migrate`. It marks the logs that the dump did not contain as deleted.
+4. Point the roles at the new database.
+   - Change the chart value in layer 35 and in the Argo CD values: `postgres.host` for a new cluster, or `postgres.database` for a new database name such as `plumbline_restore`.
+   - Change the `pgpass` Secrets of the three roles, because each line names the host and the database. Use new passwords if the roles are new.
+   - The Pods read the new values at their next start (step 6).
+5. Register the backup target again in layer `30-postgres-backup` ([Section 12.7](12-h3xinfra-deployment.md)). A new CNPG cluster has a new `clusterUID` and a new `systemID`. A new database in the same cluster keeps them, but the target then needs the new database name.
+6. Start, check and open.
+   - Start one controller replica with dispatch off (`controller.replicas: 1`). It checks the schema, adopts or deletes Pods and runs App Sync.
+   - Check `plumbline_schema_version`. Compare the row counts of `repo`, `job`, `job_history` and `worker_queue` with the source.
+   - Set `PLUMBLINE_DISPATCH_ENABLED=true` and `controller.replicas: 2`. Then start the other roles.
+   - Check one job of the canary pool.
+   - After these checks pass, delete the old database or the old cluster.
+
+Section 3.8.3 gives the data rules of a restore: the statement of step 3 and the count check of step 6.
+
+The active job rows of the restored dump have no Pods. The adoption step of the controller sends them through the retry rule ([Section 3.3](03-data-model.md)).
 
 The GitHub tokens of the jobs at the backup time are not in the database (ADR-008). They expire within 1 h. The restored `job_token` rows are hashes of job API tokens that ended long ago. The `expires_at` check refuses them.
 
@@ -894,7 +1061,7 @@ Data-safety rules (design decision; context.md: data safety first; Section 3.8.4
 3. No migration deletes data in the same version that stops its use (Section 10.7.2).
 4. The API refuses a queue delete while the queue is in use or declared (U-21).
 
-Sources: ADR-003, ADR-008; r1 U-21; r2 §7.6; P1 §10.5; P2 §3.7; Section 3.8; context.md; `terraform/layers/30-postgres-backup/README.md:L25-L60`; `terraform/layers/30-postgres-backup/files/backup.py:L321-L323`; `inventory/production/host_vars/k8s/longhorn.yml:L44-L82`.
+Sources: ADR-003, ADR-008; r1 U-21; r2 §7.6; P1 §10.5; P2 §3.7; Section 3.2; Section 3.3; Section 3.8; Section 12.7; context.md; `terraform/layers/30-postgres-backup/README.md:L25-L60`; `terraform/layers/30-postgres-backup/files/backup.py:L321-L323`; `inventory/production/host_vars/k8s/longhorn.yml:L44-L82`.
 
 ## 10.9 Images, chart and version policy
 
@@ -904,13 +1071,13 @@ EE has three proprietary images (EE-238). Plumbline builds two own images. CI at
 
 | Item | `ghcr.io/coderpunch/plumbline` | `ghcr.io/coderpunch/plumbline-job` |
 | --- | --- | --- |
-| Content | The Plumbline binary for all roles | `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>`, the internal CA, the wrapper `/usr/local/bin/plumbline-job` (ADR-007) |
+| Content | The Plumbline binary for all roles | `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>` and the wrapper `/usr/local/sbin/plumbline-job` (ADR-007). No CA of a deployment: the internal CA comes with the job Secret at run time (ADR-027). |
 | Platforms | linux/amd64 and linux/arm64 | linux/amd64 only (Kata runs only on the MS-01 nodes) |
 | User | A non-root numeric user | `12021`, the user of the Renovate image (Renovate spec Section 5.1) |
-| Entrypoint | The binary. `PLUMBLINE_ROLE` selects `webhook`, `api`, `controller`, `depot-http` or the optional `ui` ([Section 8.6](08-auth-rbac-ui.md)). | The wrapper. [Section 5.3](05-execution.md) gives its steps. |
+| Entrypoint | The binary. `PLUMBLINE_ROLE` selects `webhook`, `api`, `controller` or `depot-http`. The role `api` serves the Web UI ([Section 8.6](08-auth-rbac-ui.md)). | The wrapper. [Section 5.3](05-execution.md) gives its steps. `PLUMBLINE_MODE=validate` selects the configuration check ([Section 5.16](05-execution.md)). |
 | Ports | 8080, 8443, 8444, 8445, 9090 by role | None |
 | Labels | `org.opencontainers.image.version`, `.revision`, `.source`, `.licenses` (`MIT`) | The same keys, `org.opencontainers.image.licenses=AGPL-3.0-only` from the base image, and `plumbline.h3x.cat/renovate-version` and `plumbline.h3x.cat/job-protocol` ([Section 5.3](05-execution.md)) |
-| Variables | None that carry a secret | `RENOVATE_X_EXEC_GPID_HANDLE=true`, `NODE_EXTRA_CA_CERTS` (ADR-007) |
+| Variables | None that carry a secret | `RENOVATE_X_EXEC_GPID_HANDLE=true` (ADR-007). The wrapper sets the five CA names at run time ([Section 9.2](09-configuration.md), ADR-027). |
 
 The job image reports its CLI version in a label, so the controller can check it (EE-061, U-38). EE-239 is a substitute: the images are new, but the job image keeps the Renovate user `12021`.
 
@@ -918,13 +1085,13 @@ The job image reports its CLI version in a label, so the controller can check it
 
 | Row | EE | Plumbline |
 | --- | --- | --- |
-| EE-240 | One Deployment each for Server, Worker and Web UI, each with the `Recreate` strategy; one optional RWO PVC for all | One chart `plumbline`. Deployments `plumbline-webhook`, `plumbline-api`, `plumbline-controller`, `depot-kv`; StatefulSet `depot-http` with one volume for each replica; Services; ConfigMap; NetworkPolicies; an optional ServiceMonitor; the PrometheusRules of Sections 10.4.8 and 10.5.2. No shared PVC. Each part has an `enabled` value, so the h3xinfra split can install the controller through Terraform and the rest through Argo CD (ADR-020). The AppProject of `apps/plumbline` allows no monitoring kinds. Thus the controller release of layer 35 installs the ServiceMonitor and the PrometheusRules ([Section 12.7.1](12-h3xinfra-deployment.md)). |
+| EE-240 | One Deployment each for Server, Worker and Web UI, each with the `Recreate` strategy; one optional RWO PVC for all | One chart `plumbline`. Deployments `plumbline-webhook`, `plumbline-api`, `plumbline-controller` and `depot-kv`; StatefulSet `depot-http` with one volume for each replica; Services, with the headless Service `depot-http-headless` for the replicas of `depot-http` (ADR-027); ConfigMap; NetworkPolicies; an optional ServiceMonitor; the PrometheusRules of Sections 10.4.8 and 10.5.2, with the rule groups `plumbline-depot` and `plumbline-job-resources`; an optional Grafana dashboard (Section 10.9.5). No shared PVC. The chart value `controller.strategy` gives the update strategy of the controller Deployment; its default is the Kubernetes default (Section 10.7.1, ADR-027). The other Deployments keep the Kubernetes default strategy. Section 10.9.4 gives the values. A second chart, `plumbline-job-namespace`, has the objects of the job namespace (Section 10.9.6). Each part has an `enabled` value, so the h3xinfra split can install the controller through Terraform and the rest through Argo CD (ADR-020). The AppProject of `apps/plumbline` allows no monitoring kinds. Thus the controller release of layer 35 installs the ServiceMonitor and the PrometheusRules ([Section 12.7.1](12-h3xinfra-deployment.md)). |
 | EE-241 | `renovateWorker.pools`, one Deployment for each pool | `pools` in the values. The chart writes them into the YAML configuration file ([Section 9.2](09-configuration.md)). A pool is a dispatch rule, not a Deployment. Names must be unique. |
 | EE-242 | Secrets `mend-renovate-*` or `existingSecret` | The chart renders no Secret from values. Each part names a Secret that exists. h3xinfra makes them with Sealed Secrets or Terraform ([Section 12.2](12-h3xinfra-deployment.md)). |
 | EE-243 | Values that do not render `false` or `0`; YAML `y` and `off` coercion | `values.schema.json` with types and `additionalProperties: false`. The templates render booleans and numbers as typed values, also `false` and `0`. An unknown key stops the start of the role (ADR-016). |
 | EE-245 | Helm repository `https://mend.github.io/renovate-ce-ee` and `oci://ghcr.io/mend/charts`; chart version `10.12.0` for the application version `15.12.0` | `oci://ghcr.io/coderpunch/charts/plumbline`. The chart version equals the Plumbline version. |
 
-The chart has the value `podDisruptionBudget.enabled`, default `false`. With the default, the chart renders no PodDisruptionBudget (FR-OPS-022, NFR-HA-005). The h3xinfra values keep it off, because a PodDisruptionBudget can block node drains and kured reboots (EE-244, [Section 12.4](12-h3xinfra-deployment.md)).
+The chart has the value `podDisruptionBudget.enabled`, default `false`. With the default, the chart renders no PodDisruptionBudget (FR-OPS-022, NFR-HA-005). The h3xinfra values keep it off, because a PodDisruptionBudget can block node drains and kured reboots (EE-244, [Section 12.4](12-h3xinfra-deployment.md)). The rolling update strategies of the row EE-240 are also part of the EE-244 rule (ADR-027).
 
 ### 10.9.3 Version policy (EE-247) and Compose (EE-246)
 
@@ -940,7 +1107,155 @@ The EE API contract does not change with the Plumbline version. The OpenAPI conf
 
 EE-246 has the status "not covered". Docker Compose is out of scope, because Plumbline runs only on Kubernetes (Q1 default). A developer uses a throwaway PostgreSQL and the stub job image instead.
 
-Sources: ADR-007, ADR-016, ADR-018, ADR-020; Q1; r1 EE-061, EE-238 to EE-247, U-38; Renovate spec Sections 5.1, 7.1, 7.17; Sections 12.3, 12.4, 12.7.1; `renovate/tools/docker/Dockerfile:L86-L89`, `:L121`; `renovate-ce-ee/helm-charts/mend-renovate-ee/Chart.yaml:L3-L4`; `renovate-ce-ee/.github/workflows/main.yml:L53`; `renovate-ce-ee/docs/installation-helm.md:L19`; `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/server-deployment.yaml:L21-L22`; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L40-L42 (no PodDisruptionBudget).
+### 10.9.4 Chart values reference (ADR-027)
+
+These tables give each value of the chart `plumbline`. The file `values.schema.json` of the chart has the same keys, types and defaults, with `additionalProperties: false` ([Section 9.8](09-configuration.md)). "Required" means that the chart render fails without a value. A component is one of `controller`, `api`, `webhook`, `depotKv` and `depotHttp`. The examples of [Section 12.2](12-h3xinfra-deployment.md) and [Section 12.4](12-h3xinfra-deployment.md) use these values. (Design decision.)
+
+Values of the release:
+
+| Value | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `releaseName` | `string` | `""` | Value of the label `app.kubernetes.io/instance`. Empty: the name of the Helm release. |
+| `fullnameOverride` | `string` | `""` | Name prefix of the Plumbline roles. Empty: the release name. With `plumbline`, the names are `plumbline-controller`, `plumbline-api` and `plumbline-webhook`. The names `depot-kv`, `depot-http` and `depot-http-headless` have no prefix (ADR-019). |
+| `image.repository` | `string` | `ghcr.io/coderpunch/plumbline` | Image of all Plumbline roles |
+| `image.tag` | `string` | Required | `<version>@sha256:<index digest>`. The chart refuses a tag without a digest (Section 10.9.1). |
+| `config` | `object` | `{}` | The YAML file of [Section 9.2](09-configuration.md). The chart writes it into the ConfigMap `plumbline-config`, key `config.yaml`. |
+| `config.existingConfigMap` | `string` | `""` | Name of a ConfigMap that has the key `config.yaml`. With a value, the chart renders no ConfigMap and ignores the other keys of `config`. |
+| `config.checksum` | `string` | `""` | SHA-256 of the configuration file, for the Pod annotation `checksum/config`. Required with `config.existingConfigMap`. Else the chart computes it. |
+| `caConfigMap` | `string` | `""` | ConfigMap with the key `ca.crt`, the internal CA. Each role mounts it at `/etc/plumbline/ca/` (`server.internalCaFile`). Each component needs a value, from `<component>.caConfigMap` or from this value. The chart render fails if a rendered component has none. |
+| `postgres.host` | `string` | `plumbline-pg-rw.plumbline-system.svc` | `PGHOST` of each role with a database ([Section 3.1](03-data-model.md)) |
+| `postgres.port` | `int` | `5432` | `PGPORT` |
+| `postgres.database` | `string` | `plumbline` | `PGDATABASE` |
+| `postgres.sslMode` | `enum(verify-full, verify-ca)` | `verify-full` | `PGSSLMODE`. `PGSSLROOTCERT` is the file of `caConfigMap`. `PGUSER` is the fixed database role of the component (Section 3.2). |
+| `priorityClassName` | `string` | `""` | PriorityClass of each component that sets no own value |
+| `preferNonKataNodes` | `bool` | `false` | `true` gives each component a preferred node affinity away from the nodes with the label `h3xinfra.io/kata-ci=true` (Section 12.4). Initial: the label is fixed. |
+| `networkPolicies.enabled` | `bool` | `true` | The NetworkPolicies of the components |
+| `podDisruptionBudget.enabled` | `bool` | `false` | Section 10.9.2 |
+| `serviceMonitors.enabled` | `bool` | `false` | The ServiceMonitor `plumbline` for each Service with a port `metrics` (Section 10.4.1) |
+| `serviceMonitors.namespaces` | `list<string>` | The release namespace | Namespaces that the ServiceMonitor selects |
+| `prometheusRules.enabled` | `bool` | `false` | The PrometheusRules `plumbline` and `plumbline-ee-metric-names` (Section 10.5.2, Section 10.4.8) |
+| `prometheusRules.namespace` | `string` | The release namespace | Namespace of the two objects |
+| `prometheusRules.labels` | `map<string,string>` | `{}` | More labels of the two objects, for the rule selector of a Prometheus |
+| `prometheusRules.depotAlerts` | `bool` | `true` | `false` leaves out the group `plumbline-depot` and the `PlumblineDepot*` alerts of `plumbline.rules`, for a deployment without the depot (M1, [Section 13.4.3](13-testing-milestones.md)). (Design decision.) |
+| `grafanaDashboard.enabled` | `bool` | `false` | The ConfigMap `plumbline-dashboard` of Section 10.9.5 |
+| `grafanaDashboard.namespace` | `string` | The release namespace | Namespace of the ConfigMap |
+| `grafanaDashboard.folder` | `string` | `Plumbline` | Value of the annotation `grafana_folder` |
+| `webhookRoute.enabled` | `bool` | `false` | `true` renders the HTTPRoute `plumbline-webhook` for `POST /webhook`. With `config.server.httpDisabled: true`, the render fails: the route needs the port `http` of the Service `plumbline-webhook` (Section 10.1.4). (Design decision.) |
+| `webhookRoute.parentRefs` | `list<object>` | `[]` | Gateway references of the route. Required with `webhookRoute.enabled`. |
+| `webhookRoute.hostnames` | `list<string>` | `[]` | Host names of the route. Required with `webhookRoute.enabled`. |
+
+Values of each component:
+
+| Value | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `<component>.enabled` | `bool` | `true` | `false` leaves out all objects of the component. |
+| `<component>.replicas` | `int` | `2`. The value does not exist for `depotKv`, which has 1 replica. | Replicas of the Deployment or the StatefulSet. The chart also writes `depotHttp.replicas` into the key `depot.http.replicas` (Section 9.2). |
+| `<component>.resources` | `object` | Initial: the values of the examples in Section 12.2 and Section 12.4 | Kubernetes resources of the container |
+| `<component>.nodeSelector` | `map<string,string>` | `{}` | Node selector of the Pods |
+| `<component>.affinity` | `object` | `{}` | Affinity of the Pods. The chart adds the block of `preferNonKataNodes` to it. |
+| `<component>.priorityClassName` | `string` | The value of `priorityClassName` | PriorityClass of the Pods |
+| `<component>.caConfigMap` | `string` | The value of `caConfigMap` | For a release that sets the CA only for one component, as the controller release of Section 12.2 does |
+| `<component>.podAnnotations` | `map<string,string>` | `{}` | More Pod annotations, for example the checksum of a Secret |
+| `<component>.env` | `map<string,string>` | `{}` | More variables of [Section 9.3](09-configuration.md) for the component, for example `PLUMBLINE_GITHUB_APP_ID`. No secret value. Not for `depotKv`. The render fails for the names that the chart sets or derives from `config`: the port names, `PLUMBLINE_HTTP_SERVER_DISABLED`, `PLUMBLINE_LOG_STORE`, `PLUMBLINE_LOG_HISTORY_DIR`, `PLUMBLINE_LOG_STORE_SHARED_VOLUME`, `PLUMBLINE_DEPOT_HTTP_REPLICAS` and `PLUMBLINE_SERVER_SHUTDOWN_GRACE`. |
+| `<component>.secretMounts.<key>` | `string` | `""` | Name of a Secret that exists. The next table gives the keys. The chart renders no Secret (EE-242). |
+| `<component>.extraSecretMounts` | `list<object>` | `[]` | Entries `{secret, mountPath}` for files that the next table does not name, for example the Kafka files and the M7 platform tokens. |
+| `<component>.terminationGracePeriodSeconds` | `integer` | `0` | For `controller`, `api` and `webhook`. `0`: the chart sets ceil(`server.shutdownGrace`) + 10 s, at least 30 s. Set it with `config.existingConfigMap` and a `server.shutdownGrace` above `20s`. (Design decision.) |
+| `controller.dispatchEnabled` | `bool` | `true` | `PLUMBLINE_DISPATCH_ENABLED` (Section 9.3, Section 10.8.2) |
+| `api.logStoreClaim` | `string` | `""` | A PersistentVolumeClaim that exists. The chart mounts it at `logStore.filesystem.dir`. Required with `logStore.type: filesystem`. The api render also fails for this type with more than one replica and no `logStore.sharedVolume: true` ([Section 3.5](03-data-model.md)). With `config.existingConfigMap` the chart mounts a given claim at `/var/lib/plumbline/logs`, and the operator keeps the replica rule. (Design decision.) |
+| `controller.strategy` | `object` | `{}` (the Kubernetes default rolling update) | The Deployment `strategy` of the controller. A deployment with a required anti-affinity and only as many controller nodes as replicas must set `rollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1` (Section 10.7.1). |
+| `depotKv.image.repository` | `string` | `docker.io/valkey/valkey` | Valkey image |
+| `depotKv.image.tag` | `string` | Required with `depotKv.enabled` | `<tag>@sha256:<index digest>` |
+| `depotKv.maxmemory` | `string` | `1gb` (initial) | Valkey `maxmemory` ([Section 6.2](06-depot.md)) |
+| `depotKv.aclSecret` | `string` | Required with `depotKv.enabled` | Secret with the ACL file of Valkey |
+| `depotKv.tlsSecret` | `string` | Required with `depotKv.enabled` | Secret with `tls.crt` and `tls.key` of `depot-kv` |
+| `depotKv.restartOnCertificateChange` | `bool` | `true` | The liveness check of Section 10.1.4 that restarts `depot-kv` after a certificate renewal |
+| `depotHttp.storage.storageClass` | `string` | `""` (the default class of the cluster) | Storage class of the cache volume of each replica |
+| `depotHttp.storage.size` | `quantity` | `20Gi` (initial) | Size of that volume. It must be larger than `depot.http.cacheMaxBytes`. |
+| `depotHttp.egressHosts` | `list<string>` | `[]` | Host names of the egress rule of the `depot-http` network policy. The list must cover `depot.http.hosts` and the Merge Confidence upstream. Required with `depotHttp.enabled` and `networkPolicies.enabled`. |
+
+Secret mounts. The chart mounts each key of a Secret at the default path of its configuration key in Section 9.2. Thus the configuration needs no path keys.
+
+| Value | Keys of the Secret | Mount path |
+| --- | --- | --- |
+| `controller.secretMounts.githubAppKey` | `private-key.pem` | `/etc/plumbline/secrets/github-app/private-key.pem` |
+| `<component>.secretMounts.pgpass` (`controller`, `api`, `webhook`) | `pgpass` | `/etc/plumbline/secrets/pg/pgpass`. The chart sets `PGPASSFILE` to this path. |
+| `controller.secretMounts.depotKvAdmin` | `admin-password` | `/etc/plumbline/secrets/depot-kv/admin-password` |
+| `controller.secretMounts.tenants.<tenant id>` | The files of the tenant, for example `host-rules.json` | `/etc/plumbline/secrets/tenants/<tenant id>/` |
+| `api.secretMounts.apiSecrets` | `server-secret`, `session-key`, `encryption-key` | `/etc/plumbline/secrets/api/server-secret`, `/etc/plumbline/secrets/ui/session-key`, `/etc/plumbline/secrets/ui/encryption-key` |
+| `api.secretMounts.jobApiTls` | `tls.crt`, `tls.key` | `/etc/plumbline/tls/job-api/` |
+| `api.secretMounts.depotHttpAdmin`, `depotHttp.secretMounts.adminToken` | `admin-token` | `/etc/plumbline/secrets/depot-http/admin-token` |
+| `api.secretMounts.oidcClientSecret` | `client-secret` | `/etc/plumbline/secrets/oidc/client-secret` |
+| `api.secretMounts.githubOauth` | `client-secret` | `/etc/plumbline/secrets/github-oauth/client-secret` |
+| `api.secretMounts.s3` | `access-key-id`, `secret-access-key` | `/etc/plumbline/secrets/s3/` |
+| `api.secretMounts.eventsHttp` | `http-hmac` | `/etc/plumbline/secrets/events/http-hmac` |
+| `webhook.secretMounts.webhookSecret` | `secret` | `/etc/plumbline/secrets/webhook/secret` |
+| `depotHttp.secretMounts.tls` | `tls.crt`, `tls.key` | `/etc/plumbline/tls/depot-http/` |
+| `depotHttp.secretMounts.mergeConfidenceKey` | `key` | `/etc/plumbline/mc/key`. Empty: no mount (OD-4). |
+
+- `secretMounts.apiSecrets` mounts the Secret as two volumes with `items`: `server-secret` under `/etc/plumbline/secrets/api/`, and `session-key` and `encryption-key` under `/etc/plumbline/secrets/ui/`. No mount uses `subPath`.
+- A component mounts only the Secrets that its `secretMounts` name. No other Pod template names them (ADR-013).
+- The chart sets `enableServiceLinks: false` on each Pod (Section 9.3).
+- The job image of each pool is a value of `config.pools[].image`, not a chart value of its own (Section 10.7.3).
+
+### 10.9.5 Grafana dashboard (ADR-027)
+
+With `grafanaDashboard.enabled: true`, the chart renders the ConfigMap `plumbline-dashboard`. It has the key `plumbline.json`, the label `grafana_dashboard: "1"` and the annotation `grafana_folder`. The dashboard has one variable, `pool`. It uses only the metrics of Section 10.4 and the recording rules of this specification. (Design decision.)
+
+| Row | Panel | Metric or rule |
+| --- | --- | --- |
+| Control plane | Leader and lease changes | `plumbline_leader`, `plumbline_leader_changes_total` |
+| Control plane | Versions and configuration hash of each role | `plumbline_build_info`, `plumbline_config_info` |
+| Control plane | HTTP requests and `5xx` answers by role | `plumbline_http_requests_total`, `plumbline_http_request_duration_seconds` |
+| Queue | Queue size and oldest wait by queue type | `plumbline_queue_size`, `plumbline_queue_max_wait` |
+| Queue | Worker queues and their pools | `plumbline_worker_queue_size`, `plumbline_worker_queue_pools` |
+| Dispatch | Active jobs against the capacity | `plumbline_jobs_active`, `plumbline_job_capacity`, `plumbline_kata_nodes` |
+| Dispatch | Gates that hold, and the configuration check of each pool | `plumbline_dispatch_held`, `plumbline_config_check_state` |
+| Dispatch | Dispatch steps by result | `plumbline_dispatch_total` |
+| Jobs | Finished jobs by outcome, and outcome flags | `plumbline_jobs_total`, `plumbline_job_flags_total` |
+| Jobs | Job time and start time (p50, p95) | `plumbline_job_duration_seconds`, `plumbline_job_startup_seconds` |
+| Jobs | CPU and memory of the jobs | `plumbline:job_cpu_usage_cores:rate5m`, `plumbline:job_memory_working_set_bytes:max_by_class` |
+| Jobs | Work disk by class | `plumbline_job_peak_disk_bytes` |
+| Intake | Webhook deliveries by result, and the inbox age | `plumbline_webhook_deliveries_total`, `plumbline_webhook_inbox_oldest_seconds` |
+| Intake | Scheduler fires and App Sync | `plumbline_scheduler_fires_total`, `plumbline_app_sync_last_success_timestamp_seconds`, `plumbline_appsync_unassigned_installations` |
+| GitHub | Budget of each organization, and holds | `plumbline_github_rate_remaining`, `plumbline_github_rate_limit`, `plumbline_rate_hold_active` |
+| Depot | Hit ratio of `depot-http` by host, and the cache size | `plumbline:depot_http_hit_ratio:rate1h`, `plumbline_depot_http_cache_bytes`, `plumbline_depot_http_cache_limit_bytes` |
+| Depot | Hit ratio and memory of `depot-kv` | `plumbline:depot_kv_hit_ratio:rate1h`, `plumbline_depot_kv_used_memory_bytes`, `plumbline_depot_kv_evicted_keys_total` |
+| Events and database | Event backlog, lost events and table sizes | `plumbline_events_backlog`, `plumbline_events_dropped_total`, `plumbline_db_table_bytes` |
+
+### 10.9.6 Chart `plumbline-job-namespace` (ADR-027)
+
+The product repository has a second chart, `plumbline-job-namespace`, beside the chart `plumbline`. It has the objects of the job namespace. Its version equals the Plumbline version. Its OCI address is `oci://ghcr.io/coderpunch/charts/plumbline-job-namespace`. (Design decision.)
+
+| Object | Owner section |
+| --- | --- |
+| ValidatingAdmissionPolicy `plumbline-job-pods` and its binding, with the second shape for the configuration check Pod | [Section 5.8](05-execution.md), [Section 5.16](05-execution.md) |
+| ResourceQuota `plumbline-jobs` and PriorityClass `plumbline-job` | [Section 5.12](05-execution.md) |
+| ServiceAccount `plumbline-job`, without a token and without a binding | [Section 5.2](05-execution.md) |
+| Role and RoleBinding of the controller in the job namespace; ClusterRole and ClusterRoleBinding for the read of nodes and of the job namespace | [Section 11.4](11-security.md) |
+| NetworkPolicy `plumbline-jobs-base`, the base policy of each Pod that is not a configuration check Pod | [Section 5.7](05-execution.md) |
+| NetworkPolicy `plumbline-jobs-public443` for the profile `public443`; the policy `plumbline-jobs-allowlist` for the profile `allowlist`, only with `networkProfiles.allowlist.enabled` | Section 5.7 |
+| NetworkPolicy `plumbline-jobs-validate`, without a rule. It denies all egress and ingress of a Pod with the label `plumbline.h3x.cat/kind: validate`. | Section 5.7, Section 5.16 |
+
+| Value | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `namespace` | `string` | `plumbline-jobs` | The job namespace (ADR-019). The chart does not make the namespace. |
+| `controller.serviceAccount.name` | `string` | `plumbline-controller` | Subject of the RoleBinding and the ClusterRoleBinding |
+| `controller.serviceAccount.namespace` | `string` | `plumbline-system` | Namespace of that ServiceAccount |
+| `apiNamespace` | `string` | `plumbline` | Namespace of `plumbline-api`, `depot-kv` and `depot-http`, for the egress rules of the job Pods |
+| `runtimeClassName` | `string` | `kata-ci` | RuntimeClass that the admission policy requires |
+| `fullImagePools` | `list<string>` | `[]` | Names of the pools with `imageVariant: full`, for the second image pattern of the policy (Section 5.8) |
+| `quota` | `map<string,quantity>` | The values of Section 5.12 | `hard` values of the ResourceQuota |
+| `priorityClass.value` | `int` | `1000` | Value of the PriorityClass `plumbline-job` |
+| `publicEgressExceptCidrs` | `list<string>` | The private, CGNAT, loopback and link-local ranges of the policy in Section 5.7: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `127.0.0.0/8`, `fc00::/7`, `fe80::/10`, `::1/128` | Ranges that the profile `public443` leaves out. Layer 35 sets it from the list of layer 34 (Section 5.7). |
+| `sitePublicIPv4` | `string` | `""` | The site public IPv4 address of Section 5.7. With a value, the chart adds `<value>/32` to the ranges that `public443` leaves out. |
+| `siteIPv6Prefix` | `string` | `""` | The site IPv6 prefix of Section 5.7. With a value, the chart adds it to the ranges that `public443` leaves out. |
+| `networkProfiles.allowlist.enabled` | `bool` | `false` | `true` renders the policy of the profile `allowlist`. The profile waits for test T6 (Section 5.7). |
+
+- The chart has no object of the namespaces of the Plumbline roles. A deployment installs it with rights for the job namespace and for the cluster-scope objects.
+- The `kind` tests of [Section 13.1](13-testing-milestones.md) install this chart. Thus the tests and each deployment use the same policy.
+- On h3xinfra, Terraform layer `35-plumbline` renders the chart and applies the output (Section 12.2). Argo CD does not install it. Thus the ownership split of ADR-020 stays.
+
+Sources: ADR-007, ADR-013, ADR-016, ADR-018, ADR-019, ADR-020, ADR-025, ADR-027; Q1; r1 EE-061, EE-238 to EE-247, U-38; Renovate spec Sections 5.1, 7.1, 7.17; Sections 12.3, 12.4, 12.7.1; `renovate/tools/docker/Dockerfile:L86-L89`, `:L121`; `renovate-ce-ee/helm-charts/mend-renovate-ee/Chart.yaml:L3-L4`; `renovate-ce-ee/.github/workflows/main.yml:L53`; `renovate-ce-ee/docs/installation-helm.md:L19`; `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/server-deployment.yaml:L21-L22`; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L40-L42 (no PodDisruptionBudget).
 
 ## 10.10 Runbooks
 
@@ -983,14 +1298,21 @@ Actions by gate:
 | --- | --- |
 | `depot-http` | Section 10.10.9. |
 | `rate-hold`, `content-limit` | Section 10.10.8. |
-| `kube-api` | Check `KubeAPIServerQuorumLost`. Recover the control plane. |
-| `quota` | `kubectl -n plumbline-jobs describe resourcequota`. Delete Pods that stay after their job ended. |
+| `kube-api` | Check `KubeAPIServerQuorumLost`. Recover the control plane. The gate opens after one good probe of the job namespace (ADR-026). |
+| `quota` | `kubectl -n plumbline-jobs describe resourcequota`. Delete Pods that stay after their job ended. The gate opens when the quota status shows room. A released entry stays `pending` and has no failure (ADR-026). If a follow-up entry exists, the release uses case B of the retry with the outcome `infra-failure` and writes a history row ([Section 5.1](05-execution.md)). |
 | `paused` | The owner stopped dispatch. Set `PLUMBLINE_DISPATCH_ENABLED=true` again. |
 | `depot-kv-cold` | Normal after a Valkey restart. It ends after the first job of each trust domain. |
 | `job-image` | The pool image has a CLI version that this Plumbline version does not support. Set a supported digest (Section 10.7.3). |
-| `config-check` | The `validate` job of the pool failed. Read its log. Fix the pool configuration in Git. |
+| `config-check` (`PlumblineConfigCheckFailed`) | The configuration check of the pool did not pass ([Section 5.16](05-execution.md)). Read `state` and `message` with the query after this table. `failed`: the validator refused the configuration. Correct the pool configuration in Git. `error`: the check Pod ran and did not end with the exit code 0 or 1. Look at the Pod events in `plumbline-jobs`. A new checksum or a controller restart starts a new check. `pending` for a long time: the quota or the API server refuses the check Pod. The controller tries again every 30 s (initial), and this state is not an `error`. |
 | No gate, long waits | The caps are full. Compare the mean job time with Section 10.2.2. Raise the tenant cap or add a Kata node. |
 | No pool for a queue | Add the queue to a pool in the YAML file. Or remove the queue assignment through the System API. |
+
+```sql
+SELECT pool, state, attempts, exit_code, message, finished_at
+FROM pool_check ORDER BY created_at DESC LIMIT 10;
+```
+
+A create that the quota or the API server refuses releases the claim. The gates `quota` and `kube-api` open by themselves ([Section 4.9](04-discovery-scheduling.md)).
 
 ### 10.10.3 No webhooks (`PlumblineNoValidWebhook`, `PlumblineWebhookInboxBacklog`)
 
@@ -1020,13 +1342,14 @@ Actions:
 1. If no leader exists, use Section 10.10.1.
 2. For App Sync, read the controller log for `app sync` errors. A GitHub `401` means a wrong App key or App ID. Section 11.3 gives the key change.
 3. The new leader does not replay a missed fire older than one interval (ADR-005). The next fire covers it.
+4. If `plumbline_appsync_unassigned_installations` is above 0, an installation has no tenant. Add its account to a `tenants[].orgs` list ([Section 9.2](09-configuration.md)). Until then, Plumbline runs no job for it (ADR-026). If the gauge has no series, no App Sync has run in the current lease term. Then find the accounts in the last App Sync warning log `appsync: installations whose account is in no tenants[].orgs list`.
 
 ### 10.10.5 Infrastructure failures and stuck jobs (`PlumblineJobInfraFailuresRepeated`, `PlumblineJobStuck`)
 
 Checks:
 
 ```bash
-kubectl -n plumbline-jobs get pods -l app.kubernetes.io/name=plumbline-job -o wide
+kubectl -n plumbline-jobs get pods -l app.kubernetes.io/name=plumbline-job,plumbline.h3x.cat/kind=job -o wide
 kubectl get nodes -l h3xinfra.io/kata-ci=true
 ```
 
@@ -1041,6 +1364,7 @@ Actions:
 2. A Pod stuck in `Terminating` after a VM fault is a known Kata pattern (r3 §9, KATA-3542). Delete the Pod with `--grace-period=0 --force` only after the node is down or the VM process is gone.
 3. For a job without a Pod, cancel the job with `POST /plumbline/v1/jobs/{jobId}/cancel` of the extension API ([Section 7.4](07-api-reporting-events.md)). The controller revokes the token first.
 4. If one repository fails again on healthy nodes, check its size class (test T9). A `maxPending` failure often means that no node has room.
+5. For `PlumblineJobPodCreateDenied`, read the controller log for the refusal text of the API server. An admission denial names the rule of the policy `plumbline-job-pods`. The cause is a Pod template and a policy from different Plumbline versions, or a Plumbline bug. Install the chart `plumbline-job-namespace` of the same version (Section 10.9.6). A quota refusal does not raise this alert (Section 10.1.2).
 
 ### 10.10.6 Many failed jobs (`PlumblineJobFailureRatioHigh`)
 
@@ -1061,11 +1385,11 @@ Actions:
 
 ### 10.10.7 Token revoke failed (`PlumblineTokenRevokeFailed`)
 
-The token is valid until it expires, at most 1 h after the mint (ADR-008). The controller retries the revoke until then.
+The token is valid until it expires, at most 1 h after the mint (ADR-008). The controller retries the revoke until then, or until the controller process stops. A stop (for example a rollout) ends the retries. The log line `token revoke abandoned at process stop` then gives the job ID and `expires_at` (Section 5.5.3).
 
 Actions:
 
-1. Read the controller log for the revoke error and the job ID.
+1. Read the logs of all controller replicas for the revoke error and the job ID. A replica that lost the lease goes on with its revokes in back-off and counts them (Section 10.4.5).
 2. If GitHub is down, wait. The token expires by itself.
 3. If the revoke fails for another reason and the job VM is still there, delete the job Pod.
 
@@ -1100,8 +1424,8 @@ sum by (host, code) (increase(plumbline_depot_http_upstream_requests_total[1h]))
 Actions:
 
 1. If a volume is not attached, follow the Longhorn procedure of the cluster.
-2. If the volume is full, delete cache entries with `POST /plumbline/v1/depot/purge` of the extension API ([Section 7.4](07-api-reporting-events.md), [Section 6.6](06-depot.md)). Then raise the volume size.
-3. Dispatch starts again by itself when one replica is ready.
+2. If the volume is full, delete cache entries with `POST /plumbline/v1/depot/purge` of the extension API ([Section 7.4](07-api-reporting-events.md), [Section 6.6](06-depot.md)). Then raise the volume size. The purge goes to each replica. If one replica does not answer, the answer is `502` with the code `depot-partial` (ADR-027). Repeat the call when the replica is ready.
+3. The gate `depot-http` closes only when all replicas fail 3 `/readyz` checks in a row. Dispatch starts again by itself when one replica is ready.
 4. For upstream errors of one host, check the status page of that host. A `redirect-not-allowed` error in the `depot-http` log means that the host moved its files to a host outside the allowlist. Then add the new host to the allowlist in Git ([Section 6.6](06-depot.md)).
 
 ### 10.10.10 `depot-kv` down or evictions (`PlumblineDepotKvDown`, `PlumblineDepotKvEvictions`)
@@ -1191,7 +1515,46 @@ Actions:
 2. If the Argo CD roles have the new hash, apply layer `35-plumbline`.
 3. If a Pod of one role has an old hash, Kubernetes did not restart it. Check the `checksum/config` annotation of its Deployment.
 
-Sources: ADR-005, ADR-008, ADR-009, ADR-015, ADR-016, ADR-019, ADR-022; r2 §7.4, §9; r3 §9; P1 §4.1, §13.1; P2 §9.4 (S5); Sections 6.3, 6.5, 6.10, 7.4, 12.2.4, 12.2.6; `renovate/lib/util/merge-confidence/index.ts:L284-L298`; `terraform/layers/22-monitoring/platform-health-rules.yaml`; `valkey-cli` variable `VALKEYCLI_AUTH` (https://valkey.io/topics/cli/, accessed 2026-11-28).
+### 10.10.18 Suspect push (`PlumblineSuspectPush`)
+
+The Plumbline bot pushed to a default branch, and the commit is not the merge of a pull request of the bot ([Section 11.5](11-security.md), TM-28). Code in a job can have used the job token for this push.
+
+Scope of the alert: it is the detection for a direct push of the bot to a default branch. The pull request path is closed by the ruleset of Section 11.5 (TM-28, ADR-034). With that ruleset and the `CODEOWNERS` file, a pull request that changes a workflow file waits for an approval of the owner. A repository without the ruleset is the residual risk. A deployment check must find such a repository (Section 11.5).
+
+Checks:
+
+1. Read the log of `plumbline-api` for the line of the suspect push. It names the repository, the commit and the delivery ID.
+2. Look at the commit in the Activity view of the repository in GitHub.
+3. A repository with `automergeType: branch` gives this event in normal operation. Then the commit is a dependency update of the bot.
+
+Actions:
+
+1. If the commit is a normal branch automerge, no action is necessary.
+2. Else set `PLUMBLINE_DISPATCH_ENABLED=false` and revert the commit in the repository.
+3. Find the job that ran for the repository at the time of the push. Read its log and the repository change that it ran.
+4. Follow the incident steps of [Section 11.3](11-security.md) for the job token and the App key.
+
+### 10.10.19 Wrapper input refused (`PlumblineWrapperInputRefused`)
+
+The wrapper of a job stopped with exit code 80 ([Section 5.3.3](05-execution.md)). It refused the job input: a file, a setting or an environment name. The job got the outcome `infra-failure` (Section 5.9.3, ADR-035).
+
+The cause is one of these:
+
+- The controller and the job image have different job protocols. For example, a pool pins the image of another Plumbline release.
+- Someone changed a job Secret, or put a different Secret in its place.
+
+Checks:
+
+1. Read the log of the job. The last line of the wrapper names the refused input (Section 5.3.4).
+2. Compare the label `plumbline.h3x.cat/job-protocol` of the pool image with the job protocol of the release (Section 5.3.2).
+3. If the two protocols are equal, find who can write Secrets in the job namespace. Only the controller must have this permission.
+
+Actions:
+
+1. For different protocols, set the pool image to the job image of the release, or update the controller (Section 10.7.1).
+2. For a changed Secret, set `PLUMBLINE_DISPATCH_ENABLED=false`. Then follow the incident steps of [Section 11.3](11-security.md).
+
+Sources: ADR-005, ADR-008, ADR-009, ADR-015, ADR-016, ADR-019, ADR-022, ADR-025, ADR-026, ADR-027, ADR-034, ADR-035; r2 §7.4, §9; r3 §9; P1 §4.1, §13.1; P2 §9.4 (S5); Sections 6.3, 6.5, 6.10, 7.4, 12.2.4, 12.2.6; `renovate/lib/util/merge-confidence/index.ts:L284-L298`; `terraform/layers/22-monitoring/platform-health-rules.yaml`; `valkey-cli` variable `VALKEYCLI_AUTH` (https://valkey.io/topics/cli/, accessed 2026-11-28).
 
 ## 10.11 Parity rows of this section
 
@@ -1208,16 +1571,16 @@ This section owns these EE rows and this U-item. Appendix A gives the full map.
 | EE-101 | Service logs | partial | Level, format and request logger; no debug mode that prints secrets | 10.6 |
 | EE-198 | Metrics switch | covered | Port 9090 always on; the EE switch adds `GET /metrics` on port 8080; ServiceMonitors | 10.4.1 |
 | EE-199 | Server Node.js runtime metrics | substitute | Go runtime and process metrics | 10.4.1 |
-| EE-200 | Worker Node.js runtime metrics | substitute | Per-job disk and time metrics in version 1. The memory metric waits for a source from test T8 (Section 10.4). | 10.4.4, 10.4.5 |
-| EE-201 | `mend_renovate_queue_size` | covered | `plumbline_queue_size`; EE name through a recording rule | 10.4.4, 10.4.8 |
-| EE-202 | `mend_renovate_queue_max_wait` | covered | `plumbline_queue_max_wait`; recording rule | 10.4.4, 10.4.8 |
-| EE-203 | `mend_renovate_worker_queue_size` | covered | `plumbline_worker_queue_size`; recording rule | 10.4.4, 10.4.8 |
-| EE-204 | `mend_renovate_worker_queue_max_wait` | covered | `plumbline_worker_queue_max_wait`; recording rule | 10.4.4, 10.4.8 |
-| EE-205 | `mend_renovate_job_wait_time` | covered | Summary `plumbline_job_wait_time` and histogram `plumbline_job_wait_seconds`; recording rules | 10.4.5, 10.4.8 |
-| EE-238 | Images | covered | Own attested images, pinned by index digest | 10.9.1 |
+| EE-200 | Worker Node.js runtime metrics | substitute | Per-job disk and time metrics; CPU and memory from the kubelet series of the Pod through recording rules (Section 10.4.9, ADR-031) | 10.4.4, 10.4.5, 10.4.9 |
+| EE-201 | `mend_renovate_queue_size` | substitute | `plumbline_queue_size`; EE name through a recording rule | 10.4.4, 10.4.8 |
+| EE-202 | `mend_renovate_queue_max_wait` | substitute | `plumbline_queue_max_wait`; recording rule | 10.4.4, 10.4.8 |
+| EE-203 | `mend_renovate_worker_queue_size` | substitute | `plumbline_worker_queue_size`; recording rule | 10.4.4, 10.4.8 |
+| EE-204 | `mend_renovate_worker_queue_max_wait` | substitute | `plumbline_worker_queue_max_wait`; recording rule | 10.4.4, 10.4.8 |
+| EE-205 | `mend_renovate_job_wait_time` | substitute | Summary `plumbline_job_wait_time` and histogram `plumbline_job_wait_seconds`; recording rules | 10.4.5, 10.4.8 |
+| EE-238 | Images | partial | Own attested images, pinned by index digest; the job image is linux/amd64 only (ADR-033) | 10.9.1 |
 | EE-239 | Image runtime facts | substitute | Own images; the job image keeps user `12021` and reports its CLI version | 10.9.1 |
 | EE-240 | Helm chart structure | covered | One chart, parts with `enabled` values, no shared PVC | 10.9.2 |
-| EE-241 | Worker pools in the chart | covered | `pools` in the values, written into the YAML file | 10.9.2 |
+| EE-241 | Worker pools in the chart | partial | `pools` in the values, written into the YAML file; a closed set of pool keys (ADR-033) | 10.9.2 |
 | EE-242 | Chart Secrets | covered | No Secret from values; Sealed Secrets or Terraform | 10.9.2 |
 | EE-243 | Chart value pitfalls | covered | `values.schema.json`, typed values, unknown keys stop the start | 10.9.2 |
 | EE-245 | Chart distribution | covered | OCI chart on GHCR; chart version equals the Plumbline version | 10.9.2 |

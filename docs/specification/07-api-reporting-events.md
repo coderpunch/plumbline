@@ -17,6 +17,8 @@ This section uses these short source keys. The README also defines OA:
 
 The OpenAPI, GraphQL and documentation files of `renovate-ce-ee` have the MIT license. Plumbline uses them as data for wire compatibility. This is a design option, not legal advice (ADR-018).
 
+The repository `coderpunch/plumbline` has copies of OA, GQL, RGQL, PKG and EV in the directory `third_party/mend/` (ADR-028). Section 7.3.1 gives the rules for these copies.
+
 [Section 1.3](01-requirements.md) defines the FR IDs. The Sources line of each subsection names the requirements that it implements.
 
 ## 7.1 Listeners and API switches
@@ -28,26 +30,35 @@ The OpenAPI, GraphQL and documentation files of `renovate-ce-ee` have the MIT li
 | `plumbline-api` | 8080 | Optional server TLS ([Section 11.8](11-security.md)) | `/api/`, `/system/`, `/plumbline/`, `/ui/`, `/oauth/`, `/health`, `/livez`, `/readyz`; `/metrics` only with the metrics switch | EE API clients, automation, browsers, kubelet | Cluster and LAN for the machine API. The internet route carries only `/ui/` and `/oauth/` (Q15). It also matches `/oauth2/callback` and `/oauth2/sign_out`, but the Envoy OIDC filter answers them, so they never reach `plumbline-api` ([Section 8.8](08-auth-rbac-ui.md)). |
 | `plumbline-api` | 8444 | Always TLS with the internal CA (Q14) | `/job/v1/` (Section 7.5) | Job Pods in `plumbline-jobs` | A network policy allows only `plumbline-jobs` ([Section 5.7](05-execution.md)). |
 | `plumbline-api` | 9090 | None | `/metrics` | Prometheus | A network policy allows only Prometheus. |
-| `plumbline-webhook` | 8080 | Optional server TLS (Section 11.8) | `POST /webhook`, `/livez`, `/readyz` | GitHub | Public route for `/webhook` only ([Section 4.5](04-discovery-scheduling.md)). |
+| `plumbline-webhook` | 8080 | Optional server TLS (Section 11.8) | `POST /webhook`, `/health`, `/livez`, `/readyz` | GitHub, kubelet | Public route for `/webhook` only ([Section 4.5](04-discovery-scheduling.md)). |
 | `plumbline-webhook`, `plumbline-controller` | 9090 | None | `/metrics`, `/livez`, `/readyz` | Prometheus, kubelet | Cluster. |
 | `depot-http` | 8443, 8445 | TLS | Mirror, Merge Confidence pass-through and admin paths | Job Pods; `plumbline-api` | [Section 6.6](06-depot.md). |
 
-`plumbline-api` serves the Web UI on port 8080 ([Section 8.6](08-auth-rbac-ui.md)). A role flag can move the UI to its own Deployment (EE-178). [Section 12.5](12-h3xinfra-deployment.md) gives the routes of the coderpunch deployment.
+`plumbline-api` serves the Web UI on port 8080 ([Section 8.6](08-auth-rbac-ui.md)). [Section 12.5](12-h3xinfra-deployment.md) gives the routes of the coderpunch deployment.
 
 ### HTTP server limits
 
-Plumbline ports the server timeouts of the prototype (OD-1). They apply to every listener of every role.
+Plumbline ports the server timeouts of the prototype for `plumbline-webhook` (OD-1). The roles with long responses change them (ADR-030). The values of a role apply to each listener of that role.
 
-| Setting | Value | Scope |
+| Role | `ReadHeaderTimeout` | `ReadTimeout` | `WriteTimeout` | `IdleTimeout` | Write deadline that the handler sets |
+| --- | --- | --- | --- | --- | --- |
+| `plumbline-webhook`, `plumbline-controller` | 10 s | 60 s | 30 s | 90 s | None |
+| `plumbline-api` | 10 s | 60 s. The upload routes of the job API: a read deadline of 300 s (initial). | None | 90 s | 30 s for the full response. A log download and the live log stream are the exceptions: 30 s for each write. |
+| `depot-http` | 10 s | None | None | 90 s | 60 s (initial) for each write |
+
+These rules apply to the table:
+
+- A handler sets its write deadline through `http.ResponseController`. (Design decision.)
+- "For each write" means that the handler moves the deadline forward before each write. No deadline runs before the first write.
+- The handler of each `PUT` route of the job API sets a read deadline of 300 s (initial) for the request body. One try of an upload lasts at most until the upload deadline of the wrapper, 300 s after the start of the uploads ([Section 5.3](05-execution.md)). The handler sets its write deadline of 30 s after it read the body. The body limits of Section 7.5 apply.
+- All other routes of `plumbline-api` keep the `ReadTimeout` of 60 s.
+- `depot-http` has no server limit for the time before the first write. Its request rules bound that time: the budget queue wait and the upstream timeouts (Section 6.6, [Section 6.8](06-depot.md)). Thus a queue wait and a long body are legal.
+- The values of `plumbline-controller` are a design decision. Its port 9090 has only short responses, thus it keeps the prototype values.
+
+| Body limit | Value | Scope |
 | --- | --- | --- |
-| `ReadHeaderTimeout` | 10 s | All routes |
-| `ReadTimeout` | 60 s | All routes |
-| `WriteTimeout` | 30 s | All routes, except log downloads and the live log stream |
-| `IdleTimeout` | 90 s | All routes |
-| Body limit of the EE API and the extension API | 1 MiB (initial) | All request bodies on port 8080 |
-| Body limits of the job API | Section 7.5 | Port 8444 |
-
-A log download and the live log stream have no fixed write timeout. They set a write deadline of 30 s for each write through `http.ResponseController`. (Design decision.)
+| EE API and extension API | 1 MiB (initial) | All request bodies on port 8080 |
+| Job API | Section 7.5 | Port 8444 |
 
 A request body above the limit gets `400` with `plumblineCode: body-too-large`. OA documents no `413` for the EE operations. (Design decision.)
 
@@ -88,7 +99,7 @@ A request to an operation that is off gets `404` with an `ErrorResponse` and `pl
 
 The ingest always writes the job result and the report data of Section 7.6. The status map of [Section 5.9](05-execution.md), the webhook rules of [Section 4.5](04-discovery-scheduling.md) and the Web UI need them. EE collects report data only with the Reporting switch on (EE-148). Only the package index follows the switches (EE-156). (Design decision.)
 
-Sources: OA:L9-L58, OA:L60-L84; renovate-ce-ee/docs/api.md:L17-L31; CO:L193-L213; r1 EE-104, EE-113, EE-156, EE-177, U-43; Renovate spec Section 6.9; prototype:cmd/renovate-orchestrator/main.go:L66-L74; ADR-011, ADR-013, ADR-014, ADR-020; OD-1; Q14, Q15; requirements FR-API-003, FR-API-019, FR-API-021.
+Sources: OA:L9-L58, OA:L60-L84; renovate-ce-ee/docs/api.md:L17-L31; CO:L193-L213; r1 EE-104, EE-113, EE-156, EE-177, U-43; Renovate spec Section 6.9; prototype:cmd/renovate-orchestrator/main.go:L66-L74; ADR-011, ADR-013, ADR-014, ADR-020, ADR-030, ADR-033; OD-1; Q14, Q15; requirements FR-API-003, FR-API-019, FR-API-021.
 
 ## 7.2 Common contract
 
@@ -111,6 +122,26 @@ The prototype lowercases repository keys, because GitHub resolves repository nam
 // It returns the decoded orgRepo and the decoded segments after "/-/".
 func SplitOrgRepo(escapedPath, prefix string) (orgRepo string, rest []string, err error)
 ```
+
+The path parameter `org` is one segment on GitHub. On GitLab it is the full group path of the project, for example `infrastructure/renovate`. On Bitbucket Data Center it is the project key (ADR-032, [Section 4.1.7](04-discovery-scheduling.md), M7). Thus an `org` value can contain `/` on GitLab. The router applies these rules:
+
+1. A client can send `org` as one segment with `%2F` for each `/`, for example `/api/v1/orgs/infrastructure%2Frenovate/-/repos`. The router decodes the segment one time (rule 1 above). This form is correct for each path.
+2. A client can also send the literal form. The next table tells how the router finds `org` then.
+3. The router matches the fixed paths `/api/v1/orgs`, `/api/v1/orgs/-/libyears` and `/api/v1/orgs/-/rate-limit` before the paths with `{org}`.
+4. A segment of `org` must not be empty or `-`. Else the request gets `400` with `plumblineCode: invalid-org-repo`.
+5. An `org` value can match no organization. On GitHub, each value with `/` is such a value. The answer then depends on the caller and on the operation:
+   - A caller that has no scope on the value gets `403`. This is each caller with RBAC scopes only ([Section 8.4](08-auth-rbac-ui.md)).
+   - A caller with the server API secret or a `system` grant gets `404` with `org-not-found`, but only on an operation whose OA entry has a `404`. These are `assignOrgQueue`, `clearOrgQueue`, `orgLibYears`, `getOrgRateLimitSnapshot` and `getOrgStats`.
+   - Three operations have no `404` in OA (rows 23, 25 and 31 of Section 7.3.1). On them, the same caller gets the empty answer. `getOrgRepos` returns `200` with `[]`. `enqueueOrgPackageJobs` returns `202` with `{"matchedRepositories": 0}`. `orgPackagesGraphql` returns `200` with lists that have no nodes.
+   - Thus, this rule adds no difference from OA to the table of Section 7.11.
+
+| Path shape | `org` in the literal form |
+| --- | --- |
+| `/api/v1/orgs/{org}/-/...` and `/api/v1beta1/orgs/{org}/-/...` | The text between `/orgs/` and the first `/-/` |
+| `GET /api/v1/orgs/{org}` (`getOrgStats`) | The rest of the path after `/orgs/` |
+| `/system/v1/orgs/{org}/queue` | The text between `/orgs/` and the last segment `queue` |
+
+The literal form has one meaning, because no group path has the segment `-`. (Inference from the GitLab path form `/-/`, which divides a group or project path from a route.) A group path whose last segment is `queue` is also clear: the path then ends with `/queue/queue`.
 
 The path parameters `datasource` and `packageName` are one segment each. The router decodes them one time, so `%40angular%2Fcore` becomes `@angular/core` (OA:L1705-L1745).
 
@@ -145,7 +176,10 @@ The `409` errors have one more rule. OA gives no example for its `ConflictError`
 | `403` | `ErrorResponse` as `application/json` | `Forbidden` | The credential is valid, but it does not have the scope. |
 | `404` | `ErrorResponse`, or `LogsNotFound` on the log operations | `Not Found` | The object does not exist, or the operation is off. |
 | `409` | `ErrorResponse` | The machine code in `strict` mode; `Conflict` in `ee` mode | The change conflicts with the current state. |
+| `413`, `415`, `422` | `ErrorResponse` | The HTTP reason phrase | Job API only: an upload that the API refuses (Section 7.5). |
 | `500` | `ErrorResponse` with message `internal error` | `Internal Server Error` | Any internal fault, for example a database that is not reachable. |
+| `502` | `ErrorResponse` with the list `replicas` | `Bad Gateway` | Extension API only: a `depot-http` replica did not answer (Section 7.4). |
+| `503` | `ErrorResponse`, with the header `Retry-After` | `Service Unavailable` | Only in `strict` mode: the platform does not answer the permission lookup of an RBAC caller (Section 8.4). OA has no `503`. In `ee` mode, the same case gets `500` with `Retry-After` ("Compatibility modes", Section 7.11). |
 
 `url` is the URL of the request as the server received it: the scheme, the `Host` header and the escaped path. It has no query string. (Design decision.)
 
@@ -164,13 +198,15 @@ The `409` errors have one more rule. OA gives no example for its `ConflictError`
 | --- | --- | --- |
 | `api-disabled` | `404` | The switch of the operation is off. |
 | `body-too-large` | `400` | The request body is above the limit. |
-| `invalid-body` | `400` | The body is not JSON, or a field fails the schema. A schema with `additionalProperties: false` refuses unknown fields. |
+| `invalid-body` | `400` | The body is not JSON, or a field fails the schema. A schema with `additionalProperties: false` refuses unknown fields. Job API: a report or a repository cache upload does not have the necessary format (Section 7.5). |
 | `invalid-limit` | `400` | `limit` is not an integer, or it is below 1. |
 | `invalid-cursor` | `400` | The cursor does not decode, or it belongs to other filters. |
-| `invalid-org-repo` | `400` | `orgRepo` fails rule 5 of "Paths and the `orgRepo` parameter". |
+| `invalid-parameter` | `400` | A query or path parameter fails its check, and no other code of this table applies. An example is a bad `from` value of the audit list (Section 7.4). |
+| `invalid-org-repo` | `400` | `orgRepo` fails rule 5 of "Paths and the `orgRepo` parameter", or `org` has an empty segment or the segment `-`. |
 | `repo-not-installed` | `404` | The repository is not in the database, or its row has a `removed_at` time. |
 | `installation-suspended` | `404` | The installation of the organization is suspended. |
-| `org-not-found` | `404` | The organization is not in the database. |
+| `org-not-found` | `404` | The organization is not in the database. Only for a caller with the server API secret or a `system` grant, and only on an operation whose OA entry has a `404` (rule 5 of the `org` rules). |
+| `rbac-unavailable` | `503` in `strict` mode; `500` in `ee` mode | The platform does not answer the permission lookup of an RBAC caller (`429`, `5xx` or a timeout). The response has `Retry-After` in both modes. No cache keeps the result (Section 8.4, ADR-034). |
 | `queue-not-found` | `404` | The worker queue does not exist. |
 | `reserved-queue-name` | `400` | The name is `main`, `all` or `null` where OA refuses it. |
 | `queue-exists` | `409` | A queue with this name exists. |
@@ -185,6 +221,10 @@ The `409` errors have one more rule. OA gives no example for its `ConflictError`
 | `job-cancelled` | `409` | Job API: the job has a cancel request, so the API refuses its repository cache (Section 7.5). |
 | `upload-in-progress` | `409` | Job API: another upload of the same kind for the same attempt runs (Section 7.5). |
 | `content-sha256-mismatch` | `422` | Job API: the header `Plumbline-Content-SHA256` is absent or does not match the decoded body (Section 7.5). |
+| `upload-too-large` | `413` | Job API: the decoded body is above the limit of the upload (Section 7.5). |
+| `unsupported-encoding` | `415` | Job API: `Content-Encoding` is not `gzip` and not `identity` (Section 7.5). |
+| `api-key-not-found` | `404` | Extension API: no API key has this ID (Section 7.4). |
+| `depot-partial` | `502` | Extension API: one or more `depot-http` replicas did not answer a purge or stats call. The body lists the result of each replica (Section 7.4, ADR-027). |
 | `job-not-found` | `404` | The job does not exist, or it belongs to another repository. |
 | `log-not-found` | `404` | No log exists for the job. |
 | `log-expired` | `404` | The retention deleted the log (U-27). |
@@ -230,8 +270,9 @@ The `Link` URL is relative. It keeps all query parameters of the request and cha
 | `getOrgRepos` | Full name, A to Z | (`full_name_lower`, `id`) | OA |
 | `getRepoJobs` | `addedAt`, newest first | (`added_at`, `id`), newest first | OA |
 | `getOrgRateLimitSnapshots` | Name, A to Z; with `sort=usage`, highest core usage first | (`usage`, `name_lower`, `id`) | OA |
-| `getJobQueue` | Active jobs by `startedAt`, then `pending` jobs in claim order | (`group`, `priority`, `added_at`, `id`) | Extension |
+| `getJobQueue` | Active jobs by `startedAt`, then `pending` jobs in claim order | (`group`, `priority`, `order_at`, `id`) | Extension |
 | `getTaskQueue` | Priority, highest first, then `addedAt` | (`priority`, `added_at`, `id`) | Extension |
+| `GET /plumbline/v1/audit` (Section 7.4) | `id`, newest first | (`id`) | Extension |
 | `getPullRequests` | `prNumber`, highest first | — | None, as in OA (EE-145) |
 | `listWorkerQueues` | `main` first, then name A to Z | — | None |
 | `systemLibYears`, `orgLibYears` | `details` by total LibYears, highest first | — | None; `limit` cuts `details` |
@@ -281,6 +322,7 @@ The API escapes `%`, `_` and `\` in `q` before it builds the `LIKE` pattern.
 | GraphQL parse or validation error with the response media type `application/json` | `400` with `GraphqlResponse` | `200` with `GraphqlResponse` | OA:L2130-L2141; EE-164 |
 | Header `Renovate-EE-Version` | Not sent | Sent | EE-110 |
 | `reason` of a `409` body | The machine code, for example `declared-in-config` | `Conflict` | ADR-016; U-21; OA:L2167-L2172 |
+| The platform does not answer the permission lookup of an RBAC caller | `503` with `rbac-unavailable` and `Retry-After` | `500` with the `ErrorResponse` and `Retry-After`, because OA has no `503` (OD-3) | ADR-034; Section 8.4 |
 
 All other behavior is the same in both modes:
 
@@ -313,13 +355,28 @@ Seven request schemas set `additionalProperties: false`: `EnqueueJobOptions`, `A
 - `/plumbline/v1` has its own OpenAPI file (Section 7.4) and follows SemVer.
 - Plumbline implements OA at commit `e0b0aba1cf7c`. A new OA version needs a manual review and a new conformance run (Section 7.11). (Design decision.)
 
-Sources: OA:L1555-L1703, OA:L1705-L1868, OA:L2038-L2058, OA:L2148-L2215, OA:L2243-L2262, OA:L2489-L2502, OA:L3612-L3614; renovate-ce-ee/docs/api.md:L50-L54; PKG:L12-L20; r1 EE-096, EE-105 to EE-110, EE-145, EE-164, EE-166, U-21, §4; TM-23; ADR-011, ADR-012, ADR-016, ADR-018; J §4.2; prototype:internal/httpserver/httpserver.go:L88-L89; prototype:docs/components/http-api.md:L204-L209; OD-1, OD-3; requirements FR-API-005 to FR-API-012.
+Sources: OA:L1555-L1703, OA:L1705-L1868, OA:L2038-L2058, OA:L2148-L2215, OA:L2243-L2262, OA:L2489-L2502, OA:L3612-L3614; renovate-ce-ee/docs/api.md:L50-L54; PKG:L12-L20; r1 EE-096, EE-105 to EE-110, EE-145, EE-164, EE-166, U-21, §4; TM-23; ADR-011, ADR-012, ADR-016, ADR-018, ADR-027, ADR-032, ADR-034; J §4.2; prototype:internal/httpserver/httpserver.go:L88-L89; prototype:docs/components/http-api.md:L204-L209; OD-1, OD-3; requirements FR-API-005 to FR-API-012.
 
 ## 7.3 The 35 EE REST operations
 
 ### 7.3.1 Operation table
 
-Plumbline serves all 35 operations of OA at the same paths, methods, parameters, JSON shapes and status codes (OD-3, ADR-011). The "OA line" is the line of the method in OA. "Mode" tells whether `strict` and `ee` differ for the operation. Section 7.2 gives the short forms of the "Authentication" column.
+Plumbline serves all 35 operations of OA at the same paths, methods, parameters, JSON shapes and status codes (OD-3, ADR-011).
+
+OA is a build input, and this specification does not copy its schemas. Thus the repository `coderpunch/plumbline` has the Mend files in the directory `third_party/mend/` (ADR-028). The copies come from commit `e0b0aba1cf7c` of `renovate-ce-ee`:
+
+| File in `third_party/mend/` | Source key | Use |
+| --- | --- | --- |
+| `openapi-enterprise.yaml` | OA | Types and server interface of the 35 operations; conformance test (Section 7.11) |
+| `packages.graphql`, `repository-packages.graphql` | GQL, RGQL | GraphQL schema (Section 7.7) |
+| `package-api.md` | PKG | Example queries of the GraphQL conformance test |
+| `events.md` | EV | Raw stream contract (Section 7.9) |
+| `LICENSE` | — | The MIT license text of `renovate-ce-ee` |
+| `SOURCE` | — | The commit and the SHA-256 of each copied file |
+
+The generators and the conformance tests must read only these copies. They must not get a file from the network. The directory is in the repository since Draft 0.2. M0 checks its checksums ([Section 13.4](13-testing-milestones.md)). An OA schema that this section names by its line is the schema of the copy.
+
+The "OA line" is the line of the method in OA. "Mode" tells whether `strict` and `ee` differ for the operation. Section 7.2 gives the short forms of the "Authentication" column.
 
 | # | Method and path | `operationId` | Authentication | Request | Responses | Plumbline rule | Mode | EE row, OA line, milestone |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -369,7 +426,7 @@ The milestones come from the parity map ([Appendix A](appendix-a-ee-parity.md)).
 
 **`enqueueRepoJob` (EE-116).** The body is `AddJobRequest` with `repository` and the optional `checkedBranches` (OA:L2310-L2336). The API applies these rules:
 
-1. If `repository` is absent, the response is `400` with the message `Request body is missing a required field: repository` (OA:L198-L208).
+1. If `repository` is absent, the response is `400` with the message `Request body is missing a required field: repository` (OA:L198-L208). Each `checkedBranches` item is a non-empty string of at most 255 bytes without a control character (U+0000 to U+001F or U+007F to U+009F), and the list has at most 100 items; else `400` `invalid-body`. (Design decision.)
 2. If the repository is not in the database or its row has a `removed_at` time, the response is `404` with the message `installation does not include the given repository` (OA:L214-L224).
 3. If the installation of the organization is suspended, the response is `404` with the same message and `plumblineCode: installation-suspended`. (Design decision; a suspended installation cannot mint tokens.)
 4. Else the API runs the enqueue upsert of [Section 3.3](03-data-model.md) with reason `api-request`, priority 130 (ADR-021) and `not_before = now()`.
@@ -417,7 +474,7 @@ OA documents no `409` for `updateWorkerQueue`, `assignOrgQueue`, `clearOrgQueue`
 
 ### 7.3.4 Repository job operations
 
-**`enqueueRepoJobPublic` (EE-131).** The path gives the repository. The body is optional. It is empty, `{}`, or `EnqueueJobOptions` with `checkedBranches` (OA:L2296-L2309). The enqueue rules and responses are the same as for `enqueueRepoJob`. The reason is `api-request`. The Web UI uses the reason `web-ui` through its own call path ([Section 8.6](08-auth-rbac-ui.md)).
+**`enqueueRepoJobPublic` (EE-131).** The path gives the repository. The body is optional. It is empty, `{}`, or `EnqueueJobOptions` with `checkedBranches` (OA:L2296-L2309). The enqueue rules and responses are the same as for `enqueueRepoJob`. Each `checkedBranches` item is a non-empty string of at most 255 bytes without a control character (U+0000 to U+001F or U+007F to U+009F), and the list has at most 100 items; else `400` `invalid-body`. (Design decision.) The reason is `api-request`. The Web UI uses the reason `web-ui` through its own call path ([Section 8.6](08-auth-rbac-ui.md)).
 
 **Log content (EE-100).** The two log operations return JSON Lines as `text/plain` (OA:L2148-L2160). The API selects the source in this order:
 
@@ -428,6 +485,8 @@ OA documents no `409` for `updateWorkerQueue`, `assignOrgQueue`, `clearOrgQueue`
 The API sends the stored lines without change. The CLI writes `LOG_FILE` as JSON lines at level `debug` by default (`renovate/lib/logger/bunyan.ts:L56`, L75-L85).
 
 **`LogsNotFound`.** The body has `message`, `jobId` and `logLocation` (OA:L2846-L2856). `message` is `log not found` if no log exists. It is `log expired` if the retention deleted the log (U-27). `logLocation` is the key `<org>/<repo>/<YYYYMMDD_HHmmss UTC>_<jobId>.log` of [Section 3.5](03-data-model.md).
+
+For `latest`, a repository without a finished job gets `LogsNotFound` with the nil UUID `00000000-0000-0000-0000-000000000000` as `jobId`. An unknown repository gets the same body with `plumblineCode` `repo-not-installed`. The reason: `jobId` has the format `uuid` (OA:L2846-L2856). (Design decision.)
 
 ```json
 {
@@ -583,28 +642,30 @@ Each replica answers from the same database. Thus each replica gives the full st
 
 The cron values in the example are the coderpunch values: HOT and COLD of [Section 9.7](09-configuration.md), the other ones at their defaults ([Section 9.2](09-configuration.md)). The other values are examples.
 
-Sources: OA:L60-L1552 (all 35 operations), OA:L1795-L1799, OA:L1956-L2010, OA:L2296-L2336, OA:L2489-L2502, OA:L2554-L2626, OA:L2730-L2856, OA:L2934-L3284; renovate/lib/logger/bunyan.ts:L51-L85; CO:L476; r1 EE-080, EE-082 to EE-084, EE-100, EE-113 to EE-147, EE-149, EE-151 to EE-155, EE-199, EE-250, U-07, U-14, U-17, U-20 to U-24, U-27, U-28, U-34, U-43, U-46, U-51, U-53; ADR-004, ADR-011, ADR-016, ADR-021, ADR-022, ADR-023; TM-23; P2 §7.2; P1 §7.2; P3 §7.1; OD-3; requirements FR-API-001, FR-API-004, FR-API-013 to FR-API-018, FR-RPT-009, FR-RPT-011, FR-RPT-013.
+Sources: OA:L60-L1552 (all 35 operations), OA:L1795-L1799, OA:L1956-L2010, OA:L2296-L2336, OA:L2489-L2502, OA:L2554-L2626, OA:L2730-L2856, OA:L2934-L3284; renovate/lib/logger/bunyan.ts:L51-L85; CO:L476; r1 EE-080, EE-082 to EE-084, EE-100, EE-113 to EE-147, EE-149, EE-151 to EE-155, EE-199, EE-250, U-07, U-14, U-17, U-20 to U-24, U-27, U-28, U-34, U-43, U-46, U-51, U-53; ADR-004, ADR-011, ADR-016, ADR-021, ADR-022, ADR-023, ADR-028; TM-23; P2 §7.2; P1 §7.2; P3 §7.1; OD-3; requirements FR-API-001, FR-API-004, FR-API-013 to FR-API-018, FR-RPT-009, FR-RPT-011, FR-RPT-013.
 
 ## 7.4 Plumbline extension API
 
 The extension API serves functions that EE does not have. Its paths start with `/plumbline/v1/`. `plumbline-api` serves its own OpenAPI 3.1 file at `GET /plumbline/v1/openapi.yaml`. The extension API uses the error model, the pagination and the headers of Section 7.2, always in `strict` mode. (ADR-011.)
 
+The contract file is `api/plumbline-v1.yaml` (OpenAPI 3.1) in the repository `coderpunch/plumbline`. `GET /plumbline/v1/openapi.yaml` serves this file. The tables of this section are the normative content of the file. Test CT-05 compares the file with the server (Section 7.11). A field name is in camel case. "Timestamp" is the string form of Section 7.2. (Design decision.)
+
 | Method and path | Function | Authentication | Milestone |
 | --- | --- | --- | --- |
 | `GET /plumbline/v1/openapi.yaml` | The OpenAPI file of the extension API | None | M1 |
-| `GET /plumbline/v1/jobs/{jobId}` | One job with all Plumbline fields | R or G `repo:read` or `org:write` on the repository of the job | M1 |
+| `GET /plumbline/v1/jobs/{jobId}` | One job with all Plumbline fields ("Job detail") | R or G `repo:read` or `org:write` on the repository of the job | M1 |
 | `POST /plumbline/v1/jobs/{jobId}/cancel` | Cancel a job | R or G `repo:write` or `org:write` on the repository of the job | M1 |
 | `GET /plumbline/v1/jobs/{jobId}/log/stream` | Live log as server-sent events | R or G `repo:read` or `org:write` on the repository of the job | M4 |
 | `GET /plumbline/v1/repos/{orgRepo}/-/post-run` | `PostRunRepositoryInfo` of the last finished job (EE-083) | R or G `repo:read` or `org:write` | M3 |
-| `GET /plumbline/v1/pools` | Pools, their queues, caps and active jobs | G `system` | M3 |
-| `GET /plumbline/v1/depot/stats` | `depot-http` statistics for each host and result | G `system` | M2 |
+| `GET /plumbline/v1/pools` | Pools, their queues, caps and active jobs ("Pools") | G `system` | M3 |
+| `GET /plumbline/v1/depot/stats` | `depot-http` statistics for each host and result ("Depot administration") | G `system` | M2 |
 | `POST /plumbline/v1/depot/purge` | Delete `depot-http` entries for one URL or one host (L2) | G `system` | M2 |
 | `POST /plumbline/v1/depot/kv/purge` | Delete all `depot-kv` keys of one trust domain prefix (L1) | G `system` | M2 |
 | `POST /plumbline/v1/repos/{orgRepo}/-/repo-cache/rollback` | Delete the newest repository cache generation of one repository (L3) | G `system` | M2 |
 | `DELETE /plumbline/v1/repos/{orgRepo}/-/repo-cache` | Delete all repository cache generations of one repository (L3) | G `system` | M2 |
-| `GET /plumbline/v1/api-keys`, `POST /plumbline/v1/api-keys` | List or create API keys ([Section 8.3](08-auth-rbac-ui.md)) | G `system` | M3 |
-| `DELETE /plumbline/v1/api-keys/{id}` | Revoke an API key | G `system` | M3 |
-| `GET /plumbline/v1/audit` | Audit log, newest first, with `limit` and `cursor` | G `system` | M3 |
+| `GET /plumbline/v1/api-keys`, `POST /plumbline/v1/api-keys` | List or create API keys ([Section 8.3](08-auth-rbac-ui.md); "API keys") | G `system` | M3 |
+| `DELETE /plumbline/v1/api-keys/{id}` | Revoke an API key ("API keys") | G `system` | M3 |
+| `GET /plumbline/v1/audit` | Audit log, newest first, with filters, `limit` and `cursor` ("Audit log") | G `system` | M3 |
 
 All paths except the OpenAPI file need the master switch and `api.enableExtension` (Section 7.1). The server API secret meets every row. [Section 8.4](08-auth-rbac-ui.md) owns the grants and the roles of the Web UI.
 
@@ -649,7 +710,35 @@ The event `id` is `<chunk seq>:<line number in the chunk>`. A client that reconn
 
 ### Depot administration
 
-The API forwards the `depot-http` paths to the admin port 8445 of each `depot-http` replica, through the Pod names of the headless Service ([Section 6.6](06-depot.md)). The body of `POST /plumbline/v1/depot/purge` is `{"url": "<url>"}` or `{"host": "<host>"}`. The response is `200` with `{"deleted": <count>}`, the sum over the replicas.
+The API forwards the `depot-http` paths to the admin port 8445 of each `depot-http` replica. It finds the replicas through the DNS records of the headless Service `depot.http.replicaService`, default `depot-http-headless` ([Section 6.6](06-depot.md), ADR-027). The expected set is each ordinal of the StatefulSet, also a replica that is not ready. A replica without a DNS record or without an answer counts as failed. The body of `POST /plumbline/v1/depot/purge` is `{"url": "<url>"}` or `{"host": "<host>"}`. The response is `200` with `{"deleted": <count>}`, the sum over the replicas.
+
+`GET /plumbline/v1/depot/stats` returns `200` with this object, if each replica answers:
+
+| Field | Type | Null rule | Meaning |
+| --- | --- | --- | --- |
+| `total` | `DepotStats` | Never `null` | The sum over the replicas |
+| `replicas` | array of object | Never `null` | One entry for each replica, in the order of the Pod names |
+| `replicas[].replica` | string | Never `null` | The Pod name, for example `depot-http-0` |
+| `replicas[].stats` | `DepotStats` | Absent if the replica did not answer | The answer of `GET /admin/v1/stats` of the replica |
+| `replicas[].deleted` | integer | Only in the answer to a purge call | The count of entries that the replica deleted |
+| `replicas[].error` | string | Absent if the replica answered | `timeout`, `unreachable` or `status-<code>` |
+
+`DepotStats` has the two fields of Section 6.6. `hosts` is a map from the host to its counts. `total` has the counts of all hosts. The counts are the integers `entries`, `bytes`, `hit`, `miss` and `error`.
+
+If one or more replicas do not answer a purge or stats call, the response is `502` with `plumblineCode: depot-partial`. The body is the `ErrorResponse` and the list `replicas` of this table. An entry of a replica that answered has `stats` or `deleted`. An entry of a replica that did not answer has `error`. The body has no `total`. The caller can send the call again.
+
+```json
+{
+  "reason": "Bad Gateway",
+  "message": "1 of 2 depot-http replicas did not answer",
+  "url": "https://plumbline.lan.example/plumbline/v1/depot/purge",
+  "plumblineCode": "depot-partial",
+  "replicas": [
+    { "replica": "depot-http-0", "deleted": 3 },
+    { "replica": "depot-http-1", "error": "timeout" }
+  ]
+}
+```
 
 The other three operations act on L1 and L3 ([Section 6.5](06-depot.md), "Invalidation"):
 
@@ -661,7 +750,155 @@ The other three operations act on L1 and L3 ([Section 6.5](06-depot.md), "Invali
 
 A job of the repository that runs during a roll back or a delete can still upload a new copy. The upload rules of Section 7.5 apply to it. An unknown repository gets `404` `repo-not-installed`. Each call of the four depot operations writes one audit row. (Design decision.)
 
-Sources: OA:L3097-L3127, OA:L3532-L3545; r1 EE-083, U-10; ADR-009, ADR-011, ADR-012, ADR-014, ADR-023; P2 §7.9; P1 §7.1; P3 §7.6; I-04; Section 6.2, Section 6.5; requirements FR-API-020, FR-RPT-010, FR-DEPOT-011.
+### Job detail
+
+`GET /plumbline/v1/jobs/{jobId}` returns `200` with one object. The source is the `job` row of an active job, or the `job_history` row of a finished job ([Section 3.2](03-data-model.md)). An unknown job gets `404` `job-not-found`. The EE operations do not change: they do not return `flags`.
+
+| Field | Type | Null rule | Meaning |
+| --- | --- | --- | --- |
+| `jobId` | string (UUID) | Never `null` | The job ID |
+| `repository` | string | Never `null` | The repository full name |
+| `organizationName` | string | Never `null` | The organization name |
+| `state` | string | Never `null` | `pending`, `claimed`, `starting`, `running` or `finishing` for an active job; `finished` for a history row |
+| `status` | string | Never `null` | The value of `JobReport.status` (Section 7.3.4) |
+| `plumblineOutcome` | string | `null` for an active job | The outcome enum of [Section 5.9](05-execution.md) |
+| `flags` | array of string | Never `null`; `[]` if empty | The outcome flags of Section 5.9: `child-oom`, `logged-errors`, `ingest-timeout`, `no-report`. The source is the column `flags` of `job_history` (ADR-026). An active job has `[]`. |
+| `reason` | string | Never `null` | The job reason |
+| `priority` | integer | Never `null` | The priority |
+| `checkedBranches` | array of string | Never `null`; `[]` if empty | The checked branches of the request |
+| `requestedBy` | string | `null` if no actor asked for the job | The actor of the request |
+| `triggerRef` | string | `null` if absent | The webhook delivery ID or the scheduler fire |
+| `addedAt` | timestamp | Never `null` | Time of the enqueue |
+| `notBefore` | timestamp | `null` for a finished job | Earliest claim time |
+| `claimedAt` | timestamp | `null` in state `pending`, and for a job that ended in state `pending` | Time of the newest claim |
+| `startedAt` | timestamp | `null` before the state `running` | Start time of the container of the newest attempt |
+| `lastAlive` | timestamp | `null` before the controller stored the first stdout chunk of the newest attempt | Time of the newest stored log line |
+| `completedAt` | timestamp | `null` for an active job | Time of the history row |
+| `durationMs` | integer | `null` for an active job | Run time of the job |
+| `attempts` | integer | Never `null` | Count of the attempts |
+| `queueName` | string | `null` only for a job that ended in state `pending` | The rule of `Job.queueName` (Section 7.3.2): the effective queue in state `pending`, else the column `queue_at_dequeue` |
+| `pool` | string | `null` in state `pending`, and for a job that ended in state `pending` | The pool that claimed the job. The claim writes it. |
+| `sizeClass` | string | `null` in the states `pending` and `claimed`, and for a job that ended before the state `starting` | `s`, `m` or `l`. The change to `starting` writes it. |
+| `imageDigest`, `renovateVersion` | string | `null` in the states `pending` and `claimed`, and for a job that ended before the state `starting` | The job image digest and its CLI version. The change to `starting` writes them. |
+| `podName` | string | `null` in the states `pending` and `claimed`; `null` if the newest attempt had no Pod; `null` for a caller without `system` | The Pod of the newest attempt. For a finished job, the source is the newest `job_attempt` row. |
+| `nodeName` | string | `null` before the state `running`; `null` if the newest attempt did not start; `null` for a caller without `system` | The node of the newest attempt. For a finished job, the source is the newest `job_attempt` row. |
+| `cancelRequested` | boolean | Never `null` | `true` if the job has a `job_cancel` row |
+| `logLocation` | string | `null` in state `pending`, and for a job that ended in state `pending` | The log key of the newest attempt (Section 7.3.4). The claim writes it, thus it can name a log that does not exist yet. |
+| `exitCode` | integer | `null` if no container ended | The exit code that Kubernetes reported |
+| `k8sReason` | string | `null` if absent | The container reason, for example `OOMKilled` |
+| `error` | object | `null` if the job has no error | `name` and `message`, as in `JobReport.error` |
+| `repositoryStatusAfter` | string | `null` for an active job, or if the status did not change | The repository status after the job, as an OA `RepositoryStatus` value |
+| `retriedInto` | string (UUID) | `null` if no retry followed | The job ID of the retry |
+| `peakDiskBytes` | integer | `null` if the wrapper sent no disk data | The largest disk use |
+| `peakMemoryBytes` | integer | Always `null` in version 1 (ADR-031) | Reserved |
+| `result` | object | `null` before the ingest wrote `job_result` | The checked CLI data of the newest attempt (next table) |
+| `artifactErrors` | object | `null` if absent | The map of `JobReport.artifactErrors` |
+| `attemptList` | array of object | Never `null`; `[]` in state `pending` before the first claim | One entry for each `job_attempt` row, oldest first (table after the next one) |
+
+| Field of `result` | Type | Null rule | Source column of `job_result` |
+| --- | --- | --- | --- |
+| `cliStatus`, `cliResult` | string | `null` if the check of Section 7.6 failed | `cli_status`, `cli_result` |
+| `exitCodeReported` | integer | `null` without `JobStats` | `exit_code_reported` |
+| `reportPresent`, `debugLogPresent`, `repoCacheStored` | boolean | Never `null` | Same names |
+| `diskUsedBytes` | integer | `null` without disk data | `disk_used_bytes` |
+| `contentCreated` | integer | `null` without a debug log | `content_created` |
+| `httpRequests` | object | Never `null`; `{}` if empty | `http_requests`: a map from the host to the request count |
+
+| Field of an `attemptList` entry | Type | Null rule | Source column of `job_attempt` |
+| --- | --- | --- | --- |
+| `attempt` | integer | Never `null` | `attempt` |
+| `claimedAt` | timestamp | Never `null` | `claimed_at` |
+| `startedAt` | timestamp | `null` if the attempt did not reach the state `running` | `started_at` |
+| `endedAt` | timestamp | `null` while the attempt is active | `ended_at` |
+| `pool`, `queueName` | string | Never `null` | `pool`, `queue_name` |
+| `podName` | string | `null` if the attempt did not reach the state `starting`; `null` for a caller without `system` | `pod_name` |
+| `nodeName` | string | `null` if the attempt did not reach the state `running`; `null` for a caller without `system` | `node_name` |
+| `outcome` | string | `null` while the attempt is active | `outcome` |
+| `flags` | array of string | Never `null`; `[]` if empty | `flags` (ADR-026) |
+| `exitCode` | integer | `null` if absent | `exit_code` |
+| `k8sReason` | string | `null` if absent | `k8s_reason` |
+| `logLocation` | string | Never `null` | `log_key` |
+
+The response never has these columns: `valkey_user`, `token_expires_at`, `claimed_epoch` and the data of `job_token`. (Design decision.)
+
+### Pools
+
+`GET /plumbline/v1/pools` returns `200` with a JSON array. It has one object for each pool of the configuration ([Section 9.2](09-configuration.md)), in the order of the YAML file. The operation has no parameters and no cursor.
+
+| Field | Type | Null rule | Meaning |
+| --- | --- | --- | --- |
+| `name` | string | Never `null` | `pools[].name` |
+| `queues` | array of string | Never `null` | `pools[].queues`; `all` is the wildcard |
+| `class` | string | Never `null` | The size class `s`, `m` or `l` |
+| `image` | string | Never `null` | The job image with its digest |
+| `renovateVersion` | string | `null` if the controller did not read the image label yet | The CLI version label of the image |
+| `exec` | boolean | Never `null` | `true` if the pool allows commands (rule 2 of the read-only rules of [Section 6.3](06-depot.md)) |
+| `caps.maxConcurrentJobs` | integer | Never `null` | The cap of active jobs of the pool |
+| `caps.jobTimeoutMinutes` | integer | Never `null` | The job timeout of the pool |
+| `depot` | object | Never `null` | The effective switches `kv` (`rw`, `ro` or `off`), `http`, `state` and `mergeConfidence` ([Section 6.8](06-depot.md)) |
+| `activeJobs` | array of object | Never `null`; `[]` if empty | The active jobs that the pool claimed. Each entry has `jobId`, `repository`, `state`, `sizeClass` and `startedAt` (`null` before the start). |
+| `configCheck.state` | string | Never `null` | The state of the configuration check of the pool: `pending`, `running`, `passed`, `failed` or `error` ([Section 5.16](05-execution.md), ADR-025). It is `pending` if no `pool_check` row has the current checksum. |
+| `configCheck.configChecksum` | string | Never `null` | The current checksum of the pool configuration |
+| `configCheck.message` | string | `null` if absent | The column `message` of the row: the end of the validator output, or the reason of an `error` |
+| `configCheck.finishedAt` | timestamp | `null` before the end of the check | The end time of the last attempt of the check |
+
+The dispatch gate `config-check` of a pool is open only if `configCheck.state` is `passed` (Section 5.16).
+
+### Audit log
+
+`GET /plumbline/v1/audit` returns `200` with a JSON array of audit items, newest first. It uses the `limit` and cursor rules of Section 7.2, with the `Link` and `x-next-cursor` headers. The source is the table `audit_log` (Section 3.2).
+
+| Query parameter | Rule |
+| --- | --- |
+| `actor` | Exact match of `actor` |
+| `action` | Exact match of `action` |
+| `from` | Timestamp. Only items with `at` at or after the value. |
+| `to` | Timestamp. Only items with `at` before the value. |
+| `limit`, `cursor` | Section 7.2 |
+
+A `from` or `to` value that is not a timestamp gets `400` with `plumblineCode: invalid-parameter`.
+
+| Field | Type | Null rule | Meaning |
+| --- | --- | --- | --- |
+| `id` | string | Never `null` | The row ID as a decimal string |
+| `at` | timestamp | Never `null` | Time of the action |
+| `actor` | string | Never `null` | The principal, never a secret |
+| `actorKind` | string | Never `null` | `server-secret`, `api-key`, `oidc`, `gateway`, `github` or `system` |
+| `action` | string | Never `null` | The action name |
+| `target` | string | `null` if the action has no single object | The object of the action, in the form `<kind>:<name>` |
+| `result` | string | Never `null` | `ok`, `denied` or `failed` |
+| `details` | object | Never `null`; `{}` if empty | More data of the action |
+
+"Audit catalogue" in Section 8.3 gives the full list of the `action` names, the kinds of `target` and the keys of `details` for each action. For the results `denied` and `failed`, `details` also has the key `code` with the `plumblineCode` of the answer. The key is present only when the answer has a `plumblineCode`. A `401` has no body and thus no `code`.
+
+### API keys
+
+Section 8.3 owns the key format, the scopes and the lifetime rules. This subsection gives the wire shapes. The object `ApiKey` has these fields:
+
+| Field | Type | Null rule | Meaning |
+| --- | --- | --- | --- |
+| `id` | string | Never `null` | The key ID, the `<id>` part of the key |
+| `name` | string | Never `null` | The name that the creator gave |
+| `scopes` | array of string | Never `null`; one or more items | Scopes in the grammar of Section 8.3 |
+| `createdBy` | string | Never `null` | The principal that made the key |
+| `createdAt` | timestamp | Never `null` | Time of the create call |
+| `expiresAt` | timestamp | Never `null` | End of the lifetime |
+| `lastUsedAt` | timestamp | `null` before the first use | Last successful check |
+| `revokedAt` | timestamp | `null` for a key that is not revoked | Time of the revoke call |
+
+| Operation | Request | Response |
+| --- | --- | --- |
+| `POST /plumbline/v1/api-keys` | JSON object with `name` (string, 1 to 100 characters), `scopes` (array of one or more scope strings) and the optional `expiresIn` (a duration string, for example `2160h`). The schema refuses other fields. | `201` with the `ApiKey` fields and the field `secret`. `secret` is the full key `plb_<id>_<secret>`. It appears only in this response. |
+| `GET /plumbline/v1/api-keys` | — | `200` with a JSON array of `ApiKey`, newest `createdAt` first, without a cursor. An item never has `secret` and never has the hash. |
+| `DELETE /plumbline/v1/api-keys/{id}` | — | `204`, also for a key that is revoked already. An unknown `id` gets `404` `api-key-not-found`. |
+
+The create call applies these checks:
+
+- Without `expiresIn`, the lifetime is `api.keys.defaultLifetime`. A value above `api.keys.maxLifetime`, or a value that is not a positive duration, gets `400` `invalid-body`.
+- A scope that fails the grammar gets `400` `invalid-body`.
+- A scope that the caller does not hold gets `403` (Section 8.3).
+
+Sources: OA:L3097-L3127, OA:L3532-L3545; r1 EE-083, U-10; ADR-009, ADR-011, ADR-012, ADR-014, ADR-023, ADR-025, ADR-026, ADR-027, ADR-031; P2 §7.9; P1 §7.1; P3 §7.6; I-04; Section 3.2, Section 5.9, Section 5.16, Section 6.2, Section 6.5, Section 6.6, Section 8.3, Section 9.2; requirements FR-API-020, FR-RPT-010, FR-DEPOT-011.
 
 ## 7.5 Job API (I-02)
 
@@ -686,16 +923,16 @@ The job Secret has the files `job-api` and `job-token` (I-01, [Section 5.2](05-e
 | Method and path | Request body | Limit | Success | Errors |
 | --- | --- | --- | --- | --- |
 | `GET /job/v1/repo-cache` | — | — | `200` with the stored repository cache file without change. The API sends `Content-Encoding: gzip` if the request allows it. | `401`; `404`: no cache exists |
-| `PUT /job/v1/stats` | `JobStats` JSON | 64 KiB (fixed) | `204` | `400`, `401`, `409`, `413` |
+| `PUT /job/v1/stats` | `JobStats` JSON | 64 KiB (fixed) | `204` | `400`, `401`, `409`, `413`, `415` |
 | `PUT /job/v1/log` | The debug log, JSON Lines | `limits.uploads.logMaxBytes`, 128 MiB (initial) | `204` | `401`, `409`, `415` |
-| `PUT /job/v1/report` | The CLI report of `reportType: file` | `limits.uploads.reportMaxBytes`, 16 MiB (initial) | `204` | `401`, `409`, `413`, `415`, `422` |
-| `PUT /job/v1/repo-cache` | The repository cache file of the `local` type | `depot.state.maxBytes` of [Section 6.2](06-depot.md), 32 MiB (initial) | `204` | `401`, `409`, `413`, `415`, `422` |
+| `PUT /job/v1/report` | The CLI report of `reportType: file` | `limits.uploads.reportMaxBytes`, 16 MiB (initial) | `204` | `400`, `401`, `409`, `413`, `415` |
+| `PUT /job/v1/repo-cache` | The repository cache file of the `local` type | `depot.state.maxBytes` of [Section 6.2](06-depot.md), 32 MiB (initial) | `204` | `400`, `401`, `409`, `413`, `415`, `422` |
 
-The wrapper of [Section 5.3](05-execution.md) sends the uploads in the order of the table. It sends each body with `Content-Type: application/octet-stream` and `Content-Encoding: gzip`. The API also accepts `identity`. It answers `415` for other values of `Content-Encoding`. The limit applies to the decoded size, also as a guard against a compression bomb.
+The wrapper of [Section 5.3](05-execution.md) sends the uploads in the order of the table. One try of an upload lasts at most until its upload deadline, 300 s after the start of the uploads (Section 5.3.3). Thus the handler of each `PUT` route sets a read deadline of 300 s (initial) for the body, in place of the `ReadTimeout` of 60 s (Section 7.1, ADR-030). It sends each body with `Content-Type: application/octet-stream` and `Content-Encoding: gzip`. The API also accepts `identity`. It answers `415` with `plumblineCode: unsupported-encoding` for other values of `Content-Encoding`. The limit applies to the decoded size, also as a guard against a compression bomb. A body above the limit gets `413` with `plumblineCode: upload-too-large`, except the debug log ("Upload rules"). A body that does not have the necessary format gets `400` with `plumblineCode: invalid-body`.
 
 The limits of this table are the job API limits of Plumbline ([Section 9.2](09-configuration.md) uses the same values). The controller writes the same values into the job `env` file as `PLUMBLINE_LOG_MAX_BYTES=134217728`, `PLUMBLINE_REPORT_MAX_BYTES=16777216` and `PLUMBLINE_CACHE_MAX_BYTES=33554432` ([Section 5.2](05-execution.md)). Thus the wrapper and the API apply the same caps. The three values are initial. No source gives the sizes (not measured). Test T10 (r3 §7) measures the sizes of logs and reports in M0. The pilot runs record the repository cache sizes (Section 6.2). The owner sets the final limits from these measurements ([Section 13.3](13-testing-milestones.md)).
 
-The job API uses the `ErrorResponse` body of Section 7.2. A second upload of the same kind replaces the first one. A second concurrent upload of the same kind and attempt gets `409` `upload-in-progress`. The counter `plumbline_ingest_total` counts each upload by `kind` and `result`. A `409` refusal, for example `attempt-not-active`, has the result `conflict` ([Section 10.4](10-operations.md)).
+The job API uses the `ErrorResponse` body of Section 7.2. A second upload of the same kind replaces the first one. A second concurrent upload of the same kind and attempt gets `409` `upload-in-progress`. The API reads the body before it opens a database connection for the write. A replica sees a concurrent upload of another replica only during that write; a later write replaces an earlier one. (Design decision.) The counter `plumbline_ingest_total` counts each upload by `kind` and `result`. A `409` refusal, for example `attempt-not-active`, has the result `conflict` ([Section 10.4](10-operations.md)).
 
 ### Content hash
 
@@ -706,18 +943,20 @@ Each `PUT` has the header `Plumbline-Content-SHA256` with the lowercase hex SHA-
 
 ### Upload rules
 
-- **Stats.** The body is the JSON that the wrapper writes (Section 5.3). `sigterm: true` means that the wrapper got `SIGTERM`, so the log is partial. The API stores the disk data in `job_result.disk_use` and the largest `usedBytes` in `job_result.disk_used_bytes`. It applies the disk warning rule of Section 5.3 (EE-068, U-52).
+- **Stats.** The body is the JSON that the wrapper writes (Section 5.3). A body that is not a `JobStats` object gets `400` `invalid-body`. `sigterm: true` means that the wrapper got `SIGTERM`, so the log is partial. The API stores the disk data in `job_result.disk_use` and the largest `usedBytes` in `job_result.disk_used_bytes`. It applies the disk warning rule of Section 5.3 (EE-068, U-52).
 - **Debug log.** The API writes the log to the log store of [Section 3.5](03-data-model.md) under the key of ADR-023. The header `Plumbline-Truncated: true` tells that the wrapper kept only the end of a large file. The API does not refuse a body above the limit. It stores the first part up to the limit and records the cut, as Section 3.5 specifies. The API then sets `job_result.debug_log_present`.
-- **Report.** The API stores the report as a job artifact. It refuses a body that is not JSON with `422`. It does not parse the report in the request. The ingest task of Section 7.6 parses it.
+- **Report.** The API stores the report as a job artifact. It refuses a body that is not JSON with `400` `invalid-body`. It does not parse the report in the request. The ingest task of Section 7.6 parses it.
 - **Repository cache.** The wrapper uploads it only after exit code 0 or a `Repository finished` line, and only without `SIGTERM` (ADR-006). A refused upload never replaces the stored copy. The API applies these checks in this order:
   1. The token belongs to the newest attempt of the job. No `job_attempt` row of the job has a higher attempt number, and the job row is not back in state `pending`. Else `409` `attempt-not-active` ([Section 3.3](03-data-model.md), retry case A).
   2. The job has no `job_cancel` row. Else `409` `job-cancelled`.
   3. No other repository cache upload of the attempt runs. Else `409` `upload-in-progress`.
-  4. The size rule and the `Content-Encoding` rule of the table above (`413`, `415`).
+  4. The size rule and the `Content-Encoding` rule of the table above (`413` `upload-too-large`, `415` `unsupported-encoding`).
   5. The content hash rule (`422` `content-sha256-mismatch`).
-  6. The body is not empty, it is the CLI cache format `{revision, repository, fingerprint, payload, hash}` (`renovate/lib/util/cache/repository/impl/base.ts:L80-L101`), and its `repository` is the repository of the job. Else `422` `invalid-body`.
+  6. The body is not empty, it is the CLI cache format `{revision, repository, fingerprint, payload, hash}` (`renovate/lib/util/cache/repository/impl/base.ts:L80-L101`), and its `repository` is the repository of the job. Else `400` `invalid-body`.
 
   Check 1 is a second guard after a retry. The retry revokes the token of the old attempt ([Section 3.3](03-data-model.md)), but an upload can start before the revoke. [Section 6.2](06-depot.md) gives the two generations of `depot-state` (EE-233). After a stored upload, the API sets `job_result.repo_cache_stored`.
+
+A `plumbline-api` replica holds the upload bodies and the restored repository caches of at most 512 MiB in memory at one time. An upload reserves the limit of its kind (two times the limit for a repository cache) before it reads its body. A restore of the repository cache reserves the decoded size and two times the stored size before it reads the stored copy, and keeps the reservation until the response ends. A request waits while the budget is used. (Design decision.)
 
 ### Cancel and the job API
 
@@ -728,6 +967,8 @@ Each `PUT` has the header `Plumbline-Content-SHA256` with the lowercase hex SHA-
 3. The controller revokes the GitHub token, deletes the Valkey user and deletes the Pod with its grace period of 30 s (`limits.jobTerminationGrace`).
 4. The Pod end sets `job_token.expires_at` to now plus `limits.jobTokenGrace` (initial 60 s). Until then, the wrapper can send `PUT /job/v1/stats`, `PUT /job/v1/log` and `PUT /job/v1/report`. The stats have `sigterm: true`, and the log is partial.
 5. After `expires_at`, each call gets `401`. Finalize deletes the `job_cancel` row ([Section 3.3](03-data-model.md)).
+
+The cancel request (user and system) and the write transaction of a repository cache upload take the same transaction advisory lock of the job, `pg_advisory_xact_lock(1886153315, <first 32 bits of the job ID>)`; the upload takes it before its second check of checks 1 and 2. A cancel then commits before that check (the upload gets 409) or after the commit of the upload. Finalize and case B of a retry ([Section 3.3](03-data-model.md)) take the same lock first in their fenced transaction. After the lock, a cancel request that finds no job row inserts no `job_cancel` row, and the response is `409` `job-finished`. Thus no `job_cancel` row stays after a finalize. (Design decision.)
 
 ### Ingest task
 
@@ -780,7 +1021,7 @@ type JobAPI interface {
 	PutLog(ctx context.Context, job JobIdentity, body io.Reader, contentSHA256 string, truncated bool) error
 	PutReport(ctx context.Context, job JobIdentity, body io.Reader, contentSHA256 string) error
 	// PutRepoCache returns ErrAttemptNotActive, ErrJobCancelled or ErrContentHash
-	// for the 409 and 422 refusals of "Upload rules".
+	// for the 409 and 422 refusals of "Upload rules", and ErrInvalidBody for the 400 refusal.
 	PutRepoCache(ctx context.Context, job JobIdentity, body io.Reader, contentSHA256 string) error
 }
 
@@ -795,7 +1036,7 @@ type JobIdentity struct {
 
 The job API has no Merge Confidence path. Merge Confidence goes through `depot-http` (Section 7.8, OD-4).
 
-Sources: r1 EE-063, EE-068, EE-097, EE-112, EE-233, U-13, U-52; r3 §5.3, §7 (T10); renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate/lib/util/compress.ts:L8-L32; ADR-006, ADR-008, ADR-009, ADR-013, ADR-023; I-01, I-02, I-08; P3 §7.2; OD-4; Q14; reconcile.md (job API limits, token grace, attempt rule); Section 3.3, Section 3.8, Section 5.2, Section 5.3, Section 5.10; requirements FR-API-021, FR-API-022, FR-DEPOT-004, FR-DEPOT-005.
+Sources: r1 EE-063, EE-068, EE-097, EE-112, EE-233, U-13, U-52; r3 §5.3, §7 (T10); renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate/lib/util/compress.ts:L8-L32; ADR-006, ADR-008, ADR-009, ADR-013, ADR-023, ADR-030; I-01, I-02, I-08; P3 §7.2; OD-4; Q14; reconcile.md (job API limits, token grace, attempt rule); Section 3.3, Section 3.8, Section 5.2, Section 5.3, Section 5.10; requirements FR-API-021, FR-API-022, FR-DEPOT-004, FR-DEPOT-005.
 
 ## 7.6 Result ingest and the reporting model
 
@@ -842,7 +1083,7 @@ The ingest writes these columns of `job_result` ([Section 3.2](03-data-model.md)
 | `content_created` | The count of the lines `PR created`, `Comment added` and `Issue created` ([Section 6.7](06-depot.md)) | Integer from 0 to 10000000 |
 | `artifact_errors` | The `artifactErrors` lines (next table) | Redacted, at most 64 KiB for each `stderr` (initial) |
 
-The ingest also updates three counters of [Section 10.4](10-operations.md) ([Section 6.10](06-depot.md)). The line `HTTP cache statistics` feeds `plumbline_job_http_revalidated_total`. The line `Datasource cache statistics` feeds `plumbline_job_datasource_cache_total`. The value `http_requests` feeds `plumbline_job_upstream_requests_total`. These counters have no repository label.
+The ingest also updates three counters of [Section 10.4](10-operations.md) ([Section 6.10](06-depot.md)). The line `HTTP cache statistics` feeds `plumbline_job_http_revalidated_total`. The line `Datasource cache statistics` feeds `plumbline_job_datasource_cache_total`. The value `http_requests` feeds `plumbline_job_upstream_requests_total`. These counters have no repository label. The ingest counts the statistics of an attempt once: only in the transaction that first writes `content_created` of the attempt (the first ingest with the debug log). A later ingest of the same attempt, a later upload or the ingest of a retry does not count it again. (Design decision.)
 
 A value that fails its check becomes `null`, and the ingest writes a warning to its log. The `JobResult` of [Section 5.9](05-execution.md) reads these columns: `FinishedLine` is true if `cli_result` has a value. The controller maps the final status from the Pod status and these columns only (ADR-013, ADR-022). The depot measurement of [Section 6.10](06-depot.md) uses `http_requests`.
 
@@ -1077,7 +1318,7 @@ The dependency fields come from `renovate/lib/modules/manager/types.ts:L170-L334
 
 ### Schema summary
 
-Plumbline serves the two MIT SDL files without change (EE-157 to EE-163). `gqlgen` generates the server schema-first from them (ADR-002).
+Plumbline serves the two MIT SDL files without change (EE-157 to EE-163). `gqlgen` generates the server schema-first from them (ADR-002). The generator reads only the copies `third_party/mend/packages.graphql` and `third_party/mend/repository-packages.graphql` of the repository (Section 7.3.1, ADR-028). These files give the type and the null rule of each field. The tables below are a summary.
 
 | SDL file | Root | Root fields | Endpoints |
 | --- | --- | --- | --- |
@@ -1183,7 +1424,7 @@ The `gqlgen` POST transport answers `422` for a parse or validation error with `
 
 The task enqueues each repository with reason `package-api-request`, priority 25 and the normal queue routing (ADR-021, U-31). Each job uses the configuration of its repository. A job does not guarantee an update (OA:L265-L267; PKG:L420-L425). The dispatcher caps of [Section 4.9](04-discovery-scheduling.md) limit the load of a large fan-out.
 
-Sources: GQL:L1-L232; RGQL:L1-L184; PKG:L12-L120, PKG:L378-L425; OA:L229-L288, OA:L978-L1081, OA:L1705-L1789, OA:L2060-L2141, OA:L2205-L2295; CO:L213, CO:L531; renovate/lib/modules/manager/types.ts:L170-L334; https://github.com/99designs/gqlgen/blob/master/graphql/handler/extension/complexity.go, https://github.com/99designs/gqlgen/blob/master/complexity/complexity.go, https://github.com/99designs/gqlgen/blob/master/graphql/handler/transport/http_get.go, https://github.com/99designs/gqlgen/blob/master/graphql/errcode/codes.go (master at 4c4858a47825, accessed 2026-11-28); r1 EE-117, EE-118, EE-135 to EE-137, EE-156 to EE-166, U-30, U-31; ADR-002, ADR-011, ADR-021; P2 §7.7.1, §7.7.2; P1 §7.4; P3 §7.4; requirements FR-PKG-001 to FR-PKG-008.
+Sources: GQL:L1-L232; RGQL:L1-L184; PKG:L12-L120, PKG:L378-L425; OA:L229-L288, OA:L978-L1081, OA:L1705-L1789, OA:L2060-L2141, OA:L2205-L2295; CO:L213, CO:L531; renovate/lib/modules/manager/types.ts:L170-L334; https://github.com/99designs/gqlgen/blob/master/graphql/handler/extension/complexity.go, https://github.com/99designs/gqlgen/blob/master/complexity/complexity.go, https://github.com/99designs/gqlgen/blob/master/graphql/handler/transport/http_get.go, https://github.com/99designs/gqlgen/blob/master/graphql/errcode/codes.go (master at 4c4858a47825, accessed 2026-11-28); r1 EE-117, EE-118, EE-135 to EE-137, EE-156 to EE-166, U-30, U-31; ADR-002, ADR-011, ADR-021, ADR-028; P2 §7.7.1, §7.7.2; P1 §7.4; P3 §7.4; requirements FR-PKG-001 to FR-PKG-008.
 
 ## 7.8 Merge Confidence pass-through (class B)
 
@@ -1286,12 +1527,12 @@ Plumbline has two event streams (ADR-015):
 
 | Stream | Content | Source | Sinks | Key |
 | --- | --- | --- | --- | --- |
-| EE raw stream | Each CLI stdout line at level `info` (30) or higher. The value is the JSON line without change (EE-196). | Stdout chunks of the jobs ([Section 5.11](05-execution.md)) | `kafka` only, as in EE | The value of the first key of `events.kafka.partitionKeyCandidates` that the line has, else `null` (EV:L54-L82) |
+| EE raw stream | Each CLI stdout line at level `info` (30) or higher. The value is the JSON line with the added field `org` (EE-196, ADR-033). | Stdout chunks of the jobs ([Section 5.11](05-execution.md)) | `kafka` only, as in EE | The value of the first key of `events.kafka.partitionKeyCandidates` that the line has, else `null` (EV:L54-L82) |
 | Typed events | One JSON object for each state change, with a schema version (U-25) | `event_outbox` rows ([Section 3.2](03-data-model.md)) | `log`, `http`, `kafka` | `<org>/<repo>`, or `<org>` for an organization event |
 
 `events.rawStream` and `events.typed` turn each stream on or off ([Section 9.2](09-configuration.md)). Both are `true` by default.
 
-The controller removes the exact bytes of the job credentials from each chunk before it stores the chunk (ADR-023). Thus the raw stream carries the same lines as the stored stdout log. Plumbline does not add a field to a raw line. A record header carries the organization (see "Kafka sink"). (Inference: the field `org` of the EE example comes from EE, not from the CLI.)
+The controller removes the exact bytes of the job credentials from each chunk before it stores the chunk (ADR-023). Thus the raw stream carries the lines of the stored stdout log. The publisher adds one field to each raw line: `org`, the organization name, as EE has it (ADR-033). If a line has the field `org` already, the publisher replaces its value. The stored stdout log does not get the field. A record header also carries the organization (see "Kafka sink"). (Inference: the field `org` of the EE example comes from EE, not from the CLI.)
 
 Job VMs never reach a sink (EE-194 note, FR-EVT-008).
 
@@ -1478,7 +1719,7 @@ type RawLine struct {
 	JobID      string
 	Org        string
 	Repository string
-	Line       []byte // one CLI JSON log line, unchanged
+	Line       []byte // one CLI JSON log line with the added field "org"
 }
 ```
 
@@ -1486,17 +1727,17 @@ type RawLine struct {
 
 [Section 10.4](10-operations.md) owns the metric catalogue. The events use these metrics of that catalogue: `plumbline_events_backlog{stream,sink}`, `plumbline_events_oldest_undelivered_seconds{stream,sink}`, `plumbline_events_published_total{stream,sink}`, `plumbline_events_dropped_total{stream,sink}` and `plumbline_events_sink_errors_total{sink,code}`. The alert `PlumblineEventsBacklog` reads `plumbline_events_oldest_undelivered_seconds` ([Section 10.5](10-operations.md)).
 
-Sources: EV:L1-L85; https://raw.githubusercontent.com/confluentinc/librdkafka/6d8ce88c6a2d02881e6c93f405c4518dcec9570a/CONFIGURATION.md (accessed 2026-11-28); https://github.com/twmb/franz-go/tree/master/pkg/sasl (accessed 2026-11-28); prototype:internal/httpx/httpx.go:L14-L63; r1 EE-194 to EE-197, U-19, U-25; ADR-002, ADR-005, ADR-015, ADR-016, ADR-023; P2 §7.8; P1 §7.5; P3 §7.5; Q17; requirements FR-EVT-001 to FR-EVT-009.
+Sources: EV:L1-L85; https://raw.githubusercontent.com/confluentinc/librdkafka/6d8ce88c6a2d02881e6c93f405c4518dcec9570a/CONFIGURATION.md (accessed 2026-11-28); https://github.com/twmb/franz-go/tree/master/pkg/sasl (accessed 2026-11-28); prototype:internal/httpx/httpx.go:L14-L63; r1 EE-194 to EE-197, U-19, U-25; ADR-002, ADR-005, ADR-015, ADR-016, ADR-023, ADR-033; P2 §7.8; P1 §7.5; P3 §7.5; Q17; requirements FR-EVT-001 to FR-EVT-009.
 
 ## 7.10 Health endpoints
 
-All roles serve `/livez` and `/readyz`. `plumbline-api` also serves `/health` on port 8080 for the EE probe path (EE-111). The prototype gives the rule for the two probes (OD-1).
+All roles serve `/livez` and `/readyz`. `plumbline-api` and `plumbline-webhook`, the two public listeners, also serve `/health` on port 8080 for the EE probe path (EE-111, ADR-033). The prototype gives the rule for the two probes (OD-1).
 
 | Path | Check | `200` body | `503` body |
 | --- | --- | --- | --- |
 | `/livez` | The process serves HTTP. No database access. | `ok` | — |
 | `/readyz` | Start-up is complete, a database ping answers within 2 s, and the schema version is current ([Section 3.7](03-data-model.md)) | `ready` | `not ready`, `database unavailable` or `schema behind` |
-| `/health` (`plumbline-api` only) | Same as `/readyz` (U-44) | `ready` | Same as `/readyz` |
+| `/health` (`plumbline-api` and `plumbline-webhook`) | Same as `/readyz` (U-44) | `ready` | Same as `/readyz` |
 
 All bodies are `text/plain`. The probes need no authentication. `plumbline-api` is also not ready if the certificate of port 8444 did not load.
 
@@ -1504,15 +1745,15 @@ Liveness never touches the database. A failover of CNPG then does not restart al
 
 The readiness of `plumbline-controller` does not depend on the leader lease. A replica without the lease is ready. [Section 10.1](10-operations.md) gives the probe periods of the chart.
 
-Sources: prototype:internal/httpserver/httpserver.go:L68-L86; prototype:docs/components/http-api.md:L131-L150, L349-L370; renovate-ce-ee/docs/overview.md:L116 (r1 EE-111); r1 EE-111, U-44; OD-1; requirements FR-API-023.
+Sources: prototype:internal/httpserver/httpserver.go:L68-L86; prototype:docs/components/http-api.md:L131-L150, L349-L370; renovate-ce-ee/docs/overview.md:L116 (r1 EE-111); r1 EE-111, U-44; ADR-033; OD-1; requirements FR-API-023.
 
 ## 7.11 OpenAPI conformance tests
 
-The conformance test proves the wire compatibility of OD-3. M0 builds the harness. M3 runs it for all 35 operations ([Section 13.4](13-testing-milestones.md)). [Section 13.2](13-testing-milestones.md) gives the test IDs, and [Section 13.1](13-testing-milestones.md) gives the test levels.
+The conformance test proves the wire compatibility of OD-3. M0 builds the harness. At the M3 exit, test CT-04 must pass for the 30 operations that exist at M3. These are all operations except the 5 package operations of M5 (rows 5, 6, 23, 24 and 25 of Section 7.3.1). At the M5 exit, CT-04 must pass for all 35 operations in both modes (ADR-031; [Section 13.4](13-testing-milestones.md)). [Section 13.2](13-testing-milestones.md) gives the test IDs, and [Section 13.1](13-testing-milestones.md) gives the test levels.
 
 ### Method
 
-1. `oapi-codegen` generates the types and a strict server interface from OA (ADR-002). The generated files keep the MIT notice of OA (ADR-018).
+1. `oapi-codegen` generates the types and a strict server interface from OA (ADR-002). The generated files keep the MIT notice of OA (ADR-018). The generator and the tests read only the copies in `third_party/mend/` of the repository (Section 7.3.1, ADR-028). The test fails if the SHA-256 of a copy differs from its value in the file `SOURCE`.
 2. A seeded PostgreSQL database holds one or more objects for each schema of OA. It has these objects:
    - organizations in every state, and repositories with every status
    - jobs in every state
@@ -1524,7 +1765,7 @@ The conformance test proves the wire compatibility of OD-3. M0 builds the harnes
 5. It runs the full set two times: one time in `ee` mode and one time in `strict` mode.
 6. For each GraphQL endpoint, it compares the introspection result with the SDL file. The two schemas must be equal.
 7. It checks that `EnqueuePackageJobsResponse` and `GraphqlResponse` have no extension field. It checks that all other extension fields are in the list of Section 7.2.
-8. The same method checks the extension API against its own OpenAPI file.
+8. The same method checks the extension API against its contract file `api/plumbline-v1.yaml` (Section 7.4, test CT-05).
 
 M0 selects the library for step 4. (Design decision.)
 
@@ -1535,16 +1776,18 @@ In `ee` mode, each response must match OA except the differences that this table
 | Operation | Difference | Mode |
 | --- | --- | --- |
 | `getPullRequests` | `404` for an unknown repository; OA documents no `404` | `strict` |
+| `getStatus` | `500` with `ErrorResponse` when the PostgreSQL read fails; OA documents no `500` for this operation. (Design decision.) | Both |
 | `systemPackagesGraphql`, `orgPackagesGraphql`, `repoPackagesGraphql` | `400` for a parse or validation error with `application/json` | `strict` |
 | `updateWorkerQueue`, `assignOrgQueue`, `clearOrgQueue`, `assignRepoQueue`, `clearRepoQueue` | `409` with `declared-in-config` | Both; only with a declared object |
 | `assignOrgQueue`, `assignRepoQueue` | `409` with `exec-pool-queue` (TM-23) | Both; only for a queue of a pool that allows commands |
 | `createWorkerQueue`, `deleteWorkerQueue` and the operations of the two rows above | The machine code in `reason` of a `409` (Section 7.2). The body still passes the `ErrorResponse` schema. | `strict` |
 | `getTaskQueue`, `getJobQueue`, `downloadJobLogs` | Extension query parameters and headers | Both |
 | `Status` | `license: {}` and the extension `build`. The test must show that `{}` passes the schema (ADR-011). | Both |
+| Each operation with an RBAC scheme (rows 19 to 35 of Section 7.3.1) | `503` with `rbac-unavailable` and `Retry-After`, when the platform does not answer the permission lookup ([Section 8.4](08-auth-rbac-ui.md)). OA documents no `503`. In `ee` mode, the answer is `500`, which OA documents. | `strict`; only for a caller that needs the lookup |
 
 A failure of the conformance test stops the merge of the pull request in `coderpunch/plumbline`.
 
-Sources: OA (all); GQL; RGQL; ADR-002, ADR-011, ADR-016, ADR-018; OD-3; TM-23; U-21; P2 §7.2; P3 §7.1; J §4.2; Section 13.2, Section 13.4 (M0, M3); requirements FR-API-002.
+Sources: OA (all); GQL; RGQL; ADR-002, ADR-011, ADR-016, ADR-018, ADR-028, ADR-031, ADR-034; OD-3; TM-23; U-21; P2 §7.2; P3 §7.1; J §4.2; Section 13.2, Section 13.4 (M0, M3, M5); requirements FR-API-002.
 
 ## 7.12 Owned EE rows and U-items
 

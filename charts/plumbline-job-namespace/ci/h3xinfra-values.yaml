@@ -1,0 +1,37 @@
+# Spec 12.6: the values that layer 35-plumbline sets for the chart
+# plumbline-job-namespace (Spec 10.9.6). publicEgressExceptCidrs is the list
+# of layer 34 (test values here); the site placeholders have test values.
+namespace: plumbline-jobs
+controller:
+  serviceAccount:
+    name: plumbline-controller
+    namespace: plumbline-system
+apiNamespace: plumbline
+runtimeClassName: kata-ci
+fullImagePools: []
+quota:
+  pods: "8"
+  requests.cpu: "6"
+  limits.cpu: "15"
+  requests.memory: 28416Mi
+  limits.memory: 28416Mi
+  requests.ephemeral-storage: 12Gi
+  limits.ephemeral-storage: 72Gi
+priorityClass:
+  value: 1000
+publicEgressExceptCidrs:
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+  - 100.64.0.0/10
+  - 169.254.0.0/16
+  - 127.0.0.0/8
+  - 64:ff9b::/96
+  - fc00::/7
+  - fe80::/10
+  - "::1/128"
+sitePublicIPv4: 203.0.113.10
+siteIPv6Prefix: 2001:db8:1234::/48
+networkProfiles:
+  allowlist:
+    enabled: false

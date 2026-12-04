@@ -1,0 +1,41 @@
+# kind cluster of the kind tests (Spec 13.2: KT-01 to KT-04, KT-07, ST-07,
+# SP-16). Spec 13.1.2: one control-plane node and three worker nodes for jobs.
+#
+# - The three workers have the label h3xinfra.io/kata-ci=true of a Kata node
+#   (Spec 5.12.1, Spec 5.12.2): the RuntimeClass kata-ci selects them, and
+#   the dispatcher counts them for the cluster cap. Like the Kata nodes of
+#   h3xinfra (h3xsrv01 to h3xsrv03), they have no taint: the job Pod has no
+#   tolerations (Spec 5.2.2). KT-02 adds and removes its own taints and
+#   cordons.
+# - The control-plane node is the node without Kata: setup.sh removes its
+#   NoSchedule taint, and PostgreSQL, the fakes, the controller and the api
+#   role run there with a node selector (Spec 5.12.1: the controller never
+#   runs on a Kata node). Thus a cordon or a taint of a worker in KT-02
+#   touches only job Pods.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: plumbline-kt
+nodes:
+  - role: control-plane
+    # NodePorts of test/kind/deploy/infra.yaml, on the loopback address of the
+    # host only: PostgreSQL, the API port 8080 and the fake GitHub records.
+    extraPortMappings:
+      - {containerPort: 30432, hostPort: 35432, listenAddress: 127.0.0.1, protocol: TCP}
+      - {containerPort: 30080, hostPort: 38080, listenAddress: 127.0.0.1, protocol: TCP}
+      - {containerPort: 30443, hostPort: 38443, listenAddress: 127.0.0.1, protocol: TCP}
+  - role: worker
+    labels: {h3xinfra.io/kata-ci: "true"}
+  - role: worker
+    labels: {h3xinfra.io/kata-ci: "true"}
+  - role: worker
+    labels: {h3xinfra.io/kata-ci: "true"}
+containerdConfigPatches:
+  # containerd sets oom_score_adj of a sandbox to the value that the kubelet
+  # asks (-998 for the pause container). A host without CAP_SYS_RESOURCE
+  # (nested containers, some CI sandboxes) refuses a negative value, and every
+  # sandbox fails with "can't get final child's PID from pipe: EOF". With
+  # restrict_oom_score_adj containerd keeps the value at or above its own.
+  # Harmless on a normal host.
+  - |-
+    [plugins."io.containerd.grpc.v1.cri"]
+      restrict_oom_score_adj = true

@@ -1,0 +1,123 @@
+# Reviewed classes of the global-only options of the CLI 45.3.2 (CT-07, Spec 13.2).
+# One line: <option> <class> [# note]. The classes:
+#   exec     an option that lets job code run: config.ExecOptions, pool layer only (Spec 5.4.5, Spec 9.5)
+#   fixed    a fixed key of config.json: config.FixedKeys (Spec 5.4.1)
+#   refused  refused in every layer (Spec 5.4.1, Spec 9.5)
+#   other    reviewed: no exec option by the table of Spec 5.4.5
+# The test fails when the CLI has a global-only option without a line here, or a line
+# names an option that the CLI no longer has. A note "review:" marks an option that
+# the owner checks against Spec 5.4.5 at this pin; a note "reviewed <date>:" gives the
+# decision of that check and its reason.
+allowCustomCrateGitRegistries exec
+allowCustomJuliaRegistries exec
+allowedCommands exec
+allowedEnv exec
+allowedHeaders other  # no code run; HTTP headers that the repository configuration can set
+allowedUnsafeExecutions exec
+allowInternal other
+allowPlugins exec
+allowScripts exec
+allowShellExecutorForPostUpgradeCommands exec
+autodiscover fixed
+autodiscoverFilter refused
+autodiscoverNamespaces other
+autodiscoverProjects other
+autodiscoverRepoOrder other
+autodiscoverRepoSort other
+autodiscoverTopics other
+baseDir fixed
+bbUseDevelopmentBranch other
+binarySource fixed
+cacheDir fixed
+cacheHardTtlMinutes fixed
+cachePrivatePackages fixed
+cacheTtlOverride other
+checkedBranches fixed
+configFileNames other
+configValidationError other
+containerbaseDir refused
+customEnvVariables exec
+deleteAdditionalConfigFile other
+deleteConfigFile other
+detectGlobalManagerConfig other
+detectHostRulesFromEnv exec
+dockerChildPrefix other  # no code run; binarySource is never docker
+dockerCliOptions other  # reviewed 2026-11-30: flags of docker run, used only with binarySource=docker; binarySource is a fixed key (install or global, Spec 5.4.1) and the VM has no Docker daemon (Spec 5.4.5), so the option is inert
+dockerMaxPages other
+dockerSidecarImage refused
+dockerUser other  # reviewed 2026-11-30: UID and GID of docker run, used only with binarySource=docker; inert as dockerCliOptions (Spec 5.4.1, Spec 5.4.5)
+dryRun fixed
+encryptedWarning other
+endpoint fixed
+executionTimeout other
+exitCodeForErrors fixed
+exposeAllEnv exec
+force other
+forceCli other
+forkCreation other
+forkOrg other
+forkToken other
+githubTokenWarn other
+gitNoVerify other  # reviewed 2026-11-30: default [commit, push] skips the hooks; hooks come only from .git/hooks or core.hooksPath of the clone, which repository content can set only through an exec option that already runs repository code (pool only, Spec 5.4.5)
+gitPrivateKey other
+gitPrivateKeyPassphrase other
+gitTimeout other
+gitUrl other
+globalExtends refused  # reviewed 2026-11-30: the CLI resolves the presets as administrator (global) configuration and merges config.json over them (dist/workers/global/config/parse/index.js:L62-L88); preset repository content could set the exec options that config.json does not set (allowPlugins, exposeAllEnv, allowedEnv, customEnvVariables, detectHostRulesFromEnv, ...) and hostRules with allowInternal, past the pool-only rule and the exec-pool classification (Spec 5.4.1, Spec 5.4.5, Spec 9.5, Spec 11.2.1, TM-23)
+goEnvFromHostRules other  # reviewed 2026-11-30: experimental; GOPROXY, GONOPROXY and GONOSUMDB from the administrator host rules for the go commands; no code run and no more of the VM (Spec 5.4.5)
+httpCacheTtlDays other
+ignorePrAuthor other
+includeMirrors other
+inheritConfig other
+inheritConfigFileName other
+inheritConfigRepoName other
+inheritConfigStrict other
+inheritConfigTrusted refused  # reviewed 2026-11-30: lets hostRules of the inherited configuration repository (repository content) grant internal hosts with allowInternal against the fixed key internalHostAccess: block (Spec 5.4.1, Spec 5.4.4, ADR-010)
+internalHostAccess fixed
+logContext other
+mergeConfidenceDatasources other
+mergeConfidenceEndpoint fixed
+migratePresets other
+onboarding other
+onboardingAutoCloseAge other
+onboardingBranch other
+onboardingCommitMessage other
+onboardingConfig other
+onboardingConfigFileName other
+onboardingNoDeps other
+onboardingPrTitle other
+onboardingRebaseCheckbox other
+optimizeForDisabled other
+password other
+persistRepoData other
+platform fixed
+prCacheSyncMaxPages other
+prCommitsPerRunLimit other
+presetCachePersistence other
+privateKey refused
+privateKeyOld refused
+privateKeyPath other  # reviewed 2026-11-30: read only when privateKey is not set, as the decryption key of encrypted values, never output; the VM holds no key file but the tenant privateKey of config.json (Spec 5.5.1); no code run (Spec 5.4.5)
+privateKeyPathOld other  # reviewed 2026-11-30: as privateKeyPath, for privateKeyOld
+processEnv exec  # reviewed 2026-11-30: the CLI copies it into its own process.env when it reads config.json (lib/workers/global/config/parse/file.ts); PATH and HOME reach each child process (lib/util/exec/env.ts basicEnvVars), so a PATH or HOME in the clone runs repository content; as customEnvVariables (Spec 5.4.5)
+productLinks other
+rebaseAllOpenBranches other
+redisPrefix fixed
+redisUrl refused
+reportFormatting other
+reportPath fixed
+reportType fixed
+repositories fixed
+repositoryCache fixed
+repositoryCacheForceLocal other
+repositoryCacheType fixed
+requireConfig other
+s3Endpoint other
+s3PathStyle other
+secrets refused
+token fixed
+unicodeEmoji other
+useCloudMetadataServices other  # reviewed 2026-11-30: the default is true, so a layer can only turn the metadata access off; the CLI always blocks the metadata addresses (host-guard.ts:L22-L50, Spec 5.4.4) and the job network policy refuses 169.254.0.0/16 (Spec 5.7)
+userAgent other
+username fixed
+variables other
+writeDiscoveredRepos refused

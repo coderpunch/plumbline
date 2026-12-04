@@ -1,0 +1,13 @@
+# Spec 10.9.2 (EE-240, EE-245): the chart plumbline. Its version equals the
+# Plumbline version. OCI address: oci://ghcr.io/coderpunch/charts/plumbline.
+# No dependencies (Spec 12.4.1: check-apps.py refuses them).
+apiVersion: v2
+name: plumbline
+description: Plumbline, a self-hosted orchestrator for the Renovate CLI on Kubernetes (webhook, API, controller, depot)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/coderpunch/plumbline
+sources:
+  - https://github.com/coderpunch/plumbline
+kubeVersion: ">=1.33.0-0"

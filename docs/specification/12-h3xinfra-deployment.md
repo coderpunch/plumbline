@@ -13,6 +13,8 @@ This section specifies the deployment of Plumbline on h3xinfra for the organizat
 
 The owner deploys each change (ctx). Plumbline never changes its own deployment (`NFR-OPS-004`). This section owns the EE row EE-244 (Section 12.11).
 
+This section is the reference deployment of the owner (ADR-034). It is a list of changes to the two infrastructure repositories `h3xinfra-private` and `h3xinfra-apps`. A reader without these repositories cannot apply it. The product requirements for the chart, its values and the chart `plumbline-job-namespace` are in [Section 10.9](10-operations.md) (ADR-027). The product does not depend on this section.
+
 The source paths of this section use these forms:
 
 | Form | Meaning |
@@ -23,7 +25,7 @@ The source paths of this section use these forms:
 | `h3xinfra-apps@9258439:<path>` | `coderpunch/h3xinfra-apps` `main` at `9258439`, read with a GitHub API `GET` (accessed 2026-11-28) |
 | `coderpunch/<repository>:<path>` | Another repository of the organization, read with a GitHub API `GET` (accessed 2026-11-28) |
 
-Some names are placeholders (Q13). The owner confirms or changes each one before M1. A change of a name changes all rows of this section that use it.
+Some names are placeholders (Q13). The owner confirms or changes each one before the M0 step that registers the GitHub App ([Section 13.4.2](13-testing-milestones.md), ADR-031). A change of a name changes all rows of this section that use it.
 
 | Placeholder | Value in this section | Sections that use it |
 | --- | --- | --- |
@@ -33,7 +35,7 @@ Some names are placeholders (Q13). The owner confirms or changes each one before
 | Sandbox repositories | `coderpunch/plumbline-sandbox-*` | Section 12.9.2, [Section 13.1.2](13-testing-milestones.md) |
 | Keycloak client ID | `plumbline` | Section 12.5.2, Section 12.5.3, Section 12.10 |
 
-Sources: ADR-019, ADR-020; Q13; ctx (owner deploys); [Section 1.4](01-requirements.md) (`NFR-OPS-004`); design.md Part E.1.
+Sources: ADR-019, ADR-020, ADR-027, ADR-031, ADR-034; Q13; ctx (owner deploys); [Section 1.4](01-requirements.md) (`NFR-OPS-004`); Section 10.9; Section 13.4.2; design.md Part E.1.
 
 ## 12.1 Ownership split
 
@@ -60,7 +62,7 @@ The split follows the rules that h3xinfra uses for other workloads (ADR-020):
 | The configuration file `plumbline-config.yaml` and its two ConfigMaps | Layer `35-plumbline` | 12.2.6 |
 | Secrets with values from SOPS: App key, database passwords, Valkey admin password, tenant host rules, internal CA key, OIDC client secret | Layer `35-plumbline` | 12.2.4 |
 | cert-manager `ClusterIssuer` `plumbline-ca` and the `Certificate` objects | Layer `35-plumbline` | 12.2.5 |
-| ValidatingAdmissionPolicy `plumbline-job-pods`, ResourceQuota, PriorityClass, RBAC and network policies of `plumbline-jobs` | Layer `35-plumbline` | 12.6 |
+| ValidatingAdmissionPolicy `plumbline-job-pods`, ResourceQuota, PriorityClass, RBAC and network policies of `plumbline-jobs` | Layer `35-plumbline`. It applies the rendered output of the product chart `plumbline-job-namespace` (ADR-027). | 12.2.1, 12.6 |
 | UI HTTPRoute `plumbline-ui`, SecurityPolicy `plumbline-ui` | Layer `35-plumbline` | 12.5 |
 | ServiceMonitors, PrometheusRules `plumbline` and `plumbline-ee-metric-names` in the namespace `monitoring`, Grafana dashboard | Layer `35-plumbline` (chart parts of the controller release) | 12.7 |
 | `plumbline-api`, `plumbline-webhook`, `depot-kv`, `depot-http` | Argo CD, `h3xinfra-apps` `apps/plumbline` | 12.4 |
@@ -71,7 +73,7 @@ The split follows the rules that h3xinfra uses for other workloads (ADR-020):
 | Backup target `plumbline` | Layer `30-postgres-backup` | 12.7 |
 | RuntimeClass `kata-ci` and the Kata node label | Layer `34-gha-runners` (no change) | 12.6 |
 | GitHub App `coderpunch-plumbline`, its installation, the rulesets, the `auto-release.yml` changes | The owner, in GitHub | 12.8 |
-| Job Pods and job Secrets `plumbline-job-<jobId>` | `plumbline-controller` at run time | [Section 5.2](05-execution.md) |
+| Job Pods and job Secrets `plumbline-job-<jobId>`; the Pods and Secrets `plumbline-validate-<checksum part>` of the configuration check job | `plumbline-controller` at run time | [Section 5.2](05-execution.md), [Section 5.16](05-execution.md) |
 
 ```mermaid
 flowchart LR
@@ -96,7 +98,7 @@ The numeric order of the layers is also the dependency order (h3xinfra-private@e
 
 An update follows the same order: layer 35 first, then the Argo CD application. The API works with a schema one version newer (ADR-020, [Section 10.7](10-operations.md)).
 
-Sources: ADR-003, ADR-020; U-39; `NFR-OPS-004`; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L22; terraform/layers/33-media-edge/main.tf:L1-L11; terraform/layers/20-openwebui/main.tf:L62-L125; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L38-L101; h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L361-L368; h3xinfra-private@ed707d8:playbooks/stack-standup.yml:L49-L75, L96-L129.
+Sources: ADR-003, ADR-020, ADR-025, ADR-027; U-39; `NFR-OPS-004`; Section 5.16; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L22; terraform/layers/33-media-edge/main.tf:L1-L11; terraform/layers/20-openwebui/main.tf:L62-L125; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L38-L101; h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L361-L368; h3xinfra-private@ed707d8:playbooks/stack-standup.yml:L49-L75, L96-L129.
 
 ## 12.2 Terraform layer `35-plumbline`
 
@@ -115,15 +117,16 @@ The layer follows the file pattern of layer `34-gha-runners` (h3xinfra-private@e
 | `versions.auto.tfvars` | `plumbline_chart_version`, `plumbline_image`, `postgresql_image`, with `# renovate:` markers |
 | `chart-digests.tf` | The sha256 of each reviewed chart archive, as layer 34 |
 | `charts/plumbline-<version>.tgz` | The vendored chart from `oci://ghcr.io/coderpunch/charts/plumbline` (EE-245) |
+| `charts/plumbline-job-namespace-<version>.tgz` | The vendored second chart of the product, with the objects of the job namespace ([Section 10.9](10-operations.md), ADR-027). It has the same version as the chart `plumbline`. |
 | `plumbline-config.yaml` | The Plumbline configuration file (Section 12.10) |
-| `plumbline-ca.crt` | The public certificate of the internal CA |
+| `plumbline-ca.crt` | The public certificate of the internal CA. It can hold two certificates during a CA change (Section 12.2.5). |
 | `secrets.sops.yaml` | The secret values (Section 12.2.4) |
-| `main.tf` | Namespaces, ServiceAccounts, RBAC, ConfigMaps |
+| `main.tf` | Namespaces and ConfigMaps. The chart `plumbline-job-namespace` gives the ServiceAccount `plumbline-job` and the RBAC of the controller. |
 | `cnpg.tf` | CNPG `Cluster` `plumbline-pg` and its role Secrets |
 | `secrets.tf` | The ephemeral `sops_file` read and the Secrets with write-only data |
 | `ca.tf` | The CA Secret, the `ClusterIssuer` and the `Certificate` objects |
-| `jobs.tf` | The admission policy, its binding, the ResourceQuota and the PriorityClass of `plumbline-jobs` |
-| `network-policy.tf`, `network-policies.yaml` | The policies of `plumbline-system` and `plumbline-jobs` |
+| `jobs.tf` | The render of the chart `plumbline-job-namespace` and the apply of its output: the admission policy, its binding, the ResourceQuota, the PriorityClass, the RBAC and the network policies of `plumbline-jobs` (Section 12.6) |
+| `network-policy.tf`, `network-policies.yaml` | The policies of `plumbline-system` |
 | `controller.tf`, `controller-values.yaml` | The Helm release `plumbline-controller` |
 | `edge.tf` | The UI HTTPRoute, the SecurityPolicy and its OIDC Secret |
 | `spike.tf` | The temporary namespace `plumbline-spike` of M0 (Section 12.6.5) |
@@ -135,7 +138,7 @@ The h3xinfra-private tests also get `tests/terraform/test_plumbline_layer.py` an
 
 | Variable | Default | Use |
 | --- | --- | --- |
-| `plumbline_chart_version` | Pin | The chart archive. It must have an entry in `chart-digests.tf`. |
+| `plumbline_chart_version` | Pin | The two chart archives, `plumbline` and `plumbline-job-namespace`. Each must have an entry in `chart-digests.tf`. |
 | `plumbline_image` | Pin | `ghcr.io/coderpunch/plumbline:<version>@sha256:<index digest>` of the controller |
 | `postgresql_image` | Pin | `<minor>-standard-trixie@sha256:<index digest>`, the same rule as layer `20-openwebui` (terraform/layers/20-openwebui/versions.auto.tfvars:L4-L7) |
 | `dispatch_enabled` | `true` | `PLUMBLINE_DISPATCH_ENABLED` of the controller. `false` for a restore ([Section 10.8](10-operations.md)). |
@@ -163,9 +166,11 @@ Both namespaces get the default-deny ingress module (`terraform/modules/default-
 | Object | Namespace | Rights |
 | --- | --- | --- |
 | ServiceAccount `plumbline-controller` | `plumbline-system` | Token mounted. The only Plumbline identity with Kubernetes rights. |
-| Role and RoleBinding `plumbline-controller` | `plumbline-jobs` | Pods: `create`, `get`, `list`, `watch`, `delete`. `pods/log`: `get`. Secrets: `create`, `get`, `list`, `watch`, `delete`, `patch` ([Section 5.8.3](05-execution.md)) |
-| ClusterRole and ClusterRoleBinding `plumbline-controller-nodes` | cluster | Nodes: `get`, `list`, `watch` |
+| Role and RoleBinding `plumbline-controller` | `plumbline-jobs` | Pods: `create`, `get`, `list`, `watch`, `delete`. `pods/log`: `get`. Secrets: `create`, `get`, `list`, `watch`, `delete`, `patch`. ResourceQuotas: `get`, `list`, `watch`, for the gate `quota` ([Section 5.8.3](05-execution.md)) |
+| ClusterRole and ClusterRoleBinding `plumbline-controller-nodes` | cluster | Nodes: `get`, `list`, `watch`. Namespaces: `get` with `resourceNames: [plumbline-jobs]`, for the probe of the gate `kube-api` ([Section 4.9](04-discovery-scheduling.md), ADR-026) |
 | ServiceAccount `plumbline-job` | `plumbline-jobs` | `automountServiceAccountToken: false`, no binding |
+
+The Role, the ClusterRole, their bindings and the ServiceAccount `plumbline-job` come from the chart `plumbline-job-namespace` (Section 12.6.2). Layer 35 makes the two namespaces with their Pod Security labels.
 
 The controller has no right in `plumbline` and `plumbline-system`. It reads its configuration and its secrets from mounted files. Thus, Plumbline cannot change its own deployment (`NFR-OPS-004`).
 
@@ -207,7 +212,7 @@ Terraform writes these Secrets:
 | `plumbline-internal-ca` | `cert-manager` | `tls.crt` (from `plumbline-ca.crt`), `tls.key` | `ca.key` | cert-manager only |
 | `plumbline-ui-oidc` | `plumbline` | `client-secret` | `oidc.client_secret` | Envoy Gateway |
 
-The `pgpass` lines use the host `plumbline-pg-rw.plumbline-system.svc`, the port `5432` and the database `plumbline` ([Section 3.1](03-data-model.md)). Each role gets only its own lines.
+The `pgpass` lines use the host `plumbline-pg-rw.plumbline-system.svc`, the port `5432` and the database `plumbline` ([Section 3.1](03-data-model.md)). Each role gets only its own lines. The key `pgpass` mounts at `/etc/plumbline/secrets/pg/pgpass`, and the chart sets `PGPASSFILE` to it ([Section 10.9](10-operations.md)).
 
 The tenant host rules of coderpunch hold the GHCR read-only token (Section 12.9.6, Q8). The controller copies them into each job `config.json`. This is a residual risk that the owner accepted (Q8, [Section 11.7](11-security.md)).
 
@@ -219,7 +224,7 @@ The owner did not change the default of Q14: a new cert-manager CA issuer in lay
 
 These rules apply (design decision):
 
-1. The owner makes the CA key one time and keeps it in SOPS. The public certificate `plumbline-ca.crt` is a file in the layer. The job image build also takes this file (ADR-007).
+1. The owner makes the CA key one time and keeps it in SOPS. The public certificate `plumbline-ca.crt` is a file in the layer. The job image has no CA of a deployment, and the product repository has no copy of this file (ADR-027). The controller reads the file from the ConfigMap `plumbline-ca` and writes its PEM text into each job Secret as the key `ca.crt`. The wrapper adds it to the CA bundle of the job at run time ([Section 5.3](05-execution.md), [Section 11.8.5](11-security.md)). Thus, a CA change needs no image build.
 2. A `ClusterIssuer` of type `ca` reads the Secret `cert-manager/plumbline-internal-ca`. Only cert-manager can read that namespace. No Plumbline identity can read the key ([Section 11.8.5](11-security.md)).
 3. No AppProject allows `Certificate` or `CertificateRequest`. Thus, only Terraform can ask this issuer for a certificate (h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L48-L99).
 4. The CA lifetime is 5 years and the leaf lifetime is 90 days (initial values of Section 11.8.5).
@@ -253,7 +258,7 @@ spec:
 | --- | --- | --- | --- | --- |
 | `plumbline-job-api` | `plumbline` | `plumbline-job-api-tls` | `plumbline-api.plumbline.svc` and the long form | `plumbline-api` port 8444 |
 | `plumbline-depot-kv` | `plumbline` | `plumbline-depot-kv-tls` | `depot-kv.plumbline.svc` and the long form | `depot-kv` port 6379 |
-| `plumbline-depot-http` | `plumbline` | `plumbline-depot-http-tls` | `depot-http.plumbline.svc` and the long form | `depot-http` ports 8443 and 8445 |
+| `plumbline-depot-http` | `plumbline` | `plumbline-depot-http-tls` | `depot-http.plumbline.svc` and the long form. `*.depot-http-headless.plumbline.svc` and the long form, for the Pod names of the replicas under the headless Service `depot-http-headless` ([Section 6.6](06-depot.md), ADR-027). | `depot-http` ports 8443 and 8445 |
 | `plumbline-pg-server` | `plumbline-system` | `plumbline-pg-server-tls` (label `cnpg.io/reload`) | `plumbline-pg-rw`, `plumbline-pg-ro`, `plumbline-pg-r`, each also with `.plumbline-system` and `.plumbline-system.svc` (the CNPG example form) | `plumbline-pg` |
 
 The PostgreSQL server certificate comes from the same CA (design decision). CNPG takes it through `spec.certificates.serverTLSSecret` (a Secret of type `kubernetes.io/tls` with `tls.crt` and `tls.key`) and `serverCASecret` (a Secret with the key `ca.crt`). The cert-manager example of CNPG sets both fields to the same Secret, as Section 12.2.7 does (CNPG documentation, `docs/src/certificates.md`, sections "Server certificates" and "Cert-manager example", accessed 2026-11-28). CNPG still makes and manages the client certificates. Thus, every client uses one CA file, `PGSSLROOTCERT=/etc/plumbline/ca/ca.crt`, with `PGSSLMODE=verify-full`.
@@ -290,7 +295,7 @@ The CI of `h3xinfra-private` runs `plumbline config check --file terraform/layer
 1. The CI job runs the server image of `plumbline_image` in `versions.auto.tfvars`, with the same tag and digest. Thus, the check uses the schema of the release that the layer deploys, and one Renovate update changes both.
 2. The command is `docker run --rm --network none -v "$PWD/terraform/layers/35-plumbline:/cfg:ro" <plumbline_image> config check --file /cfg/plumbline-config.yaml`. The ARC Kata runners have `dockerd` ([Section 13.1.2](13-testing-milestones.md)).
 3. The image is private on GHCR. In the settings of the package `ghcr.io/coderpunch/plumbline`, "Manage Actions access" adds the repository `h3xinfra-private`. The CI job then signs in to GHCR with `GITHUB_TOKEN` and the permission `packages: read` (GitHub documentation "Configuring a package's access control and visibility", accessed 2026-11-28). The first CI run of M1 verifies the pull.
-
+4. Before the change merges, the same CI gate verifies the GitHub artifact attestation of two kinds of digests (ADR-034, [Section 11.10](11-security.md)). These are the controller image digest of `plumbline_image` and the job image digest of each `pools[].image` in `plumbline-config.yaml`. The command is `gh attestation verify oci://<image>@sha256:<digest> --repo coderpunch/plumbline --signer-workflow <image workflow of coderpunch/plumbline>`. The package `ghcr.io/coderpunch/plumbline-job` gets the same "Manage Actions access" entry. A digest without a valid attestation stops `ci-ok` (tests DT-01 and DT-09).
 ### 12.2.7 CNPG cluster `plumbline-pg`
 
 The cluster follows layer `20-openwebui` (terraform/layers/20-openwebui/main.tf:L62-L125):
@@ -323,6 +328,7 @@ spec:
       secret: {name: plumbline-pg-migrate}
   managed:
     roles:
+      - {name: plumbline_migrate, login: true, ensure: present, passwordSecret: {name: plumbline-pg-migrate}}   # for a password change (Section 11.3.3)
       - {name: plumbline_controller, login: true, ensure: present, passwordSecret: {name: plumbline-pg-controller}}
       - {name: plumbline_api, login: true, ensure: present, passwordSecret: {name: plumbline-pg-api}}
       - {name: plumbline_webhook, login: true, ensure: present, passwordSecret: {name: plumbline-pg-webhook}}
@@ -338,6 +344,7 @@ spec:
 - The node preference keeps the database off the Kata nodes when a node without Kata has room. A VM escape gives root on a Kata node (r3 §6). The anti-affinity keeps the two instances on two nodes. The untainted nodes without the Kata label are only `h3xpi04` and `h3xpi05` (Section 12.2.8).
 - The CNPG API has the fields `affinity.nodeAffinity`, `affinity.podAntiAffinityType` and `managed.roles[].ensure`, `.login` and `.passwordSecret` (cloudnative-pg `api/v1/cluster_types.go`, `main`, accessed 2026-11-28).
 - Migration `0001` grants the table rights of [Section 3.2.2](03-data-model.md). The managed roles only give the logins.
+- `plumbline_migrate` is the owner of the bootstrap and also a managed role. Thus, CNPG sets a changed password of each of the four roles ([Section 11.3.3](11-security.md), ADR-034). (Inference: CNPG accepts the bootstrap owner in `managed.roles`. The M1 deploy check verifies it. Else, the entry goes, and the `ALTER ROLE` step of Section 11.3.3 applies.)
 
 ### 12.2.8 Controller release
 
@@ -359,6 +366,9 @@ controller:
         - topologyKey: kubernetes.io/hostname
           labelSelector:
             matchLabels: {app.kubernetes.io/name: plumbline-controller}
+  strategy:                          # two replicas, a required anti-affinity and two nodes: no surge Pod
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
   priorityClassName: h3xinfra-app-background
   resources:                         # initial; the pilot measures them
     requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 64Mi}
@@ -376,18 +386,20 @@ depotKv: {enabled: false}
 depotHttp: {enabled: false}
 podDisruptionBudget: {enabled: false}
 serviceMonitors: {enabled: true, namespaces: [plumbline-system, plumbline]}
-prometheusRules: {enabled: true, namespace: monitoring}
+prometheusRules: {enabled: true, namespace: monitoring, depotAlerts: false, labels: {app.kubernetes.io/part-of: kube-prometheus-stack, release: h3xinfra-monitoring-main}}   # depotAlerts: no depot in M1
 grafanaDashboard: {enabled: true, namespace: monitoring, folder: Plumbline}
 ```
 
-`controller.tf` adds these values from Terraform: the image, the App ID, `PLUMBLINE_DISPATCH_ENABLED` from `dispatch_enabled`, and `podAnnotations.checksum/config`.
+`controller.tf` adds these values from Terraform ([Section 10.9](10-operations.md)): `image.tag` (the image), `controller.env.PLUMBLINE_GITHUB_APP_ID` (the App ID), `controller.dispatchEnabled` (from `dispatch_enabled`) and `config.checksum`.
 
 - The controller runs on the arm64 nodes, away from the Kata nodes. The ARC controller uses the same rule for its App key (h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/controller-values.yaml:L41-L44).
 - The arm64 agent nodes are `h3xpi04` and `h3xpi05` (inventory/production/hosts.yml:L24-L56). The server nodes `h3xpi01` to `h3xpi03` have the taint `CriticalAddonsOnly=true:NoSchedule` (inventory/production/group_vars/k3s_cluster/main.yml:L26-L27). The controller has no toleration. Thus, the anti-affinity puts one replica on `h3xpi04` and one on `h3xpi05`. If one of them is down, the second replica stays `Pending`. The leader on the other node continues.
+- The chart value `controller.strategy` is the Deployment `strategy` of the controller. Its default is the Kubernetes default rolling update ([Section 10.9](10-operations.md), ADR-027). This release sets it to `RollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1`. A deployment with a required anti-affinity and only as many controller nodes as replicas must set these values, or the update cannot finish. With the required anti-affinity and two nodes, a surge Pod has no node. Thus, an update stops one replica, starts its new Pod on the same node, and then does the same for the second replica.
 - The PriorityClass `h3xinfra-app-background` (value 10000) is above the job Pods (`plumbline-job`, value 1000, Section 12.6) (h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61). Under node pressure, the kubelet first evicts Pods whose use is above their requests. Then it uses the priority (Kubernetes documentation "Node-pressure Eviction"). Thus, between two Pods above their requests, the kubelet evicts the job Pod first.
 - The release has the chart parts for monitoring (Section 12.7). The AppProject of `plumbline` does not allow these kinds.
+- M1 has no depot ([Section 13.4.3](13-testing-milestones.md)). Thus, the release sets `prometheusRules.depotAlerts: false`. Without this value, the `PlumblineDepot*` alerts fire all the time, because no depot exists. The chart file `ci/h3xinfra-controller-values.yaml` has the same value. Set it to `true` when the depot starts (M2). (Design decision.)
 
-Sources: ADR-003, ADR-005, ADR-007, ADR-008, ADR-013, ADR-016, ADR-020; Q8, Q14; U-39; r3 §6; J §4.2; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/ (README.md, backend.tf, versions.tf, chart-digests.tf, controller-values.yaml:L41-L44); h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L99-L107; terraform/layers/20-openwebui/main.tf:L62-L125, variables.tf:L26-L42, versions.auto.tfvars:L4-L7; inventory/production/hosts.yml:L12-L56; inventory/production/group_vars/k3s_cluster/main.yml:L26-L27; h3xinfra@d70d0fb:inventory/production/host_vars/k8s/certmanager.yml:L3; h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61; CNPG `docs/src/certificates.md` and `api/v1/cluster_types.go` (`main`, accessed 2026-11-28); valkey-io/valkey `valkey.conf` at tags 9.0.8 and 9.1.0; Kubernetes documentation "Node-pressure Eviction"; GitHub documentation "Configuring a package's access control and visibility" (accessed 2026-11-28); Section 3.1, Section 3.2.2, Section 5.8.3, Section 6.2, Section 9.1, Section 9.8, Section 10.1, Section 11.8.5, Section 13.1.
+Sources: ADR-003, ADR-005, ADR-007, ADR-008, ADR-013, ADR-016, ADR-020, ADR-026, ADR-027, ADR-034; Q8, Q14; U-39; r3 §6; J §4.2; Section 4.9; Section 5.3, Section 10.9, Section 11.3.3, Section 11.10, Section 13.4.2; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/ (README.md, backend.tf, versions.tf, chart-digests.tf, controller-values.yaml:L41-L44); h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L99-L107; terraform/layers/20-openwebui/main.tf:L62-L125, variables.tf:L26-L42, versions.auto.tfvars:L4-L7; inventory/production/hosts.yml:L12-L56; inventory/production/group_vars/k3s_cluster/main.yml:L26-L27; h3xinfra@d70d0fb:inventory/production/host_vars/k8s/certmanager.yml:L3; h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61; CNPG `docs/src/certificates.md` and `api/v1/cluster_types.go` (`main`, accessed 2026-11-28); valkey-io/valkey `valkey.conf` at tags 9.0.8 and 9.1.0; Kubernetes documentation "Node-pressure Eviction"; GitHub documentation "Configuring a package's access control and visibility" (accessed 2026-11-28); Section 3.1, Section 3.2.2, Section 5.8.3, Section 6.2, Section 9.1, Section 9.8, Section 10.1, Section 11.8.5, Section 13.1.
 
 ## 12.3 Layer `32-gitops` changes and the AppProject `h3xinfra-plumbline`
 
@@ -409,7 +421,7 @@ Sources: ADR-003, ADR-005, ADR-007, ADR-008, ADR-013, ADR-016, ADR-020; Q8, Q14;
 ```
 
 - The project `plumbline` is `restricted`. All Plumbline images run as non-root ([Section 11.4.3](11-security.md)).
-- The default Pod limit of 10 applies. The application has 7 Pods. A rolling update adds one Pod for each Deployment at a time (the Kubernetes default `maxSurge` of 25 %, rounded up). (Inference: the chart keeps the default strategy.)
+- The default Pod limit of 10 applies. The application has 7 Pods. The chart keeps the Kubernetes default strategy for the three Deployments of this namespace ([Section 10.9](10-operations.md), ADR-027). Thus, a rolling update adds one Pod for each Deployment at a time (`maxSurge` of 25 %, rounded up), and the namespace has at most 10 Pods. The StatefulSet `depot-http` adds no Pod. Only the controller release of layer 35 sets `maxSurge: 0`, through the chart value `controller.strategy` (Section 12.2.8).
 - The hostname list is the only list of route names that the namespace can use. It also covers the UI route of layer 35, because the admission policy checks every client (README.md:L403-L406).
 
 ### 12.3.2 Code changes
@@ -462,7 +474,7 @@ The policy `h3xinfra-gitops-h3xinfra-apps` checks only the PriorityClass, the re
 
 `plumbline-jobs` is not a GitOps namespace. Thus, no GitOps policy binds there, and Argo CD cannot create Pods there (ADR-020).
 
-Sources: ADR-020; design.md Part F (item 8); h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L26-L27, L45, L50-L52, L351-L459, L481-L489; h3xinfra-private@ed707d8:terraform/layers/32-gitops/main.tf:L31-L35; h3xinfra-private@ed707d8:terraform/layers/32-gitops/variables.tf:L114-L137; h3xinfra-private@ed707d8:terraform/layers/32-gitops/gitops.auto.tfvars:L26-L106; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L38-L101; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-pre/templates/gitops-admission.yaml:L148-L162; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-pre/templates/gitops-pods.yaml:L1-L45, L121-L227.
+Sources: ADR-020, ADR-027; Section 10.9; design.md Part F (item 8); h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L26-L27, L45, L50-L52, L351-L459, L481-L489; h3xinfra-private@ed707d8:terraform/layers/32-gitops/main.tf:L31-L35; h3xinfra-private@ed707d8:terraform/layers/32-gitops/variables.tf:L114-L137; h3xinfra-private@ed707d8:terraform/layers/32-gitops/gitops.auto.tfvars:L26-L106; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L38-L101; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-pre/templates/gitops-admission.yaml:L148-L162; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-pre/templates/gitops-pods.yaml:L1-L45, L121-L227.
 
 ## 12.4 Argo CD application `apps/plumbline`
 
@@ -570,6 +582,7 @@ plumbline:
       - objects.githubusercontent.com
       - containerbase.github.io
       - nodejs.org
+      - osv-vulnerabilities.storage.googleapis.com   # OSV export for the remediate scan (Section 4.11)
       - developer.mend.io                        # Merge Confidence upstream (ADR-024)
     podAnnotations:
       checksum/sealedsecret-plumbline-depot-http-admin: <checksum>
@@ -628,6 +641,19 @@ The StatefulSet `depot-http` writes its claim template in the form that the API 
 | `plumbline-depot-http-admin` | `admin-token` | 32 bytes or more | `plumbline-api`, `depot-http` |
 | `plumbline-mc-key` | `key` | The Mend key. Only after the owner adds one (OD-4). | `depot-http` only |
 
+The chart mounts each key at the default path of its file key in [Section 9.2](09-configuration.md) (ADR-027). Thus, `plumbline-config.yaml` sets none of these paths.
+
+| Secret | Key | File key | Path in the Pod |
+| --- | --- | --- | --- |
+| `plumbline-webhook-secret` | `secret` | `webhook.secretFile` | `/etc/plumbline/secrets/webhook/secret` |
+| `plumbline-api-secrets` | `server-secret` | `api.serverSecretFile` | `/etc/plumbline/secrets/api/server-secret` |
+| `plumbline-api-secrets` | `session-key` | `ui.sessionKeyFile` | `/etc/plumbline/secrets/ui/session-key` |
+| `plumbline-api-secrets` | `encryption-key` | `ui.encryptionKeyFile` | `/etc/plumbline/secrets/ui/encryption-key` |
+| `plumbline-depot-http-admin` | `admin-token` | `depot.http.adminTokenFile` | `/etc/plumbline/secrets/depot-http/admin-token` |
+| `plumbline-mc-key` | `key` | `depot.mergeConfidence.keyFile` | `/etc/plumbline/mc/key` |
+
+The Secret `plumbline-api-secrets` has keys for two directories. The chart mounts it as two volumes with `items`: the key `server-secret` under `/etc/plumbline/secrets/api/`, and the keys `session-key` and `encryption-key` under `/etc/plumbline/secrets/ui/`. No mount uses `subPath`.
+
 Seal each value offline with the sealing certificate of layer 32 (`.sealed-secrets/cert.pem` in `h3xinfra-apps`). Use strict scope. Put the checksum of each SealedSecret into the Pod annotations (check-apps.py rule 5).
 
 `scripts/check-apps.py` rule 4 needs each Secret that a Pod mounts to be a SealedSecret of the application or a platform Secret (check-apps.py:L45-L52, L184). The Plumbline Pods also mount Secrets of Terraform and cert-manager. Thus, `PLATFORM_SECRETS` gets this entry:
@@ -647,15 +673,16 @@ The namespace gets a default-deny NetworkPolicy, as `apps/reports` has (h3xinfra
 
 | Component | Ingress (port: peers) | Egress (port: peers) |
 | --- | --- | --- |
-| `plumbline-webhook` | 8080: Envoy Gateway Pods of `h3xinfra-gateway-pre-shared`; host (probes). 9090: Prometheus. | 53: kube-dns. 5432: `plumbline-pg` instances in `plumbline-system`. |
-| `plumbline-api` | 8080: Envoy Gateway Pods; host (probes). 8444: `plumbline-job` Pods in `plumbline-jobs`. 9090: Prometheus. | 53: kube-dns with the DNS rule. 5432: `plumbline-pg`. 8443 and 8445: `depot-http`. 10443: Envoy Gateway Pods (Keycloak JWKS through the Gateway, as `apps/reports`). 443: `api.github.com` and `github.com` by `toFQDNs` (RBAC calls, GitHub sign-in). |
+| `plumbline-webhook` | 8080: Envoy Gateway Pods of `h3xinfra-gateway-pre-shared`; host (probes). With an HTTPS configuration also the port `https` ([Section 10.1.4](10-operations.md)). 9090: Prometheus. | 53: kube-dns. 5432: `plumbline-pg` instances in `plumbline-system`. |
+| `plumbline-api` | 8080: Envoy Gateway Pods; host (probes). With an HTTPS configuration also the port `https` (Section 10.1.4). 8444: `plumbline-job` Pods in `plumbline-jobs`. 9090: Prometheus. | 53: kube-dns with the DNS rule. 5432: `plumbline-pg`. 8443 and 8445: `depot-http`. 10443: Envoy Gateway Pods (Keycloak JWKS through the Gateway, as `apps/reports`). 443: `api.github.com` and `github.com` by `toFQDNs` (RBAC calls, GitHub sign-in). |
 | `depot-kv` | 6379: `plumbline-job` Pods in `plumbline-jobs`; `plumbline-controller` in `plumbline-system`. | None |
-| `depot-http` | 8443: `plumbline-job` Pods; `plumbline-controller` (`/readyz`); `plumbline-api` (OSV, [Section 4.11](04-discovery-scheduling.md)). 8445: `plumbline-api`. 9090: Prometheus. Host (probes). | 53: kube-dns with the DNS rule. 443 by `toFQDNs` `matchName`, only to the names of `depotHttp.egressHosts`. These are each `host` and each `redirectTargets` entry of `depot.http.hosts` ([Section 6.6](06-depot.md)). The list also has `developer.mend.io` for the Merge Confidence pass-through (ADR-024). |
+| `depot-http` | 8443: `plumbline-job` Pods; `plumbline-controller` (`/readyz`); `plumbline-api` (OSV, [Section 4.11](04-discovery-scheduling.md)). 8445: `plumbline-api`. 9090: Prometheus. Host (probes). | 53: kube-dns with the DNS rule. 443 by `toFQDNs` `matchName`, only to the names of `depotHttp.egressHosts`. These are each `host` and each `redirectTargets` entry of `depot.http.hosts` ([Section 6.6](06-depot.md)). The list also has `osv-vulnerabilities.storage.googleapis.com` for the OSV export and `developer.mend.io` for the Merge Confidence pass-through (ADR-024). |
 
 Rules for the policies:
 
 - `plumbline-api` port 8080 accepts only the Envoy Gateway Pods and the host. coderpunch has no machine API client in the cluster today. A new EE API client needs its own peer in this policy, or a LAN route ([Section 8.8](08-auth-rbac-ui.md)). The internet route carries no machine API path (Section 12.5.1).
 - Each Plumbline role (`plumbline-webhook`, `plumbline-api`, `plumbline-controller`, `depot-http`) accepts TCP 9090 only from Prometheus. `depot-kv` has no metrics port. The controller reads its `INFO` ([Section 10.1.3](10-operations.md)).
+- `plumbline-controller` and `plumbline-api` reach each `depot-http` replica by its Pod name under the headless Service `depot-http-headless` ([Section 6.6](06-depot.md), ADR-027). The controller uses port 8443 (`/readyz` of each replica). `plumbline-api` uses ports 8443 and 8445 of each replica. The policies select the Pods by label. Thus, the same rules allow the Service address and each Pod address, and port 8445 stays for `plumbline-api` only.
 - `depot-http` is a runc Pod. Thus, `toFQDNs` works for it without test T6. The DNS rule on kube-dns is necessary, because `toFQDNs` learns the addresses from it (h3xinfra-apps@9258439:apps/reports/networkpolicy.yaml:L56-L67).
 - The list `depotHttp.egressHosts` must contain the hosts of `plumbline-config.yaml`. If a host is not in the list, the request fails closed: the upstream connection times out, and `depot-http` answers `502` or `504`. No other workload gets the access. Inspection IN-17 compares the two lists at each change. The address guard of Section 6.6 stays as a second control.
 
@@ -695,7 +722,7 @@ spec:
 Layer 35 owns the related policies of the other two namespaces:
 
 - `plumbline-jobs`: the base policy and the profiles of [Section 5.7](05-execution.md).
-- `plumbline-system`, controller: ingress 9090 from Prometheus and the host. Egress 53 to kube-dns, the `kube-apiserver` entity, 5432 to `plumbline-pg`, 6379 to `depot-kv`, 8443 to `depot-http`, and 443 to `api.github.com` by `toFQDNs`.
+- `plumbline-system`, controller: ingress 9090 from Prometheus and the host. Egress 53 to kube-dns, the `kube-apiserver` entity, 5432 to `plumbline-pg`, 6379 to `depot-kv`, 8443 to `depot-http`, and 443 to `api.github.com`, `ghcr.io` and `pkg-containers.githubusercontent.com` by `toFQDNs` (the pool image reads of [Section 5.3.2](05-execution.md)).
 - `plumbline-system`, `plumbline-pg`: the policy of layer 20 (terraform/layers/20-openwebui/network-policies.yaml:L84-L142). It has these ingress rules:
   - 5432 from the three roles.
   - All ports from the instances of the cluster.
@@ -704,7 +731,7 @@ Layer 35 owns the related policies of the other two namespaces:
 
   The backup Job uses `pods/exec` through the Kubernetes API. Thus, it needs no rule (network-policies.yaml:L86-L87).
 
-Sources: ADR-009, ADR-010, ADR-013, ADR-019, ADR-020, ADR-024; OD-4; EE-244; h3xinfra-apps@9258439:charts/README.md:L1-L90; h3xinfra-apps@9258439:scripts/check-apps.py:L45-L67, L184; h3xinfra-apps@9258439:apps/reports/networkpolicy.yaml:L1-L88; h3xinfra-apps@9258439:apps/reports/httproute.yaml; h3xinfra-apps@9258439:apps/mailu/Chart.yaml; terraform/layers/20-openwebui/network-policies.yaml:L84-L142; valkey-io/valkey-container `docker-entrypoint.sh`, `9.1/debian/Dockerfile`; https://valkey.io/topics/acl/; Section 4.11, Section 5.7, Section 6.2, Section 6.6, Section 6.12, Section 9.2, Section 9.3, Section 10.1, Section 11.7.
+Sources: ADR-009, ADR-010, ADR-013, ADR-019, ADR-020, ADR-024, ADR-027; OD-4; EE-244; h3xinfra-apps@9258439:charts/README.md:L1-L90; h3xinfra-apps@9258439:scripts/check-apps.py:L45-L67, L184; h3xinfra-apps@9258439:apps/reports/networkpolicy.yaml:L1-L88; h3xinfra-apps@9258439:apps/reports/httproute.yaml; h3xinfra-apps@9258439:apps/mailu/Chart.yaml; terraform/layers/20-openwebui/network-policies.yaml:L84-L142; valkey-io/valkey-container `docker-entrypoint.sh`, `9.1/debian/Dockerfile`; https://valkey.io/topics/acl/; Section 4.11, Section 5.7, Section 6.2, Section 6.6, Section 6.12, Section 9.2, Section 9.3, Section 10.1, Section 11.7.
 
 ## 12.5 Ingress and authentication
 
@@ -873,7 +900,8 @@ If both layers must own the RuntimeClass later, move it to a shared layer (ADR-0
 
 ### 12.6.2 Admission policy and Pod Security
 
-- Layer 35 renders the ValidatingAdmissionPolicy `plumbline-job-pods` of [Section 5.8.1](05-execution.md). Terraform renders `fullImagePools` from the pools of `plumbline-config.yaml` with `imageVariant: full`.
+- The product chart `plumbline-job-namespace` has the objects of the job namespace ([Section 10.9](10-operations.md), ADR-027). These are the admission policy and its binding, the ResourceQuota, the PriorityClass, the ServiceAccount `plumbline-job`, the RBAC of the controller and the network policies. Layer 35 renders the vendored chart and applies the output with Terraform. Argo CD does not install it. Thus, the ownership split of ADR-020 stays. The `kind` tests install the same chart ([Section 13.1.2](13-testing-milestones.md)).
+- The chart gives the one ValidatingAdmissionPolicy object `plumbline-job-pods` of [Section 5.8.1](05-execution.md). Its CEL variable `validate` selects the second shape, for the validate Pod of [Section 5.16](05-execution.md) (ADR-025). No second policy object exists. Terraform sets the value for `fullImagePools` from the pools of `plumbline-config.yaml` with `imageVariant: full`.
 - The binding has `validationActions: [Deny]` and the namespace selector of `plumbline-jobs`:
 
 ```yaml
@@ -895,7 +923,7 @@ spec:
 
 ### 12.6.3 ResourceQuota and PriorityClass
 
-Layer 35 makes the ResourceQuota `plumbline-jobs` and the PriorityClass `plumbline-job` of [Section 5.12.3](05-execution.md). The quota is for 6 jobs of class `m` with the overhead (r3 §5.14):
+Layer 35 makes the ResourceQuota `plumbline-jobs` and the PriorityClass `plumbline-job` of [Section 5.12.3](05-execution.md) from the chart `plumbline-job-namespace`. The values of the table are chart values. The quota is for 6 jobs of class `m` with the overhead (r3 §5.14):
 
 | Key | Value | Sum |
 | --- | --- | --- |
@@ -908,11 +936,13 @@ Layer 35 makes the ResourceQuota `plumbline-jobs` and the PriorityClass `plumbli
 
 `locals.tf` computes the sums from the class values and the overhead copy. A test compares them with this table (DT-09).
 
+The Pod of a configuration check job has class `s` and counts against this quota (Section 5.16). The key `pods` has room for it. When 6 jobs of class `m` run, the other keys have no room, and the API server refuses its create. The check then stays `pending`, and the controller tries the create again every 30 s (initial), without a retry count (Section 5.16). Thus, a full quota does not put a pool into the state `error`. The pool starts no job until the check passes.
+
 ### 12.6.4 Job network policies
 
-Layer 35 renders the base policy and the profiles `public443` and `allowlist` of [Section 5.7](05-execution.md). The `public443` profile excludes the ranges of `public_egress_except_cidrs` of layer 34 (h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/locals.tf:L25-L43). Section 5.7.1 needs one copy for both layers. Thus, the list moves to the file `terraform/public-egress-except-cidrs.json`. Both layers read it with `jsondecode(file(...))`. Layer 30 reads a shared file in the same way (h3xinfra-private@ed707d8:terraform/layers/30-postgres-backup/main.tf:L6). FlareSolverr in `h3xinfra-apps` keeps its own copy (locals.tf:L28-L30).
+The chart `plumbline-job-namespace` gives the base policy and the profiles `public443` and `allowlist` of [Section 5.7](05-execution.md). The base policy `plumbline-jobs-base` has the `podSelector` `plumbline.h3x.cat/kind NotIn [validate]`. The chart also gives the NetworkPolicy `plumbline-jobs-validate`. It selects the Pods with the label `plumbline.h3x.cat/kind: validate` and has no rule. Thus, it denies all ingress and all egress of a validate Pod (Section 5.7.2, Section 5.16). Layer 35 sets the CIDR list as the chart value `publicEgressExceptCidrs` ([Section 10.9](10-operations.md)). The `public443` profile excludes the ranges of `public_egress_except_cidrs` of layer 34 (h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/locals.tf:L25-L43). Section 5.7.1 needs one copy for both layers. Thus, the list moves to the file `terraform/public-egress-except-cidrs.json`. Both layers read it with `jsondecode(file(...))`. Layer 30 reads a shared file in the same way (h3xinfra-private@ed707d8:terraform/layers/30-postgres-backup/main.tf:L6). FlareSolverr in `h3xinfra-apps` keeps its own copy (locals.tf:L28-L30).
 
-The `allowlist` profile waits for test T6 (Q7).
+The `allowlist` profile waits for test T6 (Q7). Until then, layer 35 keeps the chart value `networkProfiles.allowlist.enabled` at its default `false`.
 
 ### 12.6.5 Capacity with the ARC runners
 
@@ -928,9 +958,9 @@ The Plumbline jobs and the ARC runners share the three Kata nodes.
 
 Disk, not memory, can limit the jobs (r3 §5.10). The alert `NodeRootFilesystemLow` fires below 20 % free for 30 min (r3 §2.1). The per-node cap of 2 jobs and the quota limit the Plumbline part (Q16).
 
-For the M0 tests, `spike_enabled = true` adds the namespace `plumbline-spike`. It has PSA `baseline`, default-deny ingress, the `public443` egress and a quota for 2 Kata Pods. The owner applies the test Pods of T1 to T14 there by hand. The Kata spike of layer 34 is the model (h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L48). Set `spike_enabled = false` after M0.
+For the M0 tests, `spike_enabled = true` adds the namespace `plumbline-spike`. It has PSA `baseline`, default-deny ingress, the `public443` egress and a quota for 2 Kata Pods. The owner applies the test Pods of T1 to T14 there by hand. The namespace also gets one NetworkPolicy that lets the test Pods reach the stub job API of T3 and the test Valkey of V1 to V3, by Pod label. Without it, the `public443` egress gives no path to a Pod of the cluster. The stub job API has a self-signed test certificate, not a certificate of the internal CA issuer, because the issuer comes in M1 ([Section 13.1.3](13-testing-milestones.md)). The Kata spike of layer 34 is the model (h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L48). Set `spike_enabled = false` after M0.
 
-Sources: ADR-006, ADR-010, ADR-020; Q7, Q16, Q18; r3 §2.1, §5.8, §5.10, §5.14; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/kata.tf:L27-L45; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/locals.tf:L25-L101; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L46-L48; h3xinfra-private@ed707d8:terraform/layers/30-postgres-backup/main.tf:L6; ctx; Section 5.7, Section 5.8, Section 5.12.
+Sources: ADR-006, ADR-010, ADR-020, ADR-025, ADR-027; Q7, Q16, Q18; Section 5.16, Section 10.9, Section 13.1.2; r3 §2.1, §5.8, §5.10, §5.14; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/kata.tf:L27-L45; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/locals.tf:L25-L101; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L46-L48; h3xinfra-private@ed707d8:terraform/layers/30-postgres-backup/main.tf:L6; ctx; Section 5.7, Section 5.8, Section 5.12.
 
 ## 12.7 Monitoring and backup wiring
 
@@ -938,8 +968,8 @@ Sources: ADR-006, ADR-010, ADR-020; Q7, Q16, Q18; r3 §2.1, §5.8, §5.10, §5.1
 
 | Item | Owner | Content |
 | --- | --- | --- |
-| ServiceMonitor `plumbline` | Controller release (layer 35) | Namespaces `plumbline-system` and `plumbline`. Selector `app.kubernetes.io/part-of: plumbline`. Endpoint port `metrics` (9090), interval 30 s. It covers the four roles with a metrics port: `plumbline-webhook`, `plumbline-api`, `plumbline-controller` and `depot-http` ([Section 10.4](10-operations.md)). |
-| PrometheusRule `plumbline` in the namespace `monitoring` | Controller release (layer 35) | The alerts of [Section 10.5](10-operations.md) (Section 10.5.2). Labels `app.kubernetes.io/part-of: kube-prometheus-stack` and `release: h3xinfra-monitoring-main`. |
+| ServiceMonitor `plumbline` | Controller release (layer 35) | Namespaces `plumbline-system` and `plumbline`. Selector `app.kubernetes.io/part-of: plumbline`. Endpoint port `metrics` (9090), interval 30 s. The metric label `endpoint` of Section 10.4.2 has the same collision: the Prometheus Operator sets the target label `endpoint` to the port name `metrics`. The ServiceMonitor `plumbline` therefore has two `metricRelabelings`. The first copies `exported_endpoint` into `endpoint` (regex `(.+)`); the second drops `exported_endpoint`. A series without the label keeps the target value. It covers the four roles with a metrics port: `plumbline-webhook`, `plumbline-api`, `plumbline-controller` and `depot-http` ([Section 10.4](10-operations.md)). |
+| PrometheusRule `plumbline` in the namespace `monitoring` | Controller release (layer 35) | The alerts of [Section 10.5](10-operations.md) (Section 10.5.2) and the rule groups `plumbline-depot` and `plumbline-job-resources`. The alerts include `PlumblineSuspectPush`. It reports only a direct push of the bot to a default branch, not the pull request path of TM-28 ([Section 11.5](11-security.md)). Labels `app.kubernetes.io/part-of: kube-prometheus-stack` and `release: h3xinfra-monitoring-main`. |
 | PrometheusRule `plumbline-ee-metric-names` in the namespace `monitoring` | Controller release (layer 35) | The EE metric names of [Section 10.4.8](10-operations.md). Same labels. |
 | CNPG PodMonitor | Layer 22 | Add `plumbline-system` to `namespaceSelector.matchNames` of the PodMonitor `h3xinfra-monitoring-cnpg` (terraform/layers/22-monitoring/cnpg-monitoring.tf:L16; the list is `["keycloak", "openwebui"]` today). Then the CNPG replication alerts cover `plumbline-pg`. |
 
@@ -987,7 +1017,7 @@ The backup Job uses `pods/exec`. Thus, `plumbline-pg` needs no network rule for 
 
 The Longhorn default recurring jobs take snapshots and backups of the `plumbline-pg` volumes ([Section 10.8](10-operations.md)). The `depot-http` volumes hold only cache data (ADR-003). The owner can remove them from the backup group to save NAS space.
 
-Sources: ADR-003, ADR-011, ADR-020, ADR-023; `NFR-DATA-001`; r3 §5.12; terraform/layers/22-monitoring/cnpg-monitoring.tf:L1-L41, gha-runners-monitoring.tf:L1-L24, kube-prometheus-stack-values.yaml:L32-L35, L287-L300; terraform/layers/25-logging/alloy-values.yaml.tftpl:L69-L115, L194-L220; terraform/charts/h3xinfra-logging-post/templates/grafana-dashboard.yaml:L1-L18; terraform/layers/30-postgres-backup/backup.json:L1-L45, files/backup.py:L122-L128, L320-L327, L361-L375, resources.yaml.tftpl:L7-L45, README.md:L1-L60; terraform/layers/20-openwebui/main.tf:L71; terraform/layers/20-openwebui/network-policies.yaml:L86-L87; Section 3.8, Section 10.4, Section 10.5, Section 10.8.
+Sources: ADR-003, ADR-011, ADR-020, ADR-023, ADR-027, ADR-034; `NFR-DATA-001`; Section 11.5; r3 §5.12; terraform/layers/22-monitoring/cnpg-monitoring.tf:L1-L41, gha-runners-monitoring.tf:L1-L24, kube-prometheus-stack-values.yaml:L32-L35, L287-L300; terraform/layers/25-logging/alloy-values.yaml.tftpl:L69-L115, L194-L220; terraform/charts/h3xinfra-logging-post/templates/grafana-dashboard.yaml:L1-L18; terraform/layers/30-postgres-backup/backup.json:L1-L45, files/backup.py:L122-L128, L320-L327, L361-L375, resources.yaml.tftpl:L7-L45, README.md:L1-L60; terraform/layers/20-openwebui/main.tf:L71; terraform/layers/20-openwebui/network-policies.yaml:L86-L87; Section 3.8, Section 10.4, Section 10.5, Section 10.8.
 
 ## 12.8 GitHub App and repository prerequisites
 
@@ -1034,7 +1064,9 @@ After the registration:
 | Change | Repositories | Reason |
 | --- | --- | --- |
 | Add a `ci-ok` aggregate job to CI | `qb-natpmp`, `reports`, `warren` | The ruleset needs a check that each pull request gets |
-| Add a `main` ruleset that requires `ci-ok`, with no bypass for the Plumbline App | `decapcms-gateway`, `qb-natpmp`, `reports`, `warren` | The job token can push to the default branch (r3 §6). The ruleset stops a direct push. |
+| Add a `main` ruleset that requires `ci-ok`, with no bypass for the Plumbline App | `decapcms-gateway`, `qb-natpmp`, `reports`, `warren` | The job token can push to the default branch (r3 §6). The ruleset stops a direct push without a passed check. The alert `PlumblineSuspectPush` reports a direct push of the bot to the default branch (TM-28 of [Section 11.5](11-security.md)). |
+| Make the `main` ruleset require a pull request and a review from the code owners, with no bypass for the Plumbline App | All 8 | A job token must not merge a workflow change that makes `ci-ok` pass (TM-28, ADR-034; test SP-20). This is a prerequisite for each repository that Plumbline serves. |
+| Add `.github/CODEOWNERS` with the owner as the code owner of `/.github/workflows/` and of `/.github/CODEOWNERS` | All 8 | The code owner review then applies to each workflow change and to a change of the file itself. The Plumbline App is not a code owner. |
 | Accept both bots in the actor check | `decapcms-gateway`, `qb-natpmp`, `h3xinfra-runner` | Renovate spec Section 10.4 R3. The cut-over and a rollback then need no workflow change. |
 | Change the texts that name the Mend portal | `h3xinfra-apps` (`renovate.json` L21, L59), `reports` (`renovate.json` L14) | The host rule moves to Plumbline (Section 12.9.6) |
 | No automerge of the Plumbline images | `h3xinfra-apps`, `h3xinfra-private` | A bad job image can break all jobs (ADR-007; P1 §13.1 R-7) |
@@ -1046,6 +1078,20 @@ The actor check during the cut-over:
 ```
 
 After the rollback window (Section 12.9.7), remove `renovate[bot]` from the check.
+
+The `CODEOWNERS` file and the ruleset for the code owner review (ADR-034, Section 11.5.7):
+
+```text
+# .github/CODEOWNERS
+/.github/workflows/   @<GitHub login of the owner>
+/.github/CODEOWNERS   @<GitHub login of the owner>
+```
+
+- The ruleset of `main` has the rule "Require a pull request before merging" with zero required approvals and with "Require review from Code Owners". It keeps the required check `ci-ok`. Its bypass list does not have the Plumbline App.
+- A pull request that changes no file of `CODEOWNERS` needs no review. Thus, the other bot pull requests automerge as before. (Inference from the GitHub documentation of rulesets and code owners. Test SP-20 confirms it.)
+- A pull request that changes a workflow file waits for an approval of the owner. This applies also to a GitHub Actions update of Renovate, in each automerge window.
+- The ruleset refuses a direct push to `main`. Thus, each repository must keep the pull request automerge of the CLI (`automergeType: pr`, the default), not `automergeType: branch`.
+- The owner checks both items before each move (CO-02 of [Section 13.5](13-testing-milestones.md)). A repository that the owner adds to the installation later needs the same two items first.
 
 The rule against automerge of the Plumbline images:
 
@@ -1065,9 +1111,21 @@ CI builds and attests the job image on the ARC Kata runners (ADR-007). The runne
 2. Update the README of layer 34 with the new repository.
 3. The runner group does not allow public repositories. If the owner makes the repository public later (Q12), its CI must move to GitHub-hosted runners.
 
-The nodes pull the private images `ghcr.io/coderpunch/plumbline` and `plumbline-job` with the credentials of the k3s `registries.yaml` (h3xinfra@d70d0fb:playbooks/01-k3s/registries.yml:L1-L31). No Pod has a pull Secret (check-apps.py rule 6).
+The workflows select their runners with one rule. (Design decision.)
 
-Sources: ADR-007, ADR-008, ADR-019; EE-003, EE-004; Q12, Q13; r3 §6; P1 §13.1; Renovate spec Section 5.3, Section 10.2, Section 10.4; renovate/lib/modules/platform/github/readme.md:L74-L95; renovate-ce-ee/docs/setup-for-github.md:L10-L34; GitHub documentation "Webhook events and payloads" (accessed 2026-11-28); coderpunch/decapcms-gateway:.github/workflows/auto-release.yml:L25, ci.yml:L75, release.yml:L43; coderpunch/qb-natpmp:.github/workflows/auto-release.yml:L24, docker-publish.yml:L40; coderpunch/h3xinfra-runner:.github/workflows/auto-release.yml:L26, publish.yml:L108; coderpunch/h3xinfra-apps:renovate.json:L21, L59; coderpunch/reports:renovate.json:L14 (all accessed 2026-11-28); h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L11-L16; h3xinfra@d70d0fb:playbooks/01-k3s/registries.yml:L1-L31; Section 5.5.
+| Workflow | Runner with the repository variable `CI_RUNNER` | Runner without the variable |
+| --- | --- | --- |
+| CI (`ci.yml`), each job | The runner that `CI_RUNNER` names: the ARC Kata runners | The GitHub-hosted runner `ubuntu-24.04`. CI pushes no image and no chart, so this runner makes no release artifact. |
+| Release (`release.yaml`), job `release` | The runner that `CI_RUNNER` names | None. The release stops before the build. |
+| Release, job `runner-check` | The GitHub-hosted runner `ubuntu-24.04` | The GitHub-hosted runner `ubuntu-24.04`. The job only reads the variable, builds nothing and fails without the variable. |
+
+- No job uses a runner label that moves to a new image, for example `ubuntu-latest`.
+- The `kind` job of CI uses the same rule. Section 13.1.2 expects kind to start on the ARC Kata runners, and test SP-18 checks it. If SP-18 fails, the `kind` job runs only on `ubuntu-24.04`, and this section then says so (RISK-21, [Section 13.6](13-testing-milestones.md)).
+- If the owner makes the repository public (item 3), the owner removes `CI_RUNNER`. CI then runs on `ubuntu-24.04`, and the release stops until a new decision gives it a runner.
+
+The nodes pull the private image `ghcr.io/coderpunch/plumbline` with the credentials of the k3s `registries.yaml` (h3xinfra@d70d0fb:playbooks/01-k3s/registries.yml:L1-L31). No Pod has a pull Secret (check-apps.py rule 6). The job image `ghcr.io/coderpunch/plumbline-job` must be public, because the image check of the controller reads it without credentials ([Section 5.3](05-execution.md), ADR-035).
+
+Sources: ADR-007, ADR-008, ADR-019, ADR-034, ADR-035; EE-003, EE-004; Q12, Q13; Section 11.5, Section 13.5; GitHub documentation of rulesets and of code owners (not accessed for this text); r3 §6; P1 §13.1; Renovate spec Section 5.3, Section 10.2, Section 10.4; renovate/lib/modules/platform/github/readme.md:L74-L95; renovate-ce-ee/docs/setup-for-github.md:L10-L34; GitHub documentation "Webhook events and payloads" (accessed 2026-11-28); coderpunch/decapcms-gateway:.github/workflows/auto-release.yml:L25, ci.yml:L75, release.yml:L43; coderpunch/qb-natpmp:.github/workflows/auto-release.yml:L24, docker-publish.yml:L40; coderpunch/h3xinfra-runner:.github/workflows/auto-release.yml:L26, publish.yml:L108; coderpunch/h3xinfra-apps:renovate.json:L21, L59; coderpunch/reports:renovate.json:L14 (all accessed 2026-11-28); h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L11-L16; h3xinfra@d70d0fb:playbooks/01-k3s/registries.yml:L1-L31; Section 5.5; Section 13.1.2, Section 13.6.
 
 ## 12.9 Cut-over from Mend Renovate Cloud
 
@@ -1146,6 +1204,7 @@ After the move, check these items:
 | Pull requests | The updates of the export come back as pull requests of `coderpunch-plumbline[bot]`, or a log line gives the reason. Newer versions are correct. |
 | Dependency Dashboard | A new issue of the Plumbline bot exists. |
 | Automerge | The next automerge update merges after `ci-ok`, inside its window. |
+| Workflow review | A pull request of the bot that changes a workflow file stays open until the owner approves it (Section 12.8.3). |
 | Auto-release | For the three repositories with `auto-release.yml`: the next merge of the bot starts the release workflow. |
 | Logs | Loki has the job stdout. The UI shows the log (from M4). |
 
@@ -1193,7 +1252,7 @@ Rollback of one repository (before the close):
 
 Rollback of all repositories is the same steps for each moved repository. Plumbline can stay deployed for the analysis. To stop all new jobs, set `dispatch_enabled = false` in layer 35. [Section 13.5](13-testing-milestones.md) gives the triggers for a rollback.
 
-Sources: ADR-007, ADR-008, ADR-021; Q8; U-24; P1 §10.6; P2 §10.6; P3 §10.4; Renovate spec Section 10.2, Section 10.3, Section 10.4 (R1, R3, R5, R6, R7, R8); renovate/lib/config/options/index.ts:L707-L714; renovate/lib/workers/repository/update/branch/check-existing.ts:L11-L61; renovate/lib/workers/repository/finalize/prune.ts:L105-L106; renovate/lib/modules/platform/github/index.ts:L644, L1036, L1424; coderpunch/h3xinfra-apps:renovate.json:L21, L59 (accessed 2026-11-28); Section 5.4.1, Section 6.7, Section 9.2, Section 9.5.
+Sources: ADR-007, ADR-008, ADR-021, ADR-034; Q8; U-24; Section 12.8.3; P1 §10.6; P2 §10.6; P3 §10.4; Renovate spec Section 10.2, Section 10.3, Section 10.4 (R1, R3, R5, R6, R7, R8); renovate/lib/config/options/index.ts:L707-L714; renovate/lib/workers/repository/update/branch/check-existing.ts:L11-L61; renovate/lib/workers/repository/finalize/prune.ts:L105-L106; renovate/lib/modules/platform/github/index.ts:L644, L1036, L1424; coderpunch/h3xinfra-apps:renovate.json:L21, L59 (accessed 2026-11-28); Section 5.4.1, Section 6.7, Section 9.2, Section 9.5.
 
 ## 12.10 Coderpunch configuration values
 

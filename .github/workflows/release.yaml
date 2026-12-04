@@ -1,0 +1,310 @@
+# The release workflow of coderpunch/plumbline (Plumbline spec Section 5.3.6,
+# Section 10.7.4, Section 10.9.1, Section 11.10, Section 12.8.4; ADR-007,
+# ADR-035; test DT-01). A tag vX.Y.Z builds, checks, pushes and attests the
+# server image ghcr.io/coderpunch/plumbline (linux/amd64 and linux/arm64), the
+# job image ghcr.io/coderpunch/plumbline-job:<CLI version> and the opt-in full
+# job image ghcr.io/coderpunch/plumbline-job:<CLI version>-full (EE-071; both
+# linux/amd64, from the same Dockerfile).
+# Then it pushes and attests the charts oci://ghcr.io/coderpunch/charts/plumbline
+# and .../plumbline-job-namespace with the version X.Y.Z (Section 10.9.2
+# EE-245, Section 10.9.6). .github/scripts/publish-chart.sh refuses a chart
+# whose Chart.yaml version or appVersion is not X.Y.Z; the workflow checks
+# both charts before the first push, so a refusal leaves no half release.
+#
+# It never runs for a pull request. Each push goes through
+# .github/scripts/publish-image.sh, which runs the guard tools/imagecheck on
+# the OCI layout first: an image with the label plumbline.h3x.cat/stub (the
+# stub job image of the tests) is refused and never pushed. The script test
+# images/test/release_test.sh tests that refusal.
+#
+# Each action is pinned by its commit SHA; the comment names the version tag.
+# Each tool has an exact version (Section 11.10.2); the Go module proxy and
+# sum.golang.org verify the checksums of the Go tools.
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: "1.26.11"
+  GOTOOLCHAIN: local
+  CRANE_MODULE: github.com/google/go-containerregistry/cmd/crane@v0.22.1
+  COSIGN_MODULE: github.com/sigstore/cosign/v3/cmd/cosign@v3.1.3
+  # helm v4.2.0 and the SHA-256 of its linux-amd64 archive (get.helm.sh).
+  HELM_VERSION: v4.2.0
+  HELM_SHA256: 97dbeb971be4ac4b27e3839976d9564c0fb35c6f3b1da89dd1e292d236af4096
+  BUILDKIT_IMAGE: moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+  SERVER_IMAGE: ghcr.io/coderpunch/plumbline
+  JOB_IMAGE: ghcr.io/coderpunch/plumbline-job
+
+jobs:
+  # Section 11.10.1 Build, Section 12.8.4 (ADR-007): the release builds and
+  # attests the images on the ARC Kata runners only. Without the repository
+  # variable CI_RUNNER this job fails, so the job release never starts and
+  # nothing is built or pushed (fail closed). Design choice: the check runs on
+  # a pinned GitHub-hosted runner with no permissions and no checkout; it only
+  # reads the variable, so no release artifact comes from that runner.
+  runner-check:
+    name: the release runner variable CI_RUNNER is set
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Refuse a release without the ARC Kata runner group
+        env:
+          CI_RUNNER: ${{ vars.CI_RUNNER }}
+        run: |
+          if [ -z "$CI_RUNNER" ]; then
+            echo "::error::the repository variable CI_RUNNER is not set; the release runs only on the ARC Kata runners (Section 12.8.4, ADR-007)"
+            exit 1
+          fi
+          echo "release runner: $CI_RUNNER"
+
+  release:
+    name: build, check, push and attest the images and the charts
+    # Only a tag push; never a pull request (Section 13.1.5).
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: runner-check
+    # The ARC Kata runners of the runner group h3xinfra (Section 12.8.4,
+    # ADR-007). No GitHub-hosted fallback: runner-check fails without the variable.
+    runs-on: ${{ vars.CI_RUNNER }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Versions
+        id: v
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "the tag $GITHUB_REF_NAME is not vX.Y.Z"
+            exit 1
+          fi
+          # The slim pin of images/job/Dockerfile and the full pin of
+          # images/job/Dockerfile.full must name one CLI version (EE-071).
+          bases="$(.github/scripts/job-bases.sh)"
+          {
+            echo "version=$version"
+            echo "$bases"
+          } >> "$GITHUB_OUTPUT"
+      - name: Install imagecheck, crane, cosign and helm
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          go build -o "$bin/imagecheck" ./tools/imagecheck
+          GOBIN="$bin" go install "$CRANE_MODULE"
+          GOBIN="$bin" go install "$COSIGN_MODULE"
+          curl -fsSL -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP" linux-amd64/helm
+          install -m 0755 "$RUNNER_TEMP/linux-amd64/helm" "$bin/helm"
+          echo "$bin" >> "$GITHUB_PATH"
+      # Section 10.9.2 EE-245: the chart version equals the Plumbline version.
+      # A tag without the matching Chart.yaml versions stops here, before any push.
+      - name: Check the chart versions against the tag
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          .github/scripts/publish-chart.sh --check charts/plumbline "$VERSION"
+          .github/scripts/publish-chart.sh --check charts/plumbline-job-namespace "$VERSION"
+      # Section 11.10.1: the Renovate release does not stop on a failed
+      # signature or attestation, so this build stops without both.
+      - name: Verify the signatures and the attestations of the base images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.v.outputs.base }}
+          FULL_BASE: ${{ steps.v.outputs.full_base }}
+        run: |
+          set -euo pipefail
+          for b in "$BASE" "$FULL_BASE"; do
+            cosign verify "$b" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity-regexp '^https://github\.com/renovatebot/renovate/\.github/workflows/build\.yml@' > /dev/null
+            gh attestation verify "oci://$b" \
+              --repo renovatebot/renovate \
+              --signer-workflow renovatebot/renovate/.github/workflows/build.yml > /dev/null
+          done
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+      # The default target copies the binary from the test stage, so this build
+      # also runs gofmt, go vet and go test -race (Section 2.8.4).
+      - name: Build the server image as an OCI layout
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --provenance=false --sbom=false \
+            --build-arg VERSION="$VERSION" --build-arg REVISION="$GITHUB_SHA" \
+            --output "type=oci,dest=$RUNNER_TEMP/server,tar=false" .
+      - name: Build the job image as an OCI layout
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: .github/scripts/build-job-image.sh "$RUNNER_TEMP/job" "$VERSION"
+      # EE-071, Section 5.3.1: the same Dockerfile on the -full upstream image.
+      - name: Build the full job image as an OCI layout
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          FULL_FROM: ${{ steps.v.outputs.full_from }}
+        run: .github/scripts/build-job-image.sh "$RUNNER_TEMP/job-full" "$VERSION" "$FULL_FROM"
+      # All layouts pass the guard before the first push, so a refusal leaves
+      # no half release. publish-image.sh checks each layout again. The job
+      # layouts must be an image index (-require-index): the job images are
+      # pinned by an index digest (Section 5.3.2, Section 9.2, Section 12.10).
+      - name: Check the layouts (refuses the stub job image)
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          RENOVATE: ${{ steps.v.outputs.renovate }}
+        run: |
+          set -euo pipefail
+          imagecheck -layout "$RUNNER_TEMP/server" -platforms linux/amd64,linux/arm64 \
+            -label "org.opencontainers.image.version=$VERSION" \
+            -label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -label org.opencontainers.image.licenses=MIT
+          for layout in job job-full; do
+            imagecheck -layout "$RUNNER_TEMP/$layout" -platforms linux/amd64 -require-index \
+              -label "plumbline.h3x.cat/renovate-version=$RENOVATE" \
+              -label "org.opencontainers.image.version=$RENOVATE" \
+              -label plumbline.h3x.cat/job-protocol=1 \
+              -label "plumbline.h3x.cat/release=$VERSION" \
+              -label org.opencontainers.image.licenses=AGPL-3.0-only
+          done
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Push the server image
+        id: server
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          ref="$(.github/scripts/publish-image.sh "$RUNNER_TEMP/server" "$SERVER_IMAGE:$VERSION" \
+            -platforms linux/amd64,linux/arm64 \
+            -label "org.opencontainers.image.version=$VERSION" \
+            -label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -label org.opencontainers.image.licenses=MIT)"
+          echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+      - name: Push the job image
+        id: job
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          RENOVATE: ${{ steps.v.outputs.renovate }}
+        run: |
+          set -euo pipefail
+          ref="$(.github/scripts/publish-image.sh "$RUNNER_TEMP/job" "$JOB_IMAGE:$RENOVATE" \
+            -platforms linux/amd64 -require-index \
+            -label "plumbline.h3x.cat/renovate-version=$RENOVATE" \
+            -label "org.opencontainers.image.version=$RENOVATE" \
+            -label plumbline.h3x.cat/job-protocol=1 \
+            -label "plumbline.h3x.cat/release=$VERSION" \
+            -label org.opencontainers.image.licenses=AGPL-3.0-only)"
+          echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+      - name: Push the full job image
+        id: jobfull
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          RENOVATE: ${{ steps.v.outputs.renovate }}
+        run: |
+          set -euo pipefail
+          ref="$(.github/scripts/publish-image.sh "$RUNNER_TEMP/job-full" "$JOB_IMAGE:$RENOVATE-full" \
+            -platforms linux/amd64 -require-index \
+            -label "plumbline.h3x.cat/renovate-version=$RENOVATE" \
+            -label "org.opencontainers.image.version=$RENOVATE" \
+            -label plumbline.h3x.cat/job-protocol=1 \
+            -label "plumbline.h3x.cat/release=$VERSION" \
+            -label org.opencontainers.image.licenses=AGPL-3.0-only)"
+          echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+      # Section 11.10.1: a GitHub artifact attestation for each image digest.
+      - name: Attest the server image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.SERVER_IMAGE }}
+          subject-digest: ${{ steps.server.outputs.digest }}
+          push-to-registry: true
+      - name: Attest the job image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.JOB_IMAGE }}
+          subject-digest: ${{ steps.job.outputs.digest }}
+          push-to-registry: true
+      - name: Attest the full job image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.JOB_IMAGE }}
+          subject-digest: ${{ steps.jobfull.outputs.digest }}
+          push-to-registry: true
+      # The charts after the images, so a pushed chart never names a missing
+      # image (Section 10.9.2 EE-245, Section 10.9.6, Section 12.2, Section 12.4).
+      - name: Log in to ghcr.io for helm
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Push the chart plumbline
+        id: chart
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          ref="$(.github/scripts/publish-chart.sh charts/plumbline "$VERSION" oci://ghcr.io/coderpunch/charts)"
+          echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+      - name: Push the chart plumbline-job-namespace
+        id: jobns
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          ref="$(.github/scripts/publish-chart.sh charts/plumbline-job-namespace "$VERSION" oci://ghcr.io/coderpunch/charts)"
+          echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+      - name: Attest the chart plumbline
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/coderpunch/charts/plumbline
+          subject-digest: ${{ steps.chart.outputs.digest }}
+          push-to-registry: true
+      - name: Attest the chart plumbline-job-namespace
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/coderpunch/charts/plumbline-job-namespace
+          subject-digest: ${{ steps.jobns.outputs.digest }}
+          push-to-registry: true
+      # DT-01: the attestation of each digest comes from this workflow. The
+      # deploy gates of h3xinfra-private and h3xinfra-apps run the same check.
+      - name: Verify the attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVER_DIGEST: ${{ steps.server.outputs.digest }}
+          JOB_DIGEST: ${{ steps.job.outputs.digest }}
+          JOB_FULL_DIGEST: ${{ steps.jobfull.outputs.digest }}
+          CHART_DIGEST: ${{ steps.chart.outputs.digest }}
+          JOBNS_DIGEST: ${{ steps.jobns.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for subject in "$SERVER_IMAGE@$SERVER_DIGEST" "$JOB_IMAGE@$JOB_DIGEST" "$JOB_IMAGE@$JOB_FULL_DIGEST" \
+            "ghcr.io/coderpunch/charts/plumbline@$CHART_DIGEST" \
+            "ghcr.io/coderpunch/charts/plumbline-job-namespace@$JOBNS_DIGEST"; do
+            gh attestation verify "oci://$subject" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yaml" > /dev/null
+            echo "attestation verified: $subject"
+          done

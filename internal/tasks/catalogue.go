@@ -1,0 +1,242 @@
+// Package tasks is the task runner of Plumbline: the task actions and task
+// types of Spec 4.10.2, their dedup keys and payloads, and the claim, renew
+// and complete loop of Spec 4.10.3 on queue.Tasks (EE-048, ADR-004).
+//
+// The executors are the roles api and controller. The runner of the
+// controller runs only on the leader, and its claim and result writes run
+// behind the fence of the term (Spec 4.10.3, ADR-005, U-19). The runner of
+// the api role needs no leader.
+package tasks
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/queue"
+)
+
+// Fixed dedup keys of Spec 4.10.2.
+const (
+	KeyAppSyncAll    = "app-sync:all"
+	KeyPurge         = "purge"
+	KeyRollupRepair  = "rollup-repair"
+	KeyRetention     = "retention"
+	KeyLogExpire     = "log-expire"
+	KeySessionExpire = "session-expire"
+	KeyRemediateScan = "remediate-scan"
+)
+
+// AppSyncKey is the dedup key of an app-sync task: app-sync:all for all
+// installations, app-sync:<installation ID> for one (Spec 4.10.2). A webhook
+// sync uses the key of its installation, so a periodic sync never absorbs
+// it (Spec 4.10.2).
+func AppSyncKey(installationID int64) string {
+	if installationID == 0 {
+		return KeyAppSyncAll
+	}
+	return "app-sync:" + strconv.FormatInt(installationID, 10)
+}
+
+// AppSyncBatchKey is the dedup key of a child app-sync task of the mode
+// batch (Spec 4.2.5): app-sync:batch:<id>[,<id>...] in the order of the
+// group, also for a group of one.
+//
+// Design choice: Spec 4.10.2 gives no key for a batch child. A child is
+// part of the periodic sync, and "a periodic sync never absorbs a webhook
+// sync" (Spec 4.10.2). The key app-sync:<installation ID> of a child of one
+// installation would absorb the webhook sync of that installation, which
+// then loses fromWebhook: true (Spec 4.2.4). Thus, each child key has the
+// prefix app-sync:batch:.
+func AppSyncBatchKey(ids []int64) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return "app-sync:batch:" + strings.Join(parts, ",")
+}
+
+// WebhookReconcileKey is the dedup key of a webhook-reconcile task (M7).
+func WebhookReconcileKey(repoID int64) string {
+	return "webhook-reconcile:" + strconv.FormatInt(repoID, 10)
+}
+
+// IngestKey is the dedup key of an ingest task (Spec 4.10.2).
+func IngestKey(jobID string) string { return "ingest:" + jobID }
+
+// PackageFanoutKey is the dedup key of a package-fanout task (M5).
+func PackageFanoutKey(requestID string) string { return "package-fanout:" + requestID }
+
+// DepotKVPurgeKey is the dedup key of a depot-kv-purge task (M2).
+func DepotKVPurgeKey(domainID string) string { return "depot-kv-purge:" + domainID }
+
+// M1Actions are the task actions of milestone M1 (Spec 13.4.3): App Sync,
+// the scheduler fires, the purge of the System API, the cleanups and the
+// result ingest. The other actions are later milestones: rollup-repair (M3
+// reports), depot-kv-purge (M2), remediate-scan and package-fanout (M5) and
+// webhook-reconcile (M7). Their handlers register through the same Handler
+// interface.
+var M1Actions = []model.TaskAction{
+	model.TaskAppSync, model.TaskScheduleFire, model.TaskPurge, model.TaskRetention,
+	model.TaskLogExpire, model.TaskSessionExpire, model.TaskIngest,
+}
+
+// AppSyncPayload is the payload of an app-sync task (Spec 4.2.1, Spec 4.2.2,
+// Spec 4.2.5).
+//
+// Design choice: Spec 4.2.1 names only fromWebhook. The other keys are the
+// scope (one installation, or the group of a batch child), the start-up
+// flag of Spec 4.2.7 for a retry of the start-up sync, and the keys
+// scheduler and fireAt that the fire transaction of Spec 3.4.4 writes for a
+// cron fire of the scheduler app-sync.
+type AppSyncPayload struct {
+	InstallationID int64      `json:"installationId,omitempty"`
+	Installations  []int64    `json:"installations,omitempty"`
+	FromWebhook    bool       `json:"fromWebhook,omitempty"`
+	Startup        bool       `json:"startup,omitempty"`
+	Scheduler      string     `json:"scheduler,omitempty"`
+	FireAt         *time.Time `json:"fireAt,omitempty"`
+	// ParentFireAt is the fire time of the periodic parent task of a
+	// child of the mode batch (Spec 4.2.5). It groups the children of one
+	// fire for plumbline_app_sync_last_success_timestamp_seconds (Spec
+	// 10.4.5).
+	//
+	// Design choice: Spec 4.2.5 gives no payload for a child.
+	ParentFireAt *time.Time `json:"parentFireAt,omitempty"`
+}
+
+// FirePayload is the payload of the task of a fire (Spec 3.4.4):
+// jsonb_build_object('scheduler', name, 'fireAt', fire_at).
+type FirePayload struct {
+	Scheduler model.SchedulerName `json:"scheduler"`
+	FireAt    time.Time           `json:"fireAt"`
+}
+
+// PurgePayload is the payload of a purge task (Spec 4.7.6).
+//
+// Design choice: Spec 4.7.6 gives no payload; requestedBy is the actor that
+// the history rows get in requested_by.
+type PurgePayload struct {
+	RequestedBy string `json:"requestedBy,omitempty"`
+}
+
+// Decode decodes a task payload strictly: an unknown key is an error.
+func Decode(raw json.RawMessage, v any) error {
+	if len(raw) == 0 {
+		raw = json.RawMessage(`{}`)
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		return fmt.Errorf("task payload: %w", err)
+	}
+	return nil
+}
+
+func encode(v any) json.RawMessage {
+	b, err := json.Marshal(v)
+	if err != nil {
+		// The payload types hold only numbers, strings, booleans and times.
+		panic(err)
+	}
+	return b
+}
+
+// newTask fills the executor and the initial priority of the action (Spec 4.10.2).
+func newTask(a model.TaskAction, typ model.TaskType, reason, key string, payload any) queue.NewTask {
+	n := queue.NewTask{
+		Executor: a.Executor(), Type: typ, Action: a, Reason: reason,
+		Priority: a.Priority(), DedupKey: key,
+	}
+	if payload != nil {
+		n.Payload = encode(payload)
+	}
+	return n
+}
+
+// AppSync is the task insert of an app-sync task (Spec 4.10.2): type
+// internal for all installations with the key app-sync:all; type external
+// for one installation, with the org ID of its row if the row exists, and
+// the key app-sync:<installation ID>. reason is a trigger of Spec 4.10.1.
+func AppSync(reason string, p AppSyncPayload, orgID *int64) queue.NewTask {
+	if p.InstallationID == 0 {
+		return newTask(model.TaskAppSync, model.TaskInternal, reason, KeyAppSyncAll, p)
+	}
+	n := newTask(model.TaskAppSync, model.TaskExternal, reason, AppSyncKey(p.InstallationID), p)
+	n.OrgID = orgID
+	return n
+}
+
+// WebhookAppSync is the app-sync task of a lifecycle webhook or of a
+// webhook for an unknown repository of a known installation (Spec 4.2.1):
+// one installation, fromWebhook true, reason webhook. The inbox map of
+// plumbline-api inserts it.
+func WebhookAppSync(installationID int64, orgID *int64) queue.NewTask {
+	return AppSync(model.TaskReasonWebhook, AppSyncPayload{InstallationID: installationID, FromWebhook: true}, orgID)
+}
+
+// AppSyncBatchChild is a child app-sync task of the mode batch (Spec
+// 4.2.5) of the parent fire fireAt: reason parent-task; type external for
+// a group of one installation, else internal. The payload carries fireAt
+// as parentFireAt, at the microsecond precision of timestamptz.
+func AppSyncBatchChild(ids []int64, orgID *int64, fireAt time.Time) queue.NewTask {
+	fire := fireAt.UTC().Truncate(time.Microsecond)
+	if len(ids) == 1 {
+		n := AppSync(model.TaskReasonParentTask, AppSyncPayload{InstallationID: ids[0], ParentFireAt: &fire}, orgID)
+		n.DedupKey = AppSyncBatchKey(ids)
+		return n
+	}
+	return newTask(model.TaskAppSync, model.TaskInternal, model.TaskReasonParentTask, AppSyncBatchKey(ids),
+		AppSyncPayload{Installations: ids, ParentFireAt: &fire})
+}
+
+// Purge is the purge task of POST /system/v1/jobs/purge (Spec 4.7.6, EE-115).
+func Purge(requestedBy string) queue.NewTask {
+	return newTask(model.TaskPurge, model.TaskInternal, model.TaskReasonAPIRequest, KeyPurge,
+		PurgePayload{RequestedBy: requestedBy})
+}
+
+// Ingest is the ingest task of a job upload (Spec 4.10.2, Spec 7.6).
+func Ingest(jobID string, orgID *int64, repositories []string, payload any) queue.NewTask {
+	n := newTask(model.TaskIngest, model.TaskExternal, model.TaskReasonAPIRequest, IngestKey(jobID), payload)
+	n.OrgID = orgID
+	n.Repositories = repositories
+	return n
+}
+
+// Fixed is the task of an action with a fixed key and without a scope:
+// rollup-repair, retention, log-expire, session-expire and remediate-scan
+// (Spec 4.10.2). It returns false for another action.
+func Fixed(a model.TaskAction, reason string) (queue.NewTask, bool) {
+	keys := map[model.TaskAction]string{
+		model.TaskRollupRepair:  KeyRollupRepair,
+		model.TaskRetention:     KeyRetention,
+		model.TaskLogExpire:     KeyLogExpire,
+		model.TaskSessionExpire: KeySessionExpire,
+		model.TaskRemediateScan: KeyRemediateScan,
+		model.TaskPurge:         KeyPurge,
+	}
+	k, ok := keys[a]
+	if !ok {
+		return queue.NewTask{}, false
+	}
+	return newTask(a, model.TaskInternal, reason, k, nil), true
+}
+
+// FixedKey returns the fixed dedup key of an action, or "" for an action
+// whose key has a scope (Spec 4.10.2). The fire transaction of a cleanup or
+// repair scheduler uses it (Spec 3.4.4).
+func FixedKey(a model.TaskAction) string {
+	if a == model.TaskAppSync {
+		return KeyAppSyncAll
+	}
+	n, ok := Fixed(a, model.TaskReasonCron)
+	if !ok {
+		return ""
+	}
+	return n.DedupKey
+}

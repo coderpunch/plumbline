@@ -1,0 +1,225 @@
+{{- /* Spec 5.8.1, Spec 5.16, Spec 12.6.2 (ADR-025): the ValidatingAdmissionPolicy
+plumbline-job-pods with the two Pod shapes (job Pod and configuration check
+Pod) and its binding. The CEL is a verbatim copy of Spec 5.8.1; the chart
+fills only the values fullImagePools, runtimeClassName and namespace.
+charts/chart_test.go compares the render with the specification. */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: plumbline-job-pods
+  labels:
+    {{- include "jobns.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  variables:
+    - name: init
+      expression: "has(object.spec.initContainers) ? object.spec.initContainers : []"
+    - name: ephemerals
+      expression: "has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : []"
+    - name: jobImage
+      expression: >-
+        r'^ghcr\.io/coderpunch/plumbline-job:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$'
+    - name: fullImage
+      expression: >-
+        r'^ghcr\.io/coderpunch/plumbline-job:[0-9]+\.[0-9]+\.[0-9]+-full@sha256:[0-9a-f]{64}$'
+    - name: fullImagePools
+      expression: {{ include "jobns.fullImagePools" . | quote }}   # the chart value fullImagePools: the pools that can use the full image
+    - name: labelKeys
+      expression: >-
+        ['app.kubernetes.io/name', 'plumbline.h3x.cat/kind', 'plumbline.h3x.cat/job',
+         'plumbline.h3x.cat/tenant', 'plumbline.h3x.cat/pool', 'plumbline.h3x.cat/class',
+         'plumbline.h3x.cat/egress']
+    - name: validateLabelKeys
+      expression: >-
+        ['app.kubernetes.io/name', 'plumbline.h3x.cat/kind', 'plumbline.h3x.cat/pool',
+         'plumbline.h3x.cat/class']
+    - name: validate                   # true for a configuration check Pod (Section 5.16)
+      expression: >-
+        has(object.metadata.labels) && 'plumbline.h3x.cat/kind' in object.metadata.labels &&
+        object.metadata.labels['plumbline.h3x.cat/kind'] == 'validate'
+  validations:
+    # Identity: name, labels, annotations, owners. One of the two shapes must match.
+    - expression: >-
+        (variables.validate
+          ? (object.metadata.name.matches('^plumbline-validate-[0-9a-f]{16}$') &&
+             size(object.metadata.labels) == 4 &&
+             variables.validateLabelKeys.all(k, k in object.metadata.labels) &&
+             object.metadata.labels['plumbline.h3x.cat/class'] == 's')
+          : (object.metadata.name.matches('^plumbline-job-[a-z0-9][a-z0-9-]{0,47}$') &&
+             has(object.metadata.labels) && variables.labelKeys.all(k, k in object.metadata.labels) &&
+             object.metadata.labels['plumbline.h3x.cat/kind'] == 'job' &&
+             'plumbline-job-' + object.metadata.labels['plumbline.h3x.cat/job'] == object.metadata.name &&
+             object.metadata.labels['plumbline.h3x.cat/class'] in ['s', 'm', 'l'] &&
+             object.metadata.labels['plumbline.h3x.cat/egress'] in ['public443', 'allowlist'])) &&
+        object.metadata.labels['app.kubernetes.io/name'] == 'plumbline-job' &&
+        (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
+        (!has(object.metadata.annotations) ||
+          object.metadata.annotations.all(k, !k.startsWith('io.katacontainers.')))
+      message: "plumbline-jobs: the name, the labels or the annotations are not those of a Plumbline job Pod."
+      reason: Forbidden
+    # Pod fields.
+    - expression: >-
+        has(object.spec.runtimeClassName) && object.spec.runtimeClassName == '{{ .Values.runtimeClassName }}' &&
+        object.spec.restartPolicy == 'Never' &&
+        has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds >= 60 &&
+        object.spec.activeDeadlineSeconds <= 3000 &&
+        has(object.spec.terminationGracePeriodSeconds) && object.spec.terminationGracePeriodSeconds <= 60 &&
+        has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false &&
+        object.spec.serviceAccountName == 'plumbline-job' &&
+        has(object.spec.enableServiceLinks) && object.spec.enableServiceLinks == false &&
+        object.spec.dnsPolicy == 'ClusterFirst' &&
+        has(object.spec.priorityClassName) && object.spec.priorityClassName == 'plumbline-job' &&
+        !has(object.spec.nodeName) && !has(object.spec.affinity) && !has(object.spec.imagePullSecrets) &&
+        !has(object.spec.hostAliases) && !has(object.spec.readinessGates) &&
+        !(has(object.spec.hostNetwork) && object.spec.hostNetwork) &&
+        !(has(object.spec.hostPID) && object.spec.hostPID) &&
+        !(has(object.spec.hostIPC) && object.spec.hostIPC) &&
+        !has(object.spec.hostUsers) && !has(object.spec.shareProcessNamespace) &&
+        (!has(object.spec.schedulerName) || object.spec.schedulerName == 'default-scheduler')
+      message: "plumbline-jobs: a Pod field is not the value of the job template."
+      reason: Forbidden
+    # Scheduling fields after the RuntimeClass and the default toleration plugin.
+    - expression: >-
+        (!has(object.spec.nodeSelector) || object.spec.nodeSelector.all(k,
+          (k == 'kubernetes.io/arch' && object.spec.nodeSelector[k] == 'amd64') ||
+          (k == 'h3xinfra.io/kata-ci' && object.spec.nodeSelector[k] == 'true'))) &&
+        (!has(object.spec.tolerations) || object.spec.tolerations.all(t,
+          has(t.key) && t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] &&
+          has(t.effect) && t.effect == 'NoExecute')) &&
+        has(object.spec.topologySpreadConstraints) && size(object.spec.topologySpreadConstraints) == 1 &&
+        object.spec.topologySpreadConstraints[0].maxSkew == 1 &&
+        object.spec.topologySpreadConstraints[0].topologyKey == 'kubernetes.io/hostname' &&
+        object.spec.topologySpreadConstraints[0].whenUnsatisfiable == 'DoNotSchedule'
+      message: "plumbline-jobs: the node selector, the tolerations or the topology spread are not those of a job Pod."
+      reason: Forbidden
+    # Pod security context.
+    - expression: >-
+        has(object.spec.securityContext) && has(object.spec.securityContext.seccompProfile) &&
+        object.spec.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+        !has(object.spec.securityContext.sysctls) && !has(object.spec.securityContext.seLinuxOptions) &&
+        !has(object.spec.securityContext.appArmorProfile) && !has(object.spec.securityContext.windowsOptions)
+      message: "plumbline-jobs: the Pod security context must have seccomp RuntimeDefault and nothing else of risk."
+      reason: Forbidden
+    # Containers: exactly prepare and renovate, the same pinned image, no ephemeral containers.
+    - expression: >-
+        size(object.spec.containers) == 1 && object.spec.containers[0].name == 'renovate' &&
+        size(variables.init) == 1 && variables.init[0].name == 'prepare' &&
+        size(variables.ephemerals) == 0 &&
+        (object.spec.containers[0].image.matches(variables.jobImage) ||
+          (object.spec.containers[0].image.matches(variables.fullImage) &&
+           object.metadata.labels['plumbline.h3x.cat/pool'] in variables.fullImagePools)) &&
+        variables.init[0].image == object.spec.containers[0].image
+      message: "plumbline-jobs: the Pod must have the init container prepare and the container renovate of one pinned job image."
+      reason: Forbidden
+    # Commands, env and volume mounts.
+    - expression: >-
+        object.spec.containers[0].command == ['/usr/local/sbin/renovate-entrypoint.sh', '/usr/local/sbin/plumbline-job'] &&
+        variables.init[0].command == ['/bin/chown', '12021:12021', '/tmp', '/opt/containerbase'] &&
+        (object.spec.containers + variables.init).all(c,
+          !has(c.args) && !has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) &&
+          !has(c.startupProbe) && !has(c.envFrom) && !has(c.ports) && !has(c.workingDir) &&
+          !has(c.restartPolicy) && !has(c.volumeDevices)) &&
+        has(object.spec.containers[0].env) &&
+        size(object.spec.containers[0].env) == (variables.validate ? 2 : 1) &&
+        object.spec.containers[0].env.all(e, has(e.value) && !has(e.valueFrom)) &&
+        object.spec.containers[0].env[0].name == 'PLUMBLINE_JOB_DIR' &&
+        object.spec.containers[0].env[0].value == '/plumbline/job' &&
+        (!variables.validate || (object.spec.containers[0].env[1].name == 'PLUMBLINE_MODE' &&
+          object.spec.containers[0].env[1].value == 'validate')) &&
+        !has(variables.init[0].env) &&
+        size(object.spec.containers[0].volumeMounts) == 3 &&
+        object.spec.containers[0].volumeMounts.exists(m, m.name == 'tmp' && m.mountPath == '/tmp') &&
+        object.spec.containers[0].volumeMounts.exists(m, m.name == 'containerbase' && m.mountPath == '/opt/containerbase') &&
+        object.spec.containers[0].volumeMounts.exists(m, m.name == 'job' && m.mountPath == '/plumbline/job' &&
+          has(m.readOnly) && m.readOnly) &&
+        size(variables.init[0].volumeMounts) == 2 &&
+        variables.init[0].volumeMounts.exists(m, m.name == 'tmp' && m.mountPath == '/tmp') &&
+        variables.init[0].volumeMounts.exists(m, m.name == 'containerbase' && m.mountPath == '/opt/containerbase') &&
+        (object.spec.containers[0].volumeMounts + variables.init[0].volumeMounts).all(m,
+          !has(m.subPath) && !has(m.subPathExpr) && !has(m.mountPropagation))
+      message: "plumbline-jobs: the commands, the env entry or the volume mounts are not those of the job template."
+      reason: Forbidden
+    # Container security contexts.
+    - expression: >-
+        has(object.spec.containers[0].securityContext) &&
+        object.spec.containers[0].securityContext.runAsUser == 12021 &&
+        object.spec.containers[0].securityContext.runAsGroup == 12021 &&
+        object.spec.containers[0].securityContext.runAsNonRoot == true &&
+        object.spec.containers[0].securityContext.allowPrivilegeEscalation == false &&
+        object.spec.containers[0].securityContext.readOnlyRootFilesystem == true &&
+        object.spec.containers[0].securityContext.capabilities.drop == ['ALL'] &&
+        !has(object.spec.containers[0].securityContext.capabilities.add) &&
+        has(variables.init[0].securityContext) &&
+        variables.init[0].securityContext.runAsUser == 0 &&
+        variables.init[0].securityContext.allowPrivilegeEscalation == false &&
+        variables.init[0].securityContext.readOnlyRootFilesystem == true &&
+        variables.init[0].securityContext.capabilities.drop == ['ALL'] &&
+        variables.init[0].securityContext.capabilities.add == ['CHOWN'] &&
+        (object.spec.containers + variables.init).all(c,
+          !has(c.securityContext.privileged) && !has(c.securityContext.procMount) &&
+          !has(c.securityContext.seLinuxOptions) && !has(c.securityContext.windowsOptions) &&
+          !has(c.securityContext.appArmorProfile) &&
+          (!has(c.securityContext.seccompProfile) || c.securityContext.seccompProfile.type == 'RuntimeDefault'))
+      message: "plumbline-jobs: renovate runs as 12021 with a read-only root and no capabilities; prepare runs as 0 with CHOWN only."
+      reason: Forbidden
+    # Resources: Kata needs the limits; nothing above class l; memory request equals limit.
+    - expression: >-
+        (object.spec.containers + variables.init).all(c,
+          has(c.resources.limits) && has(c.resources.requests) &&
+          c.resources.limits.all(k, k in ['cpu', 'memory', 'ephemeral-storage']) && size(c.resources.limits) == 3 &&
+          c.resources.requests.all(k, k in ['cpu', 'memory', 'ephemeral-storage']) && size(c.resources.requests) == 3 &&
+          quantity(string(c.resources.limits['cpu'])).compareTo(quantity('2')) <= 0 &&
+          quantity(string(c.resources.limits['memory'])).compareTo(quantity('8Gi')) <= 0 &&
+          quantity(string(c.resources.limits['ephemeral-storage'])).compareTo(quantity('24Gi')) <= 0) &&
+        quantity(string(object.spec.containers[0].resources.requests['memory'])).compareTo(
+          quantity(string(object.spec.containers[0].resources.limits['memory']))) == 0 &&
+        quantity(string(variables.init[0].resources.limits['memory'])).compareTo(
+          quantity(string(object.spec.containers[0].resources.limits['memory']))) <= 0 &&
+        quantity(string(variables.init[0].resources.limits['cpu'])).compareTo(
+          quantity(string(object.spec.containers[0].resources.limits['cpu']))) <= 0
+      message: "plumbline-jobs: each container needs cpu, memory and ephemeral-storage limits at or below class l."
+      reason: Forbidden
+    # Configuration check Pod: a short deadline and class s at most.
+    - expression: >-
+        !variables.validate ||
+        (object.spec.activeDeadlineSeconds <= 300 &&
+         quantity(string(object.spec.containers[0].resources.limits['cpu'])).compareTo(quantity('1')) <= 0 &&
+         quantity(string(object.spec.containers[0].resources.limits['memory'])).compareTo(quantity('3Gi')) <= 0 &&
+         quantity(string(object.spec.containers[0].resources.limits['ephemeral-storage'])).compareTo(quantity('8Gi')) <= 0)
+      message: "plumbline-jobs: a configuration check Pod has a deadline of 300 s at most and the limits of class s at most."
+      reason: Forbidden
+    # Volumes: two ext4 work disks and the Secret of the same name.
+    - expression: >-
+        has(object.spec.volumes) && size(object.spec.volumes) == 3 &&
+        object.spec.volumes.all(v, v.name in ['tmp', 'containerbase', 'job']) &&
+        object.spec.volumes.exists(v, v.name == 'tmp' && has(v.emptyDir) && has(v.emptyDir.sizeLimit) &&
+          (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
+          quantity(string(v.emptyDir.sizeLimit)).compareTo(quantity('18Gi')) <= 0) &&
+        object.spec.volumes.exists(v, v.name == 'containerbase' && has(v.emptyDir) && has(v.emptyDir.sizeLimit) &&
+          (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
+          quantity(string(v.emptyDir.sizeLimit)).compareTo(quantity('4Gi')) <= 0) &&
+        object.spec.volumes.exists(v, v.name == 'job' && has(v.secret) &&
+          v.secret.secretName == object.metadata.name && has(v.secret.defaultMode) &&
+          v.secret.defaultMode == 292 && !has(v.secret.items))
+      message: "plumbline-jobs: the volumes must be emptyDir tmp and containerbase with sizeLimit and the Secret with the Pod name."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: plumbline-job-pods
+  labels:
+    {{- include "jobns.labels" . | nindent 4 }}
+spec:
+  policyName: plumbline-job-pods
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Values.namespace }}

@@ -1,0 +1,254 @@
+{
+ "AppID": 12345,
+ "Slug": "kt-renovate",
+ "Name": "KT Renovate",
+ "BotUserID": 777,
+ "Installations": [
+  {
+   "ID": 101,
+   "Account": "kt",
+   "Repos": [
+    {
+     "ID": 500001,
+     "FullName": "kt/exit-0",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500002,
+     "FullName": "kt/exit-0-noline",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500003,
+     "FullName": "kt/exit-0-onboarding",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500004,
+     "FullName": "kt/exit-1",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500005,
+     "FullName": "kt/exit-1-noline",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500006,
+     "FullName": "kt/exit-2",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500007,
+     "FullName": "kt/exit-3-oom",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500008,
+     "FullName": "kt/exit-3-disk",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500009,
+     "FullName": "kt/exit-4",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500010,
+     "FullName": "kt/exit-5",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500011,
+     "FullName": "kt/exit-6",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500012,
+     "FullName": "kt/exit-7",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500013,
+     "FullName": "kt/exit-8",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500014,
+     "FullName": "kt/exit-9",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500015,
+     "FullName": "kt/exit-80",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500016,
+     "FullName": "kt/exit-137",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500017,
+     "FullName": "kt/exit-143",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500018,
+     "FullName": "kt/timeout",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500019,
+     "FullName": "kt/sleep-1",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500020,
+     "FullName": "kt/sleep-2",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500021,
+     "FullName": "kt/sleep-3",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500022,
+     "FullName": "kt/sleep-4",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500023,
+     "FullName": "kt/sleep-term",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500024,
+     "FullName": "kt/cancel",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500025,
+     "FullName": "kt/live",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500026,
+     "FullName": "kt/quota",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500027,
+     "FullName": "kt/cache-keep",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500028,
+     "FullName": "kt/cache-write",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500029,
+     "FullName": "kt/cache-fail",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500030,
+     "FullName": "kt/check-failed",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500031,
+     "FullName": "kt/check-error",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500032,
+     "FullName": "kt/inspect",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500033,
+     "FullName": "kt/sleep-5",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500034,
+     "FullName": "kt/sleep-6",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500035,
+     "FullName": "kt/rate-01",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500036,
+     "FullName": "kt/rate-02",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500037,
+     "FullName": "kt/rate-03",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500038,
+     "FullName": "kt/rate-04",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500039,
+     "FullName": "kt/rate-05",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500040,
+     "FullName": "kt/rate-06",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500041,
+     "FullName": "kt/rate-07",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500042,
+     "FullName": "kt/rate-08",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500043,
+     "FullName": "kt/rate-09",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500044,
+     "FullName": "kt/rate-10",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500045,
+     "FullName": "kt/pending",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500046,
+     "FullName": "kt/late-sp16",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500047,
+     "FullName": "kt/check-slow",
+     "DefaultBranch": "main"
+    },
+    {
+     "ID": 500048,
+     "FullName": "kt/st16",
+     "DefaultBranch": "main"
+    }
+   ]
+  }
+ ]
+}

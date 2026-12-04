@@ -25,8 +25,8 @@ Sources: ctx (request, product scope); OD-1, OD-2; ADR-019; design.md Part E.
 
 | Item | Value | Source |
 | --- | --- | --- |
-| Status | Draft 0.1, 2026-11-28 | — |
-| Location | `docs/plumbline-specification/` in the `h3xinfra-private` checkout. Git does not track the directory yet. It can move to the Plumbline repository later. | ctx |
+| Status | Draft 0.2, 2026-11-28. Draft 0.2 has the resolutions of the specification review (ADR-025 to ADR-034). | [Section B.1](appendix-b-decisions.md) |
+| Location | `docs/specification/` in the repository `coderpunch/plumbline`. Draft 0.1 came from `docs/plumbline-specification/` in the `h3xinfra-private` checkout. | ctx |
 | EE parity baseline | Mend Renovate EE `15.12.0` (Server, Worker, Web UI), chart `mend-renovate-enterprise-edition` `10.12.0`, bundled Renovate CLI `44.249.1` | Renovate spec Section 7.1; renovate-ce-ee/helm-charts/mend-renovate-ee/Chart.yaml:L3-L4 |
 | Mend documentation, charts and OpenAPI | Clone `renovate-ce-ee` at `e0b0aba1cf7c` (2026-11-19). The OpenAPI file has 35 operations. | r1 §0.4 |
 | Renovate OSS CLI | `renovatebot/renovate`, branch `main`, commit `317eb0752dd7` (2026-11-28 02:21Z). This commit is one commit after the tag `45.3.2` (`45.3.2+1`). | Renovate spec Section 2.1 |
@@ -59,7 +59,9 @@ On 2026-11-28, the owner answered four open questions. These decisions override 
 
 The other open questions use their recommended defaults. The owner can change each default. [Section B.3](appendix-b-decisions.md) gives the defaults of Q1, Q5 to Q9 and Q11 to Q18. [Section B.2](appendix-b-decisions.md) gives the full records of OD-1 to OD-4.
 
-Sources: owner-decisions.md; design.md Part F; ADR-001, ADR-011, ADR-017, ADR-024.
+A review of Draft 0.1 found gaps and statements that did not agree. ADR-025 to ADR-034 record the resolutions. Their status is "Accepted (review default)": the owner did not confirm them yet and can change each of them ([Section B.1](appendix-b-decisions.md)).
+
+Sources: owner-decisions.md; design.md Part F; ADR-001, ADR-011, ADR-017, ADR-024; review.
 
 ## Parts
 
@@ -70,7 +72,7 @@ Sources: owner-decisions.md; design.md Part F; ADR-001, ADR-011, ADR-017, ADR-02
 | 2 | [02-architecture.md](02-architecture.md) | Architecture | Context, components, trust boundaries TB-1 to TB-8, runtime flows, interfaces, decision summary, technology, prototype port map | 0 | 0 |
 | 3 | [03-data-model.md](03-data-model.md) | Data model and storage | Stores, PostgreSQL schema, queue SQL, lease SQL, log stores, retention, migrations, backup | 10 | 4 |
 | 4 | [04-discovery-scheduling.md](04-discovery-scheduling.md) | Platforms, discovery, scheduling and queues | Platform adapter, App Sync, schedulers, webhooks, reasons, queues, dispatcher, task actions and task types, OSV `remediate` scheduler | 60 | 18 |
-| 5 | [05-execution.md](05-execution.md) | Job execution in Kata microVMs | Lifecycle, Pod and Secret, job image, job configuration, tokens, sizes, network, admission, status map, logs | 35 | 9 |
+| 5 | [05-execution.md](05-execution.md) | Job execution in Kata microVMs | Lifecycle, Pod and Secret, job image, job configuration, tokens, sizes, network, admission, status map, logs, configuration check job | 35 | 9 |
 | 6 | [06-depot.md](06-depot.md) | Depot: shared upstream cache and rate governance | Layers L1 to L3, trust domains, keys, TTLs, `depot-http`, rate governance, failure behavior, measurements | 4 | 1 |
 | 7 | [07-api-reporting-events.md](07-api-reporting-events.md) | APIs, reporting, package index and events | EE REST API, extension API, job API, reports, GraphQL, Merge Confidence pass-through, events, health | 76 | 14 |
 | 8 | [08-auth-rbac-ui.md](08-auth-rbac-ui.md) | Authentication, RBAC and Web UI | EE schemes, API keys, RBAC, OIDC sign-in, sessions, gateway mode, Web UI | 26 | 6 |
@@ -80,7 +82,7 @@ Sources: owner-decisions.md; design.md Part F; ADR-001, ADR-011, ADR-017, ADR-02
 | 12 | [12-h3xinfra-deployment.md](12-h3xinfra-deployment.md) | h3xinfra reference deployment | Terraform layer `35-plumbline`, Argo CD application, routes, Kata, monitoring, GitHub App, cut-over | 1 | 0 |
 | 13 | [13-testing-milestones.md](13-testing-milestones.md) | Testing, acceptance and milestones | Test levels and environments, test catalogue, acceptance criteria with the requirement matrix, milestones M0 to M7, cut-over acceptance, risk register | 0 | 0 |
 | A | [appendix-a-ee-parity.md](appendix-a-ee-parity.md) | EE parity map | All 254 EE rows, all 54 U-items, class C rows, features beyond parity | 8 | 0 |
-| B | [appendix-b-decisions.md](appendix-b-decisions.md) | Decision records | Decision log, owner decisions, defaults, full text of each ADR | 0 | 0 |
+| B | [appendix-b-decisions.md](appendix-b-decisions.md) | Decision records | Decision log, owner decisions, defaults, full text of each ADR, review resolutions | 0 | 0 |
 
 Each EE row and each U-item has exactly one owner section. The other sections refer to it. The totals are 254 EE rows and 54 U-items.
 
@@ -113,7 +115,7 @@ The text uses these marks from design.md Part 0:
 | --- | --- | --- |
 | EE-001 to EE-254 | Features of EE (r1 §1) | [Section A.2](appendix-a-ee-parity.md) |
 | U-01 to U-54 | EE behaviors that the sources do not document or that they document in two ways (r1 §3) | [Section A.3](appendix-a-ee-parity.md) |
-| ADR-001 to ADR-024 | Decision records | [Appendix B](appendix-b-decisions.md) |
+| ADR-001 to ADR-035 | Decision records. ADR-025 to ADR-034 are the review resolutions of 2026-11-28. ADR-035 has the M1 implementation decisions of 2026-11-29. | [Appendix B](appendix-b-decisions.md) |
 | OD-1 to OD-4 | Owner decisions of 2026-11-28 | This file (Owner decisions) and [Section B.2](appendix-b-decisions.md) |
 | Q1 to Q18 | Open questions of the owner and their defaults | [Section B.3](appendix-b-decisions.md) |
 | FR-`<AREA>`-nnn | Functional requirements | [Section 1.3](01-requirements.md) only |
@@ -121,9 +123,9 @@ The text uses these marks from design.md Part 0:
 | R1 to R10 | Requirements for all self-hosted options of coderpunch | Renovate spec Section 10.4 |
 | T1 to T14 | Measurements and tests of Kata job runs (r3 §7) | [Section 13.2](13-testing-milestones.md) (Section 13.2.2) |
 | V1 to V3, D1 to D4 | Tests of Valkey and `depot-http` (P3 §10.6) | Section 13.2 (Section 13.2.3) |
-| SP-nn, UT-nn, IT-nn, KT-nn, CT-nn, ET-nn, MT-nn, XT-nn, ST-nn, DT-nn, IN-nn | Test families: spikes, unit, integration, end-to-end on kind, conformance, end-to-end on h3xinfra, measurements, chaos, security, deployment checks and inspection checks. Section 13.1.1 gives the level of each family and the six verification levels of the column Verification of Section 1.3. Section 13.2.15 maps the rules that other sections name to their test IDs. | Section 13.2 only (Section 13.2.1) |
+| SP-nn, UT-nn, IT-nn, KT-nn, CT-nn, ET-nn, MT-nn, XT-nn, ST-nn, DT-nn, IN-nn | Test families: spikes, unit, integration, end-to-end on kind, conformance, end-to-end on h3xinfra, measurements, chaos, security, deployment checks and inspection checks. Section 13.1.1 gives the level of each family and the six verification levels of the column Verification of Section 1.3. Section 13.2.15 maps the rules that other sections name to their test IDs. The spikes SP-20 and SP-21 came from the review of 2026-11-28 (ADR-031). | Section 13.2 only (Section 13.2.1) |
 | CO-nn | Checks of the cut-over | [Section 13.5](13-testing-milestones.md) |
-| RISK-nn | Risks | [Section 13.6](13-testing-milestones.md) |
+| RISK-nn | Risks. RISK-24 came from the review of 2026-11-28. | [Section 13.6](13-testing-milestones.md) |
 | M0 to M7 | Milestones | [Section 13.4](13-testing-milestones.md) |
 | I-01 to I-10, E-01 to E-10 | Internal and external interfaces | [Section 2.5](02-architecture.md) |
 | TB-1 to TB-12 | Trust boundaries. TB-1 to TB-8 are in Section 2.3.1. TB-9 to TB-12 are in Section 11.2. | [Section 2.3](02-architecture.md), [Section 11.2](11-security.md) |
@@ -152,6 +154,7 @@ The keys r1 to r4, P1 to P3, J, design.md, ctx, owner-decisions.md and reconcile
 | ctx | `context.md`: the request, the environment and the constraints |
 | owner-decisions.md | `owner-decisions.md`: the owner decisions of 2026-11-28 (OD-1 to OD-4, and the defaults of the other questions) |
 | reconcile.md | `reconcile.md`: the list of the canonical values that make the parts agree (2026-11-28) |
+| review | The specification review of 2026-11-28. Its findings are in the context of ADR-025 to ADR-034 ([Appendix B](appendix-b-decisions.md)). |
 | Renovate spec Section N.M | [`docs/reference/renovate-specification/`](../reference/renovate-specification/README.md) in this repository. The design evidence (r1 to r4) uses the short form "Spec N.M" for the same sections. |
 | `renovate/<path>:L<n>` | Renovate OSS clone at `317eb0752dd7` |
 | `renovate-ce-ee/<path>:L<n>` | Mend documentation clone at `e0b0aba1cf7c` |
@@ -169,6 +172,21 @@ The keys r1 to r4, P1 to P3, J, design.md, ctx, owner-decisions.md and reconcile
 Each `##` subsection ends with one "Sources:" line. A fact without a source is a design decision (with its ADR or OD), an inference, a target, an initial value or "not measured".
 
 Sources: design.md Part 0; `.gitignore:L26`; ctx.
+
+## Build inputs outside this repository
+
+The build of Plumbline needs these inputs (ADR-028). The repository has only the Mend files. The other inputs are outside the repository.
+
+| Input | Where it is | Needed for | Rule |
+| --- | --- | --- | --- |
+| Mend OpenAPI file, the two GraphQL schema files, `package-api.md` and `events.md` | In this repository since Draft 0.2: `third_party/mend/`, copied from the public repository `renovate-ce-ee` at `e0b0aba1cf7c`, MIT license | Code generation and the conformance tests CT-04 and CT-06 | The file `SOURCE` gives the commit and the SHA-256 of each file. `tools/spec_check.py` compares the operation table of [Section 7.3](07-api-reporting-events.md) with the copy. |
+| Prototype `h3xcat/renovate-orchestrator` at `9a1b608` | Private repository of the owner | The port of [Section 2.8](02-architecture.md) | The owner gives the checkout for M0 (OD-1). |
+| Renovate OSS CLI at `317eb0752dd7` | Public repository `renovatebot/renovate` | The CLI facts that the specification cites by file and line | The job image pins the CLI release (ADR-007). |
+| `h3xinfra-private` and `h3xinfra-apps` | Private repositories of the owner | The reference deployment of [Section 12](12-h3xinfra-deployment.md) and the `h3x` tests | The owner applies each change. The product chart and its values are in [Section 10.9](10-operations.md). |
+| Style guide and `ste_check.py` | Repository `coderpunch/h3xinfra`, `docs/style/` | The language check of each changed file | Section "Language". |
+| Design evidence (r1 to r4, P1 to P3, J, design.md, ctx) | Local disk of the owner | The provenance of the facts | Not needed for the build. The "Sources:" lines cite it. |
+
+Sources: ADR-001, ADR-007, ADR-028; OD-1; review; ctx.
 
 ## How to trace a requirement to its tests
 
@@ -196,8 +214,10 @@ All files use ASD-STE100 Simplified Technical English. The rules are in `h3xinfr
 - Use one word for one meaning, as the glossary gives. For example, write "repository", "organization" and "pull request".
 - Names of APIs, headers, fields and products stay as they are.
 
-Code blocks, code spans, names, headings and quoted text are frozen text. Check each file with `python3 h3xinfra/docs/style/ste_check.py <file>`. A finding in a "Sources:" line or in a name can stay.
+Code blocks, code spans, names, headings and quoted text are frozen text. Check each file with `python3 h3xinfra/docs/style/ste_check.py <file>`. The checker is in the `h3xinfra` repository, not in this repository. A finding in a "Sources:" line or in a name can stay.
+
+The script `tools/spec_check.py` of this repository checks the structure: section references, links, IDs, "Sources:" lines and parity counts (ADR-028).
 
 Each reference to another part has the form "Section N.M". The first mention in a subsection links to the file of that part.
 
-Sources: `h3xinfra/docs/style/STYLE.md`; `h3xinfra/docs/style/ste_check.py`; ctx (owner preferences).
+Sources: `h3xinfra/docs/style/STYLE.md`; `h3xinfra/docs/style/ste_check.py`; `tools/spec_check.py`; ADR-028; ctx (owner preferences).

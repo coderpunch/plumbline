@@ -1,0 +1,124 @@
+# The chart defaults with the required values and the configuration file of
+# Spec 12.10 inline (the test copy of internal/config/testdata), so the
+# schema of the key config and the ConfigMap render are tested. "off" is
+# quoted: Helm reads values as YAML 1.1, where a bare off is a boolean.
+image:
+  tag: 0.1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+caConfigMap: plumbline-ca
+# Spec 12.10 is the M1 file: the depot is off (Spec 13.4.3).
+depotKv: {enabled: false}
+depotHttp: {enabled: false}
+config:
+  # Spec 12.10 with the placeholders replaced by test values.
+  schemaVersion: 1
+  platform:
+    type: github
+    endpoint: https://api.github.com/
+  github:
+    appId: 123456          # Q13 placeholder name
+  timeZone: UTC                                       # U-04
+  sync:
+    cron: "0 0,4,8,12,16,20 * * *"                    # EE default
+    forkProcessing: ""
+  schedulers:
+    hot: "0 * * * *"                                  # EE default
+    cold: "5 * * * *"                                 # hourly (Renovate spec Section 10.4 R7, ADR-021)
+    capped: "20 0 * * 0"                              # EE default
+    all: "30 0 1 * *"                                 # EE default
+    remediate:
+      enabled: true                                   # Q5 default
+      minSeverity: HIGH                               # Q5 default; the severity values of Section 9.2
+  webhook:
+    debounce: 10s                                     # initial (ADR-004)
+  tenants:
+    - id: coderpunch
+      orgs: [coderpunch]
+      trustTier: trusted                              # Q6 default
+      maxConcurrentJobs: 2                            # Q16 default
+      hostRulesFile: /etc/plumbline/secrets/tenants/coderpunch/host-rules.json   # GHCR read-only token (Q8)
+      mergeConfidence: false                          # OD-4: no Mend key yet
+  queues:
+    - {name: canary, description: "New job image digests first", locked: true}
+    - {name: dryrun, description: "Dry runs before a cut-over", locked: true}
+    - {name: dryrun-nodepot, description: "Dry runs without the depot (cycle Z)", locked: true}
+  assignments:
+    repos:
+      coderpunch/warren: canary
+      # Stage 2 of Section 12.9: one line for each repository that has not moved, for example
+      # coderpunch/h3xinfra-apps: dryrun
+  pools:
+    - name: default
+      queues: [main]                                  # not [all]: see the difference table below
+      class: m
+      image: ghcr.io/coderpunch/plumbline-job:45.3.2@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      maxConcurrentJobs: 6
+      jobTimeoutMinutes: 50                           # Q9: maximum; M0 and M1 measure the run times
+      depot:
+        kv: rw
+        http: true
+        state: true
+        mergeConfidence: false
+      egress: public443                               # Q7 default
+    - name: canary
+      queues: [canary]
+      class: m
+      maxConcurrentJobs: 1
+      image: ghcr.io/coderpunch/plumbline-job:45.3.2@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef   # equal to default between updates
+      jobTimeoutMinutes: 50
+      egress: public443
+    - name: measure
+      queues: [dryrun]
+      class: m
+      maxConcurrentJobs: 1                            # one job at a time (Section 6.10)
+      image: ghcr.io/coderpunch/plumbline-job:45.3.2@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      jobTimeoutMinutes: 50
+      dryRun: full                                    # pool key of Section 9.2 (Section 12.9.3)
+      egress: public443
+    - name: measure-nodepot
+      queues: [dryrun-nodepot]
+      class: m
+      maxConcurrentJobs: 1
+      image: ghcr.io/coderpunch/plumbline-job:45.3.2@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      jobTimeoutMinutes: 50
+      dryRun: full
+      depot: {kv: "off", http: false, state: false}
+      egress: public443
+  rateLimits:
+    github:
+      monitoringEnabled: true
+      holdEnabled: true
+      lowPercent: 10                                  # default
+      measurePerJob: false                            # true only during the cycles of MT-08
+  limits:
+    clusterMaxJobs: 6                                 # Q16 default
+    perNodeMaxJobs: 2                                 # Q16 default
+    tenantStartsPerMinute: 2                          # Q16 default
+    defaultClass: m
+  depot:
+    mergeConfidence:
+      enabled: false                                  # OD-4: off until the owner adds a Mend key
+  api:
+    enabled: true
+    enableSystem: true
+    enableJobs: true
+    enableReporting: true
+    betaPackagesEnabled: true
+    enablePrometheusMetrics: false                    # EE path GET /metrics on port 8080 stays off; port 9090 serves the metrics (Section 7.1)
+    enableExtension: true
+    compatMode: strict                                # OD-3
+    serverSecretFile: /etc/plumbline/secrets/api/server-secret
+  rbac:
+    enabled: true                                     # U-45: the coderpunch values turn RBAC on
+    oidcGroups:
+      k8s-admins: admin
+  ui:
+    signInModes: [gateway]                            # Q15 default
+    publicUrl: https://plumbline.app.h3x.cat
+    gateway:
+      idTokenHeader: X-Oidc-Id-Token
+      issuerUrl: https://auth.app.h3x.cat/realms/h3xinfra
+      audience: plumbline
+  events:
+    sinks: []                                         # Q17 default: none; Loki reads stdout
+  logStore:
+    type: postgres

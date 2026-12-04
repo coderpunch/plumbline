@@ -1,0 +1,30 @@
+# Release plumbline in plumbline-system: the controller only (the shape of
+# charts/plumbline/ci/h3xinfra-controller-values.yaml). setup.sh adds
+# image.tag and the values `config` (config.yaml.tmpl).
+fullnameOverride: plumbline
+caConfigMap: plumbline-ca
+networkPolicies:
+  # The chart renders CiliumNetworkPolicies; kind has no Cilium.
+  enabled: false
+controller:
+  enabled: true
+  replicas: 2                        # one leader and one standby (KT-07)
+  # The node without Kata (cluster.yaml; Spec 5.12.1).
+  nodeSelector: {node-role.kubernetes.io/control-plane: ""}
+  resources:
+    requests: {cpu: 50m, memory: 128Mi, ephemeral-storage: 64Mi}
+    limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 256Mi}
+  secretMounts:
+    githubAppKey: plumbline-github-app
+    pgpass: plumbline-pgpass-controller
+    tenants:
+      kt: plumbline-tenant-kt
+  env:
+    # Trust the test CA for the fake GitHub API and the fake registry
+    # ghcr.io, in addition to the system CAs (Spec 9.2, EE-208).
+    PLUMBLINE_CLIENT_HTTPS_CONFIG: '{"ca":"file:///etc/plumbline/ca/ca.crt"}'
+  dispatchEnabled: true
+api: {enabled: false}
+webhook: {enabled: false}
+depotKv: {enabled: false}
+depotHttp: {enabled: false}

@@ -1,6 +1,6 @@
 # Appendix B. Decision records
 
-This appendix gives the full text of each architecture decision record (ADR) of Plumbline. It also gives the decision log, the four owner decisions of 2026-11-28 and the defaults for the other open questions. [Section 2.6](02-architecture.md) gives a summary of each decision.
+This appendix gives the full text of each architecture decision record (ADR) of Plumbline. It also gives the decision log, the four owner decisions of 2026-11-28, the defaults for the other open questions, the review resolutions ADR-025 to ADR-034 and the M1 implementation decisions (ADR-035). [Section 2.6](02-architecture.md) gives a summary of each decision.
 
 Each record has five parts: Status, Context, Decision, Alternatives and Consequences. "Design decision" marks a choice of the design. "(Inference.)" marks a conclusion that no source states. "Initial" marks a start value to tune. "Not measured" marks a number that no source gives.
 
@@ -32,10 +32,23 @@ Each record has five parts: Status, Context, Decision, Alternatives and Conseque
 | ADR-022 | Status mapping, retries and cancel | Accepted | 2026-11-28 | — | [Section 5.9](05-execution.md), [Section 5.10](05-execution.md) |
 | ADR-023 | Logs | Accepted | 2026-11-28 | — | [Section 5.11](05-execution.md), [Section 3.5](03-data-model.md) |
 | ADR-024 | Merge Confidence pass-through | Accepted | 2026-11-28 | OD-4 (new record) | [Section 7.8](07-api-reporting-events.md), [Section 6.12](06-depot.md) |
+| ADR-025 | Configuration check job | Accepted (review default) | 2026-11-28 | — | [Section 5.16](05-execution.md), [Section 9.5](09-configuration.md) |
+| ADR-026 | Dispatch refusals, system stops, retries and outcome flags | Accepted (review default) | 2026-11-28 | — | [Section 4.9](04-discovery-scheduling.md), [Section 5.10](05-execution.md) |
+| ADR-027 | Product chart, job-namespace objects and the CA of the jobs | Accepted (review default; long-term option of 2026-11-29) | 2026-11-29 | — | [Section 10.9](10-operations.md), [Section 5.3](05-execution.md) |
+| ADR-028 | Build inputs in the repository | Accepted (review default) | 2026-11-28 | — | [Section 2.8](02-architecture.md), [Section 7.11](07-api-reporting-events.md) |
+| ADR-029 | Webhook intake stores the raw body | Accepted (review default) | 2026-11-28 | — | [Section 3.2](03-data-model.md), [Section 4.5](04-discovery-scheduling.md) |
+| ADR-030 | Listener timeouts and `depot-http` request rules | Accepted (review default) | 2026-11-28 | — | [Section 7.1](07-api-reporting-events.md), [Section 6.6](06-depot.md) |
+| ADR-031 | Acceptance rule and milestone corrections | Accepted (review default) | 2026-11-28 | — | [Section 13.3](13-testing-milestones.md), [Section 13.4](13-testing-milestones.md) |
+| ADR-032 | GitLab and Bitbucket Data Center: organizations, event maps and job credential | Accepted (review default; long-term option of 2026-11-29) | 2026-11-29 | OD-2 | [Section 4.1](04-discovery-scheduling.md), [Section 4.5](04-discovery-scheduling.md) |
+| ADR-033 | Parity corrections | Accepted (review default) | 2026-11-28 | — | [Appendix A](appendix-a-ee-parity.md), [Section 9.9](09-configuration.md) |
+| ADR-034 | Security and access corrections | Accepted (review default; long-term option of 2026-11-29) | 2026-11-29 | — | [Section 11.5](11-security.md), [Section 8.4](08-auth-rbac-ui.md) |
+| ADR-035 | M1 implementation decisions | Accepted | 2026-11-29 | — | [Section 5.3](05-execution.md), [Section 10.5](10-operations.md), [Section 13.1](13-testing-milestones.md) |
+
+ADR-025 to ADR-034 record the resolutions of the specification review of 2026-11-28. Their status "Accepted (review default)" means that the owner did not confirm them yet. The owner can change each of them. On 2026-11-29, the owner asked for the long-term option in each decision. Six decisions changed: the CA of the job image and the update strategy (ADR-027), the job credential on GitLab and Bitbucket Data Center (ADR-032), and the workflow rule, the UI role and the RBAC failure status (ADR-034).
 
 A change of a decision gets a new record, or a status change in this table with the date and the reason. The status "Superseded by ADR-nnn" then replaces "Accepted".
 
-Sources: design.md Part A, Part E, Part F; owner-decisions.md; OD-1 to OD-4.
+Sources: design.md Part A, Part E, Part F; owner-decisions.md; OD-1 to OD-4; review.
 
 ## B.2 Owner decisions of 2026-11-28
 
@@ -217,8 +230,8 @@ Sources: r3 §4, §5.1 to §5.5, §5.10, §6; P1 §4.6; P2 §5.1 to §5.3; P3 §
 - **Context.** The default (slim) Renovate image is approximately 6.7 times smaller than the full image (r3 §4.3). The depot uses TLS with an internal CA. Containerbase wants the CA in the image store, not a mount over `/etc/ssl/certs` (r2 §8.8). The owner already builds and attests `ghcr.io/coderpunch/h3xinfra-runner` (ctx). The prototype puts the server and the CLI in one image on `renovate/renovate:43-full` (prototype:Dockerfile:L12, L27).
 - **Decision.**
   - The job image is `ghcr.io/coderpunch/plumbline-job:<renovate-version>`, `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>` (slim, `binarySource=install`). It adds these items:
-    - The internal CA with `update-ca-certificates` at build time. The CA issuer is the new cert-manager CA issuer of layer `35-plumbline` (Q14 default).
-    - The wrapper `/usr/local/bin/plumbline-job`.
+    - No CA of a deployment. ADR-027 changed this item on 2026-11-29: the internal CA comes to each job at run time. The CA issuer is the new cert-manager CA issuer of layer `35-plumbline` (Q14 default).
+    - The wrapper `/usr/local/sbin/plumbline-job`.
     - `ENV RENOVATE_X_EXEC_GPID_HANDLE=true` (EE-072, `renovate/lib/util/exec/common.ts:L263`) and `NODE_EXTRA_CA_CERTS`.
     - OCI labels for the Renovate version and the Plumbline release.
   - The job image is linux/amd64 only. The ARC Kata runners build and attest it (P2 §5.4, P3 §5.5).
@@ -456,7 +469,7 @@ Sources: P2 §1.1, §4.7, Appendix B; P1 §3.2, §3.3, §9.4; r1 EE-228, EE-236,
   - The port contains the GHE.com and GHES token mint code of the prototype. The acceptance tests for GHE.com and GHES are in M7 (OD-2).
   - Platforms beyond EE (Gitea, Forgejo, Bitbucket Cloud) are out of scope.
 - **Alternatives.** All EE platforms in the first release: this delays the cut-over of the 8 GitHub.com repositories. (Inference.)
-- **Consequences.** On GitLab and Bitbucket Data Center, the EE credential is a long-lived bot token. This token then enters each VM. M7 must check short-lived, project-scoped tokens on those platforms before its release. (Inference; open technical item.)
+- **Consequences.** On GitLab and Bitbucket Data Center, the EE credential is a long-lived bot token. ADR-032 makes a short-lived token for one project the default on those platforms. The bot token enters a VM only with the explicit setting `bot-token`. M7 tests both.
 
 Sources: OD-2; r1 EE-001 to EE-010, §6 Q3; P1 §12; P2 §12; P3 §2.3; prototype:internal/config/config.go:L152-L172; prototype:internal/ghapp/ghapp.go:L1-L4.
 
@@ -469,12 +482,13 @@ Sources: OD-2; r1 EE-001 to EE-010, §6 Q3; P1 §12; P2 §12; P3 §2.3; prototyp
   - `THIRD_PARTY_NOTICES.md` contains the MIT texts of mogenius and of the Mend OpenAPI and GraphQL files. Generated code keeps the source notice. The prototype code needs no entry (OD-1). [Section 2.8](02-architecture.md) gives the content.
   - The CLI runs as a separate program in the job image. The server never imports, links or bundles Renovate code.
   - Configuration checks use the published JSON schema as data, and the validator program inside a job.
+  - The server embeds only a minimal derived extract of `renovate-global-schema.json`, not the full generated file: the JSON types and the enum of each option. A generator script in `tools/` makes it from the pinned job base image. CI makes it again and fails on a difference. The same script also writes `cli-names-extract.json`, which holds the datasource names (keys of `dist/modules/datasource/api.js`) and the converted `RENOVATE_X_*` names. The datasource names of the pinned CLI come from that extract ([Section 10.4.1](10-operations.md)). `THIRD_PARTY_NOTICES.md` names the source, the CLI version and the license of the extract ([Section 9.5](09-configuration.md)). This rule came from the M1 integration on 2026-11-30. (Design decision.)
   - The derived job image redistributes AGPL software without changes. It keeps the upstream license files, points `org.opencontainers.image.source` to the upstream source, and the Plumbline repository publishes the Dockerfile.
   - If Plumbline ever needs a Renovate patch, publish the patch under AGPL-3.0.
 - **Alternatives.** Apache-2.0 (patent grant). AGPL-3.0 (the same license as the CLI).
 - **Consequences.** The MIT license is the same as the public h3xinfra repository and the reused mogenius code.
 
-Sources: ctx (licensing facts); r4 §6.2, §7; P2 §13.1 K11; OD-1; Q11; h3xinfra/LICENSE:L1.
+Sources: ctx (licensing facts); r4 §6.2, §7; P2 §13.1 K11; OD-1; Q11; h3xinfra/LICENSE:L1; M1 integration of 2026-11-30 (owner records).
 
 ## B.22 ADR-019 Naming
 
@@ -679,3 +693,236 @@ Sources: r3 §5.12; P1 §5.10; P2 §5.12; P3 §5.10; r1 EE-097 to EE-102, U-26, 
   - Any job VM can send requests to Mend through the pass-through. The network policy, the path rules and the budget bound this.
 
 Sources: OD-4; r1 EE-223 to EE-227, U-36, U-50; Renovate spec Section 5.12; renovate/lib/util/merge-confidence/index.ts:L24-L51, L74-L87, L111-L126, L158-L216, L230-L254, L271-L298; renovate/lib/util/merge-confidence/schema.ts:L3-L5; renovate/lib/util/http/auth.ts:L26-L67; renovate/lib/config/options/index.ts:L163-L182; renovate/lib/config/presets/internal/merge-confidence.preset.ts:L3-L11; ADR-009, ADR-013, ADR-020.
+
+## B.28 ADR-025 Configuration check job
+
+- **Status.** Accepted (review default), 2026-11-28. The owner can change it.
+- **Context.**
+  - ADR-002 and ADR-018 put the semantic check of the Renovate configuration into a Kata job of mode `validate`. The dispatch gate `config-check` depends on it ([Section 4.9](04-discovery-scheduling.md)).
+  - The review of 2026-11-28 found no specification of this job. The table `job` needs a repository, the wrapper runs only the CLI, and no store keeps the result.
+- **Decision.** [Section 5.16](05-execution.md) gives the full contract.
+  - The check is not a row of the table `job`. The table `pool_check` keeps one row for each pool and configuration checksum ([Section 3.2](03-data-model.md)).
+  - The checksum is the SHA-256 of the pool name, the merged pool configuration as canonical JSON (RFC 8785), and the job image reference of the pool. A restart with the same checksum and a `passed` row starts no new check.
+  - A `failed` row stays until the checksum changes. An `error` row starts again at a controller start.
+  - The controller starts one bare Kata Pod `plumbline-validate-<checksum prefix>` with the label `plumbline.h3x.cat/kind: validate`. The Pod has no token, no host rules and no network egress.
+  - The wrapper branch `PLUMBLINE_MODE=validate` runs `renovate-config-validator --strict` on the mounted configuration. The exit code and the termination message give the result.
+  - Exit code 0 gives `passed`. Exit code 1 gives `failed`. Each other end of a Pod that ran gives `error` and a retry after 1, 5 and 15 minutes (initial).
+  - A quota refusal at the create of the Pod is not an error. The row stays `pending`, and the controller tries again every 30 s (initial).
+  - The cleanup keeps the newest 10 rows of each pool. It also keeps each row in `pending` or `running` and each row of a checksum that a pool uses.
+  - The gate `config-check` is open only for `passed`. The states `failed` and `error` hold the pool and raise an alert ([Section 10.5](10-operations.md)).
+  - The admission policy `plumbline-job-pods` has a second allowed Pod shape for the label `kind: validate`. It stays one policy object ([Section 5.8](05-execution.md)).
+- **Alternatives.** A row of the table `job` with a mode column: rejected, because each job rule then needs an exception. A check in the server process: rejected by ADR-018.
+- **Consequences.** A pool does not dispatch while the check infrastructure fails. The alert shows this state. The job namespace needs one more network policy and one more admission shape.
+
+Sources: review (Section 4.9, Section 5.4, Section 9.5); ADR-002, ADR-016, ADR-018; Renovate spec Section 3.8.
+
+## B.29 ADR-026 Dispatch refusals, system stops, retries and outcome flags
+
+- **Status.** Accepted (review default), 2026-11-28. The owner can change it.
+- **Context.** The review found these open cases between Section 4 and Section 5:
+  - A Pod create that the quota refuses had two different results.
+  - A suspend or a removal must stop active jobs, but no cancel path existed for the system.
+  - An installation whose account is in no tenant made App Sync fail.
+  - A retry used the Secret name of the last attempt before the garbage collector removed that Secret.
+  - The status classifier made flags that no column kept.
+- **Decision.**
+  - The controller knows a quota refusal by the answer `403` with the text `exceeded quota`. (Inference. A test of M1 confirms it.)
+  - A quota refusal, or an API server that is not available, releases the claim. The row goes back to `pending`, and `attempts` goes down by one ([Section 3.3](03-data-model.md)). The gate `quota` or `kube-api` then closes ([Section 4.9](04-discovery-scheduling.md)).
+  - An admission denial or an invalid object stays an `infra-failure` with the alert `PlumblineJobPodCreateDenied`, because it shows a Plumbline bug. The metric `plumbline_dispatch_total` has the result `released` for a released claim.
+  - The table `job_cancel` has a column `reason` with the values `user`, `suspend` and `removed`. App Sync writes a row for each active job of a suspended or removed organization or repository. The outcome is `cancelled`, without a retry ([Section 5.10](05-execution.md)).
+  - A purge changes only `pending` rows. Adoption handles an active row without a Pod.
+  - App Sync skips an installation whose account is in no tenant. It logs a warning and sets a gauge. The inbox map ignores the webhooks of that installation.
+  - A release for the quota moves `not_before` of the entry 30 s ahead (initial), so one entry cannot loop between claim and release.
+  - A release deletes the `job_attempt` row of the released attempt and revokes its token row. If a follow-up entry waits for the same repository, the release uses case B of the retry with the outcome `infra-failure`.
+  - Before a retry, the controller deletes the Pod and the Secret and waits until both are gone.
+  - The controller flushes the stdout of one job at most one time each second (initial). This bounds the number of fenced transactions (RISK-24).
+  - The task insert of a scheduler fire does nothing if a task with the same key waits.
+  - The columns `job_attempt.flags` and `job_history.flags` keep the flags of the classifier. The extension API shows them, and a counter counts them.
+  - The redelivery of failed webhook deliveries keeps its position in `platform.redelivery_after` and compares deliveries by their GUID ([Section 4.2](04-discovery-scheduling.md)).
+- **Alternatives.** A quota refusal as a final failure: rejected, because a full quota is a normal state. A default tenant for unknown installations: rejected, because any GitHub account can install a public App.
+- **Consequences.** A released claim does not use an attempt. A job that the quota refuses many times stays `pending`, and the gate metric shows it.
+
+Sources: review (Section 4.2, Section 4.3, Section 4.9, Section 5.1, Section 5.9, Section 5.10); ADR-004, ADR-006, ADR-022.
+
+## B.30 ADR-027 Product chart, job-namespace objects and the CA of the jobs
+
+- **Status.** Accepted (review default), 2026-11-28. The owner can change it.
+- **Context.**
+  - Only the h3xinfra examples of Section 12 named the chart values. The objects of the job namespace were only in a private Terraform layer, but the product tests on kind need them.
+  - The job image copied a certificate file of one deployment.
+  - Two controller replicas with a required anti-affinity on two nodes cannot make a rolling update with a surge Pod.
+  - `plumbline-api` must reach each `depot-http` replica, but only a load-balanced Service existed.
+- **Decision.**
+  - [Section 10.9](10-operations.md) gives a reference of all chart values with type, default and meaning. It is the source of `values.schema.json`. It also gives the panels of the Grafana dashboard.
+  - The PrometheusRule `plumbline` has the alerts and the rule groups `plumbline-depot` and `plumbline-job-resources` ([Section 10.4](10-operations.md)).
+  - The product repository has a second chart, `plumbline-job-namespace`. It has the admission policy, the ResourceQuota, the PriorityClass, the RBAC objects and the network policies of the job namespace.
+  - The two charts have the same version. The second chart does not make the namespace.
+  - The kind tests install both charts. On h3xinfra, Terraform layer `35-plumbline` applies the rendered output of the second chart. Thus the ownership split of ADR-020 stays.
+  - The chart value `controller.strategy` gives the update strategy of the controller Deployment. Its default is the Kubernetes default. A deployment with a required anti-affinity and only as many controller nodes as replicas must set `maxSurge: 0` and `maxUnavailable: 1`. h3xinfra sets these values.
+  - The chart has the headless Service `depot-http-headless` with `publishNotReadyAddresses: true`. The key `depot.http.replicaService` names it. The expected replicas are the ordinals of the StatefulSet up to the key `depot.http.replicas`, so a replica that is down counts as failed. The API and the controller find each replica through it ([Section 6.6](06-depot.md)).
+  - The job image has no CA of a deployment. The controller writes its internal CA into each job Secret as the key `ca.crt`. The wrapper adds it to a CA bundle and sets the trust variables before the first connection ([Section 5.3](05-execution.md)).
+  - Tests show that each client that connects to an internal host accepts the run-time CA. If a client does not, a new image release adds the setting of that client to the wrapper.
+- **Alternatives.** The CA in the image at build time, with a fingerprint label: the review default of 2026-11-28. The owner changed it on 2026-11-29, because each deployment then needs its own job image. One chart with all objects: rejected, because the Argo CD application must not own cluster-wide policy (ADR-020). A fixed `maxSurge: 0` in the chart: changed, because it comes from the node count of one deployment.
+- **Consequences.** One job image works for each deployment, and a change of the internal CA needs no image build. Only the wrapper knows the trust settings, so a new client in the image needs a check. On h3xinfra, one controller replica runs during an update.
+
+Sources: review (Section 5.3, Section 6.6, Section 10.7, Section 10.9, Section 12.2, Section 12.4); ADR-007, ADR-016, ADR-020.
+
+## B.31 ADR-028 Build inputs in the repository
+
+- **Status.** Accepted (review default), 2026-11-28. The owner can change it.
+- **Context.**
+  - The generators and the conformance tests read the Mend OpenAPI file and the two GraphQL schema files. The specification cited them by line number, but the repository did not have them.
+  - Section 2.8 and Section 4.5 cited code of the prototype and of mogenius for behavior that the specification did not write out.
+  - The scripts that checked the traces were only on the local disk of the owner.
+- **Decision.**
+  - The repository keeps a copy of these Mend files from `renovate-ce-ee` at `e0b0aba1cf7c` in `third_party/mend/`: `openapi-enterprise.yaml`, `packages.graphql`, `repository-packages.graphql`, `package-api.md`, `events.md` and the MIT `LICENSE`.
+  - The file `third_party/mend/SOURCE` gives the commit and the SHA-256 of each file. The generators and the tests read only these copies. The copy is in the repository since Draft 0.2.
+  - The contract of the extension API is the file `api/plumbline-v1.yaml`. The tables of [Section 7.4](07-api-reporting-events.md) are its content.
+  - [Section 4.5](04-discovery-scheduling.md) writes out the Renovate marker and the built-in package file patterns. The port of the prototype compares the pattern list and records each difference in a new ADR.
+  - The prototype checkout of the owner is a build input of M0 (OD-1). The specification README lists all build inputs that are not in the repository.
+  - The script `tools/spec_check.py` checks the section references, the links, the IDs and the "Sources:" lines of the specification. It also compares the 35 rows of the operation table with the copy of the OpenAPI file: method, path, operation ID and line.
+- **Alternatives.** A download of the Mend files in each build: rejected, because a build must not depend on a file that can change or disappear.
+- **Consequences.** `THIRD_PARTY_NOTICES.md` covers the copied files (ADR-018). An update of the EE baseline is a visible change of `third_party/mend/`.
+
+Sources: review (Section 2.8, Section 4.5, Section 7.3, Section 7.4, Section 7.7, Section 7.11); OD-1, OD-3; ADR-001, ADR-011, ADR-018.
+
+## B.32 ADR-029 Webhook intake stores the raw body
+
+- **Status.** Accepted (review default), 2026-11-28. The owner can change it.
+- **Context.**
+  - Section 2 said that `plumbline-webhook` does not parse the body. Section 4 and the schema made it read the field `action` and store the body as `jsonb`.
+  - PostgreSQL `jsonb` refuses the escape `\u0000` and does not keep the signed bytes. One such delivery fails at each redelivery.
+- **Decision.**
+  - `plumbline-webhook` checks the headers, the size and the signature. It does not parse the body.
+  - The column `webhook_inbox.body` has the type `bytea` and holds the signed bytes. The inbox worker of `plumbline-api` parses the body and sets `action` ([Section 4.5](04-discovery-scheduling.md)).
+  - A body that is not a JSON object gets the result `ignored` with the error `invalid-json`.
+- **Alternatives.** A parse in the webhook role: rejected, because the role that faces the internet then handles untrusted JSON (ADR-013).
+- **Consequences.** The inbox has no SQL access to body fields. No statement of the specification needs it.
+
+Sources: review (Section 2.2, Section 2.3, Section 3.2, Section 4.5); ADR-013.
+
+## B.33 ADR-030 Listener timeouts and `depot-http` request rules
+
+- **Status.** Accepted (review default), 2026-11-28. The owner can change it.
+- **Context.**
+  - One write timeout of 30 s applied to each listener of each role. `depot-http` stores an object of up to 1 GiB before it answers, and a request can wait 30 s in a queue.
+  - Three statements about credentials in `depot-http` requests did not agree.
+  - The single-flight rule did not say what a waiter gets when the answer of the leader is not stored.
+- **Decision.**
+  - [Section 7.1](07-api-reporting-events.md) gives the timeouts for each role. `plumbline-webhook` keeps the values of the prototype. `plumbline-api` sets a write limit in each handler. `depot-http` has a write limit that moves forward at each write.
+  - `depot-http` never sends a credential upstream. A request with `Authorization`, `Cookie`, `Proxy-Authorization` or `Private-Token` gets `400` with the code `credentials-not-allowed` ([Section 6.6](06-depot.md)).
+  - If the answer of the leader is not stored, each waiter makes its own upstream request under the host budget. The key gets the mark `uncacheable` and skips single flight for 60 s (initial).
+  - The release allowlist of the mirror has four hosts: three tool hosts and the host of the OSV export for the `remediate` scan.
+  - A purge or a statistics call goes to each replica. If one replica fails, the answer is `502` with the code `depot-partial` and the result of each replica.
+  - The gate that closes dispatch for a failed depot closes only when all replicas fail.
+- **Alternatives.** A relay of the credential without a store: rejected, because the depot then sends a job credential from its own address.
+- **Consequences.** A job that needs a credential for a host must reach that host directly. The mirror serves only anonymous data.
+
+Sources: review (Section 6.2, Section 6.6, Section 6.9, Section 7.1); ADR-009, ADR-013.
+
+## B.34 ADR-031 Acceptance rule and milestone corrections
+
+- **Status.** Accepted (review default), 2026-11-28. The owner can change it.
+- **Context.**
+  - 38 requirements listed a test of a later milestone, but the acceptance rule needed each listed test to pass.
+  - The exit of M3 needed all 35 EE operations, but M5 delivers five of them.
+  - FR-OPS-012 needed job memory and CPU values at M1, but no trusted source existed in version 1.
+- **Decision.** [Section 13.3](13-testing-milestones.md) and [Section 13.4](13-testing-milestones.md) give the details.
+  - The owner accepts a requirement at its milestone when each listed test of that milestone or of an earlier milestone passes.
+  - A listed test of a later milestone must pass at its own milestone. If it fails there, the requirement is open again.
+  - The conformance test covers the 30 operations of M3 at the exit of M3, and all 35 operations at the exit of M5. FR-API-001 is accepted at M5.
+  - FR-OPS-012 uses the kubelet series of the Pod sandbox for CPU and memory. Its milestone is M2, after test T8.
+  - FR-OPS-013 to FR-OPS-015, FR-JOBCFG-008 and test UT-22 move from M6 to M4, because EE-210 needs the TLS options in M4. Spike SP-17 moves to M2.
+  - Each requirement must have one or more tests that are due at its milestone or earlier. The check of Section 13.3 proves it.
+  - The spikes SP-20 and SP-21 and the risk RISK-24 are new ([Section 13.2](13-testing-milestones.md), [Section 13.6](13-testing-milestones.md)).
+  - If test T1 fails, a new ADR and a design task for a warm pool come before the exit of M1. The estimate does not contain this task.
+- **Alternatives.** A move of each requirement to the milestone of its last test: rejected. Most later tests are chaos tests and measurements of a function that works earlier.
+- **Consequences.** The count of accepted requirements of a milestone can go down at a later milestone.
+
+Sources: review (Section 13.3, Section 13.4); ADR-011; OD-3.
+
+## B.35 ADR-032 GitLab and Bitbucket Data Center: organizations, event maps and job credential
+
+- **Status.** Accepted (review default), 2026-11-28. The owner can change it. The work is in M7 (OD-2).
+- **Context.** Section 4 gave only two short tables for these platforms. The event maps were open, the organization model was not defined, and the job credential was "not decided".
+- **Decision.**
+  - On GitLab, an organization is the full group path of a repository. On Bitbucket Data Center, it is the project key (Renovate spec Section 6.5, Section 7.5).
+  - [Section 4.1](04-discovery-scheduling.md), [Section 4.2](04-discovery-scheduling.md) and [Section 4.5](04-discovery-scheduling.md) give the discovery steps and the event maps of the two platforms.
+  - The default job credential is a short-lived token for the one project of the job. The controller makes it for each job and revokes it at the job end. The key `jobCredential` of the platform connection has the default `project-token` ([Section 9.2](09-configuration.md)).
+  - The value `bot-token` gives the job the token of the bot user, as in EE. It is an explicit setting. Plumbline does not fall back to it by itself.
+  - Plumbline maps only the event set of EE. Thus some job reasons of GitHub have no source on these platforms. Personal projects of Bitbucket Data Center are not organizations.
+  - The API paths and the payload fields of the two platforms come from the public platform documentation. (Inference. The tests IT-26 and ET-17 confirm them in M7.)
+  - The EE paths accept an organization value with `/` in the percent-encoded form ([Section 7.2](07-api-reporting-events.md)).
+- **Alternatives.** The bot user token as the default: the review default of 2026-11-28. The owner changed it on 2026-11-29, because it breaks the rule that a job credential works for one repository only (NFR-SEC-003).
+- **Consequences.** The bot user needs a role that can make project tokens, and not each instance or product tier allows them. With `bot-token`, a job VM holds a token that can reach each repository of the bot user. [Section 11.7](11-security.md) records this residual risk for that setting only.
+
+Sources: review (Section 4.1, Section 4.5); OD-2; ADR-008, ADR-017; Renovate spec Section 6.4, Section 6.5.
+
+## B.36 ADR-033 Parity corrections
+
+- **Status.** Accepted (review default), 2026-11-28. The owner can change it.
+- **Context.** A comparison with the Renovate specification found rows with the treatment "covered" where Plumbline changes an EE contract or a default.
+- **Decision.**
+  - EE-003, EE-071, EE-208, EE-238 and EE-241 are `partial`. [Appendix A](appendix-a-ee-parity.md) gives each limit: one form of the App key, job VMs on amd64 only, a subset of the HTTPS client options and a closed set of pool keys.
+  - EE-201 to EE-205 are `substitute`: recording rules give the EE metric names ([Section 10.4](10-operations.md)).
+  - [Section 9.9](09-configuration.md) lists each default that is different from the EE default.
+  - `/health` is on the public listeners of `plumbline-api` and `plumbline-webhook`.
+  - A raw Kafka record has the field `org`, as in EE.
+  - `RENOVATE_NODE_ARGS` is a legal key of `pools[].env`. The wrapper sets `HOME` to `/tmp/home` in the writable volume.
+  - Section 4.11 lists the functions of Mend Remediate that the OSV substitute does not have.
+  - [Section 1.5](01-requirements.md) names job VMs on arm64 and free Pod settings of a pool as out of scope.
+- **Alternatives.** Job VMs on arm64: not possible on h3xinfra, because Kata runs only on the amd64 nodes.
+- **Consequences.** The parity counts are 193 covered, 13 partial and 31 substitute rows.
+
+Sources: review (Appendix A); Renovate spec Section 6, Section 7, Section 9, Appendix C; ADR-006, ADR-011.
+
+## B.37 ADR-034 Security and access corrections
+
+- **Status.** Accepted (review default), 2026-11-28. The owner can change it.
+- **Context.** The review found these items in Section 8 and Section 11:
+  - The ruleset that requires `ci-ok` does not stop a job token that has write access to workflows.
+  - No check verified the attestation of the controller image and of the job image at deploy time.
+  - Five secrets had no change procedure.
+  - The GitHub permission lookup had no rule for errors, for pages and for public repositories.
+  - The default CSP stopped the redirect of the sign-out to the identity provider.
+- **Decision.**
+  - Each repository that Plumbline serves must have a ruleset that requires a pull request and a review from the code owners. The owner is the code owner of `/.github/workflows/` and of the `CODEOWNERS` file. The Plumbline App is not a code owner and not a bypass actor ([Section 11.5](11-security.md), [Section 12.8](12-h3xinfra-deployment.md)).
+  - Thus a pull request that changes a workflow file waits for an approval of the owner. Other pull requests automerge as before. Spike SP-20 confirms the control in M0.
+  - The inbox worker counts a suspect push. This is a `push` event on the default branch from the bot. Its commit is not the merge commit of a pull request of the bot. An alert fires on the first one ([Section 11.5](11-security.md)).
+  - This detection covers the direct push path. The ruleset closes the pull request path.
+  - The admin token file of `depot-http` can have two lines, so a token change has no gap.
+  - The CI gate of `h3xinfra-private` verifies the attestation of the two image digests ([Section 12.2](12-h3xinfra-deployment.md)).
+  - [Section 11.3](11-security.md) gives a change procedure for each secret.
+  - [Section 8.4](08-auth-rbac-ui.md) gives the error map and the page rule of the permission lookup. The column `repo.private` tells if a repository is public. Spike SP-21 confirms the lookup call before M3.
+  - If GitHub does not answer the lookup, the `strict` mode answers `503` with the code `rbac-unavailable`. The `ee` mode answers `500`, so each response stays inside the EE OpenAPI file (OD-3, [Section 7.11](07-api-reporting-events.md)).
+  - The server adds the origin of the sign-out endpoint to the CSP directive `form-action`. The UI encryption key file can have two lines for a key change.
+  - A bypass token with RBAC off gets `403`. Step 5 of the check order gives `401` only when both user lists are empty ([Section 8.2](08-auth-rbac-ui.md)).
+  - A configuration key without an environment name in [Section 9.2](09-configuration.md) has none. A `PLUMBLINE_*` name for such a key stops the start.
+  - Version 1 has no separate UI role. The role `api` always serves the Web UI ([Section 8.6](08-auth-rbac-ui.md)). A later version can add a separate UI role with its own design.
+- **Alternatives.** An accepted risk until the result of SP-20: the review default of 2026-11-28, changed by the owner on 2026-11-29. A job token without the Workflows permission: rejected, because Renovate then cannot update workflow files at all. A separate UI role: the four sentences of Draft 0.1 gave no design, and the depot admin port accepts only the role `api`.
+- **Consequences.** A GitHub Actions update of Renovate needs one approval of the owner and does not automerge. A repository without the ruleset keeps the risk of TM-28; a deployment check finds it. EE has a separate Web UI Deployment; Plumbline has none in version 1.
+
+Sources: review (Section 8.4, Section 8.5, Section 8.6, Section 11.3, Section 11.5, Section 11.7, Section 11.10); ADR-008, ADR-012.
+
+## B.38 ADR-035 M1 implementation decisions
+
+- **Status.** Accepted, 2026-11-29.
+- **Context.** The integration of milestone M1 found three gaps in the specification:
+  - Section 13.1.2 gave the stub job image the tag `0.0.0`. Check 3 of [Section 5.3.2](05-execution.md) refuses this image, because the tag must equal the CLI version label.
+  - Rule 10 of Section 5.9.3 named an alert for exit code 80. [Section 10.5](10-operations.md) had no such alert, and Section 10.4 had no metric for it.
+  - Section 5.3.2 named an optional registry read token, but [Section 9.2](09-configuration.md) had no key for it. Thus, the controller could not read a private pool image.
+- **Decision.**
+  - The stub job image has the tag of the pinned CLI version and the labels of the real job image. Its label `plumbline.h3x.cat/release` is `0.0.0`. The extra label `plumbline.h3x.cat/stub="true"` marks it ([Section 13.1](13-testing-milestones.md)).
+  - CI and the `kind` setup build the stub and load it into the nodes. No workflow pushes it to a registry.
+  - The release workflow refuses to push an image with the label `plumbline.h3x.cat/stub="true"`. Test DT-01 checks it. The image check of the dispatcher does not change.
+  - The controller counts each exit code 80 of a job in `plumbline_job_wrapper_input_refused_total{pool}` (Section 10.4).
+  - The alert `PlumblineWrapperInputRefused` fires on each increase in 15 min, with the severity `warning`. Its runbook is Section 10.10.19.
+  - Version 1 needs a job image that the controller and the kubelet can read without credentials, as the public `ghcr.io/coderpunch/plumbline-job`.
+  - The image check refuses a pool image that needs credentials. Its message tells the cause. Section 9.2 has no key for a registry token.
+- **Alternatives.**
+  - A stub with the tag `0.0.0` and an exception in the image check: rejected, because the tests then do not run the real check.
+  - Exit code 80 only in the log: rejected, because a protocol mismatch or a changed job Secret then stays hidden.
+  - A registry token key in version 1: rejected, because the Secret, its change procedure and the pull of the kubelet need their own design. A later version can add registry credentials with their own design.
+- **Consequences.** A stub image cannot go to `ghcr.io` by mistake. A private job image needs a later version. The owner gets an alert for each job input that a wrapper refuses.
+
+Sources: M1 integration of 2026-11-29 (owner records); ADR-007, ADR-022, ADR-025; Section 5.3.2, Section 5.9.3, Section 10.4, Section 10.5, Section 13.1.2.

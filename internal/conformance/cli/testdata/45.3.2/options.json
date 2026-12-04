@@ -1,0 +1,3110 @@
+[
+ {
+  "name": "abandonmentThreshold",
+  "type": "string"
+ },
+ {
+  "name": "abortIgnoreStatusCodes",
+  "type": "array",
+  "subType": "number",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "abortOnError",
+  "type": "boolean",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "addLabels",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "additionalBranchPrefix",
+  "type": "string"
+ },
+ {
+  "name": "additionalReviewers",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "allowCustomCrateGitRegistries",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "allowCustomJuliaRegistries",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "allowInternal",
+  "type": "boolean",
+  "globalOnly": true,
+  "parents": [
+   "hostRules"
+  ],
+  "inheritConfigSupport": true
+ },
+ {
+  "name": "allowPlugins",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "allowScripts",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "allowShellExecutorForPostUpgradeCommands",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "allowedCommands",
+  "type": "array",
+  "subType": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "allowedEnv",
+  "type": "array",
+  "subType": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "allowedHeaders",
+  "type": "array",
+  "subType": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "allowedUnsafeExecutions",
+  "type": "array",
+  "subType": "string",
+  "globalOnly": true,
+  "allowedValues": [
+   "bazelModDeps",
+   "goGenerate",
+   "gradleWrapper",
+   "mise",
+   "pixi"
+  ]
+ },
+ {
+  "name": "allowedVersions",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "ansible",
+  "type": "object"
+ },
+ {
+  "name": "ansible-galaxy",
+  "type": "object"
+ },
+ {
+  "name": "ant",
+  "type": "object"
+ },
+ {
+  "name": "apm",
+  "type": "object"
+ },
+ {
+  "name": "argocd",
+  "type": "object"
+ },
+ {
+  "name": "artifactAuth",
+  "type": "array",
+  "subType": "string",
+  "allowedValues": [
+   "composer"
+  ],
+  "parents": [
+   "hostRules"
+  ],
+  "experimental": true
+ },
+ {
+  "name": "asdf",
+  "type": "object"
+ },
+ {
+  "name": "assignAutomerge",
+  "type": "boolean"
+ },
+ {
+  "name": "assignees",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "assigneesFromCodeOwners",
+  "type": "boolean"
+ },
+ {
+  "name": "assigneesSampleSize",
+  "type": "integer"
+ },
+ {
+  "name": "authType",
+  "type": "string",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "autoApprove",
+  "type": "boolean"
+ },
+ {
+  "name": "autoReplaceGlobalMatch",
+  "type": "boolean"
+ },
+ {
+  "name": "autoReplaceStringTemplate",
+  "type": "string",
+  "parents": [
+   "customManagers"
+  ]
+ },
+ {
+  "name": "autoclose",
+  "type": "boolean",
+  "parents": [
+   "dependencyDashboard"
+  ]
+ },
+ {
+  "name": "autodiscover",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "autodiscoverFilter",
+  "type": "array",
+  "subType": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "autodiscoverNamespaces",
+  "type": "array",
+  "subType": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "autodiscoverProjects",
+  "type": "array",
+  "subType": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "autodiscoverRepoOrder",
+  "type": "string",
+  "globalOnly": true,
+  "allowedValues": [
+   "asc",
+   "desc"
+  ]
+ },
+ {
+  "name": "autodiscoverRepoSort",
+  "type": "string",
+  "globalOnly": true,
+  "allowedValues": [
+   "alpha",
+   "created",
+   "created_at",
+   "updated",
+   "updated_at",
+   "size",
+   "id"
+  ]
+ },
+ {
+  "name": "autodiscoverTopics",
+  "type": "array",
+  "subType": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "automerge",
+  "type": "boolean"
+ },
+ {
+  "name": "automergeComment",
+  "type": "string"
+ },
+ {
+  "name": "automergeLabel",
+  "type": "string"
+ },
+ {
+  "name": "automergeSchedule",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "automergeStrategy",
+  "type": "string",
+  "allowedValues": [
+   "auto",
+   "fast-forward",
+   "merge-commit",
+   "rebase",
+   "rebase-merge",
+   "squash"
+  ]
+ },
+ {
+  "name": "automergeType",
+  "type": "string",
+  "allowedValues": [
+   "branch",
+   "pr",
+   "pr-comment",
+   "label"
+  ]
+ },
+ {
+  "name": "azure-pipelines",
+  "type": "object"
+ },
+ {
+  "name": "azureWorkItemId",
+  "type": "integer"
+ },
+ {
+  "name": "azureWorkItemType",
+  "type": "string"
+ },
+ {
+  "name": "baseBranchPatterns",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "baseDir",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "batect",
+  "type": "object"
+ },
+ {
+  "name": "batect-wrapper",
+  "type": "object"
+ },
+ {
+  "name": "bazel",
+  "type": "object"
+ },
+ {
+  "name": "bazel-module",
+  "type": "object"
+ },
+ {
+  "name": "bazelisk",
+  "type": "object"
+ },
+ {
+  "name": "bbAutoResolvePrTasks",
+  "type": "boolean"
+ },
+ {
+  "name": "bbUseDefaultReviewers",
+  "type": "boolean"
+ },
+ {
+  "name": "bbUseDevelopmentBranch",
+  "type": "boolean",
+  "globalOnly": true,
+  "inheritConfigSupport": true
+ },
+ {
+  "name": "bicep",
+  "type": "object"
+ },
+ {
+  "name": "binarySource",
+  "type": "string",
+  "globalOnly": true,
+  "allowedValues": [
+   "global",
+   "docker",
+   "install",
+   "hermit"
+  ]
+ },
+ {
+  "name": "bitbucket-pipelines",
+  "type": "object"
+ },
+ {
+  "name": "bitrise",
+  "type": "object"
+ },
+ {
+  "name": "branchConcurrentLimit",
+  "type": "integer"
+ },
+ {
+  "name": "branchName",
+  "type": "string"
+ },
+ {
+  "name": "branchNameStrict",
+  "type": "boolean"
+ },
+ {
+  "name": "branchPrefix",
+  "type": "string"
+ },
+ {
+  "name": "branchPrefixOld",
+  "type": "string"
+ },
+ {
+  "name": "branchTopic",
+  "type": "string"
+ },
+ {
+  "name": "buildkite",
+  "type": "object"
+ },
+ {
+  "name": "buildpacks",
+  "type": "object"
+ },
+ {
+  "name": "bumpType",
+  "type": "string",
+  "allowedValues": [
+   "major",
+   "minor",
+   "patch",
+   "prerelease",
+   "sync"
+  ],
+  "parents": [
+   "bumpVersions"
+  ]
+ },
+ {
+  "name": "bumpVersion",
+  "type": "string",
+  "allowedValues": [
+   "major",
+   "minor",
+   "patch",
+   "prerelease"
+  ]
+ },
+ {
+  "name": "bumpVersions",
+  "type": "array",
+  "subType": "object",
+  "experimental": true
+ },
+ {
+  "name": "bun",
+  "type": "object"
+ },
+ {
+  "name": "bun-version",
+  "type": "object"
+ },
+ {
+  "name": "bundler",
+  "type": "object"
+ },
+ {
+  "name": "cacheDir",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "cacheHardTtlMinutes",
+  "type": "integer",
+  "globalOnly": true
+ },
+ {
+  "name": "cachePrivatePackages",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "cacheTtlOverride",
+  "type": "object",
+  "globalOnly": true,
+  "experimental": true
+ },
+ {
+  "name": "cake",
+  "type": "object"
+ },
+ {
+  "name": "cargo",
+  "type": "object"
+ },
+ {
+  "name": "cdnurl",
+  "type": "object"
+ },
+ {
+  "name": "changelogUrl",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "checkedBranches",
+  "type": "array",
+  "subType": "string",
+  "globalOnly": true,
+  "experimental": true
+ },
+ {
+  "name": "circleci",
+  "type": "object"
+ },
+ {
+  "name": "cloneSubmodules",
+  "type": "boolean"
+ },
+ {
+  "name": "cloneSubmodulesFilter",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "cloudbuild",
+  "type": "object"
+ },
+ {
+  "name": "cocoapods",
+  "type": "object"
+ },
+ {
+  "name": "commands",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "postUpgradeTasks"
+  ]
+ },
+ {
+  "name": "commitBody",
+  "type": "string"
+ },
+ {
+  "name": "commitBodyTable",
+  "type": "boolean"
+ },
+ {
+  "name": "commitHourlyLimit",
+  "type": "integer"
+ },
+ {
+  "name": "commitMessage",
+  "type": "string"
+ },
+ {
+  "name": "commitMessageAction",
+  "type": "string"
+ },
+ {
+  "name": "commitMessageExtra",
+  "type": "string"
+ },
+ {
+  "name": "commitMessageLowerCase",
+  "type": "string",
+  "allowedValues": [
+   "auto",
+   "never"
+  ]
+ },
+ {
+  "name": "commitMessagePrefix",
+  "type": "string"
+ },
+ {
+  "name": "commitMessageSuffix",
+  "type": "string"
+ },
+ {
+  "name": "commitMessageTopic",
+  "type": "string"
+ },
+ {
+  "name": "commitTrailers",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "composer",
+  "type": "object"
+ },
+ {
+  "name": "composerIgnorePlatformReqs",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "conan",
+  "type": "object"
+ },
+ {
+  "name": "concurrentRequestLimit",
+  "type": "integer",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "confidential",
+  "type": "boolean"
+ },
+ {
+  "name": "configFileNames",
+  "type": "array",
+  "subType": "string",
+  "globalOnly": true,
+  "inheritConfigSupport": true
+ },
+ {
+  "name": "configMigration",
+  "type": "boolean",
+  "experimental": true
+ },
+ {
+  "name": "configValidationError",
+  "type": "boolean",
+  "globalOnly": true,
+  "inheritConfigSupport": true
+ },
+ {
+  "name": "configWarningReuseIssue",
+  "type": "boolean"
+ },
+ {
+  "name": "constraints",
+  "type": "object"
+ },
+ {
+  "name": "constraintsFiltering",
+  "type": "string",
+  "allowedValues": [
+   "none",
+   "strict"
+  ]
+ },
+ {
+  "name": "constraintsVersioning",
+  "type": "object"
+ },
+ {
+  "name": "containerbaseDir",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "copier",
+  "type": "object"
+ },
+ {
+  "name": "cpanfile",
+  "type": "object"
+ },
+ {
+  "name": "crossplane",
+  "type": "object"
+ },
+ {
+  "name": "crow",
+  "type": "object"
+ },
+ {
+  "name": "currentValueTemplate",
+  "type": "string",
+  "parents": [
+   "customManagers"
+  ]
+ },
+ {
+  "name": "customDatasources",
+  "type": "object",
+  "experimental": true
+ },
+ {
+  "name": "customEnvVariables",
+  "type": "object",
+  "globalOnly": true
+ },
+ {
+  "name": "customManagers",
+  "type": "array",
+  "subType": "object"
+ },
+ {
+  "name": "customType",
+  "type": "string",
+  "allowedValues": [
+   "jsonata",
+   "regex"
+  ],
+  "parents": [
+   "customManagers"
+  ]
+ },
+ {
+  "name": "customize",
+  "type": "object",
+  "parents": [
+   "dependencyDashboard"
+  ]
+ },
+ {
+  "name": "dataFileTemplate",
+  "type": "string",
+  "parents": [
+   "postUpgradeTasks"
+  ]
+ },
+ {
+  "name": "datasourceTemplate",
+  "type": "string",
+  "parents": [
+   "customManagers"
+  ]
+ },
+ {
+  "name": "defaultRegistryUrlTemplate",
+  "type": "string",
+  "parents": [
+   "customDatasources"
+  ]
+ },
+ {
+  "name": "defaultRegistryUrls",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "deleteAdditionalConfigFile",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "deleteConfigFile",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "deno",
+  "type": "object"
+ },
+ {
+  "name": "depNameTemplate",
+  "type": "string",
+  "parents": [
+   "customManagers"
+  ]
+ },
+ {
+  "name": "depTypeTemplate",
+  "type": "string",
+  "parents": [
+   "customManagers"
+  ]
+ },
+ {
+  "name": "dependencyDashboard",
+  "type": "object"
+ },
+ {
+  "name": "dependencyDashboardApproval",
+  "type": "boolean"
+ },
+ {
+  "name": "dependencyDashboardCategory",
+  "type": "string"
+ },
+ {
+  "name": "deps-edn",
+  "type": "object"
+ },
+ {
+  "name": "description",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "detectGlobalManagerConfig",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "detectHostRulesFromEnv",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "devbox",
+  "type": "object"
+ },
+ {
+  "name": "devcontainer",
+  "type": "object"
+ },
+ {
+  "name": "digest",
+  "type": "object"
+ },
+ {
+  "name": "docker-compose",
+  "type": "object"
+ },
+ {
+  "name": "dockerChildPrefix",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "dockerCliOptions",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "dockerMaxPages",
+  "type": "integer",
+  "globalOnly": true
+ },
+ {
+  "name": "dockerSidecarImage",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "dockerUser",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "dockerfile",
+  "type": "object"
+ },
+ {
+  "name": "draftPR",
+  "type": "boolean"
+ },
+ {
+  "name": "droneci",
+  "type": "object"
+ },
+ {
+  "name": "dryRun",
+  "type": "string",
+  "globalOnly": true,
+  "allowedValues": [
+   "extract",
+   "lookup",
+   "full"
+  ]
+ },
+ {
+  "name": "enableHttp2",
+  "type": "boolean",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "enabled",
+  "type": "boolean",
+  "parents": [
+   "dependencyDashboard",
+   "hostRules",
+   "vulnerabilityAlerts"
+  ]
+ },
+ {
+  "name": "enabledManagers",
+  "type": "array",
+  "subType": "string",
+  "allowedValues": [
+   "ansible",
+   "ansible-galaxy",
+   "ant",
+   "apm",
+   "argocd",
+   "asdf",
+   "azure-pipelines",
+   "batect",
+   "batect-wrapper",
+   "bazel",
+   "bazel-module",
+   "bazelisk",
+   "bicep",
+   "bitbucket-pipelines",
+   "bitrise",
+   "buildkite",
+   "buildpacks",
+   "bun",
+   "bun-version",
+   "bundler",
+   "cake",
+   "cargo",
+   "cdnurl",
+   "circleci",
+   "cloudbuild",
+   "cocoapods",
+   "composer",
+   "conan",
+   "copier",
+   "cpanfile",
+   "crossplane",
+   "crow",
+   "deno",
+   "deps-edn",
+   "devbox",
+   "devcontainer",
+   "docker-compose",
+   "dockerfile",
+   "droneci",
+   "fleet",
+   "flux",
+   "fvm",
+   "gemspec",
+   "git-submodules",
+   "github-actions",
+   "gitlabci",
+   "gitlabci-include",
+   "glasskube",
+   "gleam",
+   "gomod",
+   "gradle",
+   "gradle-wrapper",
+   "haskell-cabal",
+   "helm-requirements",
+   "helm-values",
+   "helmfile",
+   "helmsman",
+   "helmv3",
+   "hermit",
+   "homeassistant-manifest",
+   "homebrew",
+   "html",
+   "jenkins",
+   "jsonnet-bundler",
+   "julia",
+   "kotlin-script",
+   "kubernetes",
+   "kustomize",
+   "leiningen",
+   "maven",
+   "maven-wrapper",
+   "meteor",
+   "mint",
+   "mise",
+   "mix",
+   "nix",
+   "nodenv",
+   "npm",
+   "nuget",
+   "nvm",
+   "ocb",
+   "osgi",
+   "paket",
+   "pep621",
+   "pep723",
+   "pip-compile",
+   "pip_requirements",
+   "pip_setup",
+   "pipenv",
+   "pixi",
+   "poetry",
+   "pre-commit",
+   "proto",
+   "pub",
+   "puppet",
+   "pyenv",
+   "quadlet",
+   "renovate-config",
+   "ruby-version",
+   "runtime-version",
+   "rust-toolchain",
+   "sbt",
+   "scalafmt",
+   "setup-cfg",
+   "smithy",
+   "sveltos",
+   "swift",
+   "tekton",
+   "terraform",
+   "terraform-version",
+   "terragrunt",
+   "terragrunt-version",
+   "tflint-plugin",
+   "travis",
+   "typst",
+   "unity3d",
+   "velaci",
+   "vendir",
+   "woodpecker",
+   "xcodegen",
+   "jsonata",
+   "regex",
+   "custom.jsonata",
+   "custom.regex"
+  ]
+ },
+ {
+  "name": "encrypted",
+  "type": "object"
+ },
+ {
+  "name": "encryptedWarning",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "endpoint",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "env",
+  "type": "object"
+ },
+ {
+  "name": "excludeCommitPaths",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "executionMode",
+  "type": "string",
+  "allowedValues": [
+   "update",
+   "branch"
+  ],
+  "parents": [
+   "postUpgradeTasks"
+  ]
+ },
+ {
+  "name": "executionTimeout",
+  "type": "integer",
+  "globalOnly": true
+ },
+ {
+  "name": "exitCodeForErrors",
+  "type": "boolean",
+  "globalOnly": true,
+  "experimental": true
+ },
+ {
+  "name": "expandCodeOwnersGroups",
+  "type": "boolean"
+ },
+ {
+  "name": "exposeAllEnv",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "extends",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "extractVersion",
+  "type": "string"
+ },
+ {
+  "name": "extractVersionTemplate",
+  "type": "string",
+  "parents": [
+   "customManagers"
+  ]
+ },
+ {
+  "name": "fetchChangeLogs",
+  "type": "string",
+  "allowedValues": [
+   "off",
+   "branch",
+   "pr"
+  ],
+  "parents": [
+   ".",
+   "packageRules"
+  ]
+ },
+ {
+  "name": "fileFilters",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "postUpgradeTasks"
+  ]
+ },
+ {
+  "name": "fileFormat",
+  "type": "string",
+  "allowedValues": [
+   "json",
+   "toml",
+   "yaml"
+  ],
+  "parents": [
+   "customManagers"
+  ]
+ },
+ {
+  "name": "filePatterns",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "bumpVersions"
+  ]
+ },
+ {
+  "name": "filterUnavailableUsers",
+  "type": "boolean"
+ },
+ {
+  "name": "fleet",
+  "type": "object"
+ },
+ {
+  "name": "flux",
+  "type": "object"
+ },
+ {
+  "name": "followTag",
+  "type": "string"
+ },
+ {
+  "name": "footer",
+  "type": "string",
+  "parents": [
+   "dependencyDashboard"
+  ]
+ },
+ {
+  "name": "force",
+  "type": "object",
+  "globalOnly": true
+ },
+ {
+  "name": "forceCli",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "forkCreation",
+  "type": "boolean",
+  "globalOnly": true,
+  "experimental": true
+ },
+ {
+  "name": "forkModeDisallowMaintainerEdits",
+  "type": "boolean"
+ },
+ {
+  "name": "forkOrg",
+  "type": "string",
+  "globalOnly": true,
+  "experimental": true
+ },
+ {
+  "name": "forkProcessing",
+  "type": "string",
+  "allowedValues": [
+   "auto",
+   "enabled",
+   "disabled"
+  ]
+ },
+ {
+  "name": "forkToken",
+  "type": "string",
+  "globalOnly": true,
+  "experimental": true
+ },
+ {
+  "name": "format",
+  "type": "string",
+  "allowedValues": [
+   "html",
+   "json",
+   "plain",
+   "toml",
+   "yaml"
+  ],
+  "parents": [
+   "customDatasources"
+  ]
+ },
+ {
+  "name": "fvm",
+  "type": "object"
+ },
+ {
+  "name": "gemspec",
+  "type": "object"
+ },
+ {
+  "name": "git-submodules",
+  "type": "object"
+ },
+ {
+  "name": "gitAuthor",
+  "type": "string"
+ },
+ {
+  "name": "gitIgnoredAuthors",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "gitLabIgnoreApprovals",
+  "type": "boolean"
+ },
+ {
+  "name": "gitNoVerify",
+  "type": "array",
+  "subType": "string",
+  "globalOnly": true,
+  "allowedValues": [
+   "commit",
+   "push"
+  ]
+ },
+ {
+  "name": "gitPrivateKey",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "gitPrivateKeyPassphrase",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "gitTimeout",
+  "type": "integer",
+  "globalOnly": true
+ },
+ {
+  "name": "gitUrl",
+  "type": "string",
+  "globalOnly": true,
+  "allowedValues": [
+   "default",
+   "ssh",
+   "endpoint"
+  ]
+ },
+ {
+  "name": "github-actions",
+  "type": "object"
+ },
+ {
+  "name": "githubTokenWarn",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "gitlabci",
+  "type": "object"
+ },
+ {
+  "name": "gitlabci-include",
+  "type": "object"
+ },
+ {
+  "name": "glasskube",
+  "type": "object"
+ },
+ {
+  "name": "gleam",
+  "type": "object"
+ },
+ {
+  "name": "globalExtends",
+  "type": "array",
+  "subType": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "goEnvFromHostRules",
+  "type": "boolean",
+  "globalOnly": true,
+  "experimental": true
+ },
+ {
+  "name": "goGetDirs",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "gomod",
+  "type": "object"
+ },
+ {
+  "name": "gradle",
+  "type": "object"
+ },
+ {
+  "name": "gradle-wrapper",
+  "type": "object"
+ },
+ {
+  "name": "group",
+  "type": "object"
+ },
+ {
+  "name": "groupName",
+  "type": "string"
+ },
+ {
+  "name": "groupSingleUpdates",
+  "type": "boolean"
+ },
+ {
+  "name": "groupSlug",
+  "type": "string"
+ },
+ {
+  "name": "hashedBranchLength",
+  "type": "integer"
+ },
+ {
+  "name": "haskell-cabal",
+  "type": "object"
+ },
+ {
+  "name": "header",
+  "type": "string",
+  "parents": [
+   "dependencyDashboard"
+  ]
+ },
+ {
+  "name": "headers",
+  "type": "object",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "helm-requirements",
+  "type": "object"
+ },
+ {
+  "name": "helm-values",
+  "type": "object"
+ },
+ {
+  "name": "helmfile",
+  "type": "object"
+ },
+ {
+  "name": "helmsman",
+  "type": "object"
+ },
+ {
+  "name": "helmv3",
+  "type": "object"
+ },
+ {
+  "name": "hermit",
+  "type": "object"
+ },
+ {
+  "name": "homeassistant-manifest",
+  "type": "object"
+ },
+ {
+  "name": "homebrew",
+  "type": "object"
+ },
+ {
+  "name": "hostRules",
+  "type": "array",
+  "subType": "object"
+ },
+ {
+  "name": "hostType",
+  "type": "string",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "html",
+  "type": "object"
+ },
+ {
+  "name": "httpCacheTtlDays",
+  "type": "integer",
+  "globalOnly": true
+ },
+ {
+  "name": "httpsCertificate",
+  "type": "string",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "httpsCertificateAuthority",
+  "type": "string",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "httpsPrivateKey",
+  "type": "string",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "ignoreDeprecated",
+  "type": "boolean"
+ },
+ {
+  "name": "ignoreDeps",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "ignorePaths",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "ignorePlugins",
+  "type": "boolean"
+ },
+ {
+  "name": "ignorePrAuthor",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "ignorePresets",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "ignoreReviewers",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "ignoreScripts",
+  "type": "boolean"
+ },
+ {
+  "name": "ignoreTests",
+  "type": "boolean"
+ },
+ {
+  "name": "ignoreUnstable",
+  "type": "boolean"
+ },
+ {
+  "name": "includeMirrors",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "includePaths",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "inheritConfig",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "inheritConfigFileName",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "inheritConfigRepoName",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "inheritConfigStrict",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "inheritConfigTrusted",
+  "type": "boolean",
+  "globalOnly": true,
+  "experimental": true
+ },
+ {
+  "name": "insecureRegistry",
+  "type": "boolean",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "installTools",
+  "type": "object",
+  "parents": [
+   "postUpgradeTasks"
+  ]
+ },
+ {
+  "name": "internalChecksAsSuccess",
+  "type": "boolean"
+ },
+ {
+  "name": "internalChecksFilter",
+  "type": "string",
+  "allowedValues": [
+   "strict",
+   "flexible",
+   "none"
+  ]
+ },
+ {
+  "name": "internalHostAccess",
+  "type": "string",
+  "globalOnly": true,
+  "allowedValues": [
+   "allow",
+   "warn",
+   "block"
+  ],
+  "experimental": true
+ },
+ {
+  "name": "jenkins",
+  "type": "object"
+ },
+ {
+  "name": "jsonata",
+  "type": "object"
+ },
+ {
+  "name": "jsonnet-bundler",
+  "type": "object"
+ },
+ {
+  "name": "julia",
+  "type": "object"
+ },
+ {
+  "name": "jvmMaxMemory",
+  "type": "integer",
+  "parents": [
+   "toolSettings"
+  ]
+ },
+ {
+  "name": "jvmMemory",
+  "type": "integer",
+  "parents": [
+   "toolSettings"
+  ]
+ },
+ {
+  "name": "keepAlive",
+  "type": "boolean",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "keepUpdatedLabel",
+  "type": "string"
+ },
+ {
+  "name": "kotlin-script",
+  "type": "object"
+ },
+ {
+  "name": "kubernetes",
+  "type": "object"
+ },
+ {
+  "name": "kustomize",
+  "type": "object"
+ },
+ {
+  "name": "labels",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "dependencyDashboard"
+  ]
+ },
+ {
+  "name": "leiningen",
+  "type": "object"
+ },
+ {
+  "name": "lockFileMaintenance",
+  "type": "object"
+ },
+ {
+  "name": "logContext",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "logLevelRemap",
+  "type": "array",
+  "subType": "object"
+ },
+ {
+  "name": "major",
+  "type": "object"
+ },
+ {
+  "name": "managerFilePatterns",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "customManagers"
+  ]
+ },
+ {
+  "name": "matchBaseBranches",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchCategories",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchConfidence",
+  "type": "array",
+  "subType": "string",
+  "allowedValues": [
+   "low",
+   "neutral",
+   "high",
+   "very high"
+  ],
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchCurrentAge",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchCurrentValue",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchCurrentVersion",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchDatasources",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchDepNames",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchDepTypes",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchFileNames",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchHost",
+  "type": "string",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "matchIsBreaking",
+  "type": "boolean",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchJsonata",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchManagers",
+  "type": "array",
+  "subType": "string",
+  "allowedValues": [
+   "ansible",
+   "ansible-galaxy",
+   "ant",
+   "apm",
+   "argocd",
+   "asdf",
+   "azure-pipelines",
+   "batect",
+   "batect-wrapper",
+   "bazel",
+   "bazel-module",
+   "bazelisk",
+   "bicep",
+   "bitbucket-pipelines",
+   "bitrise",
+   "buildkite",
+   "buildpacks",
+   "bun",
+   "bun-version",
+   "bundler",
+   "cake",
+   "cargo",
+   "cdnurl",
+   "circleci",
+   "cloudbuild",
+   "cocoapods",
+   "composer",
+   "conan",
+   "copier",
+   "cpanfile",
+   "crossplane",
+   "crow",
+   "deno",
+   "deps-edn",
+   "devbox",
+   "devcontainer",
+   "docker-compose",
+   "dockerfile",
+   "droneci",
+   "fleet",
+   "flux",
+   "fvm",
+   "gemspec",
+   "git-submodules",
+   "github-actions",
+   "gitlabci",
+   "gitlabci-include",
+   "glasskube",
+   "gleam",
+   "gomod",
+   "gradle",
+   "gradle-wrapper",
+   "haskell-cabal",
+   "helm-requirements",
+   "helm-values",
+   "helmfile",
+   "helmsman",
+   "helmv3",
+   "hermit",
+   "homeassistant-manifest",
+   "homebrew",
+   "html",
+   "jenkins",
+   "jsonnet-bundler",
+   "julia",
+   "kotlin-script",
+   "kubernetes",
+   "kustomize",
+   "leiningen",
+   "maven",
+   "maven-wrapper",
+   "meteor",
+   "mint",
+   "mise",
+   "mix",
+   "nix",
+   "nodenv",
+   "npm",
+   "nuget",
+   "nvm",
+   "ocb",
+   "osgi",
+   "paket",
+   "pep621",
+   "pep723",
+   "pip-compile",
+   "pip_requirements",
+   "pip_setup",
+   "pipenv",
+   "pixi",
+   "poetry",
+   "pre-commit",
+   "proto",
+   "pub",
+   "puppet",
+   "pyenv",
+   "quadlet",
+   "renovate-config",
+   "ruby-version",
+   "runtime-version",
+   "rust-toolchain",
+   "sbt",
+   "scalafmt",
+   "setup-cfg",
+   "smithy",
+   "sveltos",
+   "swift",
+   "tekton",
+   "terraform",
+   "terraform-version",
+   "terragrunt",
+   "terragrunt-version",
+   "tflint-plugin",
+   "travis",
+   "typst",
+   "unity3d",
+   "velaci",
+   "vendir",
+   "woodpecker",
+   "xcodegen",
+   "custom.jsonata",
+   "custom.regex"
+  ],
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchMessage",
+  "type": "string",
+  "parents": [
+   "logLevelRemap"
+  ]
+ },
+ {
+  "name": "matchNewValue",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchPackageNames",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchRegistryUrls",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchRepositories",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchSourceUrls",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "matchStrings",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "bumpVersions",
+   "customManagers"
+  ]
+ },
+ {
+  "name": "matchStringsStrategy",
+  "type": "string",
+  "allowedValues": [
+   "any",
+   "recursive",
+   "combination"
+  ],
+  "parents": [
+   "customManagers"
+  ]
+ },
+ {
+  "name": "matchUpdateTypes",
+  "type": "array",
+  "subType": "string",
+  "allowedValues": [
+   "major",
+   "minor",
+   "patch",
+   "pin",
+   "pinDigest",
+   "digest",
+   "lockFileMaintenance",
+   "lockfileUpdate",
+   "rollback",
+   "bump",
+   "replacement"
+  ],
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "maven",
+  "type": "object"
+ },
+ {
+  "name": "maven-wrapper",
+  "type": "object"
+ },
+ {
+  "name": "maxMajorIncrement",
+  "type": "integer"
+ },
+ {
+  "name": "maxRequestsPerSecond",
+  "type": "integer",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "maxRetryAfter",
+  "type": "integer",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "mergeConfidenceDatasources",
+  "type": "array",
+  "subType": "string",
+  "globalOnly": true,
+  "allowedValues": [
+   "go",
+   "maven",
+   "npm",
+   "nuget",
+   "packagist",
+   "pypi",
+   "rubygems"
+  ]
+ },
+ {
+  "name": "mergeConfidenceEndpoint",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "meteor",
+  "type": "object"
+ },
+ {
+  "name": "migratePresets",
+  "type": "object",
+  "globalOnly": true
+ },
+ {
+  "name": "milestone",
+  "type": "integer"
+ },
+ {
+  "name": "minimumGroupSize",
+  "type": "integer"
+ },
+ {
+  "name": "minimumReleaseAge",
+  "type": "string"
+ },
+ {
+  "name": "minimumReleaseAgeBehaviour",
+  "type": "string",
+  "allowedValues": [
+   "timestamp-required",
+   "timestamp-optional"
+  ]
+ },
+ {
+  "name": "minimumReleaseAgeBuffer",
+  "type": "string"
+ },
+ {
+  "name": "minimumReleaseAgePackageManager",
+  "type": "string",
+  "experimental": true
+ },
+ {
+  "name": "minimumReleaseAgePackageManagerSync",
+  "type": "boolean",
+  "experimental": true
+ },
+ {
+  "name": "minor",
+  "type": "object"
+ },
+ {
+  "name": "mint",
+  "type": "object"
+ },
+ {
+  "name": "mise",
+  "type": "object"
+ },
+ {
+  "name": "mix",
+  "type": "object"
+ },
+ {
+  "name": "mode",
+  "type": "string",
+  "allowedValues": [
+   "full",
+   "silent"
+  ]
+ },
+ {
+  "name": "name",
+  "type": "string",
+  "parents": [
+   "bumpVersions"
+  ]
+ },
+ {
+  "name": "newLogLevel",
+  "type": "string",
+  "allowedValues": [
+   "trace",
+   "debug",
+   "info",
+   "warn",
+   "error",
+   "fatal"
+  ],
+  "parents": [
+   "logLevelRemap"
+  ]
+ },
+ {
+  "name": "nix",
+  "type": "object"
+ },
+ {
+  "name": "nodeMaxMemory",
+  "type": "integer",
+  "parents": [
+   "toolSettings"
+  ]
+ },
+ {
+  "name": "nodenv",
+  "type": "object"
+ },
+ {
+  "name": "npm",
+  "type": "object"
+ },
+ {
+  "name": "npmToken",
+  "type": "string"
+ },
+ {
+  "name": "npmrc",
+  "type": "string"
+ },
+ {
+  "name": "npmrcMerge",
+  "type": "boolean"
+ },
+ {
+  "name": "nuget",
+  "type": "object"
+ },
+ {
+  "name": "nvm",
+  "type": "object"
+ },
+ {
+  "name": "ocb",
+  "type": "object"
+ },
+ {
+  "name": "onboarding",
+  "type": "boolean",
+  "globalOnly": true,
+  "inheritConfigSupport": true
+ },
+ {
+  "name": "onboardingAutoCloseAge",
+  "type": "integer",
+  "globalOnly": true,
+  "inheritConfigSupport": true
+ },
+ {
+  "name": "onboardingBranch",
+  "type": "string",
+  "globalOnly": true,
+  "inheritConfigSupport": true
+ },
+ {
+  "name": "onboardingCommitMessage",
+  "type": "string",
+  "globalOnly": true,
+  "inheritConfigSupport": true
+ },
+ {
+  "name": "onboardingConfig",
+  "type": "object",
+  "globalOnly": true,
+  "inheritConfigSupport": true
+ },
+ {
+  "name": "onboardingConfigFileName",
+  "type": "string",
+  "globalOnly": true,
+  "inheritConfigSupport": true
+ },
+ {
+  "name": "onboardingNoDeps",
+  "type": "string",
+  "globalOnly": true,
+  "allowedValues": [
+   "auto",
+   "enabled",
+   "disabled"
+  ],
+  "inheritConfigSupport": true
+ },
+ {
+  "name": "onboardingPrTitle",
+  "type": "string",
+  "globalOnly": true,
+  "inheritConfigSupport": true
+ },
+ {
+  "name": "onboardingRebaseCheckbox",
+  "type": "boolean",
+  "globalOnly": true,
+  "experimental": true
+ },
+ {
+  "name": "optimizeForDisabled",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "osgi",
+  "type": "object"
+ },
+ {
+  "name": "osvVulnerabilityAlerts",
+  "type": "boolean",
+  "experimental": true
+ },
+ {
+  "name": "osvVulnerabilitySummary",
+  "type": "string",
+  "allowedValues": [
+   "none",
+   "all",
+   "unresolved"
+  ],
+  "parents": [
+   "dependencyDashboard"
+  ],
+  "experimental": true
+ },
+ {
+  "name": "overrideDatasource",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "overrideDepName",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "overrideDescription",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "overridePackageName",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "packageNameTemplate",
+  "type": "string",
+  "parents": [
+   "customManagers"
+  ]
+ },
+ {
+  "name": "packageRules",
+  "type": "array"
+ },
+ {
+  "name": "paket",
+  "type": "object"
+ },
+ {
+  "name": "password",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "patch",
+  "type": "object"
+ },
+ {
+  "name": "pep621",
+  "type": "object"
+ },
+ {
+  "name": "pep723",
+  "type": "object"
+ },
+ {
+  "name": "persistRepoData",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "pin",
+  "type": "object"
+ },
+ {
+  "name": "pinDigest",
+  "type": "object"
+ },
+ {
+  "name": "pinDigests",
+  "type": "boolean"
+ },
+ {
+  "name": "pinned",
+  "type": "boolean",
+  "parents": [
+   "dependencyDashboard"
+  ]
+ },
+ {
+  "name": "pip-compile",
+  "type": "object"
+ },
+ {
+  "name": "pip_requirements",
+  "type": "object"
+ },
+ {
+  "name": "pip_setup",
+  "type": "object"
+ },
+ {
+  "name": "pipenv",
+  "type": "object"
+ },
+ {
+  "name": "pixi",
+  "type": "object"
+ },
+ {
+  "name": "platform",
+  "type": "string",
+  "globalOnly": true,
+  "allowedValues": [
+   "azure",
+   "bitbucket",
+   "bitbucket-server",
+   "codecommit",
+   "forgejo",
+   "gerrit",
+   "gitea",
+   "github",
+   "gitlab",
+   "local",
+   "scm-manager"
+  ]
+ },
+ {
+  "name": "platformAutomerge",
+  "type": "boolean"
+ },
+ {
+  "name": "platformCommit",
+  "type": "string",
+  "allowedValues": [
+   "auto",
+   "disabled",
+   "enabled"
+  ]
+ },
+ {
+  "name": "pnpmMinimumReleaseAgeExcludeSecurityUpdates",
+  "type": "boolean",
+  "parents": [
+   "toolSettings"
+  ]
+ },
+ {
+  "name": "poetry",
+  "type": "object"
+ },
+ {
+  "name": "postUpdateOptions",
+  "type": "array",
+  "subType": "string",
+  "allowedValues": [
+   "bundlerConservative",
+   "composerWithAll",
+   "composerNoMinimalChanges",
+   "dotnetWorkloadRestore",
+   "gomodMassage",
+   "gomodTidy",
+   "gomodTidy1.17",
+   "gomodTidyAll",
+   "gomodTidyE",
+   "gomodUpdateImportPaths",
+   "gomodSkipVendor",
+   "gomodVendor",
+   "goGenerate",
+   "helmUpdateSubChartArchives",
+   "kustomizeInflateHelmCharts",
+   "npmDedupe",
+   "npmInstallTwice",
+   "pnpmDedupe",
+   "yarnDedupeFewer",
+   "yarnDedupeHighest"
+  ]
+ },
+ {
+  "name": "postUpgradeTasks",
+  "type": "object"
+ },
+ {
+  "name": "prBodyColumns",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "prBodyDefinitions",
+  "type": "object"
+ },
+ {
+  "name": "prBodyHeadingDefinitions",
+  "type": "object"
+ },
+ {
+  "name": "prBodyNotes",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "prBodyTemplate",
+  "type": "string"
+ },
+ {
+  "name": "prCacheSyncMaxPages",
+  "type": "integer",
+  "globalOnly": true,
+  "experimental": true
+ },
+ {
+  "name": "prCommitsPerRunLimit",
+  "type": "integer",
+  "globalOnly": true
+ },
+ {
+  "name": "prConcurrentLimit",
+  "type": "integer"
+ },
+ {
+  "name": "prCreation",
+  "type": "string",
+  "allowedValues": [
+   "immediate",
+   "not-pending",
+   "status-success",
+   "approval"
+  ]
+ },
+ {
+  "name": "prFooter",
+  "type": "string"
+ },
+ {
+  "name": "prHeader",
+  "type": "string"
+ },
+ {
+  "name": "prHourlyLimit",
+  "type": "integer"
+ },
+ {
+  "name": "prNotPendingHours",
+  "type": "integer"
+ },
+ {
+  "name": "prPriority",
+  "type": "integer",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "prTitle",
+  "type": "string"
+ },
+ {
+  "name": "prTitleStrict",
+  "type": "boolean",
+  "experimental": true
+ },
+ {
+  "name": "pre-commit",
+  "type": "object"
+ },
+ {
+  "name": "presetCachePersistence",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "printConfig",
+  "type": "boolean"
+ },
+ {
+  "name": "privateKey",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "privateKeyOld",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "privateKeyPath",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "privateKeyPathOld",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "processEnv",
+  "type": "object",
+  "globalOnly": true
+ },
+ {
+  "name": "productLinks",
+  "type": "object",
+  "globalOnly": true
+ },
+ {
+  "name": "proto",
+  "type": "object"
+ },
+ {
+  "name": "pruneBranchAfterAutomerge",
+  "type": "boolean"
+ },
+ {
+  "name": "pruneStaleBranches",
+  "type": "boolean"
+ },
+ {
+  "name": "pub",
+  "type": "object"
+ },
+ {
+  "name": "puppet",
+  "type": "object"
+ },
+ {
+  "name": "pyenv",
+  "type": "object"
+ },
+ {
+  "name": "quadlet",
+  "type": "object"
+ },
+ {
+  "name": "rangeStrategy",
+  "type": "string",
+  "allowedValues": [
+   "auto",
+   "pin",
+   "bump",
+   "replace",
+   "widen",
+   "update-lockfile",
+   "in-range-only"
+  ]
+ },
+ {
+  "name": "readOnly",
+  "type": "boolean",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "rebaseAllOpenBranches",
+  "type": "boolean",
+  "globalOnly": true,
+  "experimental": true
+ },
+ {
+  "name": "rebaseLabel",
+  "type": "string"
+ },
+ {
+  "name": "rebaseWhen",
+  "type": "string",
+  "allowedValues": [
+   "auto",
+   "never",
+   "conflicted",
+   "behind-base-branch",
+   "automerging"
+  ]
+ },
+ {
+  "name": "recreateWhen",
+  "type": "string",
+  "allowedValues": [
+   "auto",
+   "always",
+   "never"
+  ]
+ },
+ {
+  "name": "redisPrefix",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "redisUrl",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "regex",
+  "type": "object"
+ },
+ {
+  "name": "registryAliases",
+  "type": "object"
+ },
+ {
+  "name": "registryUrlTemplate",
+  "type": "string",
+  "parents": [
+   "customManagers"
+  ]
+ },
+ {
+  "name": "registryUrls",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "renovate-config",
+  "type": "object"
+ },
+ {
+  "name": "replacement",
+  "type": "object"
+ },
+ {
+  "name": "replacementApproach",
+  "type": "string",
+  "allowedValues": [
+   "replace",
+   "alias"
+  ]
+ },
+ {
+  "name": "replacementName",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "replacementNameTemplate",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "replacementVersion",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "replacementVersionTemplate",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "reportAbandonment",
+  "type": "boolean",
+  "parents": [
+   "dependencyDashboard"
+  ]
+ },
+ {
+  "name": "reportFormatting",
+  "type": "boolean",
+  "globalOnly": true,
+  "experimental": true
+ },
+ {
+  "name": "reportPath",
+  "type": "string",
+  "globalOnly": true,
+  "experimental": true
+ },
+ {
+  "name": "reportType",
+  "type": "string",
+  "globalOnly": true,
+  "allowedValues": [
+   "logging",
+   "file",
+   "s3"
+  ],
+  "experimental": true
+ },
+ {
+  "name": "repositories",
+  "type": "array",
+  "subType": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "repositoryCache",
+  "type": "string",
+  "globalOnly": true,
+  "allowedValues": [
+   "disabled",
+   "enabled",
+   "reset"
+  ]
+ },
+ {
+  "name": "repositoryCacheForceLocal",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "repositoryCacheType",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "requireConfig",
+  "type": "string",
+  "globalOnly": true,
+  "allowedValues": [
+   "required",
+   "optional",
+   "ignored"
+  ],
+  "inheritConfigSupport": true
+ },
+ {
+  "name": "respectLatest",
+  "type": "boolean"
+ },
+ {
+  "name": "reviewers",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "reviewersFromCodeOwners",
+  "type": "boolean"
+ },
+ {
+  "name": "reviewersSampleSize",
+  "type": "integer"
+ },
+ {
+  "name": "rollback",
+  "type": "object"
+ },
+ {
+  "name": "rollbackPrs",
+  "type": "boolean"
+ },
+ {
+  "name": "ruby-version",
+  "type": "object"
+ },
+ {
+  "name": "runtime-version",
+  "type": "object"
+ },
+ {
+  "name": "rust-toolchain",
+  "type": "object"
+ },
+ {
+  "name": "s3Endpoint",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "s3PathStyle",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "sbt",
+  "type": "object"
+ },
+ {
+  "name": "scalafmt",
+  "type": "object"
+ },
+ {
+  "name": "schedule",
+  "type": "array",
+  "subType": "string"
+ },
+ {
+  "name": "secrets",
+  "type": "object",
+  "globalOnly": true
+ },
+ {
+  "name": "semanticCommitScope",
+  "type": "string"
+ },
+ {
+  "name": "semanticCommitType",
+  "type": "string"
+ },
+ {
+  "name": "semanticCommits",
+  "type": "string",
+  "allowedValues": [
+   "auto",
+   "enabled",
+   "disabled"
+  ]
+ },
+ {
+  "name": "separateMajorMinor",
+  "type": "boolean"
+ },
+ {
+  "name": "separateMinorPatch",
+  "type": "boolean"
+ },
+ {
+  "name": "separateMultipleMajor",
+  "type": "boolean"
+ },
+ {
+  "name": "separateMultipleMinor",
+  "type": "boolean",
+  "experimental": true
+ },
+ {
+  "name": "setup-cfg",
+  "type": "object"
+ },
+ {
+  "name": "skipArtifactsUpdate",
+  "type": "boolean"
+ },
+ {
+  "name": "skipInstalls",
+  "type": "boolean"
+ },
+ {
+  "name": "smithy",
+  "type": "object"
+ },
+ {
+  "name": "sourceDirectory",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "sourceUrl",
+  "type": "string",
+  "parents": [
+   "packageRules"
+  ]
+ },
+ {
+  "name": "statusCheckNames",
+  "type": "object"
+ },
+ {
+  "name": "statusCheckWhen",
+  "type": "object"
+ },
+ {
+  "name": "stopUpdatingLabel",
+  "type": "string"
+ },
+ {
+  "name": "suppressNotifications",
+  "type": "array",
+  "subType": "string",
+  "allowedValues": [
+   "artifactErrors",
+   "branchAutomergeFailure",
+   "configErrorIssue",
+   "dependencyLookupWarnings",
+   "lockFileErrors",
+   "missingCredentialsError",
+   "onboardingClose",
+   "prEditedNotification",
+   "prIgnoreNotification"
+  ]
+ },
+ {
+  "name": "sveltos",
+  "type": "object"
+ },
+ {
+  "name": "swift",
+  "type": "object"
+ },
+ {
+  "name": "tekton",
+  "type": "object"
+ },
+ {
+  "name": "terraform",
+  "type": "object"
+ },
+ {
+  "name": "terraform-version",
+  "type": "object"
+ },
+ {
+  "name": "terragrunt",
+  "type": "object"
+ },
+ {
+  "name": "terragrunt-version",
+  "type": "object"
+ },
+ {
+  "name": "tflint-plugin",
+  "type": "object"
+ },
+ {
+  "name": "timeout",
+  "type": "integer",
+  "parents": [
+   "hostRules"
+  ]
+ },
+ {
+  "name": "timezone",
+  "type": "string"
+ },
+ {
+  "name": "title",
+  "type": "string",
+  "parents": [
+   "dependencyDashboard"
+  ]
+ },
+ {
+  "name": "token",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "toolSettings",
+  "type": "object"
+ },
+ {
+  "name": "transformTemplates",
+  "type": "array",
+  "subType": "string",
+  "parents": [
+   "customDatasources"
+  ]
+ },
+ {
+  "name": "travis",
+  "type": "object"
+ },
+ {
+  "name": "typst",
+  "type": "object"
+ },
+ {
+  "name": "unicodeEmoji",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "unity3d",
+  "type": "object"
+ },
+ {
+  "name": "updateInternalDeps",
+  "type": "boolean"
+ },
+ {
+  "name": "updateNotScheduled",
+  "type": "boolean"
+ },
+ {
+  "name": "updatePinnedDependencies",
+  "type": "boolean"
+ },
+ {
+  "name": "useBaseBranchConfig",
+  "type": "string",
+  "allowedValues": [
+   "merge",
+   "merge-if-present",
+   "none"
+  ]
+ },
+ {
+  "name": "useCloudMetadataServices",
+  "type": "boolean",
+  "globalOnly": true
+ },
+ {
+  "name": "userAgent",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "userStrings",
+  "type": "object"
+ },
+ {
+  "name": "username",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "variables",
+  "type": "object",
+  "globalOnly": true
+ },
+ {
+  "name": "velaci",
+  "type": "object"
+ },
+ {
+  "name": "vendir",
+  "type": "object"
+ },
+ {
+  "name": "versionCompatibility",
+  "type": "string"
+ },
+ {
+  "name": "versioning",
+  "type": "string",
+  "allowedValues": [
+   "apk",
+   "aws-eks-addon",
+   "aws-machine-image",
+   "azure-rest-api",
+   "bazel-module",
+   "cargo",
+   "composer",
+   "conan",
+   "conda",
+   "deb",
+   "debian",
+   "deno",
+   "devbox",
+   "docker",
+   "elm",
+   "exact",
+   "git",
+   "github-actions",
+   "glasskube",
+   "go-mod-directive",
+   "gomod",
+   "gradle",
+   "hashicorp",
+   "helm",
+   "hermit",
+   "hex",
+   "ivy",
+   "julia",
+   "kubernetes-api",
+   "lambda-node",
+   "loose",
+   "maven",
+   "nixpkgs",
+   "node",
+   "npm",
+   "nuget",
+   "paket",
+   "pep440",
+   "perl",
+   "poetry",
+   "pvp",
+   "python",
+   "redhat",
+   "regex",
+   "rez",
+   "rpm",
+   "ruby",
+   "rust-release-channel",
+   "same-major",
+   "semver",
+   "semver-coerced",
+   "semver-extended",
+   "semver-partial",
+   "swift",
+   "ubuntu",
+   "unity3d",
+   "unity3d-packages",
+   "vcpkg"
+  ]
+ },
+ {
+  "name": "versioningTemplate",
+  "type": "string",
+  "parents": [
+   "customManagers"
+  ]
+ },
+ {
+  "name": "vulnerabilityAlerts",
+  "type": "object"
+ },
+ {
+  "name": "vulnerabilityFixStrategy",
+  "type": "string",
+  "allowedValues": [
+   "lowest",
+   "highest"
+  ],
+  "parents": [
+   "vulnerabilityAlerts"
+  ]
+ },
+ {
+  "name": "woodpecker",
+  "type": "object"
+ },
+ {
+  "name": "workingDirTemplate",
+  "type": "string",
+  "parents": [
+   "postUpgradeTasks"
+  ]
+ },
+ {
+  "name": "writeDiscoveredRepos",
+  "type": "string",
+  "globalOnly": true
+ },
+ {
+  "name": "xcodegen",
+  "type": "object"
+ }
+]

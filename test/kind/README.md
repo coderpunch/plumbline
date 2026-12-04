@@ -1,0 +1,119 @@
+# Kind tests
+
+Real-cluster tests of Plumbline spec Section 13.2 on a kind cluster:
+
+| Test | File | What it checks |
+| --- | --- | --- |
+| KT-01 | `kt01_test.go` (and the adoption and check parts of `kt07_test.go`) | The stub job image with each exit code and log line of Section 5.9.3; the Pod, the Secret, the mint, the cancel and the token revoke; the retry; the deletion of the objects; the gate `quota` and the gate `config-check`; the configuration check job (`passed`, `failed`, `error` with retries); a check whose create the full ResourceQuota refuses (the row stays `pending` with `attempts` 0, new tries, then the run); the adoption of a check Pod with a `running` row at a leader change (same Pod, `passed`) and of one without a row; no new check after a restart with a `passed` row; the shape of a check Pod |
+| KT-02 | `kt02_test.go` (and the gate `quota` in `kt01_test.go`) | On three Kata nodes: the cluster cap min(`clusterMaxJobs`, ready Kata nodes x `perNodeMaxJobs`) and the per-node cap of the topology spread; the gate `config-check` of the other pools, and of the pool `slowcheck` while its check is `pending` and `running`, then its job after `passed` (`TestKT01ConfigCheckHoldGateAdopt` in `kt01_test.go`); the queue list; the start rate of a tenant; one node cordoned: 2 job Pods on each other node with `nodeTaintsPolicy: Honor`, and 1 each with 2 `Pending` for `Ignore`; a Pod that stays `Pending` until `maxPending` (`infra-failure`, revoke, retry); a full ResourceQuota: the answer `403` with `exceeded quota`, the release of the claim, the gate `quota` closed until the quota has room |
+| KT-03 | `kt03_test.go` | The real wrapper with the fake CLI: no DAD wait without a tentative address (the wait and its 10 s bound are cases of `images/job/test/wrapper_test.sh`, because a job Pod cannot make a tentative address), the cache restore and the upload rule of the cache, the disk report and its warning, the uploads over TLS with the internal CA, `RENOVATE_NODE_OPTIONS` as `NODE_OPTIONS`, the five CA names, `**redacted**` in the uploaded debug log and in a report that held the token and the tenant secret, `SIGTERM` |
+| KT-04 | `kt04_test.go` | Live stdout capture: the latency from the print to the stored chunk (target 1 s) and the redaction of the tenant secret |
+| KT-07 | `kt07_test.go` | Delete the leader Pod, restart both controllers, restart PostgreSQL while three stub jobs run; each job keeps its row and its Pod |
+| SP-16 | `sp16_test.go` | A declared assignment for a repository that the installation does not have; the test adds the repository and requests an App Sync; the first job runs from the declared queue in its pool |
+| ST-07 | `st07_test.go` | The admission policy of the chart `plumbline-job-namespace`: the exact job Pod and the exact validate Pod pass; one Pod for each refused rule is refused (server-side dry run) |
+| ST-16 | `st16_test.go` | A stub job prints its token and its job API token: the stored chunks and the uploaded debug log show `**redacted**` in place of each value (the report half is in KT-03; M1 has no Valkey password of a job) |
+
+## Run
+
+Tools: Docker, `kind`, `kubectl`, `helm` (v4), Go, `openssl`, `python3`.
+The job `kind` of the CI workflow `.github/workflows/ci.yml` pins and checks each of them; the job `ci-ok` needs it, so the kind tests are a merge gate (Section 13.1.5).
+
+```sh
+export KT_WORK=/tmp/plumbline-kind        # keys, passwords and archives
+test/kind/setup.sh                         # cluster, images, infrastructure, charts
+go test -tags kind -count=1 -timeout 45m -v ./test/kind/
+test/kind/teardown.sh                      # delete the cluster and $KT_WORK
+```
+
+`setup.sh` is idempotent: run it again after a change; it rebuilds the images
+and upgrades the releases. `KT_SERVER_IMAGE=local` builds the server binary on
+the host and packs it with `images/server-local.Dockerfile` instead of the
+root `Dockerfile`; use it where the build containers cannot reach the Go
+module proxy. The default `dockerfile` builds the root `Dockerfile`, whose
+final stage also runs `gofmt`, `go vet` and the unit tests.
+
+## What setup.sh builds
+
+- A kind cluster (`cluster.yaml`) with one control-plane node and three
+  worker nodes for jobs (Spec 13.1.2). The workers have the node label
+  `h3xinfra.io/kata-ci=true` of a Kata node and no taint, as the Kata nodes
+  of h3xinfra. The control-plane node is the node without Kata: `setup.sh`
+  removes its `NoSchedule` taint, and PostgreSQL, the fakes, the controller
+  and the api role run there with a node selector. KT-02 cordons and taints
+  workers, then removes the cordon and the taint. The containerd patch
+  `restrict_oom_score_adj` lets kind run on hosts without
+  `CAP_SYS_RESOURCE` (nested containers); it is harmless elsewhere. Four
+  nodes need more inotify instances than the default 128 of many hosts:
+  `sudo sysctl -w fs.inotify.max_user_instances=512` (the CI workflow does
+  it).
+- Images: the stub job image of `images/job-stub` (its tag is the pinned CLI
+  version of its label `plumbline.h3x.cat/renovate-version`), the server
+  image `ghcr.io/coderpunch/plumbline:0.0.0-kt`, the image of `fakes/` and
+  `postgres:18`. The job image goes into each node, the others into the
+  control-plane node. The charts use the digest that the nodes store, and
+  `setup.sh` adds the reference `<repo>@<digest>` in the nodes, so no Pod
+  pulls.
+- `deploy/infra.yaml`: the namespaces, the RuntimeClass `kata-ci`, PostgreSQL
+  with TLS (`plumbline-pg-rw.plumbline-system.svc`, the chart default host),
+  the fake services and NodePorts for the tests.
+- A test CA (`$KT_WORK/pki`), the server certificates of PostgreSQL, the job
+  API and the fakes, the App key, the four role passwords in pgpass files, the
+  server API secret and the tenant secret.
+- A CoreDNS rewrite: `ghcr.io` resolves to the fake registry inside the
+  cluster, for the image check of the controller (Spec 5.3.2). The node
+  itself does not use it.
+- The charts: `plumbline-job-namespace` (`deploy/jobns-values.yaml`), the
+  release `plumbline` with the controller in `plumbline-system`
+  (`deploy/controller-values.yaml`), and the release `plumbline` with the api
+  role in `plumbline` (`deploy/apps-values.yaml`). Both use the configuration
+  `deploy/config.yaml.tmpl`.
+
+## Test-only substitutes
+
+- **RuntimeClass `kata-ci` with the handler `runc`.** Kata is not available
+  in kind. The job Pods keep `runtimeClassName: kata-ci`, which the admission
+  policy requires (Spec 5.8.1), and run with runc. The RuntimeClass keeps the
+  node selector and the memory overhead of the Kata RuntimeClass (Spec 5.6.2);
+  its CPU overhead is 100m instead of 500m, so four jobs fit on a 4-CPU
+  runner. Nothing about the VM isolation is tested here; the end-to-end tests
+  on h3xinfra do that.
+- **PostgreSQL**: one `postgres:18` Pod with TLS and a PersistentVolume, in
+  place of the CNPG cluster `plumbline-pg`.
+- **Fake GitHub** (`fakes/`): the fake of `internal/testfake/github` as a
+  network server with TLS (that package only offers an httptest server for one
+  Go test). It also serves `/_fake/mints`, `/_fake/revoked`,
+  `/_fake/requests` and `/_fake/token` for the tests. For SP-16 the flag
+  `-hidden` hides `kt/late-sp16` from the installation (list, installation
+  lookup and mint) until `POST /_fake/reveal?repo=kt/late-sp16`.
+- **Fake registry** (`fakes/`): a read-only registry with the index, the
+  manifest and the image configuration of the stub image, as `ghcr.io`.
+- **Size classes**: the configuration sets small classes (768Mi) for a kind
+  node. The admission policy allows any value up to class `l`.
+- **Caps**: `clusterMaxJobs: 5`, `perNodeMaxJobs: 2` (Q16) and
+  `tenantStartsPerMinute: 6`, so KT-02 sees each term of the cluster cap and
+  the start rate without slowing the other tests much. The tenant and the
+  pool `default` have a cap of 8, above the cluster cap.
+- **The webhook role is not installed**; the tests enqueue jobs through
+  `POST /system/v1/jobs/add` of the api role.
+- **Chart network policies**: `networkPolicies.enabled: false` in the chart
+  `plumbline`, because it renders CiliumNetworkPolicies and kind has no
+  Cilium. The Kubernetes NetworkPolicies of `plumbline-job-namespace` are
+  installed and kindnet enforces them.
+
+## Repositories of the fake installation
+
+`deploy/fake-github.json` lists the repositories of the organization `kt`.
+Each has one behavior of the stub CLI, set in `deploy/config.yaml.tmpl` with a
+repository rule (`renovateConfig.variables.plumblineStub`; `variables` is a
+real CLI option, so the layer passes the structure check of Spec 9.5 check
+1): `kt/exit-<code>` for the exit codes, `kt/timeout` (deadline 60 s), `kt/sleep-*` (150 s), `kt/cancel`,
+`kt/live`, `kt/cache-*`, `kt/check-failed` and `kt/check-error` (queues of the
+pools whose configuration check fails or ends with an error), `kt/check-slow`
+(queue `kt-slow` of the pool `slowcheck`, whose check Pod runs 120 s with the
+stub key `validateSleepSeconds`, then passes). `kt/rate-*`,
+`kt/pending` and `kt/quota` have no rule: the stub exits 0 at once.
+`kt/late-sp16` (SP-16) is assigned to the queue `kt-late` of the pool `late`.
+
+SP-16 needs the first App Sync that finds `kt/late-sp16`. A second run of
+the suite on the same cluster fails it with a message: run `teardown.sh` and
+`setup.sh` for a new cluster.

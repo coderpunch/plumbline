@@ -1,0 +1,221 @@
+# Values of the chart plumbline (Spec 10.9.4, ADR-027). values.schema.json
+# has the same keys, types and defaults with additionalProperties: false
+# (Spec 9.8, EE-243). The chart renders no Secret from values (EE-242): each
+# secretMounts value names a Secret that exists.
+
+# Value of the label app.kubernetes.io/instance. Empty: the Helm release name.
+releaseName: ""
+# Name prefix of the Plumbline roles. Empty: the release name. With
+# "plumbline" the names are plumbline-controller, plumbline-api and
+# plumbline-webhook. depot-kv, depot-http and depot-http-headless have no
+# prefix (ADR-019).
+fullnameOverride: ""
+
+image:
+  # Image of all Plumbline roles (Spec 10.9.1).
+  repository: ghcr.io/coderpunch/plumbline
+  # Required: <version>@sha256:<index digest>. The chart refuses a tag without
+  # a digest.
+  tag: ""
+
+# The YAML file of Spec 9.2. The chart writes it into the ConfigMap
+# plumbline-config, key config.yaml. existingConfigMap and checksum are chart
+# keys; the chart removes them before it writes config.yaml (Spec 9.8).
+# Helm reads this value as YAML 1.1 before the schema and the template see
+# it: a bare yes, no, on or off is already a boolean, and config.yaml holds
+# true or false. Quote such a value of a string key ("off"). Only a file that
+# the binary reads as is (config.existingConfigMap) gets the strict YAML 1.2
+# checks of Spec 9.8.
+config: {}
+#  existingConfigMap: ""   # a ConfigMap with the key config.yaml; the chart then renders none
+#  checksum: ""            # SHA-256 of that file for checksum/config; required with existingConfigMap
+
+# ConfigMap with the key ca.crt, the internal CA. Each role mounts it at
+# /etc/plumbline/ca/ (server.internalCaFile). Each rendered Plumbline role
+# needs a value, from <component>.caConfigMap or from this value.
+caConfigMap: ""
+
+postgres:
+  host: plumbline-pg-rw.plumbline-system.svc
+  port: 5432
+  database: plumbline
+  # PGSSLMODE: verify-full or verify-ca (Spec 9.2). PGSSLROOTCERT is the file
+  # of caConfigMap.
+  sslMode: verify-full
+
+# PriorityClass of each component that sets no own value.
+priorityClassName: ""
+# true: each component gets a preferred node affinity away from the nodes
+# with the label h3xinfra.io/kata-ci=true (Spec 12.4.3).
+preferNonKataNodes: false
+
+networkPolicies:
+  enabled: true
+podDisruptionBudget:
+  # Off by default: a PodDisruptionBudget can block node drains (FR-OPS-022,
+  # NFR-HA-005, EE-244).
+  enabled: false
+serviceMonitors:
+  enabled: false
+  # Namespaces that the ServiceMonitor plumbline selects. Empty: the release
+  # namespace.
+  namespaces: []
+prometheusRules:
+  # The PrometheusRules plumbline and plumbline-ee-metric-names (Spec 10.5.2,
+  # Spec 10.4.8).
+  enabled: false
+  # Empty: the release namespace.
+  namespace: ""
+  labels: {}
+  # false leaves out the group plumbline-depot and the alerts PlumblineDepot*
+  # of the group plumbline.rules: for a deployment without the depot (M1,
+  # Spec 13.4.3), where they would fire for good.
+  depotAlerts: true
+grafanaDashboard:
+  # The ConfigMap plumbline-dashboard (Spec 10.9.5).
+  enabled: false
+  # Empty: the release namespace.
+  namespace: ""
+  folder: Plumbline
+webhookRoute:
+  # true renders the HTTPRoute plumbline-webhook for POST /webhook.
+  enabled: false
+  parentRefs: []
+  hostnames: []
+
+controller:
+  enabled: true
+  replicas: 2
+  resources:
+    requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 64Mi}
+    limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 256Mi}
+  nodeSelector: {}
+  affinity: {}
+  priorityClassName: ""
+  caConfigMap: ""
+  podAnnotations: {}
+  env: {}
+  secretMounts:
+    githubAppKey: ""
+    pgpass: ""
+    depotKvAdmin: ""
+    # <tenant id>: <Secret name>; mounted at /etc/plumbline/secrets/tenants/<tenant id>/
+    tenants: {}
+  extraSecretMounts: []
+  # terminationGracePeriodSeconds of the Pods; 0 derives it from
+  # config.server.shutdownGrace (ceil + 10 s, at least 30). Set it with
+  # config.existingConfigMap and a shutdownGrace above 20s (Spec 9.2).
+  terminationGracePeriodSeconds: 0
+  # PLUMBLINE_DISPATCH_ENABLED (Spec 9.3, Spec 10.8.2).
+  dispatchEnabled: true
+  # The Deployment strategy of the controller. {}: the Kubernetes default
+  # rolling update (Spec 10.7.1, ADR-027).
+  strategy: {}
+
+api:
+  enabled: true
+  replicas: 2
+  resources:
+    requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 64Mi}
+    limits: {cpu: "1", memory: 1Gi, ephemeral-storage: 512Mi}
+  nodeSelector: {}
+  affinity: {}
+  priorityClassName: ""
+  caConfigMap: ""
+  podAnnotations: {}
+  env: {}
+  secretMounts:
+    pgpass: ""
+    apiSecrets: ""
+    jobApiTls: ""
+    depotHttpAdmin: ""
+    oidcClientSecret: ""
+    githubOauth: ""
+    s3: ""
+    eventsHttp: ""
+  extraSecretMounts: []
+  # terminationGracePeriodSeconds of the Pods; 0 derives it from
+  # config.server.shutdownGrace (ceil + 10 s, at least 30). Set it with
+  # config.existingConfigMap and a shutdownGrace above 20s (Spec 9.2).
+  terminationGracePeriodSeconds: 0
+  # An existing PersistentVolumeClaim for config.logStore.filesystem.dir
+  # with config.logStore.type: filesystem (Spec 3.5); required then. The
+  # chart creates no claim (EE-240). With config.existingConfigMap the chart
+  # cannot read logStore: it mounts this claim at /var/lib/plumbline/logs
+  # (keep that directory), and the operator keeps the replica rule (more
+  # than one replica needs logStore.sharedVolume: true and ReadWriteMany).
+  logStoreClaim: ""
+
+webhook:
+  enabled: true
+  replicas: 2
+  resources:
+    requests: {cpu: 50m, memory: 64Mi, ephemeral-storage: 16Mi}
+    limits: {cpu: 500m, memory: 256Mi, ephemeral-storage: 64Mi}
+  nodeSelector: {}
+  affinity: {}
+  priorityClassName: ""
+  caConfigMap: ""
+  podAnnotations: {}
+  env: {}
+  secretMounts:
+    pgpass: ""
+    webhookSecret: ""
+  extraSecretMounts: []
+  # terminationGracePeriodSeconds of the Pods; 0 derives it from
+  # config.server.shutdownGrace (ceil + 10 s, at least 30). Set it with
+  # config.existingConfigMap and a shutdownGrace above 20s (Spec 9.2).
+  terminationGracePeriodSeconds: 0
+
+# Spec 10.9.4: each component is on by default. The M1 releases turn the
+# depot off with explicit values (Spec 13.4.3, Spec 12.2).
+depotKv:
+  enabled: true
+  resources:
+    requests: {cpu: 100m, memory: 1280Mi}
+    limits: {cpu: "1", memory: 1536Mi}
+  nodeSelector: {}
+  affinity: {}
+  priorityClassName: ""
+  caConfigMap: ""
+  podAnnotations: {}
+  image:
+    repository: docker.io/valkey/valkey
+    # Required with depotKv.enabled: <tag>@sha256:<index digest>.
+    tag: ""
+  # Valkey maxmemory (Spec 6.2), initial.
+  maxmemory: 1gb
+  # Required with depotKv.enabled: the Secret with the ACL file users.acl.
+  aclSecret: ""
+  # Required with depotKv.enabled: the Secret with tls.crt and tls.key (and ca.crt).
+  tlsSecret: ""
+  # The liveness check of Spec 10.1.4 that restarts depot-kv after a
+  # certificate renewal.
+  restartOnCertificateChange: true
+
+depotHttp:
+  enabled: true
+  replicas: 2
+  resources:
+    requests: {cpu: 100m, memory: 128Mi, ephemeral-storage: 64Mi}
+    limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 256Mi}
+  nodeSelector: {}
+  affinity: {}
+  priorityClassName: ""
+  caConfigMap: ""
+  podAnnotations: {}
+  env: {}
+  secretMounts:
+    tls: ""
+    adminToken: ""
+    # Empty: no mount (OD-4).
+    mergeConfidenceKey: ""
+  extraSecretMounts: []
+  storage:
+    # Empty: the default storage class of the cluster.
+    storageClass: ""
+    # Must be larger than depot.http.cacheMaxBytes.
+    size: 20Gi
+  # Host names of the egress rule of the depot-http network policy. The list
+  # must cover depot.http.hosts and the Merge Confidence upstream.
+  egressHosts: []

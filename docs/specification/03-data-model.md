@@ -30,7 +30,7 @@ PostgreSQL is the only durable control store (ADR-003). Kubernetes holds only th
 | Store | Content | Writers | Size driver | Loss impact | Backup |
 | --- | --- | --- | --- | --- | --- |
 | `plumbline-pg`: CloudNativePG (CNPG) `Cluster`, PostgreSQL 18.x, 2 instances on Longhorn, database `plumbline`, schema `plumbline` | All tables of Section 3.2 | `plumbline-controller`, `plumbline-api`, `plumbline-webhook`, each with its own role | Repositories, jobs for each repository, retention, log and cache bytes (Section 3.9) | Without a backup, Plumbline loses history, logs, reports, queue assignments, API keys and sessions. App Sync rebuilds organizations and repositories. | Daily logical backup (Section 3.8) |
-| Kubernetes API (etcd) | Pod and Secret `plumbline-job-<jobId>` of each active job | `plumbline-controller` | Active jobs only (cluster cap) | The active jobs end. The controller finalizes them and retries one time ([Section 5.10](05-execution.md)). | None. Nothing durable is there. |
+| Kubernetes API (etcd) | Pod and Secret `plumbline-job-<jobId>` of each active job; Pod and Secret of a configuration check that runs ([Section 5.16](05-execution.md)) | `plumbline-controller` | Active jobs only (cluster cap) | The active jobs end. The controller finalizes them and retries one time ([Section 5.10](05-execution.md)). | None. Nothing durable is there. |
 | `depot-kv` (Valkey, no persistence) | Renovate package cache keys `plb:<tenant>:...`; ACL users of active jobs | Job VMs (keys), `plumbline-controller` (ACL users) | Distinct packages of each trust domain. Not measured (r2 §9). | Cold package cache and more upstream requests. The cold-L1 rule applies ([Section 6.7](06-depot.md)). | None. Rebuildable. |
 | `depot-http` disk (one Longhorn PVC for each replica) | Cached tool files and the OSV database | `depot-http` | Distinct tool versions. Not measured. | Cold mirror and more upstream downloads | None. Rebuildable. |
 | S3 bucket (optional, log store `s3`) | Debug logs of jobs | `plumbline-api` | Jobs × debug log bytes × log TTL | Plumbline loses the debug logs. stdout chunks of the last 2 days stay. | Choice of the owner |
@@ -98,13 +98,12 @@ Sources: ADR-003, ADR-016, OD-1, OD-4, Q1; P2 §3.1; P1 §3.1; P3 §3.1; r1 EE-0
 ### 3.2.2 Roles
 
 Terraform layer `35-plumbline` creates the four login roles in the CNPG `Cluster` ([Section 12.2](12-h3xinfra-deployment.md)). `plumbline_migrate` owns the database `plumbline`. Migration `0001` grants the table rights (Section 3.2.12). The grants put the trust boundaries of ADR-013 into the database.
-
 | Role | Used by | Rights |
 | --- | --- | --- |
 | `plumbline_migrate` | The migration step of `plumbline-controller`, and `plumbline migrate` | Owner of the schema and all objects. DDL only. No runtime query uses it. |
-| `plumbline_controller` | `plumbline-controller` | Writes the inventory, the active job states, history, leases, fire records, stdout chunks and retention. It cannot read webhook payloads, report data, uploaded logs, repository caches, sessions or API keys. In `webhook_inbox`, it reads only the column `delivery_id`, for the redelivery step of [Section 4.2](04-discovery-scheduling.md). |
+| `plumbline_controller` | `plumbline-controller` | Writes the inventory, the active job states, history, leases, fire records, stdout chunks, the configuration check results, system cancel requests and retention. It cannot read webhook payloads, report data, uploaded logs, repository caches, sessions or API keys. In `webhook_inbox`, it reads only the column `delivery_id`, for the redelivery step of [Section 4.2](04-discovery-scheduling.md). |
 | `plumbline_api` | `plumbline-api` | Reads all tables. It writes only `pending` job rows (row-level security, Section 3.2.12). It also writes uploads, reports, the package index, queues, assignments, sessions, API keys, events and the `events` lease row. Its inbox worker also deletes old `webhook_inbox` rows (Section 3.6.2). |
-| `plumbline_webhook` | `plumbline-webhook` | `INSERT` of five columns of `webhook_inbox`, and `SELECT` of `delivery_id`. `ON CONFLICT` needs `SELECT` on the columns of the conflict target (PostgreSQL INSERT documentation). |
+| `plumbline_webhook` | `plumbline-webhook` | `INSERT` of four columns of `webhook_inbox`, and `SELECT` of `delivery_id`. `ON CONFLICT` needs `SELECT` on the columns of the conflict target (PostgreSQL INSERT documentation). |
 
 ### 3.2.3 Table catalogue
 
@@ -122,7 +121,7 @@ Writers and readers: C = `plumbline_controller`, A = `plumbline_api`, W = `plumb
 | `job` | Active queue entries (`pending` and active states) | C; A (`pending` rows only) | C, A | `Job`, `JobInfo` | Until the entry ends | Yes |
 | `job_attempt` | One row for each claim of a job | C | C, A | `JobInfo.queueName` of an attempt | History TTL | Yes |
 | `job_history` | Finished jobs | C; A (cancel and `purge` of `pending` rows) | C, A | `FinishedJob`, `JobReport` | History TTL | Yes |
-| `job_cancel` | Cancel requests for active jobs | A | C, A | None | Until the job ends | Yes |
+| `job_cancel` | Cancel requests for active jobs | A; C (system stops) | C, A | None | Until the job ends | Yes |
 | `job_token` | Hashes of job API tokens | C | C, A | None | 1 day after expiry | Yes |
 | `job_result` | Checked results of a job attempt | A | C (scalar columns), A | `JobSummaryExtended.artifactErrors` | History TTL | Yes |
 | `task` | Open and active tasks | C, A | C, A | `Task`, `TaskMeta` | Until the task ends | Yes |
@@ -132,6 +131,7 @@ Writers and readers: C = `plumbline_controller`, A = `plumbline_api`, W = `plumb
 | `scheduler_state` | Cron settings and last fire of each scheduler | C | C, A | `Scheduler`, `CronMeta` | Not time-limited | Yes |
 | `scheduler_fire` | One row for each cron fire | C | C, A | None | 7 days; newest row of each scheduler kept | Yes |
 | `rate_limit_snapshot` | Last GitHub rate-limit snapshot of each organization | C | C, A | `OrgRateLimitSnapshot` | With the organization | Yes |
+| `pool_check` | Results of the configuration check of each pool ([Section 5.16](05-execution.md)) | C | C, A | None | Newest 10 rows of each pool | Yes |
 | `job_log_chunk` | stdout of jobs, zstd chunks | C; A (`raw_pending`) | A | Feeds the log API | 2 days or log TTL | Excluded |
 | `job_artifact` | Metadata of debug logs and reports | A; C (delete of deleted rows) | A | `JobReport.logLocation`, `LogsNotFound` | Data: log TTL. Row: history TTL. | Yes |
 | `job_artifact_part` | Data of `postgres` artifacts, 1 MiB parts | A | A | Feeds the log API | Log TTL | Excluded |
@@ -142,7 +142,7 @@ Writers and readers: C = `plumbline_controller`, A = `plumbline_api`, W = `plumb
 | `package_usage` | Package index: dependency occurrences | A; C (delete at removal) | A | GraphQL `Usage` | Replaced at each indexed job | Yes |
 | `package_update_target` | Package index: update targets | A | A | GraphQL `UpdateTarget`, `UpdateState` | With the usage | Yes |
 | `remediate_state` | State of the OSV scan of the `remediate-scan` task | A | A | None | Not time-limited | Yes |
-| `api_key` | Plumbline API keys (hashes) | A | A | None | Until an admin deletes the key | Yes |
+| `api_key` | Plumbline API keys (hashes) | A | A | None | 90 days after the revoke or the expiry | Yes |
 | `ui_session` | Web UI sessions | A | A | None | Until `expires_at` | Yes |
 | `audit_log` | Admin actions | A, C | A | None | 365 days | Yes |
 | `event_outbox` | Typed events for the sinks | A, C | A | None | 7 days | Yes |
@@ -195,6 +195,7 @@ CREATE TABLE platform (
     bot_user_id           bigint,
     bot_login             text,
     last_valid_webhook_at timestamptz,
+    redelivery_after      timestamptz,                    -- delivered_at of the last examined delivery
     updated_at            timestamptz NOT NULL DEFAULT now()
 );
 
@@ -207,7 +208,7 @@ CREATE TABLE tenant (
 CREATE TABLE org (
     id                   bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     tenant_id            text        NOT NULL REFERENCES tenant (id),
-    platform_key         text        NOT NULL UNIQUE,    -- GitHub account ID as text
+    platform_key         text        NOT NULL UNIQUE,    -- account, namespace or project ID as text
     name                 text        NOT NULL CHECK (name ~ '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$'),
     name_lower           text        GENERATED ALWAYS AS (lower(name)) STORED,
     installation_id      bigint      UNIQUE,
@@ -215,6 +216,7 @@ CREATE TABLE org (
     enabled              boolean     NOT NULL DEFAULT true,
     suspended            boolean     NOT NULL DEFAULT false,
     installed_at         timestamptz,
+    repos_listed_at      timestamptz,                    -- end of the last complete repository list (Section 4.2.4)
     removed_at           timestamptz,
     rate_hold_until      timestamptz,
     last_dispatch_at     timestamptz,
@@ -242,6 +244,7 @@ CREATE TABLE repo (
                           'failed', 'resource-limit', 'timeout', 'kernel-out-of-memory')),
     is_fork                 boolean     NOT NULL DEFAULT false,
     archived                boolean     NOT NULL DEFAULT false,
+    private                 boolean     NOT NULL DEFAULT true,
     default_branch          text,
     effective_base_branches text[]      NOT NULL DEFAULT '{}',
     effective_branch_prefix text,
@@ -268,17 +271,21 @@ Column rules:
 
 | Table and column | Rule |
 | --- | --- |
-| `repo.full_name` | The pattern makes each segment a safe path segment for the log key (Section 3.5.3). App Sync logs and skips a repository whose name does not match. |
+| `repo.full_name` | The pattern makes each segment a safe path segment for the log key (Section 3.5.3). App Sync logs and skips a repository whose name does not match. The CHECK is the minimum rule. The event map applies the stricter rule of [Section 4.5.2](04-discovery-scheduling.md) before a name reaches the table. |
 | `repo.state` | EE `RepositoryState` has also `org-suspended` (OA:L3152-L3157). The API derives it: `installed` and `org.suspended` give `org-suspended`. |
 | `repo.status` | `new` means "no finished job" (U-07). `kernel-out-of-memory` is internal. The API shows `new` as `unknown` and `kernel-out-of-memory` as `resource-limit` ([Section 5.9](05-execution.md)). |
 | `repo.enabled`, `disabled_reason` | App Sync sets them from the repository filter, the GitHub flags `archived` and `disabled`, and `repositoryRules` ([Section 4.3](04-discovery-scheduling.md)). App Sync does not filter forks. The CLI decides about a fork from the fixed key `forkProcessing` (Section 4.3.3). Thus, no fork value exists in `disabled_reason`. |
 | `repo.is_fork`, `repo.archived` | App Sync copies the GitHub flags. `is_fork` is for information only: no queue or scheduler rule reads it. The EE OpenAPI file has no fork field. |
+| `repo.private` | App Sync copies the GitHub field `private`. The RBAC rules of [Section 8.4](08-auth-rbac-ui.md) read it (ADR-034). The default `true` is the safe value for a row that App Sync did not fill yet. |
 | `repo.effective_*`, `config_file_name`, `dashboard_issue`, `package_files` | `plumbline-api` writes them from the last report. The webhook rules use them ([Section 4.5](04-discovery-scheduling.md)). |
 | `repo.vulnerable_at` | The `remediate-scan` task sets it. While the value is there, the scheduler adds the priority boost of ADR-021 ([Section 4.11](04-discovery-scheduling.md)). |
 | `repo.last_job_id` | No foreign key, because history rows expire. |
+| `org.platform_key` | The GitHub account ID, the GitLab namespace ID or the Bitbucket Data Center project ID, as text ([Section 4.2](04-discovery-scheduling.md), ADR-032). |
+| `org.installation_id` | The GitHub App installation ID. `NULL` on GitLab and Bitbucket Data Center. |
 | `org.rate_hold_until` | The controller sets it from the `GET /rate_limit` hold ([Section 6.7](06-depot.md)). |
 | `org.last_dispatch_at`, `tenant.last_dispatch_at` | The round-robin keys of the claim order (U-23). |
 | `platform.endpoint` | Must end with `/`. The start check of EE-002 and this constraint agree. |
+| `platform.redelivery_after` | The `delivered_at` time of the last delivery GUID that the redelivery step of App Sync examined. The next sync lists only the deliveries newer than this time ([Section 4.2](04-discovery-scheduling.md), ADR-026). `NULL` before the first run of the step. |
 
 ### 3.2.5 DDL: worker queues and assignments
 
@@ -391,6 +398,8 @@ CREATE TABLE job_attempt (
     outcome       text        CHECK (outcome IN (
         'success', 'cli-error', 'unknown-error', 'timeout', 'kernel-out-of-memory', 'resource-limit',
         'infra-failure', 'access-token-error', 'cancelled', 'purged')),
+    flags         text[]      NOT NULL DEFAULT '{}'
+        CHECK (flags <@ ARRAY['child-oom', 'logged-errors', 'ingest-timeout', 'no-report']),
     exit_code     integer,
     k8s_reason    text,
     PRIMARY KEY (job_id, attempt)
@@ -423,6 +432,8 @@ CREATE TABLE job_history (
     termination       text        NOT NULL CHECK (termination IN (
         'success', 'cli-error', 'unknown-error', 'timeout', 'worker-failure',
         'access-token-error', 'purged')),
+    flags             text[]      NOT NULL DEFAULT '{}'
+        CHECK (flags <@ ARRAY['child-oom', 'logged-errors', 'ingest-timeout', 'no-report']),
     error_name        text,
     error_message     text,
     repo_status_after text,
@@ -441,7 +452,8 @@ CREATE INDEX job_history_claimed   ON job_history (claimed_at);
 CREATE TABLE job_cancel (
     job_id       uuid        PRIMARY KEY,
     requested_at timestamptz NOT NULL DEFAULT now(),
-    requested_by text        NOT NULL
+    requested_by text        NOT NULL,
+    reason       text        NOT NULL DEFAULT 'user' CHECK (reason IN ('user', 'suspend', 'removed'))
 );
 
 CREATE TABLE job_token (
@@ -486,19 +498,21 @@ Column rules:
 | `job.state` | `pending` waits for a claim. `claimed`, `starting`, `running` and `finishing` are the active states (ADR-004). Section 3.3.1 gives the transitions. |
 | `job.priority` | ADR-021 gives the numbers. A higher number runs first. |
 | `job.order_at` | The claim order key. It starts equal to `added_at`. Finalize sets it to `now()` for the follow-up entry of the same repository (Section 3.3.7). |
-| `job.not_before` | The earliest claim time: debounce, start spread or retry delay (Section 3.3.3). |
-| `job.attempts` | Counts claims (U-14). The claim adds 1. |
+| `job.not_before` | The earliest claim time: debounce, start spread, retry delay or the delay after a release for the quota (Section 3.3.3). |
+| `job.attempts` | Counts claims (U-14). The claim adds 1. A release of the claim takes 1 off again (Section 3.3.14). |
 | `job.queue_at_dequeue` | The effective queue at the claim. EE `JobInfo.queueName` of an active or finished job (OA:L2554-L2573). |
 | `job.log_key` | The store-independent part of the log key of the current attempt (Section 3.5.3). |
 | `job.last_alive` | The time of the newest stdout chunk (U-14). |
 | `job.token_expires_at` | Expiry of the GitHub installation token. Plumbline never stores the token itself (ADR-008). |
 | `job_history.outcome` | The closed Plumbline outcome. [Section 5.9](05-execution.md) defines each value and its map. The `CHECK` lists of `job_attempt` and `job_history` must have the values of Section 5.9.2. |
+| `job_attempt.flags`, `job_history.flags` | The outcome flags of [Section 5.9](05-execution.md): `child-oom`, `logged-errors`, `ingest-timeout` and `no-report` (ADR-026). The finalize writes them from the classifier result (Section 3.3.7). The history row has the flags of the last attempt. |
 | `job_history.termination` | EE `TerminationSummary` (OA:L2652-L2662). Plumbline never sets `error-fetching-new-job` (U-09). |
 | `job_history.error_name`, `error_message` | EE `ErrorObject` (OA:L2627-L2636). The controller sets them from its status map, not from job data. |
 | `job_history.retried_into` | The follow-up entry that took over a retry (Section 3.3.8). |
 | `job_history.peak_disk_bytes` | The finalize copies `job_result.disk_used_bytes`. The wrapper measures the disks after the CLI ends, and the CLI deletes its clone at the end (`persistRepoData` default `false`, renovate/lib/workers/repository/index.ts:L204-L210). Thus, the value is a lower bound of the peak. |
-| `job_history.peak_memory_bytes` | `NULL` in version 1. No trusted input gives the guest peak. Test T8 decides the source, for example the cgroup peak of the Pod on the node ([Section 5.6](05-execution.md)). |
+| `job_history.peak_memory_bytes` | `NULL` in version 1. No trusted input gives the guest peak. The recording rules of [Section 10.4](10-operations.md) give the memory of each job from the kubelet series (ADR-031). Test T8 confirms these series for Kata Pods ([Section 5.6](05-execution.md)). |
 | `job_cancel` | `plumbline-api` cannot change an active row (Section 3.2.12). It inserts a cancel request, and the controller acts on it. |
+| `job_cancel.reason` | `user` for a request of a user. App Sync of the controller inserts rows with `suspend` or `removed` for the active jobs of a suspended or removed organization or repository. Their `requested_by` is `system:app-sync` (ADR-026, [Section 5.10](05-execution.md)). |
 | `job_token` | The controller inserts the row before it creates the job Secret (Section 3.3.6). Thus, the row exists before the wrapper sends its first request. |
 | `job_token.expires_at` | Set at dispatch to the deadline plus the grace. Set at the Pod end to `now()` plus `limits.jobTokenGrace` (initial 60 s, the ingest wait of ADR-013, [Section 9.2](09-configuration.md)). |
 | `job_result` | `plumbline-api` writes the checked results of the job API uploads (I-08). The controller can read only the scalar columns (Section 3.2.12). |
@@ -563,8 +577,8 @@ CREATE TABLE webhook_inbox (
     delivery_id   text        PRIMARY KEY CHECK (length(delivery_id) BETWEEN 1 AND 128),
     platform      text        NOT NULL DEFAULT 'github',
     event         text        NOT NULL,
-    action        text,
-    payload       jsonb       NOT NULL,
+    action        text,                                 -- set by the inbox worker, not at the insert
+    body          bytea       NOT NULL,                 -- raw request body, not parsed at the insert
     received_at   timestamptz NOT NULL DEFAULT now(),
     attempts      integer     NOT NULL DEFAULT 0,
     processed_at  timestamptz,
@@ -613,9 +627,29 @@ CREATE TABLE rate_limit_snapshot (
     snapshot        jsonb       NOT NULL,                 -- body of GET /rate_limit
     updated_at      timestamptz NOT NULL
 );
+
+CREATE TABLE pool_check (
+    pool            text        NOT NULL,
+    config_checksum text        NOT NULL,                 -- SHA-256, hex (Section 5.16)
+    state           text        NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'running', 'passed', 'failed', 'error')),
+    attempts        integer     NOT NULL DEFAULT 0,
+    exit_code       integer,
+    message         text        CHECK (octet_length(message) <= 4096),
+    started_at      timestamptz,
+    finished_at     timestamptz,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (pool, config_checksum)
+);
 ```
 
 - `webhook_inbox.delivery_id` is the `X-GitHub-Delivery` value. A redelivery has the same ID, so the primary key removes duplicates (P1 §4.3).
+- `webhook_inbox.body` is the raw request body as bytes (ADR-029). `plumbline-webhook` checks its size and its signature and does not parse it. `event` is the value of the header `X-GitHub-Event`.
+- `webhook_inbox.action` is `NULL` at the insert. The inbox worker of `plumbline-api` parses the body and sets `action` from the top-level field `action` (Section 3.3.11). A body that is not a JSON object gets `result = 'ignored'` and `error = 'invalid-json'`.
+- `webhook_inbox.error` also holds the rule of an ignored delivery. For an installation without a tenant, the row gets `result = 'ignored'` and `error = 'no-tenant'` ([Section 4.5](04-discovery-scheduling.md), ADR-026).
+- `pool_check` has one row for each pool and each pool checksum (ADR-025). [Section 5.16](05-execution.md) defines the checksum, the states and the retries. The checksum is over the canonical JSON of RFC 8785. The dispatch gate `config-check` of a pool is open only while the row of its current checksum has the state `passed`. `message` holds the last 4096 bytes of the validator output as opaque text. The check is not a row of the table `job`.
+- `pool_check.attempts` counts the check Pods that the Kubernetes API accepted for the row. A create that the quota, the API server or the admission policy refuses is not an `error`. The row stays `pending`, the controller tries again each 30 s (initial), and `attempts` does not change. Only an accepted Pod gives `error`: it ended without the exit code 0 or 1, or it was not `Running` within `maxPending` (ADR-025).
+- A `failed` row stays until the checksum of the pool changes. At each controller start, an `error` row of the current checksum goes back to `pending` with `attempts = 0`. A `passed` row starts no new check.
 - `platform.last_valid_webhook_at` gives `Status.webhooks.lastValidWebhookReceived` (OA:L2730-L2769). The inbox worker of `plumbline-api` updates it. Thus, the value stays after the inbox rows expire.
 - `scheduler_state.name` values: `app-sync`, `schedule-hot`, `schedule-cold`, `schedule-capped`, `schedule-all`, `log-cleanup`, `history-cleanup`, `rollup-repair` and `remediate-scan`. The first five give the EE `Scheduler` object (OA:L2512-L2527). Each scheduler value of a repository rule adds one row `<scheduler>-<rule name>`, for example `cold-apps-hourly` ([Section 4.4](04-discovery-scheduling.md)).
 - The `isStale` flag of a rate-limit snapshot comes from `updated_at` at read time (U-51, [Section 7.6](07-api-reporting-events.md)).
@@ -881,7 +915,7 @@ GRANT USAGE ON ALL SEQUENCES IN SCHEMA plumbline TO plumbline_controller, plumbl
 GRANT SELECT ON schema_migrations TO plumbline_controller, plumbline_api, plumbline_webhook;
 
 -- plumbline_webhook
-GRANT INSERT (delivery_id, platform, event, action, payload) ON webhook_inbox TO plumbline_webhook;
+GRANT INSERT (delivery_id, platform, event, body) ON webhook_inbox TO plumbline_webhook;
 GRANT SELECT (delivery_id) ON webhook_inbox TO plumbline_webhook;
 
 -- plumbline_controller
@@ -890,8 +924,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON org, repo, job, job_attempt, job_token,
       rate_limit_snapshot, worker_queue, queue_assignment TO plumbline_controller;
 GRANT SELECT, INSERT, DELETE ON job_history, scheduler_fire, job_log_chunk,
       task_history TO plumbline_controller;
-GRANT SELECT, INSERT, UPDATE, DELETE ON task TO plumbline_controller;
-GRANT SELECT, DELETE ON job_cancel TO plumbline_controller;
+GRANT UPDATE (task_id) ON scheduler_fire TO plumbline_controller;
+GRANT SELECT, INSERT, UPDATE, DELETE ON task, pool_check TO plumbline_controller;
+GRANT SELECT, INSERT, DELETE ON job_cancel TO plumbline_controller;
 GRANT SELECT, UPDATE ON leader_lease TO plumbline_controller;
 GRANT SELECT (job_id, attempt, repo_id, exit_code_reported, cli_status, cli_result, duration_ms,
               report_present, debug_log_present, repo_cache_stored, disk_used_bytes,
@@ -911,7 +946,7 @@ GRANT SELECT, INSERT, UPDATE ON org_aggregate TO plumbline_controller;
 
 -- plumbline_api
 GRANT SELECT ON platform, tenant, org, repo, job_attempt, job_token, scheduler_state,
-      scheduler_fire, rate_limit_snapshot, job_log_chunk, repo_effective_queue TO plumbline_api;
+      scheduler_fire, rate_limit_snapshot, pool_check, job_log_chunk, repo_effective_queue TO plumbline_api;
 GRANT UPDATE (last_valid_webhook_at, updated_at) ON platform TO plumbline_api;
 GRANT UPDATE (default_branch, effective_base_branches, effective_branch_prefix, config_file_name,
               dashboard_issue, package_files, vulnerable_at, updated_at) ON repo TO plumbline_api;
@@ -926,7 +961,7 @@ GRANT UPDATE (raw_pending) ON job_log_chunk TO plumbline_api;
 ```
 
 - The PostgreSQL documentation does not say if an insert into an identity column checks a right on its sequence. The sequence grants make this question moot.
-- `plumbline_controller` has no `SELECT` on `webhook_inbox.payload`, `job_result.artifact_errors`, `job_artifact_part`, `repo_cache.data`, `api_key` or `ui_session`. Thus, the role that holds the GitHub App key cannot read uploaded logs, caches or webhook payloads (ADR-013).
+- `plumbline_controller` has no `SELECT` on `webhook_inbox.body`, `job_result.artifact_errors`, `job_artifact_part`, `repo_cache.data`, `api_key` or `ui_session`. Thus, the role that holds the GitHub App key cannot read uploaded logs, caches or webhook payloads (ADR-013).
 - `plumbline_controller` and `plumbline_webhook` have `SELECT` only on `webhook_inbox.delivery_id`. A `DELETE` needs `SELECT` on the columns that its condition reads (PostgreSQL DELETE documentation). Thus, the inbox worker of `plumbline-api` runs the 7-day retention of the inbox (Section 3.6.2), not the controller.
 - Each form of `ON CONFLICT` needs `SELECT` on the columns of the conflict target, and `RETURNING` needs `SELECT` on the returned columns (PostgreSQL INSERT documentation). Thus, the webhook insert of Section 3.3.11 has no `RETURNING` clause.
 - `plumbline_controller` can read four columns of `repo_report` and three of `pull_request`. The `rollup-repair` task needs them. It sums them in one SQL statement, so the controller process does not decode report JSON (ADR-013, Section 3.6.4).
@@ -950,7 +985,7 @@ EE documents seven tables and names other stored state without its location (EE-
 | Package index | `package_usage`, `package_update_target` |
 | Job logs (outside the database in EE) | `job_log_chunk`, `job_artifact`, `job_artifact_part` (Section 3.5) |
 
-Sources: ADR-003, ADR-004, ADR-008, ADR-012, ADR-013, ADR-015, ADR-016, ADR-021; P2 §3.2, §4.7, §8.2; P1 §3.4; P3 §3.2; r1 EE-095, EE-096, U-07, U-09, U-14, U-21 to U-24, U-28, U-51; r2 §8.3; OA (openapi-enterprise.yaml:L2344-L2390, L2512-L2831, L2976-L3157, L3249-L3260, L3612-L3614); renovate-ce-ee/docs/graphql/packages.graphql:L1-L232; renovate-ce-ee/docs/configuration-options.md:L270-L273, L392-L393; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-delete.html, https://www.postgresql.org/docs/18/sql-createtable.html (accessed 2026-11-28); prototype:docs/components/queue-and-persistence.md; renovate/lib/workers/repository/index.ts:L204-L210; Section 6.7, Section 6.10, Section 8.5 of this specification.
+Sources: ADR-003, ADR-004, ADR-008, ADR-012, ADR-013, ADR-015, ADR-016, ADR-021, ADR-025, ADR-026, ADR-029, ADR-031, ADR-032, ADR-034; P2 §3.2, §4.7, §8.2; P1 §3.4; P3 §3.2; r1 EE-095, EE-096, U-07, U-09, U-14, U-21 to U-24, U-28, U-51; r2 §8.3; OA (openapi-enterprise.yaml:L2344-L2390, L2512-L2831, L2976-L3157, L3249-L3260, L3612-L3614); renovate-ce-ee/docs/graphql/packages.graphql:L1-L232; renovate-ce-ee/docs/configuration-options.md:L270-L273, L392-L393; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-delete.html, https://www.postgresql.org/docs/18/sql-createtable.html (accessed 2026-11-28); prototype:docs/components/queue-and-persistence.md; renovate/lib/workers/repository/index.ts:L204-L210; Section 5.9, Section 5.16, Section 6.7, Section 6.10, Section 8.4, Section 8.5, Section 10.4 of this specification.
 
 ## 3.3 Queue SQL
 
@@ -962,14 +997,16 @@ flowchart LR
     pending -->|"claim by the leader"| claimed["claimed"]
     claimed -->|"Secret and Pod created"| starting["starting"]
     starting -->|"container started"| running["running"]
-    starting -->|"Pod ended"| finishing["finishing"]
-    running -->|"Pod ended"| finishing
+    starting -->|"Pod ended or lost"| finishing["finishing"]
+    running -->|"Pod ended or lost"| finishing
     finishing -->|"finalize"| history[("job_history")]
-    claimed -->|"token mint failed"| history
-    claimed -->|"retry"| pending
+    claimed -->|"token mint failed, or cancel"| history
+    claimed -->|"retry, or release"| pending
     finishing -->|"retry"| pending
     pending -->|"cancel or purge"| history
 ```
+
+A `starting` or `running` row whose Pod is lost gets the state `finishing` first. Thus, a retry starts only from `finishing` or from `claimed` (Section 3.3.8). The release puts a `claimed` row back when the Kubernetes API refuses the Pod for the quota or does not answer (Section 3.3.14).
 
 The queue keeps these rules:
 
@@ -996,7 +1033,7 @@ ON CONFLICT (repo_id) WHERE state = 'pending' DO UPDATE
                                THEN EXCLUDED.reason ELSE j.reason END,
        checked_branches = ARRAY(SELECT DISTINCT b
                                   FROM unnest(j.checked_branches || EXCLUDED.checked_branches) AS b
-                                 ORDER BY b),
+                                 ORDER BY b LIMIT 100),
        not_before       = LEAST(j.not_before, EXCLUDED.not_before)
 RETURNING new.id,
           old.id IS NULL AS inserted,
@@ -1012,7 +1049,7 @@ SELECT pg_notify('plumbline_jobs', 'enqueue');
 | `$1` | A new random UUID. It becomes the job ID only if the statement inserts a row. |
 | `$2` | Repository ID. The caller checks first that the repository is `installed` and `enabled` ([Section 4.7](04-discovery-scheduling.md)). |
 | `$3`, `$4` | Reason and priority (ADR-021). |
-| `$5` | `checkedBranches` (EE-047); empty array if none. |
+| `$5` | `checkedBranches` (EE-047); empty array if none. The caller gives at most 100 items, each in the bounds of [Section 7.3.2](07-api-reporting-events.md). |
 | `$6` | Delay in seconds from the database clock (Section 3.3.3). |
 | `$7`, `$8` | Actor and trigger reference, for audit. |
 
@@ -1020,7 +1057,7 @@ Merge rules (ADR-004, EE-045, EE-047):
 
 - The higher priority wins. The reason of the higher priority wins. With equal priorities, the old reason stays.
 - The earlier `not_before` wins.
-- The `checkedBranches` lists merge into one sorted list without duplicates.
+- The `checkedBranches` lists merge into one sorted list without duplicates. The stored list has the bound of the API input ([Section 7.3.2](07-api-reporting-events.md)): at most 100 items. If the merged list has more than 100 items, the statement keeps the first 100 items in the sorted order (`ORDER BY b LIMIT 100`) and drops the rest. Thus, the result is the same for each order of the requests. (Design decision.)
 
 | Result of the statement | EE `change` | HTTP status (EE-045) | EE `status` |
 | --- | --- | --- | --- |
@@ -1043,6 +1080,7 @@ The caller computes the delay `$6`. The database clock adds it to `now()`.
 | `api-request`, `web-ui`, `package-api-request`, `remediate` | `now()` | Design decision |
 | App Sync and start-up (`installed`, `repositories-added`, `repositories-added-sync`, `unsuspend`) | `now()` + random(0, spread) | Design decision: a new installation can add many repositories at one time. |
 | Retry (Section 3.3.8) | `now()` + the delay of [Section 5.10](05-execution.md): none for `infra-failure`, initial 60 s for `access-token-error` | ADR-022 |
+| Release for the quota (Section 3.3.14) | The later of the old value and `now()` + 30 s (initial). A release for the API server keeps the old value. | ADR-026 |
 
 A burst of webhooks for one repository gives at most one run plus one follow-up (ADR-004). The first event sets `not_before`. The next events in the window merge into the same row, and `LEAST` keeps the first time. Events after the claim make one follow-up entry.
 
@@ -1062,6 +1100,7 @@ Before each claim, the dispatcher counts the active jobs. Then it computes the g
 - The start rate of each tenant.
 - The cold-L1 rule.
 - The health of `depot-http`.
+- The content-creation hold of each organization ([Section 6.7](06-depot.md)). The claim gets the list of the held organizations.
 
 Only one fenced dispatcher exists, and `plumbline-api` cannot make active rows. Thus, the counts cannot change between the count and the claim.
 
@@ -1094,6 +1133,7 @@ WITH candidate AS (
        AND o.enabled AND NOT o.suspended
        AND (o.rate_hold_until IS NULL OR o.rate_hold_until <= now())
        AND o.tenant_id = ANY ($2::text[])
+       AND NOT (o.id = ANY ($6::bigint[]))
        AND ($3::boolean OR coalesce(ra.queue_name, oa.queue_name, 'main') = ANY ($4::text[]))
        AND NOT EXISTS (SELECT 1 FROM plumbline.job a
                         WHERE a.repo_id = j.repo_id AND a.state <> 'pending')
@@ -1137,6 +1177,7 @@ COMMIT;
 | `$3` | `true` if the pool lists `all` (EE-055 substitute) |
 | `$4` | Queue names of the pool |
 | `$5` | Pool name |
+| `$6` | IDs of the organizations that the content-creation gate holds (`content-limit`, [Section 4.9](04-discovery-scheduling.md)); an empty array if none (ADR-026) |
 
 The dispatcher chooses the size class after the claim, from the pool and the `repositoryRules` of the claimed repository. The next step writes it (Section 3.3.6).
 
@@ -1166,7 +1207,8 @@ UPDATE plumbline.job SET state = 'running', started_at = $2, node_name = $3
  WHERE id = $1 AND state = 'starting';
 UPDATE plumbline.job_attempt SET started_at = $2, node_name = $3 WHERE job_id = $1 AND attempt = $4;
 
--- stdout chunk stored (Section 5.11): one statement for each flush.
+-- stdout chunks stored (Section 5.11): one fenced transaction for each flush of a job.
+-- A flush can insert more than one chunk row. $8 of the UPDATE is the last_time of the newest row.
 INSERT INTO plumbline.job_log_chunk
        (job_id, attempt, seq, data, raw_bytes, line_count, first_time, last_time, raw_pending)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
@@ -1182,8 +1224,11 @@ UPDATE plumbline.job_token SET expires_at = now() + make_interval(secs => $4)
 ```
 
 - An `UPDATE` that changes no row means that another step changed the job first. The controller reads the row again and does not repeat the step.
+- Adoption also runs the `starting` write for a `claimed` row whose Pod exists ([Section 5.10](05-execution.md), ADR-026). The old leader stopped after the Pod create and before this write.
+- The "Pod ended" write applies also to a `starting` or `running` row whose Pod is lost. Its exit code is then `NULL`.
 - The `job_token` row commits before the Secret exists. Thus, the row is there for the first request of the wrapper. If a later step of the start fails, the controller sets `revoked_at` on the row.
 - `$11` is `maxPending` plus `activeDeadlineSeconds` plus the grace ([Section 5.6](05-execution.md)). `$12` is the size class.
+- The controller flushes the stdout of one job at most one time each second (initial). One flush stores all chunks that wait. Thus, each active job adds at most one fenced transaction each second (Section 3.4.3).
 - `$4` of the last block is `limits.jobTokenGrace`, the grace after the Pod end (initial 60 s, the ingest wait of ADR-013).
 
 ### 3.3.7 Finalize
@@ -1198,17 +1243,19 @@ INSERT INTO plumbline.job_history
        (id, repo_id, reason, priority, added_at, claimed_at, started_at, last_alive, completed_at,
         attempts, checked_branches, queue_at_dequeue, pool, size_class, requested_by, trigger_ref,
         log_key, image_digest, renovate_version, outcome, termination, error_name, error_message,
-        repo_status_after, exit_code, k8s_reason, duration_ms, peak_memory_bytes, peak_disk_bytes)
+        repo_status_after, exit_code, k8s_reason, duration_ms, peak_memory_bytes, peak_disk_bytes,
+        flags, retried_into)
 SELECT id, repo_id, reason, priority, added_at, claimed_at, started_at, last_alive, now(),
        attempts, checked_branches, queue_at_dequeue, pool, size_class, requested_by, trigger_ref,
        log_key, image_digest, renovate_version, $2::text, $3::text, $4::text, $5::text,
-       $6::text, $7::integer, $8::text, $9::bigint, $10::bigint, $11::bigint
+       $6::text, $7::integer, $8::text, $9::bigint, $10::bigint, $11::bigint,
+       $12::text[], $13::uuid
   FROM done
 RETURNING repo_id, attempts;
 
 -- $attempts and $repo_id: the values that the statement before returned.
 UPDATE plumbline.job_attempt
-   SET ended_at = now(), outcome = $2, exit_code = $7, k8s_reason = $8
+   SET ended_at = now(), outcome = $2, exit_code = $7, k8s_reason = $8, flags = $12::text[]
  WHERE job_id = $1 AND attempt = $attempts;
 UPDATE plumbline.repo
    SET status = coalesce($6, status), last_job_id = $1, last_completed_at = now(), updated_at = now()
@@ -1222,13 +1269,22 @@ COMMIT;
 
 - `$2` to `$9` come from the status map of [Section 5.9](05-execution.md). Its input is the Pod status and the scalar columns of `job_result`. `$10` is `NULL` in version 1. `$11` is `job_result.disk_used_bytes` (Section 3.2.6).
 - `$6` is `NULL` for an outcome that does not change the repository status, for example `cancelled`.
+- `$12` is the list of the outcome flags of [Section 5.9](05-execution.md), or an empty array (ADR-026). `$13` is `NULL`, except in case B of a retry (Section 3.3.8).
 - The update of `order_at` puts the follow-up entry behind the other entries of the same priority. The prototype does the same with its `enqueued_at` (`prototype:internal/store/store.go:L248-L277`). Plumbline uses a separate column, so EE `addedAt` stays the real time of the enqueue.
 - A failed finalize retries 5 times with a back-off that starts at 1 s and doubles. The adoption step of Section 3.4.6 repairs a row if all attempts fail (`prototype:internal/pgqueue/pgqueue.go:L233-L258`).
 - After the commit, the dispatcher wakes up in the same process. The follow-up entry can now start.
 
 ### 3.3.8 Retry
 
-ADR-022 allows one retry for `infra-failure` and `access-token-error`. The controller revokes the token first (ADR-008). Then it runs one of two fenced transactions.
+ADR-022 allows one retry for `infra-failure` and `access-token-error`. [Section 5.10](05-execution.md) owns the steps before the retry (ADR-008, ADR-026):
+
+- Before a row goes back to `pending`, the controller revokes the old tokens. Then it deletes the old Pod and the old Secret and waits until both are gone. The next attempt uses the same names.
+- The row has the state `finishing` during the wait. A `starting` or `running` row whose Pod is lost gets `finishing` first (Section 3.3.6).
+- The wait limit is 60 s (initial). After the limit, the row stays `finishing` in the hold `cleanup`. The controller repeats the delete each 30 s (initial) and logs a warning.
+- The retry transaction runs only when both objects are gone.
+- A `claimed` row normally has no Pod. Thus, it has no wait and no hold. A `claimed` row with a Pod (an old leader stopped after the create, or a create got `409`) uses the same delete and wait and stays `claimed` during it ([Section 5.10](05-execution.md)).
+
+Then the controller runs one of two fenced transactions. The row is in the state `finishing` or `claimed`.
 
 Case A: the repository has no follow-up entry. The job goes back to `pending` with its ID, its priority and its attempt count.
 
@@ -1243,25 +1299,27 @@ UPDATE plumbline.job
  WHERE id = $1 AND state <> 'pending'
    AND NOT EXISTS (SELECT 1 FROM plumbline.job p
                     WHERE p.repo_id = $3 AND p.state = 'pending');
-UPDATE plumbline.job_attempt SET ended_at = now(), outcome = $4, exit_code = $5, k8s_reason = $6
+UPDATE plumbline.job_attempt
+   SET ended_at = now(), outcome = $4, exit_code = $5, k8s_reason = $6, flags = $8::text[]
  WHERE job_id = $1 AND attempt = $7;
 UPDATE plumbline.job_token SET revoked_at = now()
  WHERE job_id = $1 AND attempt = $7 AND revoked_at IS NULL;
 ```
 
-Case B: a follow-up entry exists. The first `UPDATE` of case A then changes no row, or it fails with a unique violation of `job_one_pending`. In the second case, the controller rolls back the transaction of case A. Then it runs case B in a new fenced transaction. It finalizes the job as in Section 3.3.7, with `retried_into` set to the follow-up ID. In the same transaction, it merges the job into the follow-up:
+Case B: a follow-up entry exists. The first `UPDATE` of case A then changes no row, or it fails with a unique violation of `job_one_pending`. In the second case, the controller rolls back the transaction of case A. Then it runs case B in a new fenced transaction. First, it merges the job into the follow-up with the statement below. Then, in the same transaction, it finalizes the job with the statements of Section 3.3.7. The parameter `$13` (`retried_into`) is the follow-up ID that the merge returned.
 
 ```sql
 UPDATE plumbline.job p
    SET priority         = GREATEST(p.priority, $2),
        reason           = CASE WHEN $2 > p.priority THEN $3 ELSE p.reason END,
        checked_branches = ARRAY(SELECT DISTINCT b
-                                  FROM unnest(p.checked_branches || $4::text[]) AS b ORDER BY b)
+                                  FROM unnest(p.checked_branches || $4::text[]) AS b
+                                 ORDER BY b LIMIT 100)
  WHERE p.repo_id = $1 AND p.state = 'pending'
 RETURNING p.id;
 ```
 
-The merge keeps the higher priority, as the prototype does for a job that a shutdown stopped (`TestRequeueEscalatesParkedBatchRow`, `prototype:internal/store/store_test.go:L404`).
+The merge keeps the higher priority, as the prototype does for a job that a shutdown stopped (`TestRequeueEscalatesParkedBatchRow`, `prototype:internal/store/store_test.go:L404`). The `checkedBranches` lists merge with the bound of Section 3.3.2: the first 100 items of the sorted union stay. (Design decision.)
 
 ### 3.3.9 Cancel and purge
 
@@ -1286,6 +1344,22 @@ INSERT INTO plumbline.job_cancel (job_id, requested_by) VALUES ($1, $2) ON CONFL
 SELECT pg_notify('plumbline_jobs', 'cancel');
 ```
 
+A release (Section 3.3.14) and a retry (Section 3.3.8) do not put a row with a `job_cancel` row back to `pending`. The job ends with `cancelled`. At each cancel scan, the controller ends each `pending` row that has a `job_cancel` row. It uses the cancel of a `pending` job above, with `requested_by` as the actor. Then it deletes the request. (Design decision.)
+
+The system stops an active job in the same way (ADR-026). When App Sync finds a suspended or removed organization or repository, the controller inserts one request for each active job of it. This is one fenced transaction. `$2` is `suspend` or `removed`, and `$3` selects the organization or the repository:
+
+```sql
+INSERT INTO plumbline.job_cancel (job_id, requested_by, reason)
+SELECT j.id, 'system:app-sync', $2::text
+  FROM plumbline.job j
+  JOIN plumbline.repo r ON r.id = j.repo_id
+ WHERE j.state <> 'pending'
+   AND (($3 = 'org' AND r.org_id = $1) OR ($3 = 'repo' AND r.id = $1))
+ON CONFLICT DO NOTHING;
+```
+
+The cancel path of Section 5.10 then stops each job. The outcome is `cancelled`, and the job gets no retry. The claim does not take the `pending` rows of such an organization or repository (Section 3.3.5). The `purge` statement below removes them.
+
 The `purge` task (`POST /system/v1/jobs/purge`, EE-049, U-17) moves the `pending` rows of removed, disabled or suspended repositories into history:
 
 ```sql
@@ -1304,7 +1378,7 @@ SELECT id, repo_id, reason, priority, added_at, now(), attempts, checked_branche
   FROM p;
 ```
 
-Active rows whose Pod is gone do not wait for the `purge` task. The adoption step of Section 3.4.6 finalizes them at each lease take and at each resync of the Pod watch. The `purge` task keeps all history rows (U-17).
+The `purge` task changes only `pending` rows. It never stops an active job. Active rows whose Pod is gone belong to the adoption step of Section 3.4.6. It maps them to `infra-failure` with the retry rule, at each lease take and at each resync of the Pod watch. The `purge` task keeps all history rows (U-17).
 
 ### 3.3.10 Tasks
 
@@ -1356,11 +1430,11 @@ SELECT id, executor, type, action, reason, priority, org_id, repositories, paylo
 
 ### 3.3.11 Webhook inbox
 
-`plumbline-webhook` inserts a verified delivery:
+`plumbline-webhook` inserts a verified delivery. `$4` is the raw request body as bytes. The role does not parse it and does not set `action` (ADR-029):
 
 ```sql
-INSERT INTO plumbline.webhook_inbox (delivery_id, platform, event, action, payload)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO plumbline.webhook_inbox (delivery_id, platform, event, body)
+VALUES ($1, $2, $3, $4)
 ON CONFLICT (delivery_id) DO NOTHING;
 SELECT pg_notify('plumbline_inbox', '');
 ```
@@ -1370,15 +1444,15 @@ A command tag `INSERT 0 0` means a duplicate delivery. The webhook answers `202`
 The inbox worker of `plumbline-api` maps one delivery in one transaction. The row lock holds the row until the commit:
 
 ```sql
-SELECT delivery_id, event, action, payload, received_at
+SELECT delivery_id, event, body, received_at
   FROM plumbline.webhook_inbox
  WHERE processed_at IS NULL AND attempts < $1
  ORDER BY received_at
  LIMIT 1
    FOR UPDATE SKIP LOCKED;
--- Map the payload (Section 4.5). Run the enqueue of Section 3.3.2 for each job.
+-- Parse the body. Map the event (Section 4.5). Run the enqueue of Section 3.3.2 for each job.
 UPDATE plumbline.webhook_inbox
-   SET processed_at = now(), result = $2, jobs_enqueued = $3
+   SET processed_at = now(), action = $6, result = $2, jobs_enqueued = $3, error = $7
  WHERE delivery_id = $4;
 UPDATE plumbline.platform
    SET last_valid_webhook_at = GREATEST(coalesce(last_valid_webhook_at, '-infinity'), $5)
@@ -1386,7 +1460,9 @@ UPDATE plumbline.platform
 COMMIT;
 ```
 
-If the mapper fails, the worker rolls back. Then it adds 1 to `attempts` and stores the error in a new transaction. After 3 attempts (initial `$1`), it sets `result = 'failed'` and `processed_at = now()`.
+- `$6` is the top-level field `action` of the body, or `NULL` if the event has none. `$7` is `NULL` for a mapped event.
+- A body that is not JSON, or that has no object at the top, is not a failure of the mapper. The worker sets `result = 'ignored'`, `error = 'invalid-json'` and `jobs_enqueued = 0`, and it does not try the row again (ADR-029).
+- If the mapper fails, the worker rolls back. Then it adds 1 to `attempts` and stores the error in a new transaction. After 3 attempts (initial `$1`), it sets `result = 'failed'` and `processed_at = now()`.
 
 ### 3.3.12 Go interfaces
 
@@ -1422,6 +1498,7 @@ type ClaimFilter struct {
 	Queues    []string
 	AllQueues bool
 	Tenants   []string
+	HeldOrgs  []int64 // organizations that the content-creation gate holds ($6)
 }
 
 type Claimed struct {
@@ -1441,6 +1518,8 @@ type Queue interface {
 	Enqueue(ctx context.Context, tx pgx.Tx, r EnqueueRequest) (EnqueueResult, error) // [api, controller]
 	ActiveCounts(ctx context.Context, tx pgx.Tx) (Counts, error)                    // [controller]
 	Claim(ctx context.Context, f Fence, c ClaimFilter) (*Claimed, error)            // [controller]
+	// Release puts a claimed job back to pending (Section 3.3.14). followUp is set if case B ran.
+	Release(ctx context.Context, f Fence, id uuid.UUID, quota bool) (followUp *uuid.UUID, err error) // [controller]
 	MarkStarting(ctx context.Context, f Fence, s Starting) error                    // [controller]
 	MarkRunning(ctx context.Context, f Fence, id uuid.UUID, attempt int, at time.Time, node string) error
 	StoreChunk(ctx context.Context, f Fence, c Chunk) error                         // [controller]
@@ -1448,7 +1527,10 @@ type Queue interface {
 	Finalize(ctx context.Context, f Fence, r Final) error                           // [controller]
 	Retry(ctx context.Context, f Fence, r RetryRequest) (followUp *uuid.UUID, err error)
 	CancelPending(ctx context.Context, id uuid.UUID, actor string) (bool, error)    // [api, controller]
-	RequestCancel(ctx context.Context, id uuid.UUID, actor string) error            // [api]
+	RequestCancel(ctx context.Context, id uuid.UUID, actor string) error            // [api], reason "user"
+	// RequestSystemCancel asks for the stop of each active job of one organization or repository.
+	// scope is "org" or "repo". reason is "suspend" or "removed" (Section 3.3.9).
+	RequestSystemCancel(ctx context.Context, f Fence, scope string, id int64, reason string) (int, error) // [controller]
 	PurgePending(ctx context.Context, actor string) (int, error)                    // [api]
 }
 
@@ -1498,7 +1580,42 @@ The prototype has a timeout for each call (`prototype:docs/components/queue-and-
 | In-memory queue (`prototype:internal/queue`) | Removed | PostgreSQL is necessary (EE-091 not covered). |
 | `QueueSnapshot`, `ListJobs`, `GetJob`, `RepoStatuses` | EE API queries ([Section 7.3](07-api-reporting-events.md)) | Replaced by the EE shapes. |
 
-Sources: ADR-004, ADR-008, ADR-013, ADR-015, ADR-021, ADR-022, OD-1; P2 §3.3, §4.6, §4.8, §4.9; P1 §4.3, §4.5; P3 §4.4; r1 EE-044 to EE-049, EE-055, U-14, U-15, U-17, U-23, U-24; J §3.4; prototype:internal/store/store.go:L1-L360; prototype:internal/pgqueue/pgqueue.go:L1-L331; prototype:internal/store/store_test.go:L61-L404; prototype:docs/components/queue-and-persistence.md; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-notify.html (accessed 2026-11-28).
+### 3.3.14 Release a claim
+
+A release puts a `claimed` job back to `pending` without a history row (ADR-026). The controller uses it in two cases of the Pod or Secret create:
+
+- The Kubernetes API refuses the object for the ResourceQuota. The gate `quota` then closes ([Section 4.9](04-discovery-scheduling.md)).
+- The Kubernetes API does not answer: a timeout, a connection error, `429` or `5xx`. The gate `kube-api` closes after 3 failed calls in a row.
+
+An admission denial or an invalid object is not a release. It gives `infra-failure`.
+
+Before the release, the controller revokes the GitHub token and deletes the Valkey user and the Secret. Then it runs one fenced transaction. `$2` is the repository ID. `$3` is `true` for a release that the quota caused:
+
+```sql
+UPDATE plumbline.job
+   SET state = 'pending', attempts = attempts - 1, claimed_at = NULL, claimed_epoch = NULL,
+       pool = NULL, queue_at_dequeue = NULL, size_class = NULL, log_key = NULL, last_alive = NULL,
+       not_before = CASE WHEN $3 THEN GREATEST(not_before, now() + interval '30 seconds')
+                         ELSE not_before END
+ WHERE id = $1 AND state = 'claimed'
+   AND NOT EXISTS (SELECT 1 FROM plumbline.job p
+                    WHERE p.repo_id = $2 AND p.state = 'pending')
+RETURNING attempts + 1 AS released_attempt;
+
+-- $released_attempt: the value that the statement before returned.
+DELETE FROM plumbline.job_attempt WHERE job_id = $1 AND attempt = $released_attempt;
+UPDATE plumbline.job_token SET revoked_at = now()
+ WHERE job_id = $1 AND attempt = $released_attempt AND revoked_at IS NULL;
+COMMIT;
+```
+
+- The row keeps its ID, its priority and its `order_at`. Thus, it keeps its place in the queue. The closed gate holds it until the gate opens.
+- A release for the quota moves `not_before` 30 s ahead (initial). An entry with a size class larger than the class of its pool can get a refusal while the gate is open. The delay stops a loop of claim and release for that entry. A release for the API server keeps `not_before`.
+- `attempts` goes down by one, so the release does not use the retry of Section 3.3.8. The statement deletes the `job_attempt` row, because the next claim uses the same attempt number.
+- A `claimed` row has no values yet in the columns that the step "Secret and Pod created" writes (Section 3.3.6). Thus, the statement resets only the columns of the claim.
+- If a follow-up entry exists, the `UPDATE` changes no row, or it fails with a unique violation of `job_one_pending`. The controller then rolls back and runs case B of Section 3.3.8 with the outcome `infra-failure`. The follow-up entry takes over, and its `attempts` value is 0. This is the only release that writes a history row. (Design decision.)
+
+Sources: ADR-004, ADR-008, ADR-013, ADR-015, ADR-021, ADR-022, ADR-026, ADR-029, OD-1; P2 §3.3, §4.6, §4.8, §4.9; P1 §4.3, §4.5; P3 §4.4; r1 EE-044 to EE-049, EE-055, U-14, U-15, U-17, U-23, U-24; J §3.4; prototype:internal/store/store.go:L1-L360; prototype:internal/pgqueue/pgqueue.go:L1-L331; prototype:internal/store/store_test.go:L61-L404; prototype:docs/components/queue-and-persistence.md; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-notify.html (accessed 2026-11-28).
 
 ## 3.4 Leader lease and fire records SQL
 
@@ -1535,7 +1652,7 @@ UPDATE plumbline.leader_lease
    SET holder = $2, epoch = epoch + 1, acquired_at = now(), renewed_at = now(),
        expires_at = now() + make_interval(secs => $3)
  WHERE name = $1 AND expires_at <= now()
-RETURNING epoch;
+RETURNING new.epoch, old.expires_at AS previous_expiry;
 
 -- Renew: same holder and epoch, and not expired.
 UPDATE plumbline.leader_lease
@@ -1550,9 +1667,10 @@ UPDATE plumbline.leader_lease
 ```
 
 - A take that returns no row means that another replica holds the lease. The replica stays a follower.
+- The take also returns the old `expires_at` as `previous_expiry` (PostgreSQL 18 `RETURNING old`, as in Section 3.3.2). It tells when the lease before ended. The start-up rule of Section 3.4.6 uses it.
 - A renewal that returns no row means that the replica lost the lease. It stops all leader work immediately. It does not wait for the local step-down time.
 - The replica measures the local step-down time with a monotonic clock from the send time of the renewal. Thus, a slow renewal answer makes the step-down earlier, not later.
-- At a graceful stop, the leader stops new claims, waits for a claim in flight, and then releases the lease.
+- At a graceful stop, the leader stops new claims, waits for a claim in flight, and then releases the lease. A start in flight keeps its context for 5 s after the stop. After the lease check of Section 5.10.5 fails, it creates no object and releases the claim.
 
 ### 3.4.3 The fence
 
@@ -1570,6 +1688,8 @@ SELECT 1
 
 - `FOR SHARE` blocks an `UPDATE` of the lease row until the commit (PostgreSQL row-level lock table). A take is such an `UPDATE`. Thus, a new leader cannot take the lease while an old leader commits a fenced write. The old write commits under the old epoch before the take, or the fence fails.
 - A renewal also waits for the fenced transactions of its own leader. Thus, a fenced transaction must be short. The `lock_timeout` and the call timeouts of Section 3.3.12 limit it.
+- The claim (Section 3.3.5) locks the job row, then the tenant row, then the org row. A fenced transaction that changes an org row and then purges pending jobs of that organization (App Sync, Section 4.3) locks those pending job rows first, in the order of their IDs. Thus, the claim and App Sync do not wait for each other. If PostgreSQL still ends an App Sync transaction with a deadlock (SQLSTATE `40P01`), App Sync runs the transaction one more time. (Design decision.)
+- A new `FOR SHARE` lock does not wait behind a renewal that waits. (Inference from the PostgreSQL row-level lock rules.) Thus, a long chain of fenced transactions that overlap can delay a renewal. To limit the chain, the log flush stores the stdout of each job at most one time each second (Section 3.3.6). RISK-24 records this risk ([Section 13.6](13-testing-milestones.md)). The measurement MT-07 records the renewal time at 6 and at 50 active jobs ([Section 13.2](13-testing-milestones.md)). Not measured.
 - If the lease row changed during the wait, PostgreSQL checks the `WHERE` condition again on the new version of the row (PostgreSQL Read Committed rules). Thus, a take, a renewal or a fence that waited cannot pass on an old view of the row.
 - The fence covers each write of the leader: claim, state changes, stdout chunks, finalize, retry, fire records, App Sync, retention and controller tasks.
 
@@ -1587,7 +1707,9 @@ INSERT INTO plumbline.task (executor, type, action, reason, priority, payload, d
 VALUES ('controller', 'internal', 'schedule-fire', $1::text, 0,
         jsonb_build_object('scheduler', $1::text, 'fireAt', $2::timestamptz),
         $1::text || '@' || $2::timestamptz::text)
+ON CONFLICT (dedup_key) WHERE state = 'pending' AND dedup_key IS NOT NULL DO NOTHING
 RETURNING id;
+-- No row: an open task with the same dedup_key waits and does the work. $5 is then NULL.
 -- $5: the task ID that the statement before returned. $6: the next fire time (computed in Go).
 UPDATE plumbline.scheduler_fire SET task_id = $5 WHERE name = $1 AND fire_at = $2;
 UPDATE plumbline.scheduler_state
@@ -1599,7 +1721,8 @@ COMMIT;
 
 - Only the transaction that inserts the fire row enqueues work. Thus, a fire runs at most one time, also during a leader change (ADR-005).
 - The `schedule-fire` task selects the repositories and enqueues them with the start spread ([Section 4.4](04-discovery-scheduling.md)). Each fire is thus a task (EE-032).
-- `$4` (`replay`) is `true` if `now() - p` is longer than one renewal interval. It marks a fire that a new leader recorded late.
+- `$4` (`replay`) is `true` if `now() - p` is longer than one renewal interval (initial 5 s). It marks a fire that a leader recorded late, for example after a leader change. This is the only rule for `replay`.
+- A cleanup or repair task has a fixed `dedup_key` ([Section 4.10](04-discovery-scheduling.md)). If an open task with that key waits, the task insert adds no row, and `task_id` of the fire stays `NULL`.
 - The cleanup and repair schedulers (`log-cleanup`, `history-cleanup`, `rollup-repair`, `remediate-scan`) use the same records. For them, the task insert uses the action and the executor of Section 3.6.4 and [Section 4.10](04-discovery-scheduling.md), not `schedule-fire`.
 
 ### 3.4.5 Missed fires
@@ -1607,7 +1730,7 @@ COMMIT;
 A new leader has no record of fires in its memory. Its first check of each scheduler thus tries the newest fire time `p`. These rules apply:
 
 - If a row for `p` exists, the fire happened. The leader does nothing.
-- If no row exists and `p` is after `scheduler_state.configured_at`, the leader records the fire with `replay = true`. This is the one replay of ADR-005: `p` is always younger than one interval of its cron.
+- If no row exists and `p` is after `scheduler_state.configured_at`, the leader records the fire. The rule of Section 3.4.4 sets `replay`: a fire that the leader records more than one renewal interval late has `replay = true`. This is the one replay of ADR-005: `p` is always younger than one interval of its cron.
 - If `p` is before `configured_at`, the leader skips it. Thus, a new installation or a changed cron value gives no immediate run.
 - The leader never replays a fire older than `p`. It logs older misses: they are the fires between `last_scheduling` and `p`.
 - The retention keeps the newest row of each scheduler (Section 3.6.3). Without this row, a monthly ALL fire could run again after a leader change.
@@ -1627,15 +1750,16 @@ ON CONFLICT (name) DO UPDATE
 
 ### 3.4.6 Start-up tasks and adoption
 
-- "Start-up" means the first lease take after a process start. The flag is in process memory. Thus, the start-up tasks of `sync.onStartup` and `sync.enqueueOnStartup` run one time for each process (EE-016, EE-019). A leader change in a fleet that runs does not start them.
-- At each lease take, the new leader also writes the declared queues and assignments of the YAML file (ADR-016) and the tenant rows.
-- At each lease take, the leader adopts the active rows. It lists the Pods in `plumbline-jobs` by label and compares them with the active rows ([Section 5.10](05-execution.md)). A row without a Pod goes through the retry rule (Section 3.3.8). The controller deletes a Pod without a row.
+- "Start-up" means the first lease take of a process after its process start. This is a flag in process memory. The start-up tasks run only if no other holder's lease ended less than one TTL before the take ([Section 4.2](04-discovery-scheduling.md)). This is true if `previous_expiry` of the take (Section 3.4.2) is older than `now()` minus the TTL. Thus, the start-up tasks of `sync.onStartup` and `sync.enqueueOnStartup` run at most one time for each process (EE-016, EE-019). A leader change in a fleet that runs does not start them.
+- At each lease take, the new leader also writes the declared queues and assignments of the YAML file (ADR-016) and the tenant rows. This write does not depend on the configuration checksum.
+- At each lease take, the leader adopts the active rows. It lists the Pods in `plumbline-jobs` by label and compares them with the active rows ([Section 5.10](05-execution.md)). A row without a Pod goes through the retry rule (Section 3.3.8). A `claimed` row whose Pod exists gets the `starting` write (Section 3.3.6). The controller deletes a job Pod without a row.
+- The job adoption ignores the Pods of a configuration check (label `plumbline.h3x.cat/kind: validate`). The controller compares them with the `pool_check` rows in the state `running` ([Section 5.16](05-execution.md)). It watches a Pod with such a row again, and it deletes a Pod without one (ADR-025).
 
 ### 3.4.7 The `events` lease
 
 The event publisher of `plumbline-api` uses the row `events` with the same SQL. Its writes to `event_outbox.pending_sinks` and `job_log_chunk.raw_pending` run behind the fence with the lease name `events` (ADR-015). All other work of `plumbline-api` uses `SKIP LOCKED` tasks and needs no lease (ADR-005, U-19).
 
-Sources: ADR-005, ADR-015, ADR-016; P2 §3.4, §4.2, §4.3; P1 §8.1; J §3.4; r1 EE-016, EE-019, EE-032, EE-086, EE-087, U-04, U-18, U-19; https://www.postgresql.org/docs/18/explicit-locking.html, https://www.postgresql.org/docs/18/transaction-iso.html (accessed 2026-11-28).
+Sources: ADR-005, ADR-015, ADR-016, ADR-025, ADR-026; P2 §3.4, §4.2, §4.3; P1 §8.1; J §3.4; r1 EE-016, EE-019, EE-032, EE-086, EE-087, U-04, U-18, U-19; Section 13.2 (MT-07), Section 13.6 (RISK-24); https://www.postgresql.org/docs/18/explicit-locking.html, https://www.postgresql.org/docs/18/transaction-iso.html (accessed 2026-11-28).
 
 ## 3.5 Log stores and key layout
 
@@ -1660,7 +1784,7 @@ The setting `logStore.type` (environment `PLUMBLINE_LOG_STORE`) selects the stor
 | `filesystem` | `PLUMBLINE_LOG_HISTORY_DIR` (default `/var/lib/plumbline/logs`) | Plain text file at the key of Section 3.5.3, under the directory | EE-098: partial |
 
 - The variable names follow the rule "`MEND_RNV_<SUFFIX>` becomes `PLUMBLINE_<SUFFIX>`" (ADR-016). [Section 9.3](09-configuration.md) gives the full list.
-- EE-098 is partial, because `plumbline-api` has two replicas (ADR-020). The `filesystem` type thus needs one replica or a ReadWriteMany volume. Plumbline refuses to start with this type and more than one replica, unless `logStore.sharedVolume: true` states a ReadWriteMany volume. (Design decision.)
+- EE-098 is partial, because `plumbline-api` has two replicas (ADR-020). The `filesystem` type thus needs one replica or a ReadWriteMany volume. Plumbline refuses to start with this type and more than one replica, unless `logStore.sharedVolume: true` states a ReadWriteMany volume. (Design decision.) With the type `filesystem`, `plumbline-api` checks at start that it can write a file in `logStore.filesystem.dir`. Else the start stops with a clear error.
 - The type applies to new uploads. A change of the type does not move old logs. `job_artifact.store` records the store of each log. The read path uses that store, while its settings stay.
 
 ### 3.5.3 Key layout (EE-097, U-26, U-27)
@@ -1771,11 +1895,12 @@ The names follow the EE suffix rule (ADR-016). The defaults are the EE defaults 
 | `job_cancel` | Deleted at finalize; rows without a job after 1 day | 1 day | Finalize; `history-cleanup` |
 | `webhook_inbox` | Delete rows with `received_at` older than 7 days | 7 days (P2 §3.5) | Inbox worker, `plumbline-api`, each hour (initial). The controller can read only `delivery_id` (Section 3.2.12). |
 | `scheduler_fire` | Delete rows older than 7 days. Keep the newest row of each scheduler. | 7 days | `history-cleanup`, controller |
+| `pool_check` | Keep the newest 10 rows of each pool. Never delete a row in the state `pending` or `running`, or the row of a checksum that a pool uses now. The configuration check runner deletes the rows of old checksums and of removed pools before this cleanup ([Section 5.16](05-execution.md)). | 10 rows (ADR-025) | `history-cleanup`, controller |
 | `event_outbox` | Delete rows older than 7 days. Add the rows with `pending_sinks` not empty to the counter of lost events. | 7 days (ADR-015) | `history-cleanup`, controller |
 | `job_log_chunk.raw_pending` | The publisher skips rows older than 7 days. It adds them to the counter of lost events, `plumbline_events_dropped_total` ([Section 10.4](10-operations.md)). | 7 days | Event publisher, `plumbline-api` |
 | `audit_log` | Delete rows older than 365 days | 365 days (P2 §3.5; owner choice) | `history-cleanup`, controller |
 | `ui_session` | Not valid after `expires_at`. Delete daily. | Session lifetime 12 h (U-35) | Task `session-expire`, `plumbline-api` |
-| `api_key` | Kept until an admin deletes the key. Revoked and expired keys stay for audit. | Not time-limited | Admin through the extension API |
+| `api_key` | A key that is not revoked and not expired stays. The revoke of the extension API keeps the row and sets `revoked_at`. The cleanup deletes a revoked or expired row 90 days after `revoked_at` or `expires_at`, the earlier of the two. | 90 days (initial, fixed in version 1) | Task `session-expire`, `plumbline-api` |
 | `repo_cache` | Keep two generations. Delete all 30 days after the repository removal. | 2 generations; 30 days (P2 §3.5) | Upload (generations), `history-cleanup` (removal) |
 | `package_usage`, `package_update_target` | Replaced at each indexed job. App Sync deletes them at the removal of the repository (U-30). | Not time-limited | Ingest; App Sync |
 | `repo_report`, `pull_request` | Kept while the `repo` row exists | Not time-limited | Cascade |
@@ -1786,7 +1911,7 @@ The names follow the EE suffix rule (ADR-016). The defaults are the EE defaults 
 | `depot-http` disk | TTL classes of [Section 6.5](06-depot.md) | Not applicable | `depot-http` |
 | Job Pod and Secret | Deleted at the job end ([Section 5.10](05-execution.md)) | Not applicable | Controller |
 
-NOTE: `plumbline_controller` cannot read `ui_session`. The `history-cleanup` task thus inserts an `api` task `session-expire` for the session delete. A session is never valid after `expires_at`, also before the delete.
+NOTE: `plumbline_controller` cannot read `ui_session` or `api_key`. The `history-cleanup` task thus inserts an `api` task `session-expire` for the session delete and the API key delete. A session is never valid after `expires_at`, also before the delete. The same applies to a revoked or expired API key. The audit log keeps the record of a deleted key for its 365 days.
 
 ### 3.6.3 Cleanup SQL
 
@@ -1822,6 +1947,19 @@ DELETE FROM plumbline.scheduler_fire f
  WHERE f.inserted_at < now() - interval '7 days'
    AND f.fire_at < (SELECT max(g.fire_at) FROM plumbline.scheduler_fire g WHERE g.name = f.name);
 
+-- Configuration checks: keep the newest 10 rows of each pool (Section 5.16).
+-- $3: the checksums that the pools use now. Their rows stay.
+DELETE FROM plumbline.pool_check c
+ WHERE c.state NOT IN ('pending', 'running')
+   AND NOT (c.config_checksum = ANY ($3::text[]))
+   AND (c.pool, c.config_checksum) IN (
+       SELECT x.pool, x.config_checksum
+         FROM (SELECT pool, config_checksum,
+                      row_number() OVER (PARTITION BY pool
+                                         ORDER BY created_at DESC, config_checksum) AS n
+                 FROM plumbline.pool_check) x
+        WHERE x.n > 10);
+
 -- Outbox: delete, and count the rows that no sink received (lost events).
 WITH gone AS (
     DELETE FROM plumbline.event_outbox
@@ -1845,6 +1983,8 @@ DELETE FROM plumbline.org o
    AND NOT EXISTS (SELECT 1 FROM plumbline.task t WHERE t.org_id = o.id);
 ```
 
+The cleanup of `pool_check` never deletes the row of a checksum that a pool uses now. Thus, the gate `config-check` does not lose its row. (Design decision.)
+
 The inbox worker of `plumbline-api` deletes old inbox rows in batches of 1000 (initial), each hour:
 
 ```sql
@@ -1852,6 +1992,14 @@ DELETE FROM plumbline.webhook_inbox
  WHERE delivery_id IN (SELECT delivery_id FROM plumbline.webhook_inbox
                         WHERE received_at < now() - interval '7 days'
                         ORDER BY received_at LIMIT 1000);
+```
+
+The `session-expire` task of `plumbline-api` deletes the expired sessions and the old API key rows. `LEAST` ignores a `NULL` value of `revoked_at`:
+
+```sql
+DELETE FROM plumbline.ui_session WHERE expires_at < now();
+DELETE FROM plumbline.api_key
+ WHERE LEAST(revoked_at, expires_at) < now() - interval '90 days';
 ```
 
 The `log-expire` task of `plumbline-api`:
@@ -1876,14 +2024,14 @@ The task deletes each object through the `job_artifact` row. Thus, it needs no l
 
 | Scheduler | Fires | Executor | Tasks |
 | --- | --- | --- | --- |
-| `history-cleanup` | `PLUMBLINE_DATABASE_HISTORY_CLEANUP_CRON` | Controller (leader) | Task `retention` (I-07): all controller rows of Section 3.6.2, in the order of Section 3.6.3. Then it adds the `api` task `session-expire`. |
+| `history-cleanup` | `PLUMBLINE_DATABASE_HISTORY_CLEANUP_CRON` | Controller (leader) | Task `retention` (I-07): all controller rows of Section 3.6.2, in the order of Section 3.6.3. Then it adds the `api` task `session-expire`, which deletes the expired sessions and the old API key rows. |
 | None | Each hour (initial) | Inbox worker of `plumbline-api` | The inbox delete of Section 3.6.3. It has no task row, as the `inbox-map` work ([Section 4.10](04-discovery-scheduling.md)). |
 | `log-cleanup` | `PLUMBLINE_LOG_HISTORY_CLEANUP_CRON` | Controller records the fire; `plumbline-api` runs the work | Task `log-expire` (executor `api`) |
 | `rollup-repair` | `20 * * * *` (U-49) | Controller (leader) | Task `rollup-repair` (I-07). One SQL statement recomputes `org_aggregate` from `repo`, `repo_report` and `pull_request` ([Section 7.6](07-api-reporting-events.md)). The controller process does not decode the JSON. |
 
 The leader runs all schedulers (U-19). The cleanup never uses `TRUNCATE` and never deletes a `pending` or active job row.
 
-Sources: ADR-005, ADR-009, ADR-013, ADR-015, ADR-016, ADR-023; P2 §3.5; P1 §3.5; P3 §3.4; r1 EE-102, EE-103, U-19, U-26, U-27, U-30, U-35, U-49; Renovate spec Section 6.4, Section 6.14, Section 7.7; renovate-ce-ee/docs/configuration-options.md:L385-L395; prototype:internal/store/store.go:L341-L360.
+Sources: ADR-005, ADR-009, ADR-013, ADR-015, ADR-016, ADR-023, ADR-025; P2 §3.5; P1 §3.5; P3 §3.4; r1 EE-102, EE-103, U-19, U-26, U-27, U-30, U-35, U-49; Renovate spec Section 6.4, Section 6.14, Section 7.7; renovate-ce-ee/docs/configuration-options.md:L385-L395; prototype:internal/store/store.go:L341-L360.
 
 ## 3.7 Migrations, versions and upgrade order
 
@@ -1906,7 +2054,7 @@ The EE Server image contains Drizzle migration directories, but the sources do n
 
 ### 3.7.2 Runner steps
 
-Each `plumbline-controller` replica runs these steps at start, before it competes for the lease. The command `plumbline migrate` runs the same steps by hand.
+Each `plumbline-controller` replica runs these steps at start, before it competes for the lease. The command `plumbline migrate` runs the same steps by hand. It applies the connection rules of CHK-17 first: `PGPASSWORD` stops it, and `PGSSLMODE` must be `verify-full` or `verify-ca`, except with `PLUMBLINE_DEV_MODE=true`.
 
 1. Open one connection as `plumbline_migrate`, outside the pool.
 2. Run `SELECT pg_advisory_lock(8100978942395902311)`. The key is the ASCII text `plumbmig`. The other replica waits here.
@@ -1977,7 +2125,7 @@ ADR-020 sets this order on h3xinfra:
 There is no down migration. To go back:
 
 1. Stop all Plumbline roles.
-2. Restore the backup from before the upgrade (Section 3.8.3).
+2. Restore the backup from before the upgrade (Section 3.8.3 and [Section 10.8](10-operations.md)).
 3. Deploy the old release.
 
 The restore loses the changes after the backup. A binary of the old release can also run on the new schema if `min_binary_schema` allows it. Then a restore is not necessary.
@@ -1997,7 +2145,7 @@ Plumbline ports `prototype:internal/dbtest/dbtest.go` with these changes:
 
 | Prototype | Plumbline |
 | --- | --- |
-| `New(t)` creates `renovate_test_<12 hex>` and drops it with `DROP DATABASE ... WITH (FORCE)` at cleanup | Name `plumbline_test_<12 hex>`. `New(t)` also creates the four roles with a test suffix, and it runs all migrations. |
+| `New(t)` creates `renovate_test_<12 hex>` and drops it with `DROP DATABASE ... WITH (FORCE)` at cleanup | Name `plumbline_test_<12 hex>`. `New(t)` makes one new database for each test in one disposable PostgreSQL instance, and it runs all migrations. The four roles have their real names, without a suffix, because migration `0001` names them in its grants. The helper creates them one time for the instance, if they do not exist. |
 | Variable `TEST_DATABASE_URL`. The tests skip if the variable is absent (`prototype:internal/dbtest/dbtest.go:L25-L27`). | Variable `PLUMBLINE_TEST_DATABASE_URL`, a test setting only. [Section 9.3](09-configuration.md) defines it, and the Plumbline roles ignore it. In CI, the tests fail if the variable is absent. Local runs skip. |
 | `Conn(t, url)` for fixtures | Kept. Also `ConnAs(t, url, role)` to test the grants and the row-level security. |
 
@@ -2041,14 +2189,17 @@ Sources: ADR-005, ADR-013, ADR-020, OD-1; P2 §3.6; P1 §3.4, §10.5; P3 §3.2; 
 | Repository caches | Lost | The next run starts cold. It costs more GitHub requests one time (r2 §6.e). |
 | API-managed worker queues and assignments | Lost | Declared ones come back from the YAML file. Others: none. |
 | API keys, sessions, audit log | Lost | Admins make new keys. Users sign in again. |
+| Results of the configuration checks | Lost | The controller runs the check of each pool again at its start ([Section 5.16](05-execution.md)). |
 
 ### 3.8.3 Restore procedure and restore test
 
-Restore:
+[Section 10.8](10-operations.md) gives the one restore procedure. It starts with this step:
 
-1. Stop `plumbline-controller`, `plumbline-api` and `plumbline-webhook`.
-2. Restore the dump into an empty database `plumbline` with `pg_restore`, as the owner of the schema.
-3. Mark the logs that the dump did not contain as deleted:
+1. Set `PLUMBLINE_DISPATCH_ENABLED=false`, and scale `plumbline-controller` to 0. This variable has no YAML key ([Section 9.3](09-configuration.md)).
+
+For the steps after it, obey Section 10.8. They make the new database with its login roles. They restore the dump with `pg_restore` as `plumbline_migrate`. Then they connect the roles and the backup target and start the controller. This section adds only the data rules of a restore:
+
+- After the `pg_restore` and before the controller starts, mark the logs that the dump did not contain as deleted. Run this statement as `plumbline_migrate`. Section 10.8 has the same statement in its restore order:
 
 ```sql
 UPDATE plumbline.job_artifact a
@@ -2057,14 +2208,12 @@ UPDATE plumbline.job_artifact a
    AND NOT EXISTS (SELECT 1 FROM plumbline.job_artifact_part p WHERE p.artifact_id = a.id);
 ```
 
-4. Start one controller with `PLUMBLINE_DISPATCH_ENABLED=false`. This variable has no YAML key ([Section 9.3](09-configuration.md)). The controller checks the schema, adopts or deletes Pods and runs App Sync.
-5. Check the row counts of `repo`, `job`, `job_history` and `worker_queue` against the source.
-6. Set `PLUMBLINE_DISPATCH_ENABLED=true`.
-7. Start the other roles.
+- The controller starts with dispatch off. It checks the schema, adopts or deletes Pods and runs App Sync.
+- Before dispatch goes on, check the row counts of `repo`, `job`, `job_history` and `worker_queue` against the source.
 
 The active rows of the restored dump have no Pods. The adoption step sends them through the retry rule (Section 3.3.8).
 
-Run the restore test in M6. After M6, run it each quarter (target). The test runs steps 2 to 5 against a scratch database in a test namespace, with dispatch off. The test passes if the controller starts, the schema check passes, and the counts agree. [Section 13.2](13-testing-milestones.md) gives the test IDs: ET-16 for this test on h3xinfra, and IT-27 for the restore drill in CI. The layer 30 README states that a scheduled run does not prove a restore (README.md:L74-L78). Thus, this test is necessary.
+Run the restore test in M6. After M6, run it each quarter (target). The test runs the `pg_restore`, the statement of this section, a controller start with dispatch off and the count check. It uses a scratch database in a test namespace. The test passes if the controller starts, the schema check passes, and the counts agree. [Section 13.2](13-testing-milestones.md) gives the test IDs: ET-16 for this test on h3xinfra, and IT-27 for the restore drill in CI. The layer 30 README states that a scheduled run does not prove a restore (README.md:L74-L78). Thus, this test is necessary.
 
 ### 3.8.4 Data-safety rules
 
@@ -2097,7 +2246,7 @@ These rules follow the owner preference "data safety first" (context.md):
 7. Each table that holds secrets keeps only hashes or encrypted values: `job_token`, `api_key`, `ui_session`. The GitHub installation token is never in PostgreSQL (ADR-008).
 8. One Plumbline instance uses one database (Section 3.1.1).
 
-Sources: ADR-003, ADR-008, ADR-020; P1 §10.5; P2 §3.7; r2 §6.e, §7.6, §8.3; r1 U-07; context.md (owner preferences); terraform/layers/30-postgres-backup/README.md:L49-L50, L74-L78; terraform/layers/30-postgres-backup/backup.json:L8; terraform/layers/30-postgres-backup/files/backup.py:L321-L322, L367-L368, L372; https://www.postgresql.org/docs/18/app-pgdump.html (accessed 2026-11-28).
+Sources: ADR-003, ADR-008, ADR-020, ADR-025; P1 §10.5; P2 §3.7; r2 §6.e, §7.6, §8.3; r1 U-07; Section 10.8; context.md (owner preferences); terraform/layers/30-postgres-backup/README.md:L49-L50, L74-L78; terraform/layers/30-postgres-backup/backup.json:L8; terraform/layers/30-postgres-backup/files/backup.py:L321-L322, L367-L368, L372; https://www.postgresql.org/docs/18/app-pgdump.html (accessed 2026-11-28).
 
 ## 3.9 Size: not measured; the measurement method
 

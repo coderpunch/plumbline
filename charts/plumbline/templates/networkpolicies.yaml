@@ -1,0 +1,209 @@
+{{- /*
+Spec 12.4.5, Spec 10.4.1: one CiliumNetworkPolicy for each component.
+
+Design choice: the chart renders CiliumNetworkPolicy objects, not
+networking.k8s.io NetworkPolicies, because the egress rule of depot-http
+names host names (depotHttp.egressHosts, toFQDNs) and the API and the
+controller reach GitHub by name. The peer labels are the fixed names of
+ADR-019 and the peers of Spec 12.4.5 (Envoy Gateway, Prometheus); the values
+reference of Spec 10.9.4 has no keys for them. The namespace default-deny
+policy is not part of the chart (Spec 12.4.5).
+*/ -}}
+{{- if .Values.networkPolicies.enabled }}
+{{- $dns := dict "toEndpoints" (list (dict "matchLabels" (dict "k8s:io.kubernetes.pod.namespace" "kube-system" "k8s:k8s-app" "kube-dns"))) "toPorts" (list (dict "ports" (list (dict "port" "53" "protocol" "ANY")) "rules" (dict "dns" (list (dict "matchPattern" "*"))))) }}
+{{- $envoy := dict "matchLabels" (dict "k8s:io.kubernetes.pod.namespace" "envoy-gateway-system" "gateway.envoyproxy.io/owning-gateway-name" "h3xinfra-gateway-pre-shared" "gateway.envoyproxy.io/owning-gateway-namespace" "envoy-gateway-system") }}
+{{- $prometheus := dict "matchLabels" (dict "k8s:io.kubernetes.pod.namespace" "monitoring" "app.kubernetes.io/name" "prometheus" "operator.prometheus.io/name" "h3xinfra-monitoring-main-prometheus") }}
+{{- $jobs := dict "matchLabels" (dict "k8s:io.kubernetes.pod.namespace" "plumbline-jobs" "app.kubernetes.io/name" "plumbline-job") }}
+{{- $controller := dict "matchLabels" (dict "k8s:io.kubernetes.pod.namespace" "plumbline-system" "app.kubernetes.io/name" "plumbline-controller") }}
+{{- $pg := dict "matchLabels" (dict "k8s:io.kubernetes.pod.namespace" "plumbline-system" "cnpg.io/cluster" "plumbline-pg") }}
+{{- $api := dict "matchLabels" (dict "k8s:io.kubernetes.pod.namespace" "plumbline" "app.kubernetes.io/name" "plumbline-api") }}
+{{- $depotHttp := dict "matchLabels" (dict "k8s:io.kubernetes.pod.namespace" "plumbline" "app.kubernetes.io/name" "depot-http") }}
+{{- $depotKv := dict "matchLabels" (dict "k8s:io.kubernetes.pod.namespace" "plumbline" "app.kubernetes.io/name" "depot-kv") }}
+{{- if .Values.webhook.enabled }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "plumbline.fullname" (list $ "webhook") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ "webhook") | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels: {app.kubernetes.io/name: plumbline-webhook}
+  ingress:
+    - fromEndpoints:
+        - {{ toJson $envoy }}
+      toPorts:
+        - ports: [{{ include "plumbline.publicPolicyPorts" (list $ "webhook") }}]
+    - fromEntities: [host]
+      toPorts:
+        - ports: [{{ include "plumbline.publicPolicyPorts" (list $ "webhook") }}]
+    - fromEndpoints:
+        - {{ toJson $prometheus }}
+      toPorts:
+        - ports: [{port: "{{ include "plumbline.port" (list $ "metricsPort") }}", protocol: TCP}]
+  egress:
+    - {{ toJson $dns }}
+    - toEndpoints:
+        - {{ toJson $pg }}
+      toPorts:
+        - ports: [{port: "5432", protocol: TCP}]
+{{- end }}
+{{- if .Values.api.enabled }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "plumbline.fullname" (list $ "api") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ "api") | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels: {app.kubernetes.io/name: plumbline-api}
+  ingress:
+    - fromEndpoints:
+        - {{ toJson $envoy }}
+      toPorts:
+        - ports: [{{ include "plumbline.publicPolicyPorts" (list $ "api") }}]
+    - fromEntities: [host]
+      toPorts:
+        - ports: [{{ include "plumbline.publicPolicyPorts" (list $ "api") }}]
+    - fromEndpoints:
+        - {{ toJson $jobs }}
+      toPorts:
+        - ports: [{port: "{{ include "plumbline.port" (list $ "jobApiPort") }}", protocol: TCP}]
+    - fromEndpoints:
+        - {{ toJson $prometheus }}
+      toPorts:
+        - ports: [{port: "{{ include "plumbline.port" (list $ "metricsPort") }}", protocol: TCP}]
+  egress:
+    - {{ toJson $dns }}
+    - toEndpoints:
+        - {{ toJson $pg }}
+      toPorts:
+        - ports: [{port: "5432", protocol: TCP}]
+    - toEndpoints:
+        - {{ toJson $depotHttp }}
+      toPorts:
+        - ports: [{port: "8443", protocol: TCP}, {port: "8445", protocol: TCP}]
+    # Keycloak JWKS through the Gateway (Spec 12.4.5).
+    - toEndpoints:
+        - {{ toJson $envoy }}
+      toPorts:
+        - ports: [{port: "10443", protocol: TCP}]
+    - toFQDNs:
+        - matchName: api.github.com
+        - matchName: github.com
+      toPorts:
+        - ports: [{port: "443", protocol: TCP}]
+{{- end }}
+{{- if .Values.controller.enabled }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "plumbline.fullname" (list $ "controller") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ "controller") | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels: {app.kubernetes.io/name: plumbline-controller}
+  ingress:
+    - fromEndpoints:
+        - {{ toJson $prometheus }}
+      toPorts:
+        - ports: [{port: "{{ include "plumbline.port" (list $ "metricsPort") }}", protocol: TCP}]
+    - fromEntities: [host]
+      toPorts:
+        - ports: [{port: "{{ include "plumbline.port" (list $ "metricsPort") }}", protocol: TCP}]
+  egress:
+    - {{ toJson $dns }}
+    - toEntities: [kube-apiserver]
+    - toEndpoints:
+        - {{ toJson $pg }}
+      toPorts:
+        - ports: [{port: "5432", protocol: TCP}]
+    - toEndpoints:
+        - {{ toJson $depotKv }}
+      toPorts:
+        - ports: [{port: "6379", protocol: TCP}]
+    - toEndpoints:
+        - {{ toJson $depotHttp }}
+      toPorts:
+        - ports: [{port: "8443", protocol: TCP}]
+    # GitHub, and the pool image reads of Spec 5.3.2 step 1 without
+    # credentials (D-6): ghcr.io (the registry API and its token service) and
+    # pkg-containers.githubusercontent.com (the blob redirects of ghcr.io).
+    - toFQDNs:
+        - matchName: api.github.com
+        - matchName: ghcr.io
+        - matchName: pkg-containers.githubusercontent.com
+      toPorts:
+        - ports: [{port: "443", protocol: TCP}]
+{{- end }}
+{{- if .Values.depotKv.enabled }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: depot-kv
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ "depotKv") | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels: {app.kubernetes.io/name: depot-kv}
+  ingress:
+    - fromEndpoints:
+        - {{ toJson $jobs }}
+        - {{ toJson $controller }}
+      toPorts:
+        - ports: [{port: "6379", protocol: TCP}]
+  # No egress section: the default-deny NetworkPolicy of the namespace blocks all egress.
+{{- end }}
+{{- if .Values.depotHttp.enabled }}
+{{- if not .Values.depotHttp.egressHosts }}
+{{- fail "depotHttp.egressHosts is required with depotHttp.enabled and networkPolicies.enabled: the hosts of depot.http.hosts and the Merge Confidence upstream (Spec 12.4.5)" }}
+{{- end }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: depot-http
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ "depotHttp") | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels: {app.kubernetes.io/name: depot-http}
+  ingress:
+    - fromEndpoints:
+        - {{ toJson $jobs }}
+        - {{ toJson $controller }}
+        - {{ toJson $api }}
+      toPorts:
+        - ports: [{port: "8443", protocol: TCP}]
+    - fromEndpoints:
+        - {{ toJson $api }}
+      toPorts:
+        - ports: [{port: "8445", protocol: TCP}]
+    - fromEndpoints:
+        - {{ toJson $prometheus }}
+      toPorts:
+        - ports: [{port: "{{ include "plumbline.port" (list $ "metricsPort") }}", protocol: TCP}]
+    - fromEntities: [host]
+      toPorts:
+        - ports: [{port: "{{ include "plumbline.port" (list $ "metricsPort") }}", protocol: TCP}]
+  egress:
+    - {{ toJson $dns }}
+    - toFQDNs:
+        {{- range .Values.depotHttp.egressHosts }}
+        - matchName: {{ . | quote }}
+        {{- end }}
+      toPorts:
+        - ports: [{port: "443", protocol: TCP}]
+{{- end }}
+{{- end }}

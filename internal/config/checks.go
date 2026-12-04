@@ -1,0 +1,1049 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"math"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/coderpunch/plumbline/internal/platform"
+)
+
+// Check is one rule across keys of Spec 9.8 ("Rules across keys").
+type Check struct {
+	ID string
+	// Roles are the roles that run the check; nil is every role and the
+	// check mode. The check mode (RoleCheck) runs the parts of a check that
+	// need no secret file and no process environment.
+	Roles []Role
+	Run   func(in *checkInput) []Problem
+}
+
+// checkInput is what a check reads. files holds the content of the secret
+// files of the role that CHK-03 read, by path.
+type checkInput struct {
+	cfg       *Config
+	role      Role
+	env       env
+	readFile  func(string) ([]byte, error)
+	skipFiles bool
+	schema    StructureChecker
+	files     map[string]string
+}
+
+func (in *checkInput) devMode() bool { return in.cfg.Process.DevMode }
+
+// Checks are CHK-01 to CHK-21 of Spec 9.8, in order. Load runs each check
+// for its roles and collects all problems into one list.
+var Checks = []Check{
+	{ID: "CHK-01", Run: chk01},
+	{ID: "CHK-02", Run: chk02},
+	{ID: "CHK-03", Roles: Roles, Run: chk03},
+	{ID: "CHK-04", Roles: []Role{RoleAPI}, Run: chk04},
+	{ID: "CHK-05", Roles: []Role{RoleWebhook}, Run: chk05},
+	{ID: "CHK-06", Run: chk06},
+	{ID: "CHK-07", Run: chk07},
+	{ID: "CHK-08", Run: chk08},
+	{ID: "CHK-09", Run: chk09},
+	{ID: "CHK-10", Run: chk10},
+	{ID: "CHK-11", Run: chk11},
+	{ID: "CHK-12", Run: chk12},
+	{ID: "CHK-13", Run: chk13},
+	{ID: "CHK-14", Roles: []Role{RoleWebhook, RoleAPI, RoleCheck}, Run: chk14},
+	{ID: "CHK-15", Run: chk15},
+	{ID: "CHK-16", Run: chk16},
+	{ID: "CHK-17", Roles: Roles, Run: chk17},
+	{ID: "CHK-18", Run: chk18},
+	{ID: "CHK-19", Run: chk19},
+	{ID: "CHK-20", Run: chk20},
+	{ID: "CHK-21", Roles: []Role{RoleController}, Run: chk21},
+}
+
+func (l *loader) runChecks() {
+	in := &checkInput{
+		cfg:       l.cfg,
+		role:      l.opts.Role,
+		env:       l.env,
+		readFile:  l.opts.ReadFile,
+		skipFiles: l.opts.SkipSecretFiles,
+		schema:    l.opts.RenovateSchema,
+		files:     map[string]string{},
+	}
+	l.loadHTTPSConfigs()
+	for _, c := range Checks {
+		if c.Roles != nil && !contains(c.Roles, in.role) {
+			continue
+		}
+		for _, p := range c.Run(in) {
+			p.Message = c.ID + ": " + p.Message
+			l.problems = append(l.problems, p)
+		}
+	}
+}
+
+func problem(path, format string, args ...any) Problem {
+	return Problem{Path: path, Message: fmt.Sprintf(format, args...)}
+}
+
+// CHK-01: schemaVersion is 1.
+func chk01(in *checkInput) []Problem {
+	if !in.cfg.IsSet("schemaVersion") {
+		return []Problem{problem("schemaVersion", "is required and must be 1")}
+	}
+	if in.cfg.SchemaVersion != 1 {
+		return []Problem{problem("schemaVersion", "must be 1, got %d", in.cfg.SchemaVersion)}
+	}
+	return nil
+}
+
+// CHK-02: platform.type is github before M7 (OD-2): gitlab and
+// bitbucket-server get the error "platform not available before M7" of Spec
+// 4.1.1 (platform.CheckAvailable). platform.endpoint ends with /.
+func chk02(in *checkInput) []Problem {
+	var out []Problem
+	if err := platform.CheckAvailable(platform.Kind(in.cfg.Platform.Type)); err != nil {
+		out = append(out, problem("platform.type", "%v", err))
+	}
+	if !strings.HasSuffix(string(in.cfg.Platform.Endpoint), "/") {
+		out = append(out, problem("platform.endpoint", "must end with / (EE-002), got %q", in.cfg.Platform.Endpoint))
+	}
+	// github.appId is required for github (Spec 9.2) in the roles that use
+	// the section github (Spec 9.1). (Design choice: the webhook and
+	// depot-http roles do not need it.)
+	if in.cfg.Platform.Type == "github" && in.cfg.GitHub.AppID == 0 &&
+		(in.role == RoleAPI || in.role == RoleController || in.role == RoleCheck) {
+		out = append(out, problem("github.appId", "is required for platform.type github"))
+	}
+	return out
+}
+
+// secretFile is one secret file that a role needs (Spec 9.3).
+type secretFile struct {
+	key  string // the YAML key
+	path Path
+	// optional: an absent file is no problem (api.serverSecretFile, Spec 8.2).
+	optional bool
+}
+
+// roleSecretFiles lists the secret files of the role (Spec 9.3, "Secret
+// files"; ADR-013). The tenant files and the Merge Confidence key are read
+// by CHK-03 and CHK-16 themselves.
+func roleSecretFiles(c *Config, role Role) []secretFile {
+	var out []secretFile
+	add := func(key string, p Path) { out = append(out, secretFile{key: key, path: p}) }
+	switch role {
+	case RoleController:
+		if c.Platform.Type == "github" {
+			add("github.appKeyFile", c.GitHub.AppKeyFile)
+		}
+		if c.Depot.KV.Enabled {
+			add("depot.kv.adminPasswordFile", c.Depot.KV.AdminPasswordFile)
+		}
+		for _, f := range []secretFile{
+			{key: "github.githubComTokenFile", path: c.GitHub.GitHubComTokenFile},
+			{key: "gitlab.patFile", path: c.GitLab.PATFile},
+			{key: "bitbucket.patFile", path: c.Bitbucket.PATFile},
+			{key: "webhook.adminTokenFile", path: c.Webhook.AdminTokenFile},
+		} {
+			if f.path != "" {
+				out = append(out, f)
+			}
+		}
+	case RoleWebhook:
+		add("webhook.secretFile", c.Webhook.SecretFile)
+	case RoleAPI:
+		out = append(out, secretFile{key: "api.serverSecretFile", path: c.API.ServerSecretFile, optional: true})
+		if len(c.UI.SignInModes) > 0 {
+			add("ui.sessionKeyFile", c.UI.SessionKeyFile)
+			add("ui.encryptionKeyFile", c.UI.EncryptionKeyFile)
+		}
+		if contains(c.UI.SignInModes, "oidc") {
+			add("ui.oidc.clientSecretFile", c.UI.OIDC.ClientSecretFile)
+		}
+		if contains(c.UI.SignInModes, "github") || (len(c.UI.SignInModes) > 0 && c.UI.GitHub.ClientID != "") {
+			add("ui.github.clientSecretFile", c.UI.GitHub.ClientSecretFile)
+		}
+		if c.Depot.HTTP.Enabled {
+			add("depot.http.adminTokenFile", c.Depot.HTTP.AdminTokenFile)
+		}
+		if c.LogStore.Type == "s3" {
+			add("logStore.s3.accessKeyIdFile", c.LogStore.S3.AccessKeyIDFile)
+			add("logStore.s3.secretAccessKeyFile", c.LogStore.S3.SecretAccessKeyFile)
+		}
+		if contains(c.Events.Sinks, "http") {
+			add("events.http.hmacSecretFile", c.Events.HTTP.HMACSecretFile)
+		}
+		if contains(c.Events.Sinks, "kafka") {
+			for _, m := range []struct {
+				key string
+				m   map[string]string
+			}{{"events.kafka.producerGlobalConfig", c.Events.Kafka.ProducerGlobalConfig}, {"events.kafka.topicConfig", c.Events.Kafka.TopicConfig}} {
+				for _, k := range sortedKeys(m.m) {
+					if v := m.m[k]; strings.HasPrefix(v, "file://") {
+						add(m.key+"."+k, Path(strings.TrimPrefix(v, "file://")))
+					}
+				}
+			}
+		}
+	case RoleDepotHTTP:
+		add("depot.http.adminTokenFile", c.Depot.HTTP.AdminTokenFile)
+	}
+	return out
+}
+
+// CHK-03: the role has each secret file that it needs (Spec 9.3). The file
+// is not empty. The controller also reads the tenant files.
+func chk03(in *checkInput) []Problem {
+	if in.skipFiles {
+		return nil
+	}
+	var out []Problem
+	c := in.cfg
+	for _, f := range roleSecretFiles(c, in.role) {
+		s, err := readSecretFile(in.readFile, string(f.path))
+		if err != nil {
+			if f.optional && isNotExist(in.readFile, string(f.path)) {
+				continue
+			}
+			out = append(out, problem(f.key, "the role %s needs this secret file: %v", in.role, err))
+			continue
+		}
+		in.files[string(f.path)] = s
+	}
+	sec := &c.Secrets
+	if s, ok := in.files[string(c.GitHub.AppKeyFile)]; ok && in.role == RoleController {
+		key, err := ParsePrivateKey([]byte(s))
+		if err != nil {
+			out = append(out, problem("github.appKeyFile", "%v", err))
+		}
+		sec.GitHubAppKey = key
+	}
+	get := func(p Path) Secret { return NewSecret(in.files[string(p)]) }
+	switch in.role {
+	case RoleController:
+		sec.ValkeyAdminPassword = get(c.Depot.KV.AdminPasswordFile)
+		sec.GitHubComToken = get(c.GitHub.GitHubComTokenFile)
+		sec.GitLabPAT = get(c.GitLab.PATFile)
+		sec.BitbucketPAT = get(c.Bitbucket.PATFile)
+		sec.WebhookAdminToken = get(c.Webhook.AdminTokenFile)
+		sec.Tenants = map[string]*TenantSecrets{}
+		for i, t := range c.Tenants {
+			ts, ps := ReadTenantSecrets(t, fmt.Sprintf("tenants[%d]", i), in.readFile)
+			out = append(out, ps...)
+			sec.Tenants[t.ID] = ts
+		}
+		sec.RuleHostRules = map[int][]HostRule{}
+		for i, r := range c.RepositoryRules {
+			for j, p := range r.HostRulesFiles {
+				rules, err := readRuleHostRules(p, in.readFile)
+				if err != nil {
+					out = append(out, problem(fmt.Sprintf("repositoryRules[%d].hostRulesFiles[%d]", i, j), "%v", err))
+					continue
+				}
+				sec.RuleHostRules[i] = append(sec.RuleHostRules[i], rules...)
+			}
+		}
+	case RoleAPI:
+		sec.OIDCClientSecret = get(c.UI.OIDC.ClientSecretFile)
+		sec.GitHubOAuthClientSecret = get(c.UI.GitHub.ClientSecretFile)
+		sec.DepotHTTPAdminToken = get(c.Depot.HTTP.AdminTokenFile)
+		sec.S3AccessKeyID = get(c.LogStore.S3.AccessKeyIDFile)
+		sec.S3SecretAccessKey = get(c.LogStore.S3.SecretAccessKeyFile)
+		sec.EventsHTTPHMACSecret = get(c.Events.HTTP.HMACSecretFile)
+	case RoleDepotHTTP:
+		sec.DepotHTTPAdminToken = get(c.Depot.HTTP.AdminTokenFile)
+	}
+	// depot-http admin token: one or two lines of 32 bytes or more (Spec 9.3,
+	// ADR-034).
+	if s, ok := in.files[string(c.Depot.HTTP.AdminTokenFile)]; ok && (in.role == RoleAPI || in.role == RoleDepotHTTP) {
+		if msg := checkSecretLines(s, 2, 32); msg != "" {
+			out = append(out, problem("depot.http.adminTokenFile", "%s", msg))
+		}
+	}
+	return out
+}
+
+func isNotExist(readFile func(string) ([]byte, error), path string) bool {
+	_, err := readFile(path)
+	return errors.Is(err, fs.ErrNotExist)
+}
+
+// checkSecretLines checks a file of up to maxLines lines, each of minBytes
+// bytes or more. It returns "" or a message without the content.
+func checkSecretLines(s string, maxLines, minBytes int) string {
+	lines, err := splitSecretLines(s, maxLines)
+	if err != nil {
+		return err.Error()
+	}
+	for i, l := range lines {
+		if len(l) < minBytes {
+			return fmt.Sprintf("line %d has %d bytes; each line needs %d bytes or more", i+1, len(l), minBytes)
+		}
+	}
+	return ""
+}
+
+// ServerSecretMinBytes is the length rule of the server API secret (Spec 8.2).
+const ServerSecretMinBytes = 32
+
+// serverSecretDefaults are the public values that stop the start (Spec 8.2):
+// the EE chart default, the EE webhook secret default and the OpenAPI example.
+var serverSecretDefaults = []string{"abc123", "renovate", "renovate-api-secret"}
+
+// CheckServerSecret applies the start checks of Spec 8.2 to one line of the
+// server API secret file. CHK-04 uses it at start (ST-04), and the REST
+// scheme of internal/restapi/auth uses it again, so that a weak value can
+// never authenticate. The error never holds the value.
+func CheckServerSecret(line string) error {
+	if contains(serverSecretDefaults, line) {
+		return errors.New("is a known default value of Spec 8.2")
+	}
+	if len(line) < ServerSecretMinBytes {
+		return fmt.Errorf("has %d bytes; each secret needs %d bytes or more", len(line), ServerSecretMinBytes)
+	}
+	return nil
+}
+
+// CHK-04: api.serverSecretFile, if present: one or two lines; each line 32
+// bytes or more; not abc123, renovate or renovate-api-secret (Spec 8.2).
+func chk04(in *checkInput) []Problem {
+	s, ok := in.files[string(in.cfg.API.ServerSecretFile)]
+	if !ok {
+		return nil
+	}
+	lines, err := splitSecretLines(s, 2)
+	if err != nil {
+		return []Problem{problem("api.serverSecretFile", "%v", err)}
+	}
+	var out []Problem
+	for i, l := range lines {
+		if err := CheckServerSecret(l); err != nil {
+			out = append(out, problem("api.serverSecretFile", "line %d %v", i+1, err))
+		}
+	}
+	if len(out) == 0 {
+		in.cfg.Secrets.APIServerSecret = NewSecret(strings.Join(lines, "\n"))
+	}
+	return out
+}
+
+// CHK-05: webhook.secretFile: 32 bytes or more; not renovate (EE-038).
+func chk05(in *checkInput) []Problem {
+	s, ok := in.files[string(in.cfg.Webhook.SecretFile)]
+	if !ok {
+		return nil
+	}
+	switch {
+	case s == "renovate":
+		return []Problem{problem("webhook.secretFile", "the EE default renovate stops the start (EE-038)")}
+	case len(s) < 32:
+		return []Problem{problem("webhook.secretFile", "has %d bytes; the webhook secret needs 32 bytes or more", len(s))}
+	}
+	in.cfg.Secrets.WebhookSecret = NewSecret(s)
+	return nil
+}
+
+const timeoutMessage = "must be from 1 to 50 minutes, got %d: the job token lives 1 hour, and 3600 s - %d s maxPending - 300 s margin bounds the timeout (ADR-008, Q9, Spec 5.6.3)"
+
+// Token life arithmetic of Spec 5.6.3 (ADR-008).
+const (
+	jobTokenLifeSeconds   = 3600
+	jobTokenMarginSeconds = 300
+)
+
+// CHK-06: limits.jobTimeoutMinutes, pools[].jobTimeoutMinutes and
+// repositoryRules[].jobTimeoutMinutes from 1 to 50.
+//
+// Design choice: CHK-06 also refuses a limits.maxPending for which
+// maxPending + 60 x the largest jobTimeoutMinutes + the 300 s margin is more
+// than the token life of 3600 s. With such a value, check 4 of Spec 5.5.2
+// refuses every minted token (the GitHub client requires a token life of
+// activeDeadlineSeconds + maxPending), and no job can start. Spec 5.6.3
+// gives the bound for the default maxPending only.
+func chk06(in *checkInput) []Problem {
+	var out []Problem
+	ok := func(n int) bool { return n >= 1 && n <= 50 }
+	c := in.cfg
+	pending := int64(math.Ceil(c.Limits.MaxPending.Seconds()))
+	longest, longestPath := 0, ""
+	check := func(path string, n int) {
+		if !ok(n) {
+			out = append(out, problem(path, timeoutMessage, n, pending))
+			return
+		}
+		if n > longest {
+			longest, longestPath = n, path
+		}
+	}
+	check("limits.jobTimeoutMinutes", c.Limits.JobTimeoutMinutes)
+	for i, p := range c.Pools {
+		if c.IsSet(fmt.Sprintf("pools[%d].jobTimeoutMinutes", i)) {
+			check(fmt.Sprintf("pools[%d].jobTimeoutMinutes", i), p.JobTimeoutMinutes)
+		}
+	}
+	for i, r := range c.RepositoryRules {
+		if r.JobTimeoutMinutes != nil {
+			check(fmt.Sprintf("repositoryRules[%d].jobTimeoutMinutes", i), *r.JobTimeoutMinutes)
+		}
+	}
+	if total := pending + int64(longest)*60 + jobTokenMarginSeconds; longest > 0 && total > jobTokenLifeSeconds {
+		out = append(out, problem("limits.maxPending",
+			"%d s maxPending + %d s job timeout (%s) + %d s margin = %d s is more than the token life of %d s; check 4 of Spec 5.5.2 would refuse every job token (ADR-008, Spec 5.6.3)",
+			pending, longest*60, longestPath, jobTokenMarginSeconds, total, jobTokenLifeSeconds))
+	}
+	return out
+}
+
+// CHK-07: each organization in one tenant only. Each tenant, pool and rule
+// name unique. Each tenants[].presetRepositories list has at most 5 values
+// of the form <owner>/<repo>, and each <owner> is in orgs of the same
+// tenant (Spec 5.5.8).
+//
+// Design choice: organization names compare without case, as GitHub logins.
+func chk07(in *checkInput) []Problem {
+	var out []Problem
+	c := in.cfg
+	orgTenant := map[string]string{}
+	ids := map[string]bool{}
+	for i, t := range c.Tenants {
+		if ids[t.ID] {
+			out = append(out, problem(fmt.Sprintf("tenants[%d].id", i), "duplicate tenant id %q", t.ID))
+		}
+		ids[t.ID] = true
+		for j, o := range t.Orgs {
+			k := strings.ToLower(o)
+			if prev, dup := orgTenant[k]; dup {
+				out = append(out, problem(fmt.Sprintf("tenants[%d].orgs[%d]", i, j), "organization %q is already in tenant %q; an organization is in one tenant only", o, prev))
+				continue
+			}
+			orgTenant[k] = t.ID
+		}
+		if len(t.PresetRepositories) > 5 {
+			out = append(out, problem(fmt.Sprintf("tenants[%d].presetRepositories", i), "has %d values; at most 5", len(t.PresetRepositories)))
+		}
+		for j, r := range t.PresetRepositories {
+			p := fmt.Sprintf("tenants[%d].presetRepositories[%d]", i, j)
+			owner, _, _ := strings.Cut(r, "/")
+			switch {
+			case !isRepoName(r):
+				out = append(out, problem(p, "%q must have the form <owner>/<repo>", r))
+			case !containsFold(t.Orgs, owner):
+				out = append(out, problem(p, "the owner %q is not in orgs of the tenant", owner))
+			}
+		}
+	}
+	pools := map[string]bool{}
+	for i, p := range c.Pools {
+		if pools[p.Name] {
+			out = append(out, problem(fmt.Sprintf("pools[%d].name", i), "duplicate pool name %q", p.Name))
+		}
+		pools[p.Name] = true
+	}
+	rules := map[string]bool{}
+	for i, r := range c.RepositoryRules {
+		if r.Name == "" {
+			continue
+		}
+		if rules[r.Name] {
+			out = append(out, problem(fmt.Sprintf("repositoryRules[%d].name", i), "duplicate rule name %q", r.Name))
+		}
+		rules[r.Name] = true
+	}
+	return out
+}
+
+func containsFold(list []string, v string) bool {
+	for _, x := range list {
+		if strings.EqualFold(x, v) {
+			return true
+		}
+	}
+	return false
+}
+
+// The admission patterns of the job image (Spec 5.8.1).
+var (
+	jobImageRe  = regexp.MustCompile(`^ghcr\.io/coderpunch/plumbline-job:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$`)
+	fullImageRe = regexp.MustCompile(`^ghcr\.io/coderpunch/plumbline-job:[0-9]+\.[0-9]+\.[0-9]+-full@sha256:[0-9a-f]{64}$`)
+)
+
+// CHK-08: each pools[].image matches the digest pattern. Each pools[].env
+// name is on the allowlist and is not a refused RENOVATE_X_* name
+// (Spec 9.2).
+func chk08(in *checkInput) []Problem {
+	var out []Problem
+	for i, p := range in.cfg.Pools {
+		re := jobImageRe
+		if p.ImageVariant == "full" {
+			re = fullImageRe
+		}
+		if !re.MatchString(p.Image) {
+			out = append(out, problem(fmt.Sprintf("pools[%d].image", i), "%q does not match the admission pattern %s (Spec 5.8)", p.Image, re))
+		}
+		for _, name := range sortedKeys(p.Env) {
+			if err := CheckJobEnvName(name, true); err != nil {
+				out = append(out, problem(fmt.Sprintf("pools[%d].env.%s", i, name), "%v", err))
+			} else if hasLineBreak(p.Env[name]) {
+				out = append(out, problem(fmt.Sprintf("pools[%d].env.%s", i, name), lineBreakMessage))
+			}
+		}
+		if op := p.OutboundProxy; op != nil {
+			for _, v := range []struct{ key, value string }{
+				{"httpProxy", op.HTTPProxy}, {"httpsProxy", op.HTTPSProxy}, {"noProxy", op.NoProxy},
+			} {
+				if hasLineBreak(v.value) {
+					out = append(out, problem(fmt.Sprintf("pools[%d].outboundProxy.%s", i, v.key), lineBreakMessage))
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Design choice: CHK-08 also refuses a line break in a value that goes to
+// the env key of the job Secret (pools[].env, pools[].outboundProxy), as
+// the job configuration builder refuses it at each dispatch (Spec 5.2.5).
+const lineBreakMessage = "the value contains a line break; a line of the env key of the job Secret cannot hold one (Spec 5.2.5)"
+
+func hasLineBreak(s string) bool { return strings.ContainsAny(s, "\r\n") }
+
+// CHK-09: each renovateConfig and each preset passes the checks of
+// Spec 9.5: the structure check (when the schema is given) and the policy.
+func chk09(in *checkInput) []Problem {
+	var out []Problem
+	for _, l := range in.cfg.renovateLayers() {
+		out = append(out, CheckLayerPolicy(l.layer, l.path, l.cfg)...)
+		if in.schema != nil && l.cfg != nil {
+			for _, msg := range in.schema(l.layer, l.path, l.cfg) {
+				out = append(out, problem(l.path, "%s", msg))
+			}
+		}
+	}
+	return out
+}
+
+// CHK-10: an exec pool does not have depot.kv: rw. Its queues list has only
+// queues of the queues section, not main and not all (TM-23).
+func chk10(in *checkInput) []Problem {
+	var out []Problem
+	declared := map[string]bool{}
+	for _, q := range in.cfg.Queues {
+		declared[q.Name] = true
+	}
+	for i, p := range in.cfg.Pools {
+		if !p.IsExecPool() {
+			continue
+		}
+		if p.Depot.KV == "rw" {
+			out = append(out, problem(fmt.Sprintf("pools[%d].depot.kv", i), "an exec pool must set ro or off (ADR-009, Q6)"))
+		}
+		for j, q := range p.Queues {
+			if !declared[q] || q == QueueMain || q == QueueAll {
+				out = append(out, problem(fmt.Sprintf("pools[%d].queues[%d]", i, j), "an exec pool can list only queues of the queues section, not main and not all; got %q (TM-23)", q))
+			}
+		}
+	}
+	return out
+}
+
+// CHK-11: ui.signInModes: gateway alone; the keys of each mode set;
+// ui.publicUrl with https://. With a mode, ui.sessionKeyFile has one line
+// and ui.encryptionKeyFile has one or two lines, each of 64 hexadecimal
+// characters.
+func chk11(in *checkInput) []Problem {
+	u := in.cfg.UI
+	if len(u.SignInModes) == 0 {
+		return nil
+	}
+	var out []Problem
+	seen := map[string]bool{}
+	for i, m := range u.SignInModes {
+		if seen[m] {
+			out = append(out, problem(fmt.Sprintf("ui.signInModes[%d]", i), "duplicate mode %q", m))
+		}
+		seen[m] = true
+	}
+	if seen["gateway"] && len(u.SignInModes) > 1 {
+		out = append(out, problem("ui.signInModes", "gateway must be the only mode (Spec 8.5)"))
+	}
+	need := func(key, v string) {
+		if v == "" {
+			out = append(out, problem(key, "is required with the sign-in mode of the key"))
+		}
+	}
+	if seen["oidc"] {
+		need("ui.oidc.issuerUrl", string(u.OIDC.IssuerURL))
+		need("ui.oidc.clientId", u.OIDC.ClientID)
+		need("ui.oidc.clientSecretFile", string(u.OIDC.ClientSecretFile))
+	}
+	if seen["github"] {
+		need("ui.github.clientId", u.GitHub.ClientID)
+		need("ui.github.clientSecretFile", string(u.GitHub.ClientSecretFile))
+	}
+	if seen["gateway"] {
+		need("ui.gateway.issuerUrl", string(u.Gateway.IssuerURL))
+		need("ui.gateway.audience", u.Gateway.Audience)
+		need("ui.gateway.idTokenHeader", u.Gateway.IDTokenHeader)
+	}
+	// The rule "ui.publicUrl with https://" is the url check of Spec 9.2
+	// (http:// only with PLUMBLINE_DEV_MODE=true), which runs for each key
+	// before the CHK rules; a second line here would repeat it (UT-01: one
+	// problem line).
+	if u.PublicURL == "" {
+		out = append(out, problem("ui.publicUrl", "is required with a sign-in mode"))
+	}
+	if in.role != RoleAPI || in.skipFiles {
+		return out
+	}
+	if s, ok := in.files[string(u.SessionKeyFile)]; ok {
+		if msg := checkHexKeyLines(s, 1); msg != "" {
+			out = append(out, problem("ui.sessionKeyFile", "%s", msg))
+		} else {
+			in.cfg.Secrets.SessionKey = NewSecret(s)
+		}
+	}
+	if s, ok := in.files[string(u.EncryptionKeyFile)]; ok {
+		if msg := checkHexKeyLines(s, 2); msg != "" {
+			out = append(out, problem("ui.encryptionKeyFile", "%s", msg))
+		} else {
+			in.cfg.Secrets.EncryptionKey = NewSecret(strings.ReplaceAll(s, "\r\n", "\n"))
+		}
+	}
+	return out
+}
+
+func checkHexKeyLines(s string, maxLines int) string {
+	lines, err := splitSecretLines(s, maxLines)
+	if err != nil {
+		return err.Error()
+	}
+	for i, l := range lines {
+		if !hex64Re.MatchString(l) {
+			return fmt.Sprintf("line %d must be 64 hexadecimal characters (openssl rand -hex 32)", i+1)
+		}
+	}
+	return ""
+}
+
+// cspSourceRe is the character set of a CSP source list: printable ASCII
+// without ; and , (Spec 8.7, "a character outside the CSP source grammar").
+var cspSourceRe = regexp.MustCompile(`^[\x21-\x2B\x2D-\x3A\x3C-\x7E]+( [\x21-\x2B\x2D-\x3A\x3C-\x7E]+)*$`)
+
+// CHK-12: ui.csp.* values without *, 'unsafe-inline' or 'unsafe-eval'
+// (Spec 8.7).
+func chk12(in *checkInput) []Problem {
+	var out []Problem
+	csp := in.cfg.UI.CSP
+	for _, f := range []struct{ key, v string }{
+		{"ui.csp.formAction", csp.FormAction}, {"ui.csp.connectSrc", csp.ConnectSrc}, {"ui.csp.imgSrc", csp.ImgSrc},
+	} {
+		switch {
+		case strings.Contains(f.v, "*"):
+			out = append(out, problem(f.key, "must not contain *"))
+		case strings.Contains(f.v, "'unsafe-inline'"), strings.Contains(f.v, "'unsafe-eval'"):
+			out = append(out, problem(f.key, "must not contain 'unsafe-inline' or 'unsafe-eval'"))
+		case !cspSourceRe.MatchString(f.v):
+			out = append(out, problem(f.key, "%q is not a CSP source list (space-separated sources, no ; or ,)", f.v))
+		}
+	}
+	return out
+}
+
+// CHK-13: rbac.oidcGroups values are admin, operator or viewer. The
+// rbac.cacheTtl values are below the maximum (1h and 8h).
+func chk13(in *checkInput) []Problem {
+	var out []Problem
+	r := in.cfg.RBAC
+	for _, g := range sortedKeys(r.OIDCGroups) {
+		switch r.OIDCGroups[g] {
+		case "admin", "operator", "viewer":
+		default:
+			out = append(out, problem("rbac.oidcGroups."+g, "must be admin, operator or viewer, got %q", r.OIDCGroups[g]))
+		}
+	}
+	if r.CacheTTL.RBAC > time.Hour {
+		out = append(out, problem("rbac.cacheTtl.rbac", "must be 1h or less, got %s (EE-175)", r.CacheTTL.RBAC))
+	}
+	if r.CacheTTL.RBACIdentity > 8*time.Hour {
+		out = append(out, problem("rbac.cacheTtl.rbacIdentity", "must be 8h or less, got %s (U-54)", r.CacheTTL.RBACIdentity))
+	}
+	return out
+}
+
+// CHK-14: server.httpDisabled: true needs an HTTPS configuration. The check
+// runs in the roles with the public listener, webhook and api (Spec 9.2
+// server.httpDisabled), because Spec 9.3 gives PLUMBLINE_SERVER_HTTPS_CONFIG
+// to these roles only; the controller and depot-http do not get it.
+//
+// Design choice: the check mode has no process environment of the roles
+// (Spec 9.8), so it cannot see PLUMBLINE_SERVER_HTTPS_CONFIG. Without
+// server.httpsConfigFile it gives a warning, not an error, so a correct file
+// that uses the environment form passes `plumbline config check`.
+func chk14(in *checkInput) []Problem {
+	if !in.cfg.Server.HTTPDisabled || in.cfg.Server.HTTPSConfigFile != "" {
+		return nil
+	}
+	if in.role == RoleCheck {
+		p := problem("server.httpDisabled", "true needs an HTTPS configuration in the webhook and api roles: server.httpsConfigFile is not set, so %s must be set for both roles (EE-207)", EnvServerHTTPSConfig)
+		p.Warning = true
+		return []Problem{p}
+	}
+	if _, inEnv := in.env.lookup(EnvServerHTTPSConfig); inEnv {
+		return nil
+	}
+	return []Problem{problem("server.httpDisabled", "true needs an HTTPS configuration: server.httpsConfigFile or %s (EE-207)", EnvServerHTTPSConfig)}
+}
+
+// kafkaKeys are the librdkafka keys and aliases that the two Kafka maps
+// accept (Spec 9.2, events).
+var kafkaKeys = map[string][]string{
+	"producerGlobalConfig": {
+		"metadata.broker.list", "bootstrap.servers", "client.id", "security.protocol",
+		"sasl.mechanisms", "sasl.mechanism", "sasl.username", "sasl.password",
+		"ssl.ca.location", "ssl.certificate.location", "ssl.key.location", "ssl.key.password",
+		"compression.codec", "compression.type", "enable.idempotence",
+		"queue.buffering.max.ms", "linger.ms",
+	},
+	"topicConfig": {
+		"request.required.acks", "acks", "message.timeout.ms", "delivery.timeout.ms",
+		"compression.codec", "compression.type",
+	},
+}
+
+// CHK-15: events.sinks with kafka needs metadata.broker.list or its alias
+// bootstrap.servers. Each key of the two Kafka maps is in the table of
+// Spec 9.2. With http, it needs events.http.url and the key file.
+func chk15(in *checkInput) []Problem {
+	var out []Problem
+	e := in.cfg.Events
+	seen := map[string]bool{}
+	for i, s := range e.Sinks {
+		if seen[s] {
+			out = append(out, problem(fmt.Sprintf("events.sinks[%d]", i), "duplicate sink %q", s))
+		}
+		seen[s] = true
+	}
+	for _, m := range []struct {
+		name string
+		m    map[string]string
+	}{{"producerGlobalConfig", e.Kafka.ProducerGlobalConfig}, {"topicConfig", e.Kafka.TopicConfig}} {
+		for _, k := range sortedKeys(m.m) {
+			p := "events.kafka." + m.name + "." + k
+			if !contains(kafkaKeys[m.name], k) {
+				out = append(out, problem(p, "the key is not a mapped librdkafka key (EE-194)"))
+			}
+			if (k == "sasl.password" || k == "ssl.key.password") && !strings.HasPrefix(m.m[k], "file://") {
+				out = append(out, problem(p, "must be a file:// value, because the ConfigMap is not secret"))
+			}
+		}
+	}
+	if seen["kafka"] {
+		pg := e.Kafka.ProducerGlobalConfig
+		if pg["metadata.broker.list"] == "" && pg["bootstrap.servers"] == "" {
+			out = append(out, problem("events.kafka.producerGlobalConfig", "the sink kafka needs metadata.broker.list or bootstrap.servers"))
+		}
+	}
+	if seen["http"] {
+		// The url type check of Spec 9.2 refuses a URL without https://
+		// (with the same dev-mode exception); no second line here (UT-01).
+		if e.HTTP.URL == "" {
+			out = append(out, problem("events.http.url", "the sink http needs a URL"))
+		}
+		if e.HTTP.HMACSecretFile == "" {
+			out = append(out, problem("events.http.hmacSecretFile", "the sink http needs the key file"))
+		} else if s, ok := in.files[string(e.HTTP.HMACSecretFile)]; ok {
+			if len(s) < 32 {
+				out = append(out, problem("events.http.hmacSecretFile", "has %d bytes; the key needs 32 bytes or more (Spec 9.3)", len(s)))
+			}
+		}
+	}
+	return out
+}
+
+// CHK-16: depot.mergeConfidence.enabled: true needs the key file in the
+// depot-http role.
+func chk16(in *checkInput) []Problem {
+	mc := in.cfg.Depot.MergeConfidence
+	if !mc.Enabled {
+		return nil
+	}
+	if mc.KeyFile == "" {
+		return []Problem{problem("depot.mergeConfidence.keyFile", "depot.mergeConfidence.enabled: true needs the key file (OD-4)")}
+	}
+	if in.role != RoleDepotHTTP || in.skipFiles {
+		return nil
+	}
+	s, err := readSecretFile(in.readFile, string(mc.KeyFile))
+	if err != nil {
+		return []Problem{problem("depot.mergeConfidence.keyFile", "depot.mergeConfidence.enabled: true needs the key file: %v", err)}
+	}
+	in.cfg.Secrets.MergeConfidenceKey = NewSecret(s)
+	return nil
+}
+
+// CHK-17: PGSSLMODE is verify-full or verify-ca (other values only with
+// PLUMBLINE_DEV_MODE=true). The environment has no PGPASSWORD.
+func chk17(in *checkInput) []Problem {
+	return databaseEnvProblems(in.env, in.role.HasDatabase(), in.devMode())
+}
+
+// CheckDatabaseEnv applies the rule of CHK-17 to a process that connects to
+// PostgreSQL without a role configuration: the command plumbline migrate
+// (Spec 3.7.2 runs the same steps; Spec 3.1.1 and Spec 9.3: PGSSLMODE
+// verify-full or verify-ca, except with PLUMBLINE_DEV_MODE=true; no
+// PGPASSWORD). A value of PLUMBLINE_DEV_MODE other than true or false is a
+// problem too (Spec 9.8 booleans).
+func CheckDatabaseEnv(getenv func(string) string, environ []string) []Problem {
+	e := newEnv(getenv, environ)
+	var out []Problem
+	dev := false
+	if raw, ok := e.lookup(EnvDevMode); ok {
+		b, err := parseStrictBool(raw)
+		if err != nil {
+			out = append(out, problem(EnvDevMode, "%v", err))
+		}
+		dev = b
+	}
+	for _, p := range databaseEnvProblems(e, true, dev) {
+		p.Message = "CHK-17: " + p.Message // the message of the role start
+		out = append(out, p)
+	}
+	return out
+}
+
+// databaseEnvProblems is the one copy of the CHK-17 rule. checkSSL is false
+// for a role without a database connection.
+func databaseEnvProblems(e env, checkSSL, devMode bool) []Problem {
+	var out []Problem
+	if _, ok := e.lookup(envPGPassword); ok {
+		out = append(out, problem(envPGPassword, "PGPASSWORD holds a secret and stops the start; use PGPASSFILE (Spec 9.3)"))
+	}
+	if !checkSSL || devMode {
+		return out
+	}
+	mode, _ := e.lookup(envPGSSLMode)
+	if mode != "verify-full" && mode != "verify-ca" {
+		out = append(out, problem(envPGSSLMode, "must be verify-full or verify-ca, got %q (Spec 9.2 database)", mode))
+	}
+	return out
+}
+
+// jobReasons are the 23 job reasons of ADR-021 (Spec 4.6, the EE JobReason
+// enum). Design choice: a copy of the list of the model package (Spec 4.6),
+// because this package does not import the model package.
+var jobReasons = []string{
+	"automerge", "manual-pr-merge", "rebase-request", "dependency-dashboard",
+	"onboarding-update", "main-commit", "renovate-config-commit", "pr-update",
+	"manual-pr-close", "closed-pr-rename", "hourly", "schedule-all", "schedule-capped",
+	"schedule-cold", "schedule-hot", "installed", "unsuspend", "repositories-added",
+	"repositories-added-sync", "remediate", "api-request", "web-ui", "package-api-request",
+}
+
+// maxJobPriority is the largest value of limits.jobPriorities.
+//
+// Design choice: Spec 9.2 gives map<string,int> and no range. job.priority
+// is a PostgreSQL integer (Spec 3.2), and the effective priority of Spec 4.6
+// adds up to 50 (priorityOffset) and 5 (the remediate boost) to the base, so
+// a larger value fails each enqueue for its reason. The range 0 to 1000000
+// keeps the sum far inside the integer. A negative value is refused, because
+// Spec 4.6 clamps the effective priority to 0 and the table has no
+// negative base.
+const maxJobPriority = 1000000
+
+// CHK-18: limits.jobPriorities keys are job reasons of ADR-021. Each value is
+// from 0 to maxJobPriority (the tag rangecheck of the field gives the range
+// to the schema files).
+func chk18(in *checkInput) []Problem {
+	var out []Problem
+	for _, k := range sortedKeys(in.cfg.Limits.JobPriorities) {
+		if !contains(jobReasons, k) {
+			out = append(out, problem("limits.jobPriorities."+k, "unknown job reason (ADR-021, Spec 4.6)"))
+		}
+		if v := in.cfg.Limits.JobPriorities[k]; v < 0 || v > maxJobPriority {
+			out = append(out, problem("limits.jobPriorities."+k,
+				"must be from 0 to %d, got %d: job.priority is a PostgreSQL integer, and the priority offset and the remediate boost add to the value (Spec 4.6)",
+				maxJobPriority, v))
+		}
+	}
+	return out
+}
+
+// CHK-19: assignments use declared queues, or main for a repository.
+func chk19(in *checkInput) []Problem {
+	var out []Problem
+	declared := map[string]bool{}
+	for _, q := range in.cfg.Queues {
+		declared[q.Name] = true
+	}
+	a := in.cfg.Assignments
+	// The primary key of queue_assignment is (scope, target) with a
+	// lower-case target (Spec 3.2.5), so two keys that differ only in case
+	// name the same row.
+	for _, m := range []struct {
+		path string
+		keys map[string]string
+	}{{"assignments.orgs.", a.Orgs}, {"assignments.repos.", a.Repos}} {
+		seen := map[string]string{}
+		for _, k := range sortedKeys(m.keys) {
+			if first, ok := seen[strings.ToLower(k)]; ok {
+				out = append(out, problem(m.path+k, "%q and %q differ only in case; assignment targets compare without case (Spec 3.2.5)", first, k))
+			}
+			seen[strings.ToLower(k)] = k
+		}
+	}
+	for _, org := range sortedKeys(a.Orgs) {
+		p := "assignments.orgs." + org
+		if !isOrgName(org) {
+			out = append(out, problem(p, "%q is not an organization name", org))
+		}
+		if q := a.Orgs[org]; !declared[q] {
+			out = append(out, problem(p, "queue %q must be a declared queue, not main, all or null (EE-052)", q))
+		}
+	}
+	for _, repo := range sortedKeys(a.Repos) {
+		p := "assignments.repos." + repo
+		if !isRepoName(repo) {
+			out = append(out, problem(p, "%q must have the form <org>/<repo>", repo))
+		}
+		if q := a.Repos[repo]; !declared[q] && q != QueueMain {
+			out = append(out, problem(p, "queue %q must be a declared queue or main (EE-053)", q))
+		}
+	}
+	return out
+}
+
+// CHK-20: a repository rule with schedule has a name that matches
+// ^[a-z][a-z-]{0,30}$ (Spec 4.4.7).
+//
+// Design choice: the pattern tag of repositoryRules[].name (Spec 9.2)
+// already refuses a set name that does not match, so CHK-20 reports only a
+// rule with schedule and no name; one bad value gives one line (UT-01).
+func chk20(in *checkInput) []Problem {
+	var out []Problem
+	for i, r := range in.cfg.RepositoryRules {
+		if r.Schedule != nil && r.Name == "" {
+			out = append(out, problem(fmt.Sprintf("repositoryRules[%d].name", i), "a rule with schedule needs a name that matches ^[a-z][a-z-]{0,30}$, got %q", r.Name))
+		}
+	}
+	return out
+}
+
+const minRedactLength = 8
+
+// CHK-21: controller only. Each tenant secret value for the job Secret key
+// redact has 8 characters or more: each host-rule token, password and
+// httpsPrivateKey (tenants[].hostRulesFile, repositoryRules[].hostRulesFiles)
+// and each value of renovateSecretsFile and jobEnvFile (Spec 5.3.4,
+// Spec 11.7). A value of more than one line is checked line by line, as the
+// redact key holds each line on its own. The messages never hold a value.
+func chk21(in *checkInput) []Problem {
+	if in.skipFiles {
+		return nil
+	}
+	var out []Problem
+	// Spec 5.3.4: the redact key has one line for each line of a value (a
+	// trailing CR is removed, an empty line is skipped), and the wrapper
+	// skips a line shorter than 8, so each line is checked (Spec 9.8
+	// CHK-21). A value of one line keeps the short message.
+	checkValue := func(path, prefix, what, value string) {
+		lines := strings.Split(value, "\n")
+		for n, line := range lines {
+			line = strings.TrimSuffix(line, "\r")
+			if line == "" || len([]rune(line)) >= minRedactLength {
+				continue
+			}
+			if len(lines) == 1 {
+				out = append(out, problem(path, "%s%s has fewer than 8 characters; the wrapper does not redact a shorter value", prefix, what))
+			} else {
+				out = append(out, problem(path, "%sline %d of %s has fewer than 8 characters; the wrapper does not redact a shorter value", prefix, n+1, what))
+			}
+		}
+	}
+	checkRules := func(path string, rules []HostRule) {
+		for j, r := range rules {
+			for _, c := range []struct{ key, value string }{
+				{"token", r.Token}, {"password", r.Password}, {"httpsPrivateKey", r.HTTPSPrivateKey},
+			} {
+				checkValue(path, fmt.Sprintf("host rule %d: ", j), c.key, c.value)
+			}
+		}
+	}
+	for i, t := range in.cfg.Tenants {
+		ts := in.cfg.Secrets.Tenants[t.ID]
+		if ts == nil {
+			continue
+		}
+		base := fmt.Sprintf("tenants[%d]", i)
+		checkRules(base+".hostRulesFile", ts.HostRules)
+		for _, k := range sortedKeys(ts.Secrets) {
+			if v := ts.Secrets[k]; v == "" {
+				out = append(out, problem(base+".renovateSecretsFile", "the value of %q has fewer than 8 characters", k))
+			} else {
+				checkValue(base+".renovateSecretsFile", "", fmt.Sprintf("the value of %q", k), v)
+			}
+		}
+		// A jobEnvFile value has no line break (the file has one line for
+		// each variable).
+		for _, e := range ts.JobEnv {
+			if v := e.Value.Value(); len([]rune(v)) < minRedactLength {
+				out = append(out, problem(base+".jobEnvFile", "the value of %s has fewer than 8 characters", e.Name))
+			}
+		}
+	}
+	for _, i := range sortedIntKeys(in.cfg.Secrets.RuleHostRules) {
+		checkRules(fmt.Sprintf("repositoryRules[%d].hostRulesFiles", i), in.cfg.Secrets.RuleHostRules[i])
+	}
+	return out
+}
+
+func sortedIntKeys[V any](m map[int]V) []int {
+	keys := make([]int, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Ints(keys)
+	return keys
+}
+
+// loadHTTPSConfigs reads the server HTTPS configuration (webhook, api) and
+// the client HTTPS configuration (all roles). The environment JSON wins over
+// the file (Spec 9.3, Spec 11.8).
+func (l *loader) loadHTTPSConfigs() {
+	c := l.cfg
+	if v, ok := l.env.lookup(EnvServerHTTPSConfig); ok {
+		sc, err := ParseServerHTTPSConfig([]byte(v), true)
+		if err != nil {
+			l.add(EnvServerHTTPSConfig, "%v", err)
+		}
+		c.Process.ServerHTTPS = sc
+	} else if c.Server.HTTPSConfigFile != "" && (l.opts.Role == RoleWebhook || l.opts.Role == RoleAPI) && !l.opts.SkipSecretFiles {
+		data, err := readSecretFile(l.opts.ReadFile, string(c.Server.HTTPSConfigFile))
+		if err != nil {
+			l.add("server.httpsConfigFile", "%v", err)
+		} else if sc, err := ParseServerHTTPSConfig([]byte(data), false); err != nil {
+			l.add("server.httpsConfigFile", "%v", err)
+		} else {
+			c.Process.ServerHTTPS = sc
+		}
+	}
+	if v, ok := l.env.lookup(EnvClientHTTPSConfig); ok {
+		cc, err := ParseClientHTTPSConfig([]byte(v), true)
+		if err != nil {
+			l.add(EnvClientHTTPSConfig, "%v", err)
+		}
+		c.Process.ClientHTTPS = cc
+	} else if c.Server.ClientHTTPSConfigFile != "" && l.opts.Role != RoleCheck && !l.opts.SkipSecretFiles {
+		data, err := readSecretFile(l.opts.ReadFile, string(c.Server.ClientHTTPSConfigFile))
+		if err != nil {
+			l.add("server.clientHttpsConfigFile", "%v", err)
+		} else if cc, err := ParseClientHTTPSConfig([]byte(data), false); err != nil {
+			l.add("server.clientHttpsConfigFile", "%v", err)
+		} else {
+			c.Process.ClientHTTPS = cc
+		}
+	}
+}

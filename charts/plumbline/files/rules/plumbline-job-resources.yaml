@@ -1,0 +1,32 @@
+# Verbatim copy of the rule group of Spec 10.4.9. Do not edit: charts/chart_test.go
+# compares this group with the specification.
+- name: plumbline-job-resources
+  interval: 30s
+  rules:
+    # CPU cores that each active job uses now.
+    - record: plumbline:job_cpu_usage_cores:rate5m
+      expr: |
+        sum by (job_id, class) (
+          max by (pod) (rate(container_cpu_usage_seconds_total{namespace="plumbline-jobs", container=""}[5m]))
+          * on (pod) group_left (job_id, class)
+            max by (pod, job_id, class) (label_replace(plumbline_job_info, "pod", "$1", "job_pod", "(.+)"))
+        )
+    # CPU seconds that each job used since its Pod started.
+    - record: plumbline:job_cpu_seconds
+      expr: |
+        sum by (job_id, class) (
+          max by (pod) (container_cpu_usage_seconds_total{namespace="plumbline-jobs", container=""})
+          * on (pod) group_left (job_id, class)
+            max by (pod, job_id, class) (label_replace(plumbline_job_info, "pod", "$1", "job_pod", "(.+)"))
+        )
+    # Memory working set of each active job.
+    - record: plumbline:job_memory_working_set_bytes
+      expr: |
+        max by (job_id, class) (
+          max by (pod) (container_memory_working_set_bytes{namespace="plumbline-jobs", container=""})
+          * on (pod) group_left (job_id, class)
+            max by (pod, job_id, class) (label_replace(plumbline_job_info, "pod", "$1", "job_pod", "(.+)"))
+        )
+    # Largest memory working set of the active jobs of each size class.
+    - record: plumbline:job_memory_working_set_bytes:max_by_class
+      expr: max by (class) (plumbline:job_memory_working_set_bytes)

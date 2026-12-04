@@ -1,0 +1,10 @@
+CLI image: ghcr.io/renovatebot/renovate@sha256:d0358088501c7665688673c8932474b02517941703a16e970e8b4fcf235299cb
+Recorded: 2026-11-29 by internal/conformance/cli/testdata/record.sh 45.3.2
+Repository name of the dry runs: coderpunch/plumbline-sandbox-ct07 (the platform local names it local)
+
+SHA-256 of each recorded file:
+42c8bb6570a21417e39ea53956191b31322e0c4f29b04bd55175d9d63cc01c47  options.json
+ecf1965d7b9b32791e23dac33737e0c9a250b2a780bbc99ff9aca20f9fd9793b  dry-run-full/report.json
+1f7f6611cb042b3df529fdac4e83b3e90eed2bf7d169a3a5303d3ed05a8b39ec  dry-run-full/log.ndjson
+c4324d20cfb3c1867f77543a4bc833478c90e2fc201ab0c9d276a83bd1b5112e  host-error/report.json
+4b9c8c8cbea9141df01f1a21f216bd3395481f2dde09e272e3016d2ddb6a015f  host-error/log.ndjson
