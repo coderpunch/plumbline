@@ -72,12 +72,15 @@ func schemaOf(t reflect.Type, tag reflect.StructTag) map[string]any {
 		return map[string]any{"type": "object"}
 	case quantityType:
 		// A quantity with the tag min:"1" (a size cap, Spec 9.2) refuses
-		// zero, as the loader does: the number has the minimum of the tag,
-		// and the string may not spell zero ("0", "0Mi", "0.0").
+		// zero, as the loader does: the number is above 0, and the string
+		// may not spell zero ("0", "0Mi", "0.0").
 		str := map[string]any{"type": "string", "pattern": quantityPattern}
 		num := map[string]any{"type": "number", "minimum": 0}
 		if tag.Get("min") != "" {
-			bounds(num, tag)
+			// The loader rounds a quantity up to whole bytes before it
+			// checks min:"1", so any value above 0 passes (0.5 is 1 byte).
+			delete(num, "minimum")
+			num["exclusiveMinimum"] = 0
 			str["not"] = map[string]any{"pattern": zeroQuantityPattern}
 		}
 		return map[string]any{"anyOf": []any{str, num}}

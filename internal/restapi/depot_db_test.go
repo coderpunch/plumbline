@@ -372,6 +372,10 @@ func TestRepoCacheOperations(t *testing.T) {
 	w = do(h, "DELETE", "/plumbline/v1/repos/coderpunch/none/-/repo-cache", "", authBearer)
 	wantError(t, w, 404, "repo-not-installed")
 	checkContract(t, opDeleteRC, w)
+	// Spec 8.3: a name that no repo row can have (Spec 3.2.4) gives the
+	// target NULL.
+	w = do(h, "DELETE", "/plumbline/v1/repos/coderpunch/b%20c/-/repo-cache", "", authBearer)
+	wantError(t, w, 404, "repo-not-installed")
 
 	rb := e.audits(t, "repo-cache.rollback")
 	if len(rb) != 3 || !equalJSON(rb[0].Details, map[string]any{"deletedGeneration": 3.0}) ||
@@ -389,7 +393,11 @@ func TestRepoCacheOperations(t *testing.T) {
 		}
 	}
 	del := e.audits(t, "repo-cache.delete")
-	if len(del) != 3 || del[0].Result != "ok" || !equalJSON(del[0].Details, map[string]any{"deleted": 2.0}) ||
+	if len(del) != 4 || del[3].Result != "failed" || del[3].Target != nil ||
+		!equalJSON(del[3].Details, map[string]any{"code": "repo-not-installed"}) {
+		t.Fatalf("delete row of an unstorable name %+v", del)
+	}
+	if del[0].Result != "ok" || !equalJSON(del[0].Details, map[string]any{"deleted": 2.0}) ||
 		!equalJSON(del[1].Details, map[string]any{"deleted": 0.0}) || *del[0].Target != "repo:CoderPunch/H3xinfra" ||
 		del[2].Result != "failed" || *del[2].Target != "repo:coderpunch/none" ||
 		!equalJSON(del[2].Details, map[string]any{"code": "repo-not-installed"}) {

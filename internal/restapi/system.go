@@ -185,7 +185,7 @@ var storableRepoRe = regexp.MustCompile(`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$`)
 // target of a 404 repo-not-installed uses the spelling of the request only
 // for such a name; any other name gives the target NULL (Spec 8.3).
 func storableRepoName(name string) bool {
-	if len(name) > 512 || !storableRepoRe.MatchString(name) {
+	if !storableRepoRe.MatchString(name) {
 		return false
 	}
 	for _, seg := range strings.Split(name, "/") {

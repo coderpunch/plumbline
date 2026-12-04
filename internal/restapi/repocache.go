@@ -69,7 +69,8 @@ const MessageRepoNotInDatabase = "the database has no repository with this name"
 // repoCacheTx runs fn for the repository of the path in one transaction,
 // after the lock of its repo row (Spec 7.4). A repository that the database
 // does not have gets 404 repo-not-installed with the audit target in the
-// spelling of the request; a removed repository and a repository of a
+// spelling of the request, or NULL for a name that no repo row can have
+// (Spec 8.3); a removed repository and a repository of a
 // suspended installation are accepted (Spec 7.4, design decision ADR-036).
 // The audit target is repo:<stored full_name> for every answer of a
 // repository that the database has, a 404 repo-cache-not-found included
@@ -86,7 +87,9 @@ func (h *Handler) repoCacheTx(c *call, fn func(ctx context.Context, tx pgx.Tx, r
 			return err
 		}
 		if ref == nil {
-			c.target = "repo:" + orgRepo
+			if storableRepoName(orgRepo) {
+				c.target = "repo:" + orgRepo
+			}
 			return apierr.New(apierr.CodeRepoNotInstalled, MessageRepoNotInDatabase)
 		}
 		c.target = "repo:" + ref.FullName

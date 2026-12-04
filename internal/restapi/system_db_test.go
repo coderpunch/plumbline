@@ -213,6 +213,9 @@ func TestEnqueueRepoJob(t *testing.T) {
 		{"one segment", `{"repository":"coderpunch"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
 		{"empty segment", `{"repository":"a//b"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
 		{"dash segment", `{"repository":"a/-"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
+		{"dot-dot segment", `{"repository":"a/.."}`, 404, "repo-not-installed", MessageRepoNotInstalled},
+		{"dot segment", `{"repository":"./b"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
+		{"long name", `{"repository":"a/` + strings.Repeat("b", 600) + `"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
 		{"unknown", `{"repository":"coderpunch/nothing"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
 		{"removed", `{"repository":"gone/repo"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
 		{"suspended", `{"repository":"susp/repo"}`, 404, "installation-suspended", MessageRepoNotInstalled},
@@ -344,7 +347,8 @@ func TestEnqueueRepoJob(t *testing.T) {
 		}
 		targets[key]++
 	}
-	wantTargets := map[string]int{"repo:coderpunch/nothing": 2, "repo:a/-": 2, "repo:gone/repo": 2, "NULL": 4}
+	wantTargets := map[string]int{"repo:coderpunch/nothing": 2, "repo:a/-": 2, "repo:gone/repo": 2,
+		"repo:a/" + strings.Repeat("b", 600): 2, "NULL": 8}
 	if !maps.Equal(targets, wantTargets) {
 		t.Fatalf("repo-not-installed targets %v, want %v", targets, wantTargets)
 	}

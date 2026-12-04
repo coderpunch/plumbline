@@ -711,7 +711,7 @@
                       "type": "string"
                     },
                     {
-                      "minimum": 1,
+                      "exclusiveMinimum": 0,
                       "type": "number"
                     }
                   ]
@@ -1064,7 +1064,7 @@
                       "type": "string"
                     },
                     {
-                      "minimum": 1,
+                      "exclusiveMinimum": 0,
                       "type": "number"
                     }
                   ]
@@ -1079,7 +1079,7 @@
                       "type": "string"
                     },
                     {
-                      "minimum": 1,
+                      "exclusiveMinimum": 0,
                       "type": "number"
                     }
                   ]
