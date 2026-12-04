@@ -10,7 +10,8 @@
 #
 # Usage: images/test/release_test.sh
 # Needs docker with buildx, a builder that can export OCI layouts (the
-# containerd image store, or a docker-container builder in BUILDX_BUILDER), Go
+# containerd image store, or a docker-container builder in BUILDX_BUILDER with
+# the driver option network=host, so that it reaches the test registry), Go
 # (for tools/imagecheck), helm on PATH (for the charts) and crane on PATH or the
 # Go module proxy to install it.
 set -euo pipefail

@@ -281,10 +281,16 @@ jobs:
       # The release guard test exports OCI layouts, which the docker driver
       # without the containerd image store cannot do. The builder is not the
       # default, so the steps above keep loading their images into Docker.
+      # network=host: the full-image test builds on a base image in the test
+      # registry at localhost:<port> of the runner (--build-context
+      # docker-image://); in its own network the builder container cannot
+      # reach that address.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         id: buildx
         with:
-          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+          driver-opts: |
+            image=${{ env.BUILDKIT_IMAGE }}
+            network=host
           use: false
       - name: Install helm (the chart part of the release guard test)
         run: |
