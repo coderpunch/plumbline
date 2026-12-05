@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/andybalholm/brotli"
 
@@ -422,4 +423,61 @@ func TestCachePullRequestLimit(t *testing.T) {
 	if !reflect.DeepEqual(warnings, want) {
 		t.Errorf("warnings %q", warnings)
 	}
+}
+
+// TestCachePullRequestMemory checks the memory of the bot pull requests of
+// the repository cache (Spec 7.6 step 2): items with the longest valid
+// title (1024 characters of 4 bytes) and branch name. The decode compacts
+// the kept items after cachePRCompactBytes of new titles and branches, so
+// it holds at most MaxCachePullRequests such items and 4 MiB more, and it
+// keeps at most about 42 MiB. Before, it compacted only at 2 times
+// MaxCachePullRequests items, with a peak heap growth of 91 MiB for 19999
+// items.
+func TestCachePullRequestMemory(t *testing.T) {
+	title := strings.Repeat("\U0001F600", 1024)
+	branch := "renovate/" + strings.Repeat("b", 240)
+	if !pullreq.ValidTitle(title) || !pullreq.ValidBranch(branch) {
+		t.Fatal("the title or the branch is not valid")
+	}
+	const total = 2*MaxCachePullRequests - 1
+	env := brotliEnvelope(t, fixtureRepo, lit(`{"platform":{"github":{"pullRequestsCache":{"items":{`), func(w func(string)) {
+		for i := 1; i <= total; i++ {
+			if i > 1 {
+				w(",")
+			}
+			w(fmt.Sprintf(`"%d":{"number":%d,"title":"%s","sourceBranch":"%s","state":"open"}`, i, i, title, branch))
+		}
+	}, lit(`}}}}}`))
+	var c *Cache
+	var err error
+	peak, _ := heapUse(func() { c, err = DecodeEnvelope(env, fixtureRepo) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := retained(func() any {
+		c2, err := DecodeEnvelope(env, fixtureRepo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c2
+	})
+	prs := cachePullRequests(c, func(string) {})
+	if len(prs) != MaxCachePullRequests || prs[0].number != total-MaxCachePullRequests+1 {
+		t.Fatalf("kept %d items from %d", len(prs), prs[0].number)
+	}
+	// The kept items: MaxCachePullRequests titles of 4 KiB and branches of
+	// 256 bytes, and the array of up to 2 times MaxCachePullRequests items,
+	// about 44 MiB.
+	keptBytes := int64(MaxCachePullRequests*(4<<10+256) + 2*MaxCachePullRequests*int(unsafe.Sizeof(cachePR{})))
+	t.Logf("peak heap growth %d MiB, %d MiB kept after the decode, %d MiB for the kept items", peak>>20, kept>>20,
+		keptBytes>>20)
+	// The peak: the kept items, the new items, the buffers of the Brotli
+	// decoder and the garbage of the test GC (heapUse).
+	if bound := keptBytes + cachePRCompactBytes + 24<<20; peak > bound {
+		t.Errorf("the decode grows the heap by %d MiB, above %d MiB", peak>>20, bound>>20)
+	}
+	if kept > keptBytes+1<<20 {
+		t.Errorf("the decode keeps %d MiB", kept>>20)
+	}
+	runtime.KeepAlive(c)
 }

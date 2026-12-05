@@ -14,7 +14,7 @@ const s3ExampleKey = "minioadmin"
 // (Design choice: M3 Q-76).
 var s3PrefixSegmentRE = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
-// CHK-26 (Design choice: M3 Q-76, Q-78 until the Spec 9.8 text lands). Role
+// CHK-26 (Spec 9.8; Design decision, ADR-037; M3 Q-76, Q-78). Role
 // api with logStore.type: s3:
 //   - neither S3 key file value is minioadmin (constant-time compare; the
 //     message never holds the value). The check mode without secret files

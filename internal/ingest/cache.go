@@ -75,8 +75,11 @@ func DecodeCache(stored []byte, fullName string) (*Cache, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer dec.Close()
 	envelope, err := io.ReadAll(io.LimitReader(dec, cacheEnvelopeMaxBytes+1))
+	// Close the decoder before the decode of the envelope: it holds the
+	// stored copy and its own buffers (Spec 7.6 step 2: the decode holds at
+	// most 2 copies of the size of the envelope at one time).
+	dec.Close()
 	if err != nil {
 		return nil, fmt.Errorf("the stored copy does not decode: %w", err)
 	}

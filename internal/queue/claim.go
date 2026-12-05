@@ -63,7 +63,7 @@ RETURNING j.id, j.repo_id, c.org_id, c.tenant_id, j.reason, j.priority, j.attemp
 // $6 queue_at_dequeue, $7 log_key.
 const (
 	// Design choice: M3 Q-57. $8 is the dry-run flag of the pool
-	// (job_attempt.dry_run, migration 0002).
+	// (job_attempt.dry_run, migration 0002, Spec 3.2.14).
 	claimAttemptSQL = `INSERT INTO plumbline.job_attempt
        (job_id, attempt, repo_id, claimed_at, claimed_epoch, pool, queue_name, log_key, dry_run)
 VALUES ($1, $2, $3, now(), $4, $5, $6, $7, $8)`

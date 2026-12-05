@@ -1,11 +1,8 @@
 package ingest
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"strconv"
 	"unicode/utf8"
 )
@@ -50,78 +47,6 @@ func (o Object) Object(key string) (Object, bool) {
 }
 
 var errTooDeep = errors.New("ingest: JSON is deeper than the limit")
-
-// Decode decodes one JSON value with the strict decoder of Spec 7.6 step 2:
-// at most MaxDepth levels, unknown fields are kept (the caller ignores
-// them), each string is cut at MaxStringBytes. Data after the value is an
-// error. The values are Object, []any, string, json.Number, bool and nil.
-func Decode(data []byte) (any, error) {
-	d := json.NewDecoder(bytes.NewReader(data))
-	d.UseNumber()
-	v, err := decodeValue(d, 0)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := d.Token(); !errors.Is(err, io.EOF) {
-		return nil, errors.New("ingest: data after the JSON value")
-	}
-	return v, nil
-}
-
-func decodeValue(d *json.Decoder, depth int) (any, error) {
-	tok, err := d.Token()
-	if err != nil {
-		return nil, err
-	}
-	switch t := tok.(type) {
-	case json.Delim:
-		if depth+1 > MaxDepth {
-			return nil, errTooDeep
-		}
-		switch t {
-		case '{':
-			obj := Object{}
-			for d.More() {
-				kt, err := d.Token()
-				if err != nil {
-					return nil, err
-				}
-				key, ok := kt.(string)
-				if !ok {
-					return nil, fmt.Errorf("ingest: object key is %T", kt)
-				}
-				v, err := decodeValue(d, depth+1)
-				if err != nil {
-					return nil, err
-				}
-				obj = append(obj, Member{Key: cut(key), Value: v})
-			}
-			if _, err := d.Token(); err != nil {
-				return nil, err
-			}
-			return obj, nil
-		case '[':
-			arr := []any{}
-			for d.More() {
-				v, err := decodeValue(d, depth+1)
-				if err != nil {
-					return nil, err
-				}
-				arr = append(arr, v)
-			}
-			if _, err := d.Token(); err != nil {
-				return nil, err
-			}
-			return arr, nil
-		default:
-			return nil, fmt.Errorf("ingest: unexpected %v", t)
-		}
-	case string:
-		return cut(t), nil
-	default: // json.Number, bool, nil
-		return t, nil
-	}
-}
 
 // cut cuts s at MaxStringBytes on a UTF-8 boundary.
 func cut(s string) string {

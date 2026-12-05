@@ -8,7 +8,7 @@ import (
 )
 
 // TestClaimDryRun: the claim writes job_attempt.dry_run from the filter, the
-// flag of pools[].dryRun: full (Design choice: M3 Q-57, migration 0002).
+// flag of pools[].dryRun: full (M3 Q-57; migration 0002, Spec 3.2.14).
 func TestClaimDryRun(t *testing.T) {
 	s := setup(t)
 	dry, wet := s.repo("dry"), s.repo("wet")

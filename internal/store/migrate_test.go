@@ -240,6 +240,10 @@ func TestMigrateEmptyDatabaseAndRerun(t *testing.T) {
 	if name != "init" || string(checksum) != string(migs[0].Checksum[:]) || minBinary != 1 || appliedBy != "v-test" {
 		t.Fatalf("schema_migrations row = %q %x %d %q", name, checksum, minBinary, appliedBy)
 	}
+	var lastAppliedAt time.Time
+	if err := admin.QueryRow(ctx, `SELECT max(applied_at) FROM plumbline.schema_migrations`).Scan(&lastAppliedAt); err != nil {
+		t.Fatal(err)
+	}
 	assertNoAdvisoryLock(t, admin)
 
 	res, err = store.Migrate(ctx, migURL, "v-test-2")
@@ -249,13 +253,21 @@ func TestMigrateEmptyDatabaseAndRerun(t *testing.T) {
 	if len(res.Applied) != 0 {
 		t.Fatalf("second run applied %v, want nothing", res.Applied)
 	}
+	// The second run writes no row and changes no applied_at value.
 	var count int
-	var appliedAt2 time.Time
-	if err := admin.QueryRow(ctx, `SELECT count(*), max(applied_at) FROM plumbline.schema_migrations`).Scan(&count, &appliedAt2); err != nil {
+	var lastAppliedAt2 time.Time
+	if err := admin.QueryRow(ctx, `SELECT count(*), max(applied_at) FROM plumbline.schema_migrations`).Scan(&count, &lastAppliedAt2); err != nil {
 		t.Fatal(err)
 	}
-	if count != 2 || appliedAt2.Before(appliedAt) {
-		t.Fatalf("after the second run: %d rows, applied_at %v (was %v)", count, appliedAt2, appliedAt)
+	if count != 2 || !lastAppliedAt2.Equal(lastAppliedAt) {
+		t.Fatalf("after the second run: %d rows, max applied_at %v (was %v)", count, lastAppliedAt2, lastAppliedAt)
+	}
+	var appliedAt2 time.Time
+	if err := admin.QueryRow(ctx, `SELECT applied_at FROM plumbline.schema_migrations WHERE version = 1`).Scan(&appliedAt2); err != nil {
+		t.Fatal(err)
+	}
+	if !appliedAt2.Equal(appliedAt) {
+		t.Fatalf("after the second run: applied_at of version 1 %v (was %v)", appliedAt2, appliedAt)
 	}
 	assertNoAdvisoryLock(t, admin)
 }

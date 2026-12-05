@@ -1,10 +1,15 @@
 package ingest
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/coderpunch/plumbline/internal/ingest/dashboard"
 )
 
 func decodeObject(t *testing.T, s string) any {
@@ -28,6 +33,12 @@ func TestLibYears(t *testing.T) {
 	b, err := Marshal(v)
 	if err != nil || string(b) != valid {
 		t.Errorf("Marshal = %s, %v; want the CLI bytes %s", b, err, valid)
+	}
+	// The stored text has no HTML escapes (as JSON.stringify of the CLI):
+	// it stays about the size of the report text (Spec 7.6 step 2).
+	if b, err := Marshal(decodeObject(t, `{"a<b>&":["<\u2028>","\u0000\n"]}`)); err != nil ||
+		string(b) != `{"a<b>&":["<\u2028>","\u0000\n"]}` {
+		t.Errorf("Marshal = %s, %v", b, err)
 	}
 	// Spec 7.6 "LibYears": the bound itself passes.
 	if !checkLibYears(decodeObject(t, `{"libYears":{"total":1e9,"managers":{"npm":1000000000}},"dependencyStatus":{"outdated":0,"total":0}}`)) {
@@ -110,7 +121,7 @@ func TestReportBranches(t *testing.T) {
   {"branchName":"bad..name","prNo":0,"prTitle":"","result":"done"},
   {"branchName":"renovate/b","prNo":2147483648,"prTitle":7,"result":"BAD"},
   "x"]`).([]any)
-	got := branches(list, warn)
+	got := branches(list, newItemCap(), warn)
 	if len(got) != 3 || got[0].name != "renovate/a" || got[0].prNo != 3 || got[0].title != "t" || got[0].result != "done" {
 		t.Fatalf("branches %+v", got)
 	}
@@ -127,15 +138,89 @@ func TestReportBranches(t *testing.T) {
 // above 4096 bytes fails the check.
 func TestReportPackageFiles(t *testing.T) {
 	_, names, ok := packageFiles(decodeObject(t, `{"npm":[{"packageFile":"package.json"},{"packageFile":"a/package.json"}],
-  "dockerfile":[{"packageFile":"Dockerfile"},{"packageFile":"package.json"}]}`))
+  "dockerfile":[{"packageFile":"Dockerfile"},{"packageFile":"package.json"}]}`), newItemCap())
 	if !ok || strings.Join(names, ",") != "Dockerfile,a/package.json,package.json" {
 		t.Errorf("names %v %v", names, ok)
 	}
-	if _, _, ok := packageFiles(decodeObject(t, `{"npm":[{"packageFile":"`+strings.Repeat("a", 4097)+`"}]}`)); ok {
+	if _, _, ok := packageFiles(decodeObject(t, `{"npm":[{"packageFile":"`+strings.Repeat("a", 4097)+`"}]}`), newItemCap()); ok {
 		t.Error("a package file of 4097 bytes passes")
 	}
-	if _, _, ok := packageFiles(decodeObject(t, `[]`)); ok {
+	if _, _, ok := packageFiles(decodeObject(t, `[]`), newItemCap()); ok {
 		t.Error("a list passes")
+	}
+}
+
+// TestEncodeString checks that Marshal writes a string as encoding/json
+// does with SetEscapeHTML(false): each byte, invalid UTF-8, U+2028, U+2029.
+func TestEncodeString(t *testing.T) {
+	cases := []string{"", "plain", "a<b>&c", "\u2028\u2029x", "\xff\xfe", "é€😀", "\"\\/"}
+	all := make([]byte, 256)
+	for i := range all {
+		all[i] = byte(i)
+	}
+	cases = append(cases, string(all))
+	for _, c := range cases {
+		var want bytes.Buffer
+		enc := json.NewEncoder(&want)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(c); err != nil {
+			t.Fatal(err)
+		}
+		got := &encBuf{limit: math.MaxInt}
+		encodeString(got, c)
+		if string(got.b)+"\n" != want.String() {
+			t.Errorf("encodeString(%q) = %s, want %s", c, got.b, want.String())
+		}
+	}
+}
+
+// TestReportItems checks the cap of the list elements that the ingest
+// converts (MaxReportItems, Spec 7.6 "Ingest steps"): each element of
+// branches, upgrades, packageFiles, the package files, deps and updates
+// counts, and after the cap the conversion ignores the elements. The names
+// of the package files (repo.package_files) do not depend on the cap.
+func TestReportItems(t *testing.T) {
+	items := &itemCap{left: 5}
+	brs := branches(decodeObject(t, `[{"upgrades":[{},{},"x"]},"y",{}]`).([]any), items, func(string) {})
+	// The first branch, its 3 upgrades and "y" are 5 elements.
+	if len(brs) != 1 || len(brs[0].d.Upgrades) != 2 || !items.cut {
+		t.Errorf("branches %+v, cut %v", brs, items.cut)
+	}
+	pf := decodeObject(t, `{"npm":[{"packageFile":"p","deps":[{"updates":[{},{}]},{}]},{"packageFile":"q"}],
+  "docker":[{"packageFile":"Dockerfile"}]}`)
+	// npm, 2 package files, 2 deps, 2 updates, docker and 1 package file
+	// are 9 elements.
+	items = &itemCap{left: 9}
+	mf, names, ok := packageFiles(pf, items)
+	if !ok || items.cut || len(mf) != 2 || len(mf[0].Files[0].Deps) != 2 || len(mf[0].Files[0].Deps[0].Updates) != 2 {
+		t.Errorf("9 elements: %+v %v %v", mf, ok, items.cut)
+	}
+	for left, files := range map[int]int{5: 1, 0: 0} {
+		items = &itemCap{left: left}
+		mf, names, ok = packageFiles(pf, items)
+		if !ok || !items.cut || strings.Join(names, ",") != "Dockerfile,p,q" {
+			t.Errorf("%d elements: names %v, ok %v, cut %v", left, names, ok, items.cut)
+		}
+		n := 0
+		for _, m := range mf {
+			n += len(m.Files)
+		}
+		if n != files {
+			t.Errorf("%d elements: %d package files converted, want %d", left, n, files)
+		}
+	}
+	// 10001 package files fail the check; the names stop there.
+	var b strings.Builder
+	b.WriteString(`{"npm":[`)
+	for i := range MaxPackageFiles + 5 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"packageFile":"p%d"}`, i)
+	}
+	b.WriteString(`]}`)
+	if _, names, ok := packageFiles(decodeObject(t, b.String()), newItemCap()); ok || len(names) != MaxPackageFiles+1 {
+		t.Errorf("%d names, ok %v", len(names), ok)
 	}
 }
 
@@ -217,6 +302,67 @@ func TestEscapesNUL(t *testing.T) {
 	} {
 		if got := escapesNUL([]byte(s)); got != want {
 			t.Errorf("escapesNUL(%s) = %v", s, got)
+		}
+	}
+}
+
+// TestMarshalLimit checks the limit of the JSON text of a stored value
+// (MaxStoredJSONBytes, Spec 7.6 step 2): MarshalLimit writes what Marshal
+// writes up to the limit, and nothing above it. A byte of invalid UTF-8
+// decodes as U+FFFD, 3 bytes, so the JSON text is 3 times the report text.
+func TestMarshalLimit(t *testing.T) {
+	v := decodeObject(t, `["`+strings.Repeat("\xff", 1000)+`"]`)
+	full, err := Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full) != 3004 {
+		t.Errorf("the JSON text of 1000 bytes of invalid UTF-8 has %d bytes, want 3004", len(full))
+	}
+	for _, limit := range []int{0, 1, 3003} {
+		if b, ok, err := MarshalLimit(v, limit); err != nil || ok || b != nil {
+			t.Errorf("limit %d: %d bytes, ok %v, %v", limit, len(b), ok, err)
+		}
+	}
+	for _, limit := range []int{3004, 4 << 20} {
+		if b, ok, err := MarshalLimit(v, limit); err != nil || !ok || string(b) != string(full) {
+			t.Errorf("limit %d: %d bytes, ok %v, %v", limit, len(b), ok, err)
+		}
+	}
+	const text = `{"a":[1,{"b":"c"}],"d":null}`
+	obj := decodeObject(t, text)
+	if b, ok, _ := MarshalLimit(obj, len(text)); !ok || string(b) != text {
+		t.Errorf("at the limit: %s %v", b, ok)
+	}
+	if _, ok, _ := MarshalLimit(obj, len(text)-1); ok {
+		t.Error("one byte above the limit fits")
+	}
+}
+
+// TestReportItemsRealistic checks the reason of MaxReportItems (Spec 7.6
+// "Ingest steps"): MaxReportItems of the smallest dependencies that the CLI
+// writes, at the cap and not cut, give a dashboard above MaxDashboardBytes.
+// Thus the cap makes NULL only a dashboard that the limit of 4 MiB also
+// makes NULL. A dependency with only a depName is smaller; with that form,
+// a report above the cap loses a dashboard below 4 MiB (the shape "deps at
+// the cap" of conversionShapes).
+func TestReportItemsRealistic(t *testing.T) {
+	for _, dep := range []string{
+		`{"depName":"a","currentValue":"1","datasource":"go"}`,
+		`{"depName":"a","currentValue":"1","skipReason":"local"}`,
+	} {
+		// The manager, the package file and the deps: MaxReportItems
+		// elements.
+		v := decodeObject(t, `{"gomod":[{"packageFile":"go.mod","deps":[`+
+			strings.Repeat(dep+",", MaxReportItems-3)+dep+`]}]}`)
+		items := newItemCap()
+		mf, _, ok := packageFiles(v, items)
+		if !ok || items.cut || items.left != 0 {
+			t.Fatalf("%s: ok %v, cut %v, %d elements left", dep, ok, items.cut, items.left)
+		}
+		d, _ := dashboard.Build(dashboard.Input{PackageFiles: mf, BaseBranch: "main", Limit: MaxDashboardBytes})
+		if _, fits, err := dashboard.MarshalLimit(d, MaxDashboardBytes); err != nil || fits {
+			t.Errorf("%s: %d deps give a dashboard in 4 MiB (%v)", dep, MaxReportItems-2, err)
 		}
 	}
 }

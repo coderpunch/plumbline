@@ -13,9 +13,8 @@ import (
 )
 
 // The checks of the depot and the rate governance that M2 adds to Spec 9.8
-// (CHK-22 to CHK-25). Design choice: M2 plan Section 2.4 and the decisions
-// Q-3, Q-15, Q-23, Q-31, Q-32, Q-62 and Q-78, until G0 adds the rows to the
-// table of Spec 9.8.
+// (CHK-22 to CHK-25, ADR-036). Design choice: M2 plan Section 2.4 and the
+// decisions Q-3, Q-15, Q-23, Q-31, Q-32, Q-62 and Q-78.
 
 // FractionalRequestsPerSecond is the release constant of Spec 6.7: false
 // until the fractional test SP-19 of Spec 13.2 passes on the pinned CLI.

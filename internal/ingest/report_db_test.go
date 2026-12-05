@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"runtime"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -687,6 +690,353 @@ func TestReportCacheBomb(t *testing.T) {
 	if got := e.text(t, `SELECT effective_base_branches::text || '|' || (SELECT automerge_branches::text
   FROM plumbline.repo_report WHERE repo_id = $1) FROM plumbline.repo WHERE id = $1`, j.RepoID); got != "{trunk}|{renovate/bomb}" {
 		t.Errorf("the cache is not used: %s (%s)", got, e.logs)
+	}
+}
+
+// uploadReport stores body as the report of the attempt, up to the report
+// limit of Spec 7.5.
+func (e *renv) uploadReport(t *testing.T, j logstoretest.Job, body []byte) {
+	t.Helper()
+	if _, err := e.arts.Put(context.Background(), e.API, logstore.PutRequest{JobID: j.ID, Attempt: j.Attempt,
+		RepoID: j.RepoID, Kind: logstore.KindReport, LogKey: j.LogKey, Body: bytes.NewReader(body),
+		Max: ReportMaxBytes}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// reportBombAlloc bounds the allocation of the ingest of one hostile report
+// of 16 MiB: two times the memory limit of the entry (the arrays that
+// double), plus the read of the stored report and the rest of the ingest.
+const reportBombAlloc = 2*ReportMemoryFactor*ReportMaxBytes + 32<<20
+
+// reportConvertHeap bounds the peak growth of the live heap of one ingest
+// whose entry is in the decode limit (Spec 7.6 step 2): the entry (at most
+// the memory limit of 64 MiB) and its conversion of at most MaxReportItems
+// list elements (Spec 7.6 "Ingest steps").
+const reportConvertHeap = ReportMemoryFactor*ReportMaxBytes + 64<<20
+
+// reportConvertAlloc bounds the allocation of such an ingest: the decode
+// (two times the memory limit of the entry) and the conversion of at most
+// MaxReportItems elements with its copies and the dashboard JSON.
+const reportConvertAlloc = 2*ReportMemoryFactor*ReportMaxBytes + 64<<20
+
+// conversionShapes are the report shapes of 3 MiB whose entry is in the
+// decode limit, with 2^20 empty list elements that the ingest converts for
+// the dashboard and the pull requests: deps, branches, upgrades of one
+// branch, updates of one dep, distinct warnings of one problem. Without MaxReportItems, the ingest allocated
+// about 2 GiB for each, with a peak heap growth of 538 to 668 MiB. The
+// shapes with cut false have MaxReportItems elements, the most that the
+// ingest converts into a dashboard: branches that go into two lists of the
+// dashboard each (a dashboard above 4 MiB as JSON, stored as NULL), and
+// deps (a dashboard below 4 MiB).
+func conversionShapes(fullName string) []struct {
+	name string
+	cut  bool
+	body []byte
+} {
+	list := func(item string, n int) string { return strings.Repeat(item+",", n-1) + item }
+	var warnings strings.Builder
+	for i := range 1 << 20 {
+		if i > 0 {
+			warnings.WriteByte(',')
+		}
+		warnings.WriteString(`"` + strconv.FormatInt(int64(i), 36) + `"`)
+	}
+	head := `{"repositories":{"` + fullName + `":{"defaultBranch":"main",`
+	const tail = `}}}`
+	return []struct {
+		name string
+		cut  bool
+		body []byte
+	}{
+		{"deps", true, []byte(head + `"packageFiles":{"npm":[{"packageFile":"a","deps":[` + list("{}", 1<<20) + `]}]}` + tail)},
+		{"branches", true, []byte(head + `"branches":[` + list("{}", 1<<20) + `]` + tail)},
+		{"upgrades", true, []byte(head + `"branches":[{"branchName":"renovate/a","upgrades":[` + list("{}", 1<<20) + `]}]` + tail)},
+		{"updates", true, []byte(head + `"packageFiles":{"npm":[{"packageFile":"a","deps":[{"updates":[` +
+			list("{}", 1<<20) + `]}]}]}` + tail)},
+		{"warnings", true, []byte(head + `"problems":[{"level":40,"msg":"m","warnings":[` + warnings.String() + `]}]` + tail)},
+		{"branches at the cap", false, []byte(head + `"branches":[` +
+			list(`{"branchName":"renovate/a","result":"needs-approval","prBlockedBy":"BranchAutomerge"}`, MaxReportItems) + `]` + tail)},
+		{"deps at the cap", false, []byte(head + `"packageFiles":{"npm":[{"packageFile":"a","deps":[` +
+			list(`{"depName":"a"}`, MaxReportItems-2) + `]}]}` + tail)},
+	}
+}
+
+// storedShapes are reports at the report limit of 16 MiB whose entry is in
+// the decode limit, with strings of invalid UTF-8 (bytes 0xFF) in the
+// values that the ingest stores as they are. The decoder replaces each such
+// byte with U+FFFD (3 bytes), so the JSON text of the values is about 3
+// times the report text. Before MaxStoredJSONBytes, the ingest stored about
+// 48 MiB of problems or LibYears with a peak heap growth of 212 to 270 MiB.
+// warning is the warning of the value above its limit; problems keeps the
+// stored value ([] for a new repository), libYearsWithStatus becomes NULL.
+// The notes of the problems stop at the 4 MiB of the dashboard, which is
+// then NULL (dashboardNull).
+func storedShapes(fullName string) []struct {
+	name, warning string
+	dashboardNull bool
+	body          []byte
+} {
+	ff := func(n int) string { return string(bytes.Repeat([]byte{0xff}, n)) }
+	// fill writes items until the report is at the report limit.
+	fill := func(head, tail string, item func(i int) string) []byte {
+		var b bytes.Buffer
+		b.WriteString(head)
+		for i := 0; ; i++ {
+			it := item(i)
+			if b.Len()+len(it)+1+len(tail) > ReportMaxBytes {
+				break
+			}
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(it)
+		}
+		b.WriteString(tail)
+		return b.Bytes()
+	}
+	head := `{"repositories":{"` + fullName + `":{"defaultBranch":"main",`
+	return []struct {
+		name, warning string
+		dashboardNull bool
+		body          []byte
+	}{
+		{"problems of invalid UTF-8", "problems is above 4 MiB as JSON", true,
+			fill(head+`"problems":[`, `]}}}`, func(i int) string {
+				return `{"level":40,"msg":"` + strconv.Itoa(i) + ff(17<<10) + `"}`
+			})},
+		{"problem fields of invalid UTF-8", "problems is above 4 MiB as JSON", true,
+			fill(head+`"problems":[`, `]}}}`, func(i int) string {
+				return `{"level":40,"msg":"` + strconv.Itoa(i) + ff(21840) + `","depName":"` + ff(21840) +
+					`","packageFile":"` + ff(21840) + `"}`
+			})},
+		{"libYearsWithStatus of invalid UTF-8", "libYearsWithStatus is above 4 MiB as JSON", false,
+			fill(head+`"libYearsWithStatus":{"libYears":{"managers":{"npm":1},"total":1},`+
+				`"dependencyStatus":{"outdated":0,"total":1},"x":[`, `]}}}}`, func(int) string {
+				return `"` + ff(21840) + `"`
+			})},
+	}
+}
+
+// heapUse runs fn and gives the peak growth of the live heap and the
+// allocation in all. A low GOGC keeps the garbage small, so that the heap
+// shows the live values (the soft memory limit of Spec 10.2.3 does this in
+// a replica); a goroutine reads the heap every 2 ms.
+func heapUse(fn func()) (peak int64, alloc uint64) {
+	defer debug.SetGCPercent(debug.SetGCPercent(20))
+	runtime.GC()
+	var base runtime.MemStats
+	runtime.ReadMemStats(&base)
+	stop := make(chan struct{})
+	top := make(chan uint64)
+	go func() {
+		var m runtime.MemStats
+		var heap uint64
+		tick := time.NewTicker(2 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				top <- heap
+				return
+			case <-tick.C:
+				runtime.ReadMemStats(&m)
+				heap = max(heap, m.HeapAlloc)
+			}
+		}
+	}()
+	fn()
+	close(stop)
+	heap := <-top
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	return max(int64(heap), int64(after.HeapAlloc)) - int64(base.HeapAlloc), after.TotalAlloc - base.TotalAlloc
+}
+
+// TestReportBomb is the ingest part of ST-14 (Spec 13.3, Spec 7.6 step 2,
+// Spec 11.5.3 TM-14) for hostile reports at the report limit of 16 MiB:
+// a list of numbers, a list of empty lists, an object with many keys and
+// lists nested to the depth limit, each in a member that the ingest reads,
+// and a list of numbers in a member that it does not read. The old decoder
+// held 143 to 319 MiB of each in memory and allocated up to 1.7 GiB. The
+// ingest now allocates at most reportBombAlloc; an entry above its memory
+// limit is not used (report_present is false, with a warning), and the
+// member that the ingest does not read costs no memory. The task succeeds.
+//
+// The conversion shapes have an entry in the decode limit with 2^20 list
+// elements: the ingest uses the report, converts at most MaxReportItems
+// elements, stores the dashboard as NULL with a warning, and its live heap
+// grows by at most reportConvertHeap. The stored shapes have an entry in
+// the decode limit with strings of invalid UTF-8 in problems and
+// libYearsWithStatus: the ingest uses the report, the value above
+// MaxStoredJSONBytes fails its check with a warning, and the live heap
+// grows by at most reportConvertHeap.
+func TestReportBomb(t *testing.T) {
+	for _, h := range hostileShapes() {
+		t.Run(h.name, func(t *testing.T) {
+			e := newReportEnv(t, reportConfig())
+			j := e.ActiveJob(t, "coderpunch/bomb")
+			e.uploadReport(t, j, hostileReport(ReportMaxBytes, j.FullName, h.key, h.prefix, h.item, h.sep, h.suffix))
+			var err error
+			peak, alloc := heapUse(func() { err = e.g.Run(context.Background(), j.ID) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if alloc > reportBombAlloc {
+				t.Errorf("the ingest allocates %d MiB for a report of 16 MiB", alloc>>20)
+			}
+			if peak > reportConvertHeap {
+				t.Errorf("the heap grows by %d MiB", peak>>20)
+			}
+			t.Logf("%s: %d MiB allocated, peak heap growth %d MiB", h.name, alloc>>20, peak>>20)
+			unread := h.key == "x"
+			if got := e.row(t, j).report; got != unread {
+				t.Errorf("report_present %v", got)
+			}
+			if warned := strings.Contains(e.logs.String(), "above its memory limit"); warned == unread {
+				t.Errorf("memory limit warning %v: %s", warned, e.logs)
+			}
+			if e.g.reportMemUsed.Load() != 0 {
+				t.Errorf("%d bytes of the report memory budget are still reserved", e.g.reportMemUsed.Load())
+			}
+		})
+	}
+	for _, h := range conversionShapes("coderpunch/bomb") {
+		t.Run(h.name, func(t *testing.T) {
+			e := newReportEnv(t, reportConfig())
+			j := e.ActiveJob(t, "coderpunch/bomb")
+			e.uploadReport(t, j, h.body)
+			var err error
+			peak, alloc := heapUse(func() { err = e.g.Run(context.Background(), j.ID) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("%s: %d bytes, %d MiB allocated, peak heap growth %d MiB", h.name, len(h.body), alloc>>20, peak>>20)
+			if peak > reportConvertHeap {
+				t.Errorf("the heap grows by %d MiB", peak>>20)
+			}
+			if alloc > reportConvertAlloc {
+				t.Errorf("the ingest allocates %d MiB", alloc>>20)
+			}
+			if !e.row(t, j).report {
+				t.Error("the report entry in the decode limit is not used")
+			}
+			if warned := strings.Contains(e.logs.String(), "list elements for the dashboard"); warned != h.cut {
+				t.Errorf("warning for the cap of the list elements %v: %s", warned, e.logs)
+			}
+			tooLarge := strings.Contains(e.logs.String(), "the dashboard is above 4 MiB as JSON")
+			if null := e.truth(t, `SELECT dashboard IS NULL FROM plumbline.repo_report WHERE repo_id = $1`, j.RepoID); null != (h.cut || tooLarge) {
+				t.Errorf("dashboard NULL %v, above 4 MiB %v", null, tooLarge)
+			}
+			if wantLarge := h.name == "branches at the cap"; tooLarge != wantLarge {
+				t.Errorf("dashboard above 4 MiB %v", tooLarge)
+			}
+			if e.g.reportMemUsed.Load() != 0 {
+				t.Errorf("%d bytes of the report memory budget are still reserved", e.g.reportMemUsed.Load())
+			}
+		})
+	}
+	for _, h := range storedShapes("coderpunch/bomb") {
+		t.Run(h.name, func(t *testing.T) {
+			e := newReportEnv(t, reportConfig())
+			j := e.ActiveJob(t, "coderpunch/bomb")
+			e.uploadReport(t, j, h.body)
+			var err error
+			peak, alloc := heapUse(func() { err = e.g.Run(context.Background(), j.ID) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("%s: %d bytes, %d MiB allocated, peak heap growth %d MiB", h.name, len(h.body), alloc>>20, peak>>20)
+			if peak > reportConvertHeap {
+				t.Errorf("the heap grows by %d MiB", peak>>20)
+			}
+			if alloc > reportConvertAlloc {
+				t.Errorf("the ingest allocates %d MiB", alloc>>20)
+			}
+			if !e.row(t, j).report {
+				t.Fatalf("the report entry in the decode limit is not used: %s", e.logs)
+			}
+			if !strings.Contains(e.logs.String(), h.warning) {
+				t.Errorf("no warning %q: %s", h.warning, e.logs)
+			}
+			if got := e.text(t, `SELECT problems::text || '|' || (libyears IS NULL)::text FROM plumbline.repo_report
+ WHERE repo_id = $1`, j.RepoID); got != "[]|true" {
+				t.Errorf("problems and libyears IS NULL: %.100s", got)
+			}
+			tooLarge := strings.Contains(e.logs.String(), "the dashboard is above 4 MiB as JSON")
+			if null := e.truth(t, `SELECT dashboard IS NULL FROM plumbline.repo_report WHERE repo_id = $1`, j.RepoID); null != h.dashboardNull || tooLarge != h.dashboardNull {
+				t.Errorf("dashboard NULL %v, above 4 MiB %v", null, tooLarge)
+			}
+			if e.g.reportMemUsed.Load() != 0 {
+				t.Errorf("%d bytes of the report memory budget are still reserved", e.g.reportMemUsed.Load())
+			}
+		})
+	}
+}
+
+// TestReportBombConcurrent checks the report memory budget of a process
+// (Spec 7.6 step 2) with the task workers of a plumbline-api replica (Spec
+// 10.2.3): ingests of hostile reports of 16 MiB, of the conversion shapes
+// and of the fixture report run at the same time. The reservations never
+// pass the budget, so the decoded entries in memory stay below it; the
+// conversion of each ingest is in the cap of MaxReportItems, so the heap
+// grows by at most the budget and reportConvertHeap for each ingest that
+// converts. Each ingest finishes, the fixture report is used.
+func TestReportBombConcurrent(t *testing.T) {
+	e := newReportEnv(t, reportConfig())
+	o := e.g.o
+	o.ReportMemoryBytes = ReportMemoryFactor * ReportMaxBytes // one entry at its limit
+	g := New(o)
+	var hostile, convert, valid []logstoretest.Job
+	for i := range 4 {
+		j := e.ActiveJob(t, fmt.Sprintf("coderpunch/bomb%d", i))
+		h := hostileShapes()[i]
+		e.uploadReport(t, j, hostileReport(ReportMaxBytes, j.FullName, h.key, h.prefix, h.item, h.sep, h.suffix))
+		hostile = append(hostile, j)
+	}
+	for i := range 4 {
+		j := e.ActiveJob(t, fmt.Sprintf("coderpunch/convert%d", i))
+		e.uploadReport(t, j, conversionShapes(j.FullName)[i].body)
+		convert = append(convert, j)
+	}
+	for i := range 2 {
+		j := e.ActiveJob(t, fmt.Sprintf("coderpunch/valid%d", i))
+		e.upload(t, j, logstore.KindReport, strings.ReplaceAll(string(readFixture(t, "report.json")), fixtureRepo, j.FullName))
+		valid = append(valid, j)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 10)
+	growth, _ := heapUse(func() {
+		for _, j := range append(append(append([]logstoretest.Job{}, hostile...), convert...), valid...) {
+			wg.Go(func() { errs <- g.Run(context.Background(), j.ID) })
+		}
+		wg.Wait()
+	})
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	if got := g.reportMemPeak.Load(); got > o.ReportMemoryBytes {
+		t.Errorf("the reservations reached %d bytes, the budget is %d", got, o.ReportMemoryBytes)
+	}
+	if g.reportMemUsed.Load() != 0 {
+		t.Errorf("%d bytes are still reserved", g.reportMemUsed.Load())
+	}
+	t.Logf("peak heap growth %d MiB with a budget of %d MiB", growth>>20, o.ReportMemoryBytes>>20)
+	if bound := 3*o.ReportMemoryBytes + int64(len(convert))*(reportConvertHeap-ReportMemoryFactor*ReportMaxBytes); growth > bound {
+		t.Errorf("the heap grew by %d MiB, above %d MiB", growth>>20, bound>>20)
+	}
+	for _, j := range hostile[:3] {
+		if e.row(t, j).report {
+			t.Errorf("job %s: a hostile report was used", j.FullName)
+		}
+	}
+	for _, j := range append(append([]logstoretest.Job{}, convert...), valid...) {
+		if !e.row(t, j).report {
+			t.Errorf("job %s: the report was not used", j.FullName)
+		}
 	}
 }
 

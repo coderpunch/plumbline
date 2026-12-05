@@ -286,6 +286,10 @@ func (s *suite) schemeCases(t *testing.T) {
 		// Spec 8.4: a caller without scope on a name gets 403, also for a
 		// name that does not exist.
 		s.do(t, ok, reader, harness.Request{Op: "getOrgStats", Path: p("org", "nope-org"), Valid: true, Expect: 403})
+		// Spec 7.2 rule 5 and Spec 8.4: a caller with only the system grant
+		// has no RBAC scope, so a reporting read of an unknown organization
+		// gets 403, not 404 org-not-found.
+		s.do(t, ok, gsys, harness.Request{Op: "getOrgStats", Path: p("org", "nope-org"), Valid: true, Expect: 403})
 		s.do(t, ok, cred{s.e.Creds.Revoked, harness.SchemeInvalid}, harness.Request{Op: "getOrgs", Expect: 401})
 	})
 }

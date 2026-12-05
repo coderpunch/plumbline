@@ -32,6 +32,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/depot/kvadmin"
+	"github.com/coderpunch/plumbline/internal/memlimit"
 	"github.com/coderpunch/plumbline/internal/roles"
 	"github.com/coderpunch/plumbline/internal/roles/rolebase"
 	"github.com/coderpunch/plumbline/internal/store"
@@ -195,6 +196,11 @@ func serve(ctx context.Context, e env, stdout, stderr io.Writer) int {
 	out, log := componentLog(stdout, role, cfg, replica)
 	for _, p := range config.Warnings(problems) {
 		log.Warn("configuration warning", "problem", p.String())
+	}
+	// Spec 10.2.3: the soft memory limit of the Go runtime, from the
+	// memory limit of the container, unless GOMEMLIMIT sets it.
+	if limit, container := memlimit.Set(e.getenv, os.ReadFile); limit > 0 {
+		log.Info("soft memory limit set", "limit_bytes", limit, "container_limit_bytes", container)
 	}
 	sum, err := fileSHA256(path)
 	if err != nil {

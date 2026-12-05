@@ -129,7 +129,10 @@ func (w *ReportWriter) Report(ctx context.Context, tx pgx.Tx, in Input) error {
 		return nil
 	}
 	warn := func(msg string) { log.Warn("ingest: " + msg) }
-	brs := branches(listOf(in.Report, "branches", warn), warn)
+	// The list elements that the ingest converts (MaxReportItems):
+	// branches first, for step 5, then packageFiles.
+	items := newItemCap()
+	brs := branches(listOf(in.Report, "branches", warn), items, warn)
 
 	// Step 5 (skipped for a dry run, Spec 7.6).
 	if !in.DryRun {
@@ -138,7 +141,7 @@ func (w *ReportWriter) Report(ctx context.Context, tx pgx.Tx, in Input) error {
 		}
 	}
 	// Step 6.
-	if err := w.repository(ctx, tx, in, m, brs, warn); err != nil {
+	if err := w.repository(ctx, tx, in, m, brs, items, warn); err != nil {
 		return fmt.Errorf("step 6: %w", err)
 	}
 	// Step 7.
@@ -260,7 +263,8 @@ type stored struct {
 // value that fails its check keeps the stored value of the repository, or
 // becomes NULL (a nullable repo_report column), with a warning; it never
 // stops the transaction.
-func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m meta, brs []branch, warn warnf) error {
+func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m meta, brs []branch, items *itemCap,
+	warn warnf) error {
 	var s stored
 	if err := tx.QueryRow(ctx, storedSQL, in.RepoID).Scan(&s.defaultBranch, &s.baseBranches, &s.prefix, &s.configFile,
 		&s.dashboardIssue, &s.packageFiles, &s.problems, &s.automerge); err != nil {
@@ -339,7 +343,7 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 	pkgNames := s.packageFiles
 	var managerFiles []dashboard.ManagerFiles
 	if v, ok := rep.Get("packageFiles"); ok {
-		mf, names, valid := packageFiles(v)
+		mf, names, valid := packageFiles(v, items)
 		managerFiles = mf
 		if valid {
 			pkgNames = names
@@ -367,30 +371,49 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 	if v, ok := rep.Get("problems"); !ok || v == nil {
 		problemsJSON = []byte("[]")
 	} else if list, isList := v.([]any); isList && len(list) <= MaxProblems && storable(list) {
-		problemList = list
-		b, err := Marshal(list)
+		b, fits, err := MarshalLimit(list, MaxStoredJSONBytes)
 		if err != nil {
 			return err
 		}
-		problemsJSON = b
+		// Design choice: the limit of the JSON text is a check of the
+		// stored value only. The notes of the dashboard read the problems
+		// with the limits of the dashboard (MaxReportItems, the 4 MiB of
+		// MarshalLimit).
+		problemList = list
+		if fits {
+			problemsJSON = b
+		} else {
+			warn("problems is above 4 MiB as JSON and fails its check; the stored problems stay")
+		}
 	} else {
 		warn("problems fails its check; the stored problems stay")
 	}
 
-	// repo_report.dashboard.
-	d, dw := dashboard.Build(dashboard.Input{Problems: problems(problemList), Branches: dashboardBranches(brs),
-		PackageFiles: managerFiles, BaseBranch: base})
-	for _, x := range dw {
-		warn(x)
-	}
-	dashboardJSON, err := json.Marshal(d)
-	if err != nil {
-		return err
+	// repo_report.dashboard: NULL when the conversion ignored list
+	// elements (MaxReportItems), or when the JSON text is above
+	// MaxDashboardBytes (MarshalLimit stops there).
+	var dashboardJSON []byte
+	probs := problems(problemList, items)
+	if items.cut {
+		warn(fmt.Sprintf("the report has more than %d list elements for the dashboard and the pull requests; "+
+			"the rest is ignored, the dashboard is stored as NULL", MaxReportItems))
+	} else {
+		d, dw := dashboard.Build(dashboard.Input{Problems: probs, Branches: dashboardBranches(brs),
+			PackageFiles: managerFiles, BaseBranch: base, Limit: MaxDashboardBytes})
+		for _, x := range dw {
+			warn(x)
+		}
+		b, fits, err := dashboard.MarshalLimit(d, MaxDashboardBytes)
+		if err != nil {
+			return err
+		}
+		dashboardJSON = b
+		if !fits {
+			warn("the dashboard is above 4 MiB as JSON; stored as NULL")
+		}
 	}
 	switch {
-	case len(dashboardJSON) > MaxDashboardBytes:
-		warn("the dashboard is above 4 MiB as JSON; stored as NULL")
-		dashboardJSON = nil
+	case dashboardJSON == nil:
 	case escapesNUL(dashboardJSON):
 		// Design choice: PostgreSQL refuses U+0000 in jsonb (ST-14); a
 		// report string with U+0000 in the dashboard fails the check of the
@@ -400,12 +423,18 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 	}
 
 	// repo_report.libyears: the CLI value without change, if it passes its
-	// check; else NULL.
+	// check (with at most MaxStoredJSONBytes as JSON); else NULL.
 	var libyearsJSON []byte
 	if v, ok := rep.Get("libYearsWithStatus"); ok && v != nil {
 		if checkLibYears(v) {
-			if libyearsJSON, err = Marshal(v); err != nil {
+			b, fits, err := MarshalLimit(v, MaxStoredJSONBytes)
+			if err != nil {
 				return err
+			}
+			if fits {
+				libyearsJSON = b
+			} else {
+				warn("libYearsWithStatus is above 4 MiB as JSON and fails its check; stored as NULL")
 			}
 		} else {
 			warn("libYearsWithStatus fails its check; stored as NULL")

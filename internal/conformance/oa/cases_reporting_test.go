@@ -207,8 +207,8 @@ func (s *suite) reportingCases(t *testing.T) {
 		}
 		// OA:L2023-L2031 (PullRequestStateExtended) is an allOf of the enum
 		// merged, closed, open and the enum all, which no value meets; thus
-		// a case with state is not valid for the file (spec text needed,
-		// see the M3 report). The server takes each of the four values.
+		// a case with state is not valid for the file (Spec 7.11 "Allowed
+		// differences", ADR-037). The server takes each of the four values.
 		w = s.do(t, ok, plain, harness.Request{Op: "getPullRequests", Path: rep, Query: q("state", "open", "limit", "1"), Expect: 200})
 		if strings.Count(w.Body.String(), `"prNumber"`) != 1 || !contains(w, `"state":"open"`) {
 			t.Errorf("getPullRequests state=open limit=1: %s", harness.Truncate(w.Body.String()))

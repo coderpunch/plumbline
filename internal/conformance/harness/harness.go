@@ -191,7 +191,8 @@ var OADifferences = []Difference{
 	// The same row in ee mode: "the answer is 500" (Spec 7.11, Spec 7.2
 	// rbac-unavailable). The row says that OA documents the 500; for an
 	// operation where OA has none (getStatus, for example) these entries
-	// apply the ee answer of the row (spec text needed, see the M3 report).
+	// apply the ee answer of the row (Spec 7.11 "Allowed differences",
+	// ADR-037).
 	{Ops: RBACOperations, Kind: DiffUndocumentedStatus, Status: 500, Codes: []string{string(apierr.CodeRBACUnavailable)},
 		EEOnly: true, Only: "the ee answer 500 of rbac-unavailable"},
 	{Ops: SystemOperations, Kind: DiffUndocumentedStatus, Status: 500, Codes: []string{string(apierr.CodeRBACUnavailable)},

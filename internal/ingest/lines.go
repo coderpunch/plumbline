@@ -3,10 +3,13 @@ package ingest
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/coderpunch/plumbline/internal/model"
@@ -37,10 +40,26 @@ const (
 	MaxHostLen       = 253
 	maxLineBytes     = 16 << 20 // a longer debug line is skipped
 	maxErrorBranches = 1000     // branches of artifact_errors
+	// MaxArtifactErrorBytes bounds the artifact errors that the ingest
+	// keeps from the debug log: the JSON text of each kept item and of
+	// each branch name, and 32 bytes for each of them (artifactErrorBytes).
+	MaxArtifactErrorBytes = 4 << 20
+	// maxDatasourceCounts bounds the distinct datasource, registry host
+	// and action entries of Datasource cache statistics.
+	maxDatasourceCounts = 1000
+	// maxLogWarnings bounds the warnings of the log scan; the rest is
+	// counted in one more warning.
+	maxLogWarnings = 100
 )
 
 // Design choice: Spec 7.6 bounds the length of each string, not the count
 // of the artifact error branches; the ingest keeps the first 1000 branches.
+//
+// Design decision, ADR-037: the debug log is untrusted data of up to 128
+// MiB (Spec 7.5), and each line decodes in its own memory limit
+// (DecodeMaxMemory). The facts that the ingest keeps from all lines have
+// limits of their own (MaxArtifactErrorBytes, maxDatasourceCounts,
+// maxLogWarnings, MaxHosts), so their memory does not grow with the log.
 
 var hostRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
 
@@ -73,6 +92,9 @@ type dsCount struct {
 	count                            int64
 }
 
+// dsKey is the key of a dsCount.
+type dsKey struct{ datasource, registryHost, action string }
+
 // artifactError is one item of the EE ArtifactErrors map (OA:L2637-L2651).
 // The CLI type has no lockFile, so that EE field is absent (Spec 7.6).
 type artifactError struct {
@@ -83,29 +105,58 @@ type artifactError struct {
 // logFacts are the values that the ingest reads from the debug log or the
 // stdout chunks.
 type logFacts struct {
-	finished       *finishedLine
-	httpRequests   []hostCount // job_result.http_requests, in document order
-	revalidated    []hostCount // HTTP cache statistics hits
+	finished     *finishedLine
+	httpRequests []hostCount // job_result.http_requests, in document order
+	revalidated  []hostCount // HTTP cache statistics hits
+	// datasource holds one entry for each datasource, registry host and
+	// action, at most maxDatasourceCounts, in document order; dsIndex gives
+	// the index of each key. The counts of the lines add up.
 	datasource     []dsCount
+	dsIndex        map[dsKey]int
 	contentCreated int64
 	artifactErrors map[string][]artifactError
 	errorBranches  []string // the keys of artifactErrors in document order
+	// errorBytes counts the kept artifact errors (artifactErrorBytes), in
+	// all and for each branch.
+	errorBytes       int
+	branchErrorBytes map[string]int
 	// branchPrefix is config.branchPrefix of the first configuration line
 	// with a string value (Spec 7.6 "Branch prefix", rule 1).
 	branchPrefix string
 	warnings     []string
+	// moreWarnings counts the warnings above maxLogWarnings.
+	moreWarnings int
 	// storeErr is the error of a debug log that its store could not serve
 	// on the last attempt of the task; the stdout chunks served the log
 	// (loadLog). nil otherwise.
 	storeErr error
 }
 
-func (f *logFacts) warn(s string) { f.warnings = append(f.warnings, s) }
+// warn keeps a warning of the log scan; above maxLogWarnings it only
+// counts it.
+func (f *logFacts) warn(s string) {
+	if len(f.warnings) >= maxLogWarnings {
+		f.moreWarnings++
+		return
+	}
+	f.warnings = append(f.warnings, s)
+}
+
+func newLogFacts() *logFacts {
+	return &logFacts{artifactErrors: map[string][]artifactError{}, dsIndex: map[dsKey]int{},
+		branchErrorBytes: map[string]int{}}
+}
 
 // scanLog reads the JSON lines of a log. With finishedOnly, it reads only
 // the line "Repository finished" (the stdout chunks, Spec 7.6).
 func scanLog(r io.Reader, finishedOnly bool) (*logFacts, error) {
-	f := &logFacts{artifactErrors: map[string][]artifactError{}}
+	f := newLogFacts()
+	defer func() {
+		if f.moreWarnings > 0 {
+			f.warnings = append(f.warnings, fmt.Sprintf("%d more warnings of the log are not shown", f.moreWarnings))
+			f.moreWarnings = 0
+		}
+	}()
 	br := bufio.NewReaderSize(r, 64<<10)
 	for {
 		line, tooLong, err := readLine(br)
@@ -254,6 +305,8 @@ func (f *logFacts) httpCache(rec Object) {
 		if !ok {
 			continue
 		}
+		// A copy: the host is a part of the key, which can be 64 KiB.
+		host = strings.Clone(host)
 		for _, p := range paths {
 			data, _ := p.Value.(Object)
 			hv, _ := data.Get("hit")
@@ -297,11 +350,29 @@ func (f *logFacts) datasourceStats(rec Object) {
 			for _, action := range []string{"hit", "miss", "set", "skip"} {
 				v, _ := data.Get(action)
 				if n, ok := intIn(v, 0, MaxCount); ok && n > 0 {
-					f.datasource = append(f.datasource, dsCount{datasource: m.Key, registryHost: host, action: action, count: n})
+					f.addDatasource(dsKey{datasource: m.Key, registryHost: host, action: action}, n)
 				}
 			}
 		}
 	}
+}
+
+// addDatasource adds n to the entry of k. A new key above
+// maxDatasourceCounts is dropped with a warning. The entry keeps copies of
+// the strings: the host is a part of a key of the line, which can be 64
+// KiB.
+func (f *logFacts) addDatasource(k dsKey, n int64) {
+	if i, ok := f.dsIndex[k]; ok {
+		f.datasource[i].count += n
+		return
+	}
+	if len(f.datasource) == maxDatasourceCounts {
+		f.warn("Datasource cache statistics: more than 1000 entries; the rest is dropped")
+		return
+	}
+	k = dsKey{datasource: strings.Clone(k.datasource), registryHost: strings.Clone(k.registryHost), action: k.action}
+	f.dsIndex[k] = len(f.datasource)
+	f.datasource = append(f.datasource, dsCount{datasource: k.datasource, registryHost: k.registryHost, action: k.action, count: n})
 }
 
 // datasourceRe is the form of a datasource name of the CLI, for example npm
@@ -335,6 +406,20 @@ func (f *logFacts) artifactErrorLine(rec Object) {
 		f.warn("artifactErrors: the field is not a list")
 		return
 	}
+	_, seen := f.artifactErrors[branch]
+	if !seen && len(f.errorBranches) == maxErrorBranches {
+		f.warn("artifactErrors: more than 1000 branches; the rest is dropped")
+		return
+	}
+	// The line replaces the items of an earlier line of the branch, so
+	// their bytes no longer count.
+	f.errorBytes -= f.branchErrorBytes[branch]
+	used := artifactErrorBytes(branch)
+	if f.errorBytes+used > MaxArtifactErrorBytes {
+		f.warn("artifactErrors: more than 4 MiB of artifact errors; the rest is dropped")
+		f.errorBytes += f.branchErrorBytes[branch]
+		return
+	}
 	var out []artifactError
 	for _, it := range list {
 		obj, ok := it.(Object)
@@ -343,14 +428,28 @@ func (f *logFacts) artifactErrorLine(rec Object) {
 		}
 		fileName, _ := obj.String("fileName")
 		stderr, _ := obj.String("stderr")
-		out = append(out, artifactError{FileName: redactCut(fileName), Stderr: redactCut(stderr)})
-	}
-	if _, seen := f.artifactErrors[branch]; !seen {
-		if len(f.errorBranches) == maxErrorBranches {
-			f.warn("artifactErrors: more than 1000 branches; the rest is dropped")
-			return
+		item := artifactError{FileName: redactCut(fileName), Stderr: redactCut(stderr)}
+		n := artifactErrorBytes(item)
+		if f.errorBytes+used+n > MaxArtifactErrorBytes {
+			f.warn("artifactErrors: more than 4 MiB of artifact errors; the rest is dropped")
+			break
 		}
+		used += n
+		out = append(out, item)
+	}
+	if !seen {
 		f.errorBranches = append(f.errorBranches, branch)
 	}
-	f.artifactErrors[branch] = out
+	// A copy of the exact size: append leaves up to 2 times the capacity.
+	f.artifactErrors[branch] = slices.Clone(out)
+	f.branchErrorBytes[branch] = used
+	f.errorBytes += used
+}
+
+// artifactErrorBytes is what one kept item or branch name of the artifact
+// errors counts (MaxArtifactErrorBytes): its JSON text as check writes it,
+// and 32 bytes, the size of an artifactError.
+func artifactErrorBytes(v any) int {
+	b, _ := json.Marshal(v)
+	return len(b) + 32
 }

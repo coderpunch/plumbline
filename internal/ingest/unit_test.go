@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -344,5 +345,133 @@ func TestLabelAllowlist(t *testing.T) {
 		if strings.Join(got[name], "; ") != strings.Join(w, "; ") {
 			t.Errorf("%s:\n got %v\nwant %v", name, got[name], w)
 		}
+	}
+}
+
+// retained runs fn and gives the growth of the live heap after fn and a
+// garbage collection: the memory of what fn returns and keeps.
+func retained(fn func() any) int64 {
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	v := fn()
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(v)
+	return int64(after.HeapAlloc) - int64(before.HeapAlloc)
+}
+
+// TestScanLogFactLimits checks the limits of the facts that the ingest
+// keeps from all lines of a hostile debug log (Spec 7.6 step 2, ST-14): each
+// line decodes in its own memory limit, and the kept artifact errors
+// (MaxArtifactErrorBytes), datasource entries (maxDatasourceCounts) and
+// warnings (maxLogWarnings) have limits of their own. Before the limits, 6
+// lines of 1000000 empty artifact errors (a log of 17 MiB) kept 175 to 198
+// MiB after the scan.
+func TestScanLogFactLimits(t *testing.T) {
+	var b strings.Builder
+	empties := strings.Repeat("{},", 1_000_000-1) + "{}"
+	for i := range 6 {
+		fmt.Fprintf(&b, `{"msg":"artifactErrors","branch":"b%d","artifactErrors":[%s]}`+"\n", i, empties)
+	}
+	log := b.String()
+	var f *logFacts
+	kept := retained(func() any {
+		var err error
+		f, err = scanLog(strings.NewReader(log), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	})
+	runtime.KeepAlive(log)
+	t.Logf("a log of %d MiB keeps %d MiB", len(log)>>20, kept>>20)
+	if kept > 16<<20 {
+		t.Errorf("the facts of a log of %d MiB keep %d MiB", len(log)>>20, kept>>20)
+	}
+	if f.errorBytes > MaxArtifactErrorBytes || f.errorBytes < MaxArtifactErrorBytes-64 {
+		t.Errorf("artifact errors count %d bytes", f.errorBytes)
+	}
+	if !slices.ContainsFunc(f.warnings, func(w string) bool { return strings.Contains(w, "more than 4 MiB of artifact errors") }) {
+		t.Errorf("no warning for the limit of the artifact errors: %v", f.warnings)
+	}
+	m := make(map[string][]artifactError, len(f.errorBranches))
+	for _, br := range f.errorBranches {
+		m[br] = f.artifactErrors[br]
+	}
+	if text, _ := json.Marshal(m); len(text) > MaxArtifactErrorBytes {
+		t.Errorf("artifact_errors has %d bytes as JSON", len(text))
+	}
+
+	// A later line of a branch replaces its items, and their bytes.
+	f, err := scanLog(strings.NewReader(`{"msg":"artifactErrors","branch":"b","artifactErrors":[{"stderr":"one"},{"stderr":"two"}]}
+{"msg":"artifactErrors","branch":"b","artifactErrors":[{"stderr":"three"}]}
+`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := artifactErrorBytes("b") + artifactErrorBytes(artifactError{Stderr: "three"}); f.errorBytes != want ||
+		len(f.artifactErrors["b"]) != 1 {
+		t.Errorf("artifact errors %+v count %d bytes, want %d", f.artifactErrors["b"], f.errorBytes, want)
+	}
+}
+
+// TestScanLogDatasourceLimit checks the entries of Datasource cache
+// statistics (Spec 7.6 step 2, ST-14): the counts of one datasource,
+// registry host and action add up over the lines, and the entries stop at
+// maxDatasourceCounts with a warning. Before the limit, each line added an
+// entry for each registry: 8 lines of 200000 registries kept 389 MiB.
+func TestScanLogDatasourceLimit(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"msg":"Datasource cache statistics","npm":{"https://registry.npmjs.org/":{"hit":2,"miss":1}}}` + "\n")
+	b.WriteString(`{"msg":"Datasource cache statistics","npm":{"https://registry.npmjs.org/a":{"hit":3}}}` + "\n")
+	for range 4 {
+		b.WriteString(`{"msg":"Datasource cache statistics","npm":{`)
+		for i := range 50000 {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `"https://r%d.example.com/%s":{"hit":1,"miss":1,"set":1,"skip":1}`, i, strings.Repeat("p", 200))
+		}
+		b.WriteString("}}\n")
+	}
+	log := b.String()
+	var f *logFacts
+	kept := retained(func() any {
+		var err error
+		f, err = scanLog(strings.NewReader(log), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	})
+	runtime.KeepAlive(log)
+	t.Logf("a log of %d MiB keeps %d KiB", len(log)>>20, kept>>10)
+	if kept > 4<<20 {
+		t.Errorf("the facts of a log of %d MiB keep %d MiB", len(log)>>20, kept>>20)
+	}
+	if len(f.datasource) != maxDatasourceCounts {
+		t.Errorf("%d datasource entries", len(f.datasource))
+	}
+	if f.datasource[0] != (dsCount{"npm", "registry.npmjs.org", "hit", 5}) ||
+		f.datasource[1] != (dsCount{"npm", "registry.npmjs.org", "miss", 1}) {
+		t.Errorf("datasource %+v", f.datasource[:2])
+	}
+	if !slices.ContainsFunc(f.warnings, func(w string) bool { return strings.Contains(w, "more than 1000 entries") }) {
+		t.Errorf("no warning for the limit of the datasource entries: %v", f.warnings)
+	}
+}
+
+// TestScanLogWarningLimit checks the bound of the warnings of the log scan
+// (Spec 7.6 step 2): maxLogWarnings warnings, then one that counts the
+// rest. Before the bound, each short line that does not decode kept a
+// warning.
+func TestScanLogWarningLimit(t *testing.T) {
+	f, err := scanLog(strings.NewReader(strings.Repeat("PR created\n", 5000)), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.warnings) != maxLogWarnings+1 || f.warnings[maxLogWarnings] != "4900 more warnings of the log are not shown" {
+		t.Errorf("%d warnings, the last %q", len(f.warnings), f.warnings[len(f.warnings)-1])
 	}
 }

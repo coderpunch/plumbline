@@ -56,7 +56,21 @@ type Cache struct {
 	pullRequests []cachePR
 	prFailed     int
 	prDropped    int
+	// prNewBytes counts the bytes of the titles and branches of the items
+	// that came after the last compaction (compactPullRequests).
+	prNewBytes int
 }
+
+// cachePRCompactBytes is the bytes of titles and branches of new items
+// after which cacheItems compacts the kept items.
+//
+// Design decision, ADR-037: a title can have 1024 characters of 4 bytes,
+// so 10000 kept items take up to about 44 MiB with their strings. The
+// compaction at 2 times MaxCachePullRequests items alone let the decode
+// hold up to 2 times this; with this limit it holds at most 8 MiB more.
+// The limit counts decoded bytes, so a payload of 256 MiB gives at most
+// 32 compactions for it.
+const cachePRCompactBytes = 4 << 20
 
 // errCacheTooLarge is the limit of 256 MiB of the decoded JSON (Spec 7.6
 // step 1).
@@ -281,7 +295,8 @@ func (s *jsonScanner) cacheItems(c *Cache, depth int) error {
 			p.updated, _ = time.Parse(time.RFC3339, v)
 		}
 		c.pullRequests = append(c.pullRequests, p)
-		if len(c.pullRequests) >= 2*MaxCachePullRequests {
+		c.prNewBytes += len(title) + len(br)
+		if len(c.pullRequests) >= 2*MaxCachePullRequests || c.prNewBytes >= cachePRCompactBytes {
 			c.compactPullRequests()
 		}
 		return nil
@@ -292,6 +307,7 @@ func (s *jsonScanner) cacheItems(c *Cache, depth int) error {
 // of each number in document order and drops all but the
 // MaxCachePullRequests items with the highest numbers.
 func (c *Cache) compactPullRequests() {
+	c.prNewBytes = 0
 	slices.SortStableFunc(c.pullRequests, func(a, b cachePR) int { return int(a.number - b.number) })
 	c.pullRequests = slices.CompactFunc(c.pullRequests, func(a, b cachePR) bool { return a.number == b.number })
 	if over := len(c.pullRequests) - MaxCachePullRequests; over > 0 {
@@ -308,6 +324,16 @@ func (c *Cache) compactPullRequests() {
 type jsonScanner struct {
 	r   *bufio.Reader
 	buf []byte
+	// tree is the value tree that Decode and the report decode build
+	// (tree.go): it interns the kept keys and counts their memory. nil for
+	// the cache decode.
+	tree *tree
+	// whole keeps the next number without the cut (a number of the tree,
+	// as encoding/json keeps it).
+	whole bool
+	// memErr is the memory limit of the tree that the buffer of a whole
+	// number reached (keepByte); the tree reads and clears it.
+	memErr error
 }
 
 var errSyntax = errors.New("ingest: the JSON is not valid")
@@ -516,41 +542,67 @@ func (s *jsonScanner) literal(word string) error {
 	return nil
 }
 
-// keepByte appends b to the kept value while it is not above the cut.
+// keepByte appends b to the kept value while it is not above the cut. The
+// buffer doubles when it is full, so a whole number of n bytes allocates at
+// most about 2n bytes in all. A whole number has no cut: the tree counts
+// the capacity that its buffer adds (Spec 7.6 step 2), and above the memory
+// limit keepByte sets memErr and keeps nothing more.
 func (s *jsonScanner) keepByte(keep bool, b ...byte) {
-	if keep && len(s.buf) <= MaxStringBytes {
-		s.buf = append(s.buf, b...)
+	if !keep || s.memErr != nil || len(s.buf) > MaxStringBytes && !s.whole {
+		return
 	}
+	if cap(s.buf)-len(s.buf) < len(b) {
+		n := 2*len(s.buf) + 64
+		if s.whole && s.tree != nil {
+			if err := s.tree.charge(int64(n - cap(s.buf))); err != nil {
+				s.memErr = err
+				return
+			}
+		}
+		grown := make([]byte, len(s.buf), n)
+		copy(grown, s.buf)
+		s.buf = grown
+	}
+	s.buf = append(s.buf, b...)
 }
 
 // number reads a number with the grammar of RFC 8259; a kept number is a
 // json.Number, cut at MaxStringBytes like a string.
 func (s *jsonScanner) number(keep bool) (any, error) {
+	if err := s.numberInto(keep); err != nil || !keep {
+		return nil, err
+	}
+	return json.Number(cut(string(s.buf))), nil
+}
+
+// numberInto reads a number and, if keep, puts its text into s.buf: up to
+// the cut, or whole if s.whole.
+func (s *jsonScanner) numberInto(keep bool) error {
 	s.buf = s.buf[:0]
 	b, _ := s.r.ReadByte()
 	if b == '-' {
 		s.keepByte(keep, b)
 		var err error
 		if b, err = s.r.ReadByte(); err != nil {
-			return nil, unexpectedEOF(err)
+			return unexpectedEOF(err)
 		}
 	}
 	// Integer part: 0, or a digit 1-9 and more digits.
 	if b < '0' || b > '9' {
-		return nil, syntaxErr(b)
+		return syntaxErr(b)
 	}
 	s.keepByte(keep, b)
 	if b != '0' {
 		if err := s.digits(keep, false); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if ok, err := s.optional('.'); err != nil {
-		return nil, err
+		return err
 	} else if ok {
 		s.keepByte(keep, '.')
 		if err := s.digits(keep, true); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if b, err := s.r.ReadByte(); err == nil && (b == 'e' || b == 'E') {
@@ -561,15 +613,12 @@ func (s *jsonScanner) number(keep bool) (any, error) {
 			_ = s.r.UnreadByte()
 		}
 		if err := s.digits(keep, true); err != nil {
-			return nil, err
+			return err
 		}
 	} else if err == nil {
 		_ = s.r.UnreadByte()
 	}
-	if !keep {
-		return nil, nil
-	}
-	return json.Number(cut(string(s.buf))), nil
+	return nil
 }
 
 // optional reads b if it is the next byte.
@@ -711,6 +760,9 @@ func (s *jsonScanner) key(keep bool) (string, error) {
 		return "updated_at", nil
 	case "packageFiles":
 		return "packageFiles", nil
+	}
+	if s.tree != nil {
+		return s.tree.key(s.buf)
 	}
 	return cut(string(s.buf)), nil
 }

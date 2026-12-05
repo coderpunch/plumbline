@@ -1222,9 +1222,3 @@ func (h *Handler) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
 func (h *Handler) readTx(ctx context.Context, fn func(pgx.Tx) error) error {
 	return pgx.BeginTxFunc(ctx, h.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, fn)
 }
-
-// errNotImplemented is the answer of an M3 route until its group replaces
-// the stub: 500 internal (M3 plan Section 2.6).
-func errNotImplemented(c *call) error {
-	return fmt.Errorf("restapi: the operation %s is not implemented", c.rt.op)
-}

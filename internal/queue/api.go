@@ -86,7 +86,7 @@ type ClaimFilter struct {
 	Tenants   []string
 	HeldOrgs  []int64 // organizations that the content-creation gate holds ($6)
 	// DryRun is pools[].dryRun: full of the pool; the claim writes it to
-	// job_attempt.dry_run (Design choice: M3 Q-57, migration 0002).
+	// job_attempt.dry_run (M3 Q-57; migration 0002, Spec 3.2.14).
 	DryRun bool
 }
 

@@ -45,6 +45,15 @@ type Input struct {
 	// BaseBranch is the base branch of the report (Spec 7.6 "Repository
 	// report"); "" gives an empty deps map.
 	BaseBranch string
+	// Limit is the limit of the JSON text of the dashboard (MarshalLimit);
+	// 0 is no limit. Build stops the texts of notes.repoProblems when their
+	// bytes pass it: the JSON text is then above the limit too, and
+	// MarshalLimit gives ok false.
+	//
+	// Design decision, ADR-037: each text copies the msg, depName and
+	// packageFile of its problem, so without the stop the texts of a
+	// hostile report take about as much memory as its problems.
+	Limit int
 }
 
 // Problem is one report problem (a record of the CLI problem stream,
@@ -121,6 +130,8 @@ type Dashboard struct {
 	Notes   Notes                               `json:"notes"`
 	Deps    map[string]map[string][]PackageFile `json:"deps"`
 	Updates Updates                             `json:"updates"`
+	// over is true when Build stopped the notes at Input.Limit.
+	over bool
 }
 
 // Notes is the EE Notes object.
@@ -231,7 +242,7 @@ func RepoProblem(p Problem) (string, bool) {
 // model"). warnings are the texts for the log of the ingest (an updateType
 // outside the OA enum).
 func Build(in Input) (d Dashboard, warnings []string) {
-	d.Notes = notes(in.Problems)
+	d.Notes, d.over = notes(in.Problems, in.Limit)
 	d.Deps = map[string]map[string][]PackageFile{}
 	if in.BaseBranch != "" && len(in.PackageFiles) > 0 {
 		m := map[string][]PackageFile{}
@@ -255,63 +266,108 @@ func Build(in Input) (d Dashboard, warnings []string) {
 		d.Deps[in.BaseBranch] = m
 	}
 
+	// Each list gets its final capacity at once: a first pass counts the
+	// branches of each list (append of a large slice grows it by a
+	// quarter, which allocates about 5 times the list).
+	var counts [numLists]int
+	var buf [4]int
+	for _, br := range in.Branches {
+		for _, i := range listsOf(br, buf[:0]) {
+			counts[i]++
+		}
+	}
 	u := &d.Updates
-	*u = Updates{
-		PendingApproval: []DashboardUpdate{}, AwaitingSchedule: []DashboardUpdate{}, Errored: []DashboardUpdate{},
-		PrCreationApprovalRequired: []DashboardUpdate{}, EditedOrBlocked: []DashboardUpdate{},
-		PendingStatusChecks: []DashboardUpdate{}, IgnoredOrBlocked: []DashboardUpdate{}, RateLimited: []DashboardUpdate{},
-		PendingBranchAutomerge: []DashboardUpdate{}, OtherBranches: []DashboardUpdate{}, Open: []DashboardUpdate{},
+	ls := u.lists()
+	for i, l := range ls {
+		*l = make([]DashboardUpdate, 0, counts[i])
 	}
 	for _, br := range in.Branches {
 		du := update(br, &warnings)
-		res, blocked := br.Result, br.PrBlockedBy
-		// The tests of the table of Spec 7.6; each list tests on its own,
-		// as the CLI does.
-		if res == "needs-approval" || res == "minimum-group-size-not-met" {
-			u.PendingApproval = append(u.PendingApproval, du)
-		}
-		if res == "not-scheduled" {
-			u.AwaitingSchedule = append(u.AwaitingSchedule, du)
-		}
-		switch res {
-		case "branch-limit-reached", "pr-limit-reached", "commit-per-run-limit-reached", "commit-hourly-limit-reached":
-			u.RateLimited = append(u.RateLimited, du)
-		case "error":
-			u.Errored = append(u.Errored, du)
-		case "needs-pr-approval":
-			u.PrCreationApprovalRequired = append(u.PrCreationApprovalRequired, du)
-		case "pr-edited":
-			u.EditedOrBlocked = append(u.EditedOrBlocked, du)
-		case "pending":
-			u.PendingStatusChecks = append(u.PendingStatusChecks, du)
-		case "already-existed":
-			u.IgnoredOrBlocked = append(u.IgnoredOrBlocked, du)
-		}
-		if blocked == "BranchAutomerge" {
-			u.PendingBranchAutomerge = append(u.PendingBranchAutomerge, du)
-		}
-		if !OtherResults[res] && blocked != "BranchAutomerge" {
-			switch {
-			case blocked != "" || br.PrNo == 0:
-				u.OtherBranches = append(u.OtherBranches, du)
-			default:
-				u.Open = append(u.Open, du)
-			}
+		for _, i := range listsOf(br, buf[:0]) {
+			*ls[i] = append(*ls[i], du)
 		}
 	}
 	return d, warnings
 }
 
-// notes builds the EE Notes of the report problems (Spec 7.6).
-func notes(problems []Problem) Notes {
-	n := Notes{RepoProblems: []string{}, WarningMessages: []string{}, WarningAffectedFiles: []string{}}
+// The indices of the 11 lists of Updates (Updates.lists).
+const (
+	listPendingApproval = iota
+	listAwaitingSchedule
+	listErrored
+	listPrCreationApprovalRequired
+	listEditedOrBlocked
+	listPendingStatusChecks
+	listIgnoredOrBlocked
+	listRateLimited
+	listPendingBranchAutomerge
+	listOtherBranches
+	listOpen
+	numLists
+)
+
+// lists returns the 11 lists of u in the order of the list indices.
+func (u *Updates) lists() [numLists]*[]DashboardUpdate {
+	return [numLists]*[]DashboardUpdate{&u.PendingApproval, &u.AwaitingSchedule, &u.Errored,
+		&u.PrCreationApprovalRequired, &u.EditedOrBlocked, &u.PendingStatusChecks, &u.IgnoredOrBlocked,
+		&u.RateLimited, &u.PendingBranchAutomerge, &u.OtherBranches, &u.Open}
+}
+
+// listsOf appends the indices of the lists of a branch to out: the tests
+// of the table of Spec 7.6; each list tests on its own, as the CLI does.
+func listsOf(br Branch, out []int) []int {
+	res, blocked := br.Result, br.PrBlockedBy
+	if res == "needs-approval" || res == "minimum-group-size-not-met" {
+		out = append(out, listPendingApproval)
+	}
+	if res == "not-scheduled" {
+		out = append(out, listAwaitingSchedule)
+	}
+	switch res {
+	case "branch-limit-reached", "pr-limit-reached", "commit-per-run-limit-reached", "commit-hourly-limit-reached":
+		out = append(out, listRateLimited)
+	case "error":
+		out = append(out, listErrored)
+	case "needs-pr-approval":
+		out = append(out, listPrCreationApprovalRequired)
+	case "pr-edited":
+		out = append(out, listEditedOrBlocked)
+	case "pending":
+		out = append(out, listPendingStatusChecks)
+	case "already-existed":
+		out = append(out, listIgnoredOrBlocked)
+	}
+	if blocked == "BranchAutomerge" {
+		out = append(out, listPendingBranchAutomerge)
+	}
+	if !OtherResults[res] && blocked != "BranchAutomerge" {
+		switch {
+		case blocked != "" || br.PrNo == 0:
+			out = append(out, listOtherBranches)
+		default:
+			out = append(out, listOpen)
+		}
+	}
+	return out
+}
+
+// notes builds the EE Notes of the report problems (Spec 7.6). With a
+// limit above 0, it stops when the texts of the repository problems have
+// more than limit bytes (over).
+func notes(problems []Problem, limit int) (n Notes, over bool) {
+	n = Notes{RepoProblems: []string{}, WarningMessages: []string{}, WarningAffectedFiles: []string{}}
 	seen := map[string]bool{}
 	seenMsg := map[string]bool{}
 	seenFile := map[string]bool{}
+	size := 0
 	for _, p := range problems {
 		if !p.ArtifactErrors {
 			// The CLI removes duplicate texts as a set.
 			if text, ok := RepoProblem(p); ok && !seen[text] {
+				// Each kept text takes at least its bytes in the JSON text.
+				if size += len(text); limit > 0 && size > limit {
+					return Notes{}, true
+				}
 				seen[text] = true
 				n.RepoProblems = append(n.RepoProblems, text)
 			}
@@ -332,12 +388,12 @@ func notes(problems []Problem) Notes {
 			}
 		}
 	}
-	return n
+	return n, false
 }
 
 // update maps a report branch into DashboardUpdate (Spec 7.6).
 func update(br Branch, warnings *[]string) DashboardUpdate {
-	du := DashboardUpdate{BranchName: br.BranchName, PrTitle: br.PrTitle, Upgrades: []BranchUpgrade{}}
+	du := DashboardUpdate{BranchName: br.BranchName, PrTitle: br.PrTitle, Upgrades: make([]BranchUpgrade, 0, len(br.Upgrades))}
 	if br.PrNo != 0 {
 		n := br.PrNo
 		du.PrNo = &n

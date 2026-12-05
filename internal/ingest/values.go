@@ -24,8 +24,17 @@ const (
 	MaxAutomerge        = 1000
 	MaxProblems         = 1000
 	MaxDashboardBytes   = 4 << 20
-	MaxManagerKeys      = 200
-	MaxManagerKeyChars  = 100
+	// MaxStoredJSONBytes bounds the JSON text of problems and of
+	// libYearsWithStatus, the values that the ingest stores as they are
+	// (Spec 7.6 "Ingest steps"). A value above it fails its check.
+	//
+	// Design decision, ADR-037: the JSON text is a copy outside the decode
+	// limit of the entry, and it can be 3 times the text of the report
+	// (MarshalLimit). 4 MiB is the limit of the dashboard, whose notes
+	// hold the texts of the problems.
+	MaxStoredJSONBytes = 4 << 20
+	MaxManagerKeys     = 200
+	MaxManagerKeyChars = 100
 	// MaxLibYears bounds libYears.total and each libYears.managers value
 	// (Spec 7.6 "LibYears"). Design choice: M3 round 4 R4-FP-02. The
 	// organization and system values are sums (U-28): without a bound, two
@@ -43,8 +52,55 @@ const (
 	// items in the order of their numbers, so the highest numbers are the
 	// newest pull requests.
 	MaxCachePullRequests = 10000
-	MaxInt32             = 2147483647
+	// MaxReportItems bounds the list elements of the report entry that the
+	// ingest converts for the dashboard and the pull requests (itemCap).
+	//
+	// Spec 7.6 "Ingest steps" (the checks). Design decision, ADR-037: the
+	// decode limit counts about 40 bytes for an empty object, but its
+	// conversion makes a struct of up to 272 bytes and copies of it, so
+	// the decode limit alone does not bound the memory of the conversion.
+	//
+	// The cap gives a NULL dashboard only where the limit of 4 MiB
+	// (MaxDashboardBytes) also gives it for a realistic report: almost all
+	// elements of a large report are deps and their updates, and the
+	// smallest dependency that the CLI writes (a datasource or a
+	// skipReason, a depName and a currentValue) takes more than 42 bytes of
+	// dashboard JSON, so 100000 of them are above 4 MiB
+	// (TestReportItemsRealistic). Only a report with smaller elements, for
+	// example deps with a depName only, can have more elements and a
+	// dashboard below 4 MiB; the dashboard is then NULL. The fixture report
+	// of 16 MiB of TestReportItemsValid has 94852 elements.
+	MaxReportItems = 100000
+	MaxInt32       = 2147483647
 )
+
+// itemCap counts the list elements of the report entry that the ingest
+// converts: the elements of branches, of the upgrades of each branch, the
+// members of packageFiles, their package files, the deps of each package
+// file, the updates of each dep, and the problems with their warnings and
+// files, in all. Above MaxReportItems, the
+// conversion ignores the elements and sets cut.
+type itemCap struct {
+	left int
+	cut  bool
+}
+
+func newItemCap() *itemCap { return &itemCap{left: MaxReportItems} }
+
+// room is the capacity for a list of n elements: n, at most the elements
+// that the cap leaves.
+func (c *itemCap) room(n int) int { return min(n, c.left) }
+
+// take counts one element; false means that the cap is reached and the
+// element is ignored.
+func (c *itemCap) take() bool {
+	if c.left == 0 {
+		c.cut = true
+		return false
+	}
+	c.left--
+	return true
+}
 
 // warnf collects the warnings of the checks for the log of the ingest.
 type warnf func(msg string)
@@ -162,10 +218,18 @@ func optString(o Object, key string, nullable bool) dashboard.Str {
 	return dashboard.Str{}
 }
 
-func stringList(v any) []string {
+// stringList returns the strings of the list v; each element counts as an
+// element of items.
+func stringList(v any, items *itemCap) []string {
 	list, _ := v.([]any)
 	var out []string
+	if n := items.room(len(list)); n > 0 {
+		out = make([]string, 0, n)
+	}
 	for _, e := range list {
+		if !items.take() {
+			break
+		}
 		if s, ok := e.(string); ok {
 			out = append(out, s)
 		}
@@ -191,9 +255,12 @@ func truthy(v any) bool {
 }
 
 // problems converts the report problems for the dashboard notes.
-func problems(list []any) []dashboard.Problem {
-	var out []dashboard.Problem
+func problems(list []any, items *itemCap) []dashboard.Problem {
+	out := make([]dashboard.Problem, 0, items.room(len(list)))
 	for _, e := range list {
+		if !items.take() {
+			break
+		}
 		o, ok := e.(Object)
 		if !ok {
 			continue
@@ -207,7 +274,7 @@ func problems(list []any) []dashboard.Problem {
 		f, _ := o.Get("files")
 		ae, _ := o.Get("artifactErrors")
 		out = append(out, dashboard.Problem{Level: level, Msg: msg, DepName: dep, PackageFile: file,
-			Warnings: stringList(w), Files: stringList(f), ArtifactErrors: truthy(ae)})
+			Warnings: stringList(w, items), Files: stringList(f, items), ArtifactErrors: truthy(ae)})
 	}
 	return out
 }
@@ -225,9 +292,15 @@ type branch struct {
 // name of 1 to 255 bytes valid as a Git reference, a pull request number
 // from 1 to 2147483647, a title of 1 to 1024 characters). A value that fails
 // its check is absent, with a warning.
-func branches(list []any, warn warnf) []branch {
-	var out []branch
+func branches(list []any, items *itemCap, warn warnf) []branch {
+	// Each slice of the conversion has its final capacity at once (at
+	// most the elements that the cap leaves): append of a large slice
+	// grows it by a quarter, which allocates about 5 times the slice.
+	out := make([]branch, 0, items.room(len(list)))
 	for _, e := range list {
+		if !items.take() {
+			break
+		}
 		o, ok := e.(Object)
 		if !ok {
 			warn("a report branch is not an object; ignored")
@@ -267,7 +340,13 @@ func branches(list []any, warn warnf) []branch {
 		}
 		ups, _ := o.Get("upgrades")
 		list, _ := ups.([]any)
+		if n := items.room(len(list)); n > 0 {
+			b.d.Upgrades = make([]dashboard.Upgrade, 0, n)
+		}
 		for _, u := range list {
+			if !items.take() {
+				break
+			}
 			uo, ok := u.(Object)
 			if !ok {
 				continue
@@ -288,18 +367,27 @@ func branches(list []any, warn warnf) []branch {
 // PackageFile[]>) for the dashboard deps and returns the sorted list of the
 // packageFile values without duplicates (repo.package_files). ok is false
 // when a value fails its check (at most 10000 package files of at most 4096
-// bytes each).
-func packageFiles(v any) (mf []dashboard.ManagerFiles, names []string, ok bool) {
+// bytes each). The conversion for the dashboard stops at the cap of items;
+// the list of names does not depend on the cap, and it stops after
+// MaxPackageFiles+1 names (the check then fails), so its memory is bounded
+// too.
+func packageFiles(v any, items *itemCap) (mf []dashboard.ManagerFiles, names []string, ok bool) {
 	managers, isObj := v.(Object)
 	if !isObj {
 		return nil, nil, false
 	}
 	seen := map[string]bool{}
 	ok = true
+	mf = make([]dashboard.ManagerFiles, 0, items.room(len(managers)))
 	for _, m := range managers {
+		convert := items.take()
 		list, _ := m.Value.([]any)
 		entry := dashboard.ManagerFiles{Manager: m.Key}
+		if n := items.room(len(list)); convert && n > 0 {
+			entry.Files = make([]dashboard.PackageFile, 0, n)
+		}
 		for _, e := range list {
+			convertFile := convert && items.take()
 			o, isObj := e.(Object)
 			if !isObj {
 				continue
@@ -309,23 +397,31 @@ func packageFiles(v any) (mf []dashboard.ManagerFiles, names []string, ok bool) 
 				ok = false
 				continue
 			}
-			if !seen[name] {
+			if !seen[name] && len(names) <= MaxPackageFiles {
 				seen[name] = true
 				names = append(names, name)
 			}
-			pf := dashboard.PackageFile{PackageFile: name, Deps: []dashboard.Dependency{}}
+			if !convertFile {
+				continue
+			}
 			deps, _ := o.Get("deps")
 			dl, _ := deps.([]any)
+			pf := dashboard.PackageFile{PackageFile: name, Deps: make([]dashboard.Dependency, 0, items.room(len(dl)))}
 			for _, d := range dl {
+				if !items.take() {
+					break
+				}
 				do, isObj := d.(Object)
 				if !isObj {
 					continue
 				}
-				pf.Deps = append(pf.Deps, dependency(do))
+				pf.Deps = append(pf.Deps, dependency(do, items))
 			}
 			entry.Files = append(entry.Files, pf)
 		}
-		mf = append(mf, entry)
+		if convert {
+			mf = append(mf, entry)
+		}
 	}
 	if len(names) > MaxPackageFiles {
 		ok = false
@@ -339,7 +435,7 @@ func packageFiles(v any) (mf []dashboard.ManagerFiles, names []string, ok bool) 
 
 // dependency maps one report dependency into DashboardDependency
 // (OA:L3446-L3478); an absent field stays absent.
-func dependency(o Object) dashboard.Dependency {
+func dependency(o Object, items *itemCap) dashboard.Dependency {
 	d := dashboard.Dependency{
 		Datasource: optString(o, "datasource", false), SourceURL: optString(o, "sourceUrl", true),
 		DepName: optString(o, "depName", false), PackageName: optString(o, "packageName", false),
@@ -355,7 +451,13 @@ func dependency(o Object) dashboard.Dependency {
 	}
 	ups, _ := o.Get("updates")
 	list, _ := ups.([]any)
+	if n := items.room(len(list)); n > 0 {
+		d.Updates = make([]dashboard.UpgradeJSON, 0, n)
+	}
 	for _, u := range list {
+		if !items.take() {
+			break
+		}
 		uo, ok := u.(Object)
 		if !ok {
 			continue

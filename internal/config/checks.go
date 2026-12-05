@@ -37,8 +37,8 @@ type checkInput struct {
 
 func (in *checkInput) devMode() bool { return in.cfg.Process.DevMode }
 
-// Checks are CHK-01 to CHK-26 of Spec 9.8, in order (CHK-26: Design
-// choice M3 Q-76, Q-78 until the Spec 9.8 text lands). Load runs each check
+// Checks are CHK-01 to CHK-26 of Spec 9.8, in order (CHK-26: ADR-037,
+// M3 Q-76, Q-78). Load runs each check
 // for its roles and collects all problems into one list.
 var Checks = []Check{
 	{ID: "CHK-01", Run: chk01},
