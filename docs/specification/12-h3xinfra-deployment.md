@@ -533,7 +533,7 @@ plumbline:
     replicas: 2
     resources:                                   # initial; the pilot measures them
       requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 64Mi}
-      limits: {cpu: "1", memory: 1Gi, ephemeral-storage: 512Mi}
+      limits: {cpu: "1", memory: 1536Mi, ephemeral-storage: 512Mi}  # above the sum of Section 10.2.3
     secretMounts:
       pgpass: plumbline-pgpass-api
       apiSecrets: plumbline-api-secrets

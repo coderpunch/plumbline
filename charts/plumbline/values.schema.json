@@ -100,7 +100,7 @@
             "limits": {
               "cpu": "1",
               "ephemeral-storage": "512Mi",
-              "memory": "1Gi"
+              "memory": "1536Mi"
             },
             "requests": {
               "cpu": "100m",

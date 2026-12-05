@@ -164,7 +164,8 @@ func libYearsValue(v any) bool {
 // to 2147483647, and outdated is not above total. The value is
 // stored as it is, so it must also be storable: no duplicated key at any
 // depth, no U+0000, no number that PostgreSQL numeric cannot hold (ST-14;
-// strconv.ParseFloat reads 1e-20000 as 0 without an error).
+// strconv.ParseFloat reads 1e-20000 as 0 without an error). The caller
+// first checks the limit of its JSON text (storable).
 func checkLibYears(v any) bool {
 	root, ok := v.(Object)
 	if !ok || !storable(v) {
@@ -292,15 +293,24 @@ type branch struct {
 // name of 1 to 255 bytes valid as a Git reference, a pull request number
 // from 1 to 2147483647, a title of 1 to 1024 characters). A value that fails
 // its check is absent, with a warning.
-func branches(list []any, items *itemCap, warn warnf) []branch {
+//
+// The fields of step 5 come first: each branch counts one element of
+// items, and only then the upgrades of the branches count. Thus the
+// upgrades, which only the dashboard reads, never take the elements that
+// step 5 needs. all is false when the cap left out branches; step 5 then
+// keeps the stored ignored flags (Spec 7.6 "Ingest steps", design decision,
+// ADR-037).
+func branches(list []any, items *itemCap, warn warnf) (out []branch, all bool) {
 	// Each slice of the conversion has its final capacity at once (at
 	// most the elements that the cap leaves): append of a large slice
 	// grows it by a quarter, which allocates about 5 times the slice.
-	out := make([]branch, 0, items.room(len(list)))
+	out = make([]branch, 0, items.room(len(list)))
+	taken := 0
 	for _, e := range list {
 		if !items.take() {
 			break
 		}
+		taken++
 		o, ok := e.(Object)
 		if !ok {
 			warn("a report branch is not an object; ignored")
@@ -338,6 +348,18 @@ func branches(list []any, items *itemCap, warn warnf) []branch {
 		if s, ok := o.String("prBlockedBy"); ok && len(s) <= 64 {
 			b.d.PrBlockedBy = s
 		}
+		out = append(out, b)
+	}
+	// The upgrades of the branches. out has one branch for each object
+	// of the elements that the cap took, in order.
+	i := 0
+	for _, e := range list[:taken] {
+		o, ok := e.(Object)
+		if !ok {
+			continue
+		}
+		b := &out[i]
+		i++
 		ups, _ := o.Get("upgrades")
 		list, _ := ups.([]any)
 		if n := items.room(len(list)); n > 0 {
@@ -358,9 +380,11 @@ func branches(list []any, items *itemCap, warn warnf) []branch {
 					UpdateType: optString(uo, "updateType", false)},
 			})
 		}
-		out = append(out, b)
+		if items.cut {
+			break
+		}
 	}
-	return out
+	return out, taken == len(list)
 }
 
 // packageFiles converts the report packageFiles (Record<manager,
@@ -536,7 +560,21 @@ func automergeBranches(c *Cache) (names []string, ok bool) {
 // number case; a number that fails fails the check of the whole value,
 // which then keeps the stored value or becomes NULL with a warning, so the
 // stored bytes stay the CLI value without change (C-8).
+//
+// Design decision, ADR-037: the caller first bounds the JSON text of v
+// (MarshalLimit with MaxStoredJSONBytes). The key check of an object uses a
+// sorted copy of its keys, 16 bytes for each member, and one copy at a
+// time. A member has at least 4 bytes of JSON text ("":0), so the check
+// uses at most 4 times that text (16 MiB), whatever the decode limit of the
+// entry is.
 func storable(v any) bool {
+	var keys []string
+	return storableValue(v, &keys)
+}
+
+// storableValue is storable with a buffer for the keys of an object, which
+// the objects of v use one after the other.
+func storableValue(v any, keys *[]string) bool {
 	switch t := v.(type) {
 	case string:
 		return !strings.ContainsRune(t, 0)
@@ -544,17 +582,51 @@ func storable(v any) bool {
 		return numericStorable(t)
 	case []any:
 		for _, e := range t {
-			if !storable(e) {
+			if !storableValue(e, keys) {
 				return false
 			}
 		}
 	case Object:
-		seen := make(map[string]bool, len(t))
+		if !uniqueKeys(t, keys) {
+			return false
+		}
 		for _, m := range t {
-			if seen[m.Key] || strings.ContainsRune(m.Key, 0) || !storable(m.Value) {
+			if strings.ContainsRune(m.Key, 0) || !storableValue(m.Value, keys) {
 				return false
 			}
-			seen[m.Key] = true
+		}
+	}
+	return true
+}
+
+// uniqueKeys reports whether no two members of o have one key. A small
+// object needs no memory; a larger one sorts a copy of its keys in the
+// buffer keys, which has the capacity of the largest object so far.
+func uniqueKeys(o Object, keys *[]string) bool {
+	const small = 8
+	if len(o) <= small {
+		for i := 1; i < len(o); i++ {
+			for j := range i {
+				if o[i].Key == o[j].Key {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	k := *keys
+	if cap(k) < len(o) {
+		k = make([]string, 0, len(o))
+	}
+	k = k[:0]
+	for _, m := range o {
+		k = append(k, m.Key)
+	}
+	slices.Sort(k)
+	*keys = k
+	for i := 1; i < len(k); i++ {
+		if k[i] == k[i-1] {
+			return false
 		}
 	}
 	return true

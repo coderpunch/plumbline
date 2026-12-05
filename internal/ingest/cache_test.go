@@ -6,15 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 	"unsafe"
 
 	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/coderpunch/plumbline/internal/ingest/pullreq"
 )
@@ -480,4 +483,137 @@ func TestCachePullRequestMemory(t *testing.T) {
 		t.Errorf("the decode keeps %d MiB", kept>>20)
 	}
 	runtime.KeepAlive(c)
+}
+
+// cacheEnvelope is the local repository cache file of the CLI
+// (renovate/lib/util/cache/repository/impl/base.ts:L80-L101) as
+// encoding/json reads it: the reference of envelopeFields.
+type cacheEnvelope struct {
+	Repository *string `json:"repository"`
+	Payload    *string `json:"payload"`
+}
+
+// TestEnvelopeFields checks that the envelope decode reads repository and
+// payload as encoding/json reads them into cacheEnvelope (Spec 7.6 step 1,
+// MEM-2): the case of a key, the last member of a field, null, escapes in
+// the keys and in the strings, nested values with quotes and brackets, and
+// the errors of the syntax and of the types.
+func TestEnvelopeFields(t *testing.T) {
+	for _, text := range []string{
+		`{"repository":"a/b","payload":"QUJD"}`,
+		` { "Repository" : "a/b" , "PAYLOAD" : "QU\/JD" , "x" : [ {"payload":"no"} , "]}\"" ] } `,
+		`{"payload":"x","payload":"y","repository":null}`,
+		`{"payload":"x","payload":null,"repository":"r","repository":"s"}`,
+		`{"x":{"a":[1,2,{"b":"}"}]},"repository":"😀\ud83d","payload":"\\\"\/\b\f\n\r\té"}`,
+		`{"payload":"\udc00x\ud800A"}`,
+		`{"repoſitory":"a/b"}`,
+		`null`,
+		`{}`,
+		`[1]`,
+		`"s"`,
+		`{"payload":1}`,
+		`{"repository":{"a":1}}`,
+		`{"payload":true,"payload":"x"}`,
+		`{"payload":"x"`,
+		`{"payload":"x"} {}`,
+		``,
+	} {
+		var want cacheEnvelope
+		wantErr := json.Unmarshal([]byte(text), &want)
+		repo, payload, err := envelopeFields([]byte(text))
+		if (err != nil) != (wantErr != nil) {
+			t.Errorf("%s: error %v, encoding/json %v", text, err, wantErr)
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		str := func(raw []byte) *string {
+			if raw == nil {
+				return nil
+			}
+			b, err := io.ReadAll(&jsonStringReader{s: raw})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := string(b)
+			return &s
+		}
+		for name, c := range map[string][2]*string{"repository": {str(repo), want.Repository}, "payload": {str(payload), want.Payload}} {
+			got, w := c[0], c[1]
+			if (got == nil) != (w == nil) || got != nil && *got != *w {
+				t.Errorf("%s: %s %v, encoding/json %v", text, name, got, w)
+			}
+		}
+	}
+}
+
+// TestJSONStringReader checks the stream of a JSON string against
+// encoding/json: each escape, surrogate pairs and lone surrogates, with
+// reads of one byte.
+func TestJSONStringReader(t *testing.T) {
+	var all strings.Builder
+	for i := range 128 {
+		all.WriteRune(rune(i))
+	}
+	all.WriteString("é€😀 ")
+	quoted, err := json.Marshal(all.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{string(quoted), `"é😀\ud83dA\ude00\/\\\""`, `""`, `"\ud83d"`, `"\ud83d\n"`} {
+		var want string
+		if err := json.Unmarshal([]byte(q), &want); err != nil {
+			t.Fatal(err)
+		}
+		raw := []byte(q[1 : len(q)-1])
+		for _, r := range []io.Reader{&jsonStringReader{s: raw}, iotest.OneByteReader(&jsonStringReader{s: raw})} {
+			got, err := io.ReadAll(r)
+			if err != nil || string(got) != want {
+				t.Errorf("%s: %q (%v), want %q", q, got, err, want)
+			}
+		}
+	}
+}
+
+// TestCacheEnvelopeMemory checks the memory of the decode of a stored
+// repository cache copy (Spec 7.6 step 2, MEM-2): the decode holds the
+// stored copy and the envelope, and no copy of the Base64 text, also when
+// the text has a JSON escape. Before, encoding/json made two copies of an
+// escaped payload while the envelope was live (3 times the envelope), and
+// io.ReadAll held two buffers of the envelope while it grew.
+func TestCacheEnvelopeMemory(t *testing.T) {
+	const size = 32 << 20 // depot.state.maxBytes (initial)
+	var b bytes.Buffer
+	b.WriteString(`{"repository":"` + fixtureRepo + `","payload":"\/`)
+	b.Write(bytes.Repeat([]byte("A"), size))
+	b.WriteString(`"}`)
+	envelope := b.Bytes()
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := enc.EncodeAll(envelope, nil)
+	enc.Close()
+	var derr error
+	peak, _ := heapUse(func() { _, derr = DecodeEnvelope(envelope, fixtureRepo) })
+	t.Logf("DecodeEnvelope of %d MiB: peak heap growth %d MiB", len(envelope)>>20, peak>>20)
+	if derr == nil || !strings.Contains(derr.Error(), "not Brotli") {
+		t.Fatalf("error %v", derr)
+	}
+	if peak > 8<<20 {
+		t.Errorf("the decode of the envelope grows the heap by %d MiB", peak>>20)
+	}
+	envelope = nil
+	b = bytes.Buffer{}
+	peak, _ = heapUse(func() { _, derr = DecodeCache(stored, fixtureRepo) })
+	t.Logf("DecodeCache of %d KiB: peak heap growth %d MiB", len(stored)>>10, peak>>20)
+	if derr == nil || !strings.Contains(derr.Error(), "not Brotli") {
+		t.Fatalf("error %v", derr)
+	}
+	// The envelope, and the buffers of the zstd decoder.
+	if bound := int64(size + 16<<20); peak > bound {
+		t.Errorf("the decode of the stored copy grows the heap by %d MiB, above %d MiB", peak>>20, bound>>20)
+	}
+	runtime.KeepAlive(stored)
 }

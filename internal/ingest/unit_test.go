@@ -361,13 +361,33 @@ func retained(fn func() any) int64 {
 	return int64(after.HeapAlloc) - int64(before.HeapAlloc)
 }
 
+// logScanPeak bounds the peak growth of the live heap of the scan of a
+// debug log (Spec 7.6 step 2, Spec 10.2.3): the values of one decoded line
+// (at most DecodeMaxMemory), the buffer of the line (at most maxLineBytes,
+// with room for its growth), the kept facts (MaxArtifactErrorBytes and the
+// other limits), and the garbage of the test GC (heapUse).
+const logScanPeak = DecodeMaxMemory + 2*maxLineBytes + MaxArtifactErrorBytes
+
+// scanPeak scans log with heapUse and gives the peak growth of the live
+// heap.
+func scanPeak(t *testing.T, log string) int64 {
+	t.Helper()
+	var err error
+	peak, _ := heapUse(func() { _, err = scanLog(strings.NewReader(log), false) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return peak
+}
+
 // TestScanLogFactLimits checks the limits of the facts that the ingest
 // keeps from all lines of a hostile debug log (Spec 7.6 step 2, ST-14): each
 // line decodes in its own memory limit, and the kept artifact errors
 // (MaxArtifactErrorBytes), datasource entries (maxDatasourceCounts) and
 // warnings (maxLogWarnings) have limits of their own. Before the limits, 6
 // lines of 1000000 empty artifact errors (a log of 17 MiB) kept 175 to 198
-// MiB after the scan.
+// MiB after the scan. The test measures the memory that the facts keep and
+// the peak of the heap during the scan (logScanPeak).
 func TestScanLogFactLimits(t *testing.T) {
 	var b strings.Builder
 	empties := strings.Repeat("{},", 1_000_000-1) + "{}"
@@ -375,6 +395,11 @@ func TestScanLogFactLimits(t *testing.T) {
 		fmt.Fprintf(&b, `{"msg":"artifactErrors","branch":"b%d","artifactErrors":[%s]}`+"\n", i, empties)
 	}
 	log := b.String()
+	if peak := scanPeak(t, log); peak > logScanPeak {
+		t.Errorf("the scan of a log of %d MiB grows the heap by %d MiB, above %d MiB", len(log)>>20, peak>>20, logScanPeak>>20)
+	} else {
+		t.Logf("peak heap growth %d MiB", peak>>20)
+	}
 	var f *logFacts
 	kept := retained(func() any {
 		var err error
@@ -420,7 +445,9 @@ func TestScanLogFactLimits(t *testing.T) {
 // statistics (Spec 7.6 step 2, ST-14): the counts of one datasource,
 // registry host and action add up over the lines, and the entries stop at
 // maxDatasourceCounts with a warning. Before the limit, each line added an
-// entry for each registry: 8 lines of 200000 registries kept 389 MiB.
+// entry for each registry: 8 lines of 200000 registries kept 389 MiB. The
+// test measures the memory that the facts keep and the peak of the heap
+// during the scan (logScanPeak).
 func TestScanLogDatasourceLimit(t *testing.T) {
 	var b strings.Builder
 	b.WriteString(`{"msg":"Datasource cache statistics","npm":{"https://registry.npmjs.org/":{"hit":2,"miss":1}}}` + "\n")
@@ -436,6 +463,11 @@ func TestScanLogDatasourceLimit(t *testing.T) {
 		b.WriteString("}}\n")
 	}
 	log := b.String()
+	if peak := scanPeak(t, log); peak > logScanPeak {
+		t.Errorf("the scan of a log of %d MiB grows the heap by %d MiB, above %d MiB", len(log)>>20, peak>>20, logScanPeak>>20)
+	} else {
+		t.Logf("peak heap growth %d MiB", peak>>20)
+	}
 	var f *logFacts
 	kept := retained(func() any {
 		var err error
@@ -459,6 +491,35 @@ func TestScanLogDatasourceLimit(t *testing.T) {
 	}
 	if !slices.ContainsFunc(f.warnings, func(w string) bool { return strings.Contains(w, "more than 1000 entries") }) {
 		t.Errorf("no warning for the limit of the datasource entries: %v", f.warnings)
+	}
+}
+
+// TestScanLogHTTPCacheLimit checks the hosts of HTTP cache statistics
+// (Spec 7.6 step 2, MEM-3): a line near the decode limit with 170000
+// origins keeps the first MaxHosts hosts, the counts of a host add up, and
+// the peak of the heap stays in logScanPeak. The scan adds counts only for
+// the first MaxHosts hosts; before, it made a sum and a copy of each host
+// of the line, about 14 MiB more than the decoded line at the peak.
+func TestScanLogHTTPCacheLimit(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"msg":"HTTP cache statistics"`)
+	for i := range 170_000 {
+		fmt.Fprintf(&b, `,"https://h%d.example.com":{"/a":{"hit":1}}`, i)
+	}
+	b.WriteString(`,"https://h0.example.com:8443":{"/b":{"hit":2}}}` + "\n")
+	log := b.String()
+	peak := scanPeak(t, log)
+	t.Logf("a line of %d MiB: peak heap growth %d MiB", len(log)>>20, peak>>20)
+	if peak > logScanPeak {
+		t.Errorf("the scan grows the heap by %d MiB, above %d MiB", peak>>20, logScanPeak>>20)
+	}
+	f, err := scanLog(strings.NewReader(log), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.revalidated) != MaxHosts || f.revalidated[0] != (hostCount{host: "h0.example.com", count: 3}) ||
+		f.revalidated[MaxHosts-1].host != fmt.Sprintf("h%d.example.com", MaxHosts-1) {
+		t.Errorf("%d hosts, first %+v, last %+v", len(f.revalidated), f.revalidated[0], f.revalidated[len(f.revalidated)-1])
 	}
 }
 

@@ -121,8 +121,8 @@ func TestReportBranches(t *testing.T) {
   {"branchName":"bad..name","prNo":0,"prTitle":"","result":"done"},
   {"branchName":"renovate/b","prNo":2147483648,"prTitle":7,"result":"BAD"},
   "x"]`).([]any)
-	got := branches(list, newItemCap(), warn)
-	if len(got) != 3 || got[0].name != "renovate/a" || got[0].prNo != 3 || got[0].title != "t" || got[0].result != "done" {
+	got, all := branches(list, newItemCap(), warn)
+	if !all || len(got) != 3 || got[0].name != "renovate/a" || got[0].prNo != 3 || got[0].title != "t" || got[0].result != "done" {
 		t.Fatalf("branches %+v", got)
 	}
 	if got[1].name != "" || got[1].prNo != 0 || got[1].title != "" || got[2].prNo != 0 || got[2].title != "" || got[2].result != "" {
@@ -130,6 +130,41 @@ func TestReportBranches(t *testing.T) {
 	}
 	if len(warnings) != 6 {
 		t.Errorf("warnings %v", warnings)
+	}
+}
+
+// TestReportItemsBranches checks the order of the cap of the list elements
+// for the branches (Spec 7.6 "Ingest steps", VR-01): the upgrades of the
+// branches, which only the dashboard reads, never take the elements of the
+// later branches, which step 5 reads. Before, the upgrades of the first
+// branches used up the cap, and the later branches had no pull request row
+// and lost their ignored flag. Only branches above the cap are left out;
+// all is then false, and step 5 keeps the stored ignored flags.
+func TestReportItemsBranches(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`[{"branchName":"renovate/a","upgrades":[`)
+	b.WriteString(strings.Repeat(`{"depName":"d"},`, 20))
+	b.WriteString(`{}]}`)
+	for i := range 5 {
+		fmt.Fprintf(&b, `,{"branchName":"renovate/b%d","prNo":%d,"prTitle":"t","result":"already-existed"}`, i, i+1)
+	}
+	b.WriteString(`]`)
+	list := decodeObject(t, b.String()).([]any)
+	items := &itemCap{left: 10}
+	brs, all := branches(list, items, func(string) {})
+	if !all || len(brs) != 6 || !items.cut {
+		t.Fatalf("%d branches, all %v, cut %v", len(brs), all, items.cut)
+	}
+	if last := brs[5]; last.name != "renovate/b4" || last.prNo != 5 || last.result != "already-existed" {
+		t.Errorf("the last branch %+v", last)
+	}
+	if n := len(brs[0].d.Upgrades); n != 4 {
+		t.Errorf("%d upgrades in the 4 elements that the branches leave", n)
+	}
+	items = &itemCap{left: 3}
+	brs, all = branches(list, items, func(string) {})
+	if all || len(brs) != 3 || !items.cut || brs[0].d.Upgrades != nil {
+		t.Errorf("3 elements: %d branches, all %v, cut %v", len(brs), all, items.cut)
 	}
 }
 
@@ -181,10 +216,10 @@ func TestEncodeString(t *testing.T) {
 // of the package files (repo.package_files) do not depend on the cap.
 func TestReportItems(t *testing.T) {
 	items := &itemCap{left: 5}
-	brs := branches(decodeObject(t, `[{"upgrades":[{},{},"x"]},"y",{}]`).([]any), items, func(string) {})
-	// The first branch, its 3 upgrades and "y" are 5 elements.
-	if len(brs) != 1 || len(brs[0].d.Upgrades) != 2 || !items.cut {
-		t.Errorf("branches %+v, cut %v", brs, items.cut)
+	brs, all := branches(decodeObject(t, `[{"upgrades":[{},{},"x"]},"y",{}]`).([]any), items, func(string) {})
+	// The 3 branches first, then 2 of the 3 upgrades are 5 elements.
+	if !all || len(brs) != 2 || len(brs[0].d.Upgrades) != 2 || !items.cut {
+		t.Errorf("branches %+v, all %v, cut %v", brs, all, items.cut)
 	}
 	pf := decodeObject(t, `{"npm":[{"packageFile":"p","deps":[{"updates":[{},{}]},{}]},{"packageFile":"q"}],
   "docker":[{"packageFile":"Dockerfile"}]}`)
@@ -363,6 +398,56 @@ func TestReportItemsRealistic(t *testing.T) {
 		d, _ := dashboard.Build(dashboard.Input{PackageFiles: mf, BaseBranch: "main", Limit: MaxDashboardBytes})
 		if _, fits, err := dashboard.MarshalLimit(d, MaxDashboardBytes); err != nil || fits {
 			t.Errorf("%s: %d deps give a dashboard in 4 MiB (%v)", dep, MaxReportItems-2, err)
+		}
+	}
+}
+
+// TestStorableMemory checks the memory of the key check of the values that
+// the ingest stores as they are (Spec 7.6 step 2, MEM-1): the ingest checks
+// the limit of the JSON text (MaxStoredJSONBytes) before storable, and the
+// key check uses at most 16 bytes for each member, so at most 4 times that
+// text. Before, storable made a map with room for all members of an object
+// before it read one: an object of 2^20 members "a":0 (a report of 6 MiB)
+// allocated 53 MiB, and the outer and the inner map of a nested object were
+// live at one time.
+func TestStorableMemory(t *testing.T) {
+	members := func(n int, key func(i int) string) string {
+		var b strings.Builder
+		for i := range n {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`"` + key(i) + `":0`)
+		}
+		return b.String()
+	}
+	same := func(int) string { return "a" }
+	distinct := func(i int) string { return strconv.FormatInt(int64(i), 36) }
+	// An object of 2^20 members is above the limit of the JSON text, so
+	// the ingest never runs storable on it.
+	dup := decodeObject(t, `[{`+members(1<<20, same)+`}]`)
+	if _, fits, err := MarshalLimit(dup, MaxStoredJSONBytes); fits || err != nil {
+		t.Fatalf("2^20 members fit in the limit of the JSON text (%v)", err)
+	}
+	// The most distinct members in the limit, in one object and nested.
+	const n = 450_000
+	for name, text := range map[string]string{
+		"flat":             `[{` + members(n, distinct) + `}]`,
+		"nested":           `{"x":{` + members(n/2, distinct) + `},` + members(n/2-1, func(i int) string { return "y" + distinct(i) }) + `}`,
+		"duplicate at end": `[{` + members(n-1, distinct) + `,"0":1}]`,
+	} {
+		v := decodeObject(t, text)
+		if _, fits, err := MarshalLimit(v, MaxStoredJSONBytes); !fits || err != nil {
+			t.Fatalf("%s: %d bytes are above the limit of the JSON text (%v)", name, len(text), err)
+		}
+		var ok bool
+		alloc := measure(func() { ok = storable(v) })
+		t.Logf("%s: %d KiB of JSON, storable allocates %d KiB", name, len(text)>>10, alloc>>10)
+		if want := name != "duplicate at end"; ok != want {
+			t.Errorf("%s: storable %v", name, ok)
+		}
+		if bound := uint64(16*n + 1<<20); alloc > bound {
+			t.Errorf("%s: storable allocates %d KiB, above %d KiB", name, alloc>>10, bound>>10)
 		}
 	}
 }

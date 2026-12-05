@@ -762,9 +762,62 @@ func conversionShapes(fullName string) []struct {
 	}
 }
 
-// storedShapes are reports at the report limit of 16 MiB whose entry is in
-// the decode limit, with strings of invalid UTF-8 (bytes 0xFF) in the
-// values that the ingest stores as they are. The decoder replaces each such
+// TestReportItemsPullRequests checks step 5 with the cap of the list
+// elements (Spec 7.6 "Ingest steps", VR-01): the upgrades of a branch that
+// take all of the cap leave the fields of step 5 of the later branches, so
+// a later branch with a pull request gets its row and a closed ignored row
+// of a branch with the result already-existed stays ignored. Only branches
+// above the cap are left out; the ingest then keeps the ignored flags with
+// a warning. Before, the upgrades used up the cap, the later branches had
+// no row, and the closed row lost its ignored flag.
+func TestReportItemsPullRequests(t *testing.T) {
+	head := func(fullName string) string {
+		return `{"repositories":{"` + fullName + `":{"defaultBranch":"main","branches":[`
+	}
+	const tail = `]}}}`
+	late := `{"branchName":"renovate/late","prNo":8,"prTitle":"Late","result":"done"},` +
+		`{"branchName":"renovate/closed","result":"already-existed"}`
+	for _, c := range []struct {
+		name     string
+		branches string
+		row8     bool
+		warning  string
+	}{
+		{"upgrades at the cap", `{"branchName":"renovate/big","upgrades":[` + strings.Repeat(`{},`, MaxReportItems) + `{}]},` + late,
+			true, "list elements for the dashboard"},
+		{"branches above the cap", strings.Repeat(`{},`, MaxReportItems) + `{"branchName":"renovate/other","result":"done"}`,
+			false, "the ignored flags of the pull requests stay"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newReportEnv(t, reportConfig())
+			j := e.ActiveJob(t, "coderpunch/items")
+			e.Exec(t, `INSERT INTO plumbline.pull_request (repo_id, number, title, branch, state, link, updated_in_db, ignored)
+VALUES ($1, 7, 'Closed', 'renovate/closed', 'closed', 'x', '2026-11-24T09:00:00Z', true)`, j.RepoID)
+			e.uploadReport(t, j, []byte(head(j.FullName)+c.branches+tail))
+			if err := e.g.Run(context.Background(), j.ID); err != nil {
+				t.Fatal(err)
+			}
+			prs := e.prs(t, j.RepoID)
+			if !prs[7].ignored {
+				t.Errorf("the closed row lost its ignored flag: %+v", prs[7])
+			}
+			if r, ok := prs[8]; ok != c.row8 || ok && (r.state != "open" || r.title != "Late" || r.branch != "renovate/late") {
+				t.Errorf("pull request 8 %+v (%v)", r, ok)
+			}
+			if !strings.Contains(e.logs.String(), c.warning) {
+				t.Errorf("no warning %q: %s", c.warning, e.logs)
+			}
+			if !e.truth(t, `SELECT dashboard IS NULL FROM plumbline.repo_report WHERE repo_id = $1`, j.RepoID) {
+				t.Error("the dashboard of a report above the cap is not NULL")
+			}
+		})
+	}
+}
+
+// storedShapes are reports whose entry is in the decode limit, with
+// objects of many members or, at the report limit of 16 MiB, with strings
+// of invalid UTF-8 (bytes 0xFF) in the values that the ingest stores as
+// they are. The decoder replaces each such
 // byte with U+FFFD (3 bytes), so the JSON text of the values is about 3
 // times the report text. Before MaxStoredJSONBytes, the ingest stored about
 // 48 MiB of problems or LibYears with a peak heap growth of 212 to 270 MiB.
@@ -815,6 +868,16 @@ func storedShapes(fullName string) []struct {
 				`"dependencyStatus":{"outdated":0,"total":1},"x":[`, `]}}}}`, func(int) string {
 				return `"` + ff(21840) + `"`
 			})},
+		// Objects with many members (MEM-1): above the limit of the JSON
+		// text, so the key check of storable never runs on them. Before,
+		// the key check made a map with room for all members first: 53
+		// MiB for the problems, and a peak of 79 MiB for the nested
+		// LibYears, outside the budget.
+		{"problems with many keys", "problems is above 4 MiB as JSON", false,
+			[]byte(head + `"problems":[{` + strings.Repeat(`"a":0,`, 1<<20-1) + `"a":0}]}}}`)},
+		{"nested libYearsWithStatus with many keys", "libYearsWithStatus is above 4 MiB as JSON", false,
+			[]byte(head + `"libYearsWithStatus":{"x":{` + strings.Repeat(`"a":0,`, 1<<20-1) + `"a":0},` +
+				strings.Repeat(`"a":0,`, 1<<19-2) + `"a":0}}}}`)},
 	}
 }
 

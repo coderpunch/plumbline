@@ -288,7 +288,10 @@ func (f *logFacts) httpStats(rec Object) {
 }
 
 // httpCache reads <origin>.<path>.hit of the line HTTP cache statistics
-// (stats.ts:L658-L677): the members whose key is an origin URL.
+// (stats.ts:L658-L677): the members whose key is an origin URL. Only the
+// first MaxHosts hosts are kept, so the sums hold at most MaxHosts hosts
+// whatever the line holds (Spec 7.6 step 2: the memory of the decode of
+// one debug log line).
 func (f *logFacts) httpCache(rec Object) {
 	sums := map[string]int64{}
 	var order []string
@@ -305,17 +308,23 @@ func (f *logFacts) httpCache(rec Object) {
 		if !ok {
 			continue
 		}
-		// A copy: the host is a part of the key, which can be 64 KiB.
-		host = strings.Clone(host)
 		for _, p := range paths {
 			data, _ := p.Value.(Object)
 			hv, _ := data.Get("hit")
-			if n, ok := intIn(hv, 0, MaxCount); ok {
-				if _, seen := sums[host]; !seen {
-					order = append(order, host)
-				}
-				sums[host] = min(sums[host]+n, MaxCount)
+			n, ok := intIn(hv, 0, MaxCount)
+			if !ok {
+				continue
 			}
+			if _, seen := sums[host]; !seen {
+				if len(order) == MaxHosts {
+					break
+				}
+				// A copy: the host is a part of the key, which can be
+				// 64 KiB.
+				host = strings.Clone(host)
+				order = append(order, host)
+			}
+			sums[host] = min(sums[host]+n, MaxCount)
 		}
 	}
 	for _, h := range order {

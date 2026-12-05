@@ -10,6 +10,9 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/andybalholm/brotli"
 	"github.com/jackc/pgx/v5"
@@ -60,31 +63,37 @@ func (g *Ingester) loadCache(ctx context.Context, in Input, log *slog.Logger) (*
 	return c, nil
 }
 
-// cacheEnvelope is the local repository cache file of the CLI
-// (renovate/lib/util/cache/repository/impl/base.ts:L80-L101).
-type cacheEnvelope struct {
-	Repository *string `json:"repository"`
-	Payload    *string `json:"payload"`
-}
-
 // DecodeCache decodes a stored repository cache copy (zstd of the CLI
 // envelope) of the repository fullName into the values that the ingest reads.
+//
+// Design decision, ADR-037 (Spec 7.6 step 2: the decode holds at most 2
+// copies of the size of the envelope at one time): a first pass counts the
+// bytes of the envelope without a copy, and the second pass decodes it into
+// a buffer of that size. Thus the decode holds only the stored copy and the
+// envelope, and no buffer that grows; the stored copy of the job API is one
+// zstd frame with a window of at most 8 MiB.
 func DecodeCache(stored []byte, fullName string) (*Cache, error) {
-	dec, err := zstd.NewReader(bytes.NewReader(stored), zstd.WithDecoderConcurrency(1),
+	counter, err := zstd.NewReader(bytes.NewReader(stored), zstd.WithDecoderConcurrency(1),
 		zstd.WithDecoderMaxMemory(cacheEnvelopeMaxBytes))
 	if err != nil {
 		return nil, err
 	}
-	envelope, err := io.ReadAll(io.LimitReader(dec, cacheEnvelopeMaxBytes+1))
-	// Close the decoder before the decode of the envelope: it holds the
-	// stored copy and its own buffers (Spec 7.6 step 2: the decode holds at
-	// most 2 copies of the size of the envelope at one time).
-	dec.Close()
+	n, err := io.Copy(io.Discard, io.LimitReader(counter, cacheEnvelopeMaxBytes+1))
+	counter.Close()
 	if err != nil {
 		return nil, fmt.Errorf("the stored copy does not decode: %w", err)
 	}
-	if len(envelope) > cacheEnvelopeMaxBytes {
+	if n > cacheEnvelopeMaxBytes {
 		return nil, errors.New("the envelope is above the limit")
+	}
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(cacheEnvelopeMaxBytes))
+	if err != nil {
+		return nil, err
+	}
+	envelope, err := dec.DecodeAll(stored, make([]byte, 0, n))
+	dec.Close()
+	if err != nil {
+		return nil, fmt.Errorf("the stored copy does not decode: %w", err)
 	}
 	return DecodeEnvelope(envelope, fullName)
 }
@@ -92,19 +101,21 @@ func DecodeCache(stored []byte, fullName string) (*Cache, error) {
 // DecodeEnvelope decodes the CLI envelope of the repository fullName into
 // the values that the ingest reads (Spec 7.6 step 1 and step 2). The payload
 // goes as a stream through Base64, Brotli and the strict decoder, so the
-// decode never holds the decoded JSON (up to 256 MiB) in memory.
+// decode never holds the decoded JSON (up to 256 MiB) in memory. The
+// Base64 text is read from the envelope with its JSON escapes undone as a
+// stream too (jsonStringReader), so the decode makes no copy of it.
 func DecodeEnvelope(envelope []byte, fullName string) (*Cache, error) {
-	var env cacheEnvelope
-	if err := json.Unmarshal(envelope, &env); err != nil {
+	repo, payload, err := envelopeFields(envelope)
+	if err != nil {
 		return nil, fmt.Errorf("the envelope is not a JSON object: %w", err)
 	}
-	if env.Repository == nil || !strings.EqualFold(*env.Repository, fullName) {
+	if !repoMatches(repo, fullName) {
 		return nil, errors.New("the repository of the cache is not the job repository")
 	}
-	if env.Payload == nil || *env.Payload == "" {
+	if len(payload) == 0 {
 		return nil, errors.New("the envelope has no payload")
 	}
-	b64 := &errReader{r: base64.NewDecoder(base64.StdEncoding, strings.NewReader(*env.Payload))}
+	b64 := &errReader{r: base64.NewDecoder(base64.StdEncoding, &jsonStringReader{s: payload})}
 	br := &errReader{r: brotli.NewReader(b64)}
 	c, err := decodeCachePayload(br, CachePayloadMaxBytes)
 	switch {
@@ -118,4 +129,227 @@ func DecodeEnvelope(envelope []byte, fullName string) (*Cache, error) {
 		return nil, fmt.Errorf("the payload does not decode: %w", err)
 	}
 	return c, nil
+}
+
+// envelopeFields reads the members repository and payload of the CLI
+// envelope (renovate/lib/util/cache/repository/impl/base.ts:L80-L101) as
+// encoding/json reads them into a struct with two *string fields: the
+// envelope must be valid JSON, a key matches its field without regard to
+// case, the last member of a field wins, null gives no value, and another
+// type than a string is an error. repo and payload are the texts of the
+// JSON strings in envelope, between the quotes and with their escapes, so
+// no value is copied; nil means no value.
+func envelopeFields(envelope []byte) (repo, payload []byte, err error) {
+	// The syntax and the type of the envelope: encoding/json skips the
+	// members of an empty struct without a copy.
+	var probe struct{}
+	if err := json.Unmarshal(envelope, &probe); err != nil {
+		return nil, nil, err
+	}
+	i := skipSpace(envelope, 0)
+	if envelope[i] != '{' {
+		return nil, nil, nil // null
+	}
+	i = skipSpace(envelope, i+1)
+	for envelope[i] != '}' {
+		keyEnd := skipValue(envelope, i)
+		key := envelope[i:keyEnd]
+		i = skipSpace(envelope, keyEnd)
+		i = skipSpace(envelope, i+1) // the colon
+		end := skipValue(envelope, i)
+		value := envelope[i:end]
+		if field := envelopeField(key); field != "" {
+			var text []byte
+			switch value[0] {
+			case 'n':
+			case '"':
+				text = value[1 : len(value)-1]
+			default:
+				return nil, nil, fmt.Errorf("%s is not a string", field)
+			}
+			if field == "repository" {
+				repo = text
+			} else {
+				payload = text
+			}
+		}
+		i = skipSpace(envelope, end)
+		if envelope[i] == ',' {
+			i = skipSpace(envelope, i+1)
+		}
+	}
+	return repo, payload, nil
+}
+
+// envelopeField gives the field of cacheEnvelope that the JSON string key
+// (with its quotes) names, or "". A longer key cannot name a field: each
+// of the 10 characters of "repository" takes at most 6 bytes as an escape.
+func envelopeField(key []byte) string {
+	if len(key) > 2+6*len("repository") {
+		return ""
+	}
+	var k string
+	if err := json.Unmarshal(key, &k); err != nil {
+		return ""
+	}
+	for _, f := range []string{"repository", "payload"} {
+		if strings.EqualFold(k, f) {
+			return f
+		}
+	}
+	return ""
+}
+
+// repoMatches reports whether the JSON string text repo names the
+// repository fullName without regard to case. A text of more than 12
+// bytes for each byte of fullName cannot match (a character takes at most
+// 2 escapes of 6 bytes), so a long text is not decoded.
+func repoMatches(repo []byte, fullName string) bool {
+	if repo == nil || len(repo) > 12*len(fullName) {
+		return false
+	}
+	var s string
+	q := make([]byte, 0, len(repo)+2)
+	q = append(append(append(q, '"'), repo...), '"')
+	return json.Unmarshal(q, &s) == nil && strings.EqualFold(s, fullName)
+}
+
+// skipSpace gives the index of the first byte at or after i that is not
+// JSON white space.
+func skipSpace(b []byte, i int) int {
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+		i++
+	}
+	return i
+}
+
+// skipValue gives the index after the JSON value that starts at i of the
+// valid JSON text b.
+func skipValue(b []byte, i int) int {
+	switch b[i] {
+	case '"':
+		for j := i + 1; ; j++ {
+			switch b[j] {
+			case '\\':
+				j++
+			case '"':
+				return j + 1
+			}
+		}
+	case '{', '[':
+		depth := 0
+		for j := i; ; {
+			switch b[j] {
+			case '"':
+				j = skipValue(b, j)
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return j + 1
+				}
+			}
+			j++
+		}
+	}
+	for i < len(b) && !strings.ContainsRune(",}] \t\n\r", rune(b[i])) {
+		i++
+	}
+	return i
+}
+
+// jsonStringReader reads the text of a valid JSON string (between the
+// quotes) with its escapes undone, as encoding/json gives the string, but
+// as a stream. A lone surrogate gives U+FFFD, as in encoding/json. A byte
+// that is not valid UTF-8 stays as it is; the Base64 decoder refuses it, as
+// it refuses the U+FFFD of encoding/json.
+type jsonStringReader struct {
+	s    []byte
+	pend []byte // the rest of an escaped character that did not fit
+	buf  [utf8.UTFMax]byte
+}
+
+func (r *jsonStringReader) Read(p []byte) (int, error) {
+	n := 0
+	for n < len(p) {
+		if len(r.pend) > 0 {
+			k := copy(p[n:], r.pend)
+			n += k
+			r.pend = r.pend[k:]
+			continue
+		}
+		if len(r.s) == 0 {
+			break
+		}
+		if r.s[0] != '\\' {
+			run := bytes.IndexByte(r.s, '\\')
+			if run < 0 {
+				run = len(r.s)
+			}
+			k := copy(p[n:], r.s[:run])
+			n += k
+			r.s = r.s[k:]
+			continue
+		}
+		r.pend = r.unescape()
+	}
+	if n == 0 && len(r.s) == 0 && len(r.pend) == 0 {
+		return 0, io.EOF
+	}
+	return n, nil
+}
+
+// unescape reads the escape at the start of r.s and gives its UTF-8 bytes.
+func (r *jsonStringReader) unescape() []byte {
+	c := r.s[1]
+	r.s = r.s[2:]
+	switch c {
+	case 'b':
+		c = '\b'
+	case 'f':
+		c = '\f'
+	case 'n':
+		c = '\n'
+	case 'r':
+		c = '\r'
+	case 't':
+		c = '\t'
+	case 'u':
+		ru := hex4(r.s)
+		r.s = r.s[4:]
+		if utf16.IsSurrogate(ru) {
+			ru2 := unicode.ReplacementChar
+			if len(r.s) >= 6 && r.s[0] == '\\' && r.s[1] == 'u' {
+				ru2 = hex4(r.s[2:])
+			}
+			if dec := utf16.DecodeRune(ru, ru2); dec != unicode.ReplacementChar {
+				r.s = r.s[6:]
+				ru = dec
+			} else {
+				ru = unicode.ReplacementChar
+			}
+		}
+		return utf8.AppendRune(r.buf[:0], ru)
+	}
+	r.buf[0] = c // '"', '\\' and '/'
+	return r.buf[:1]
+}
+
+// hex4 reads the 4 hex digits of a \u escape of valid JSON.
+func hex4(b []byte) rune {
+	var v rune
+	for _, c := range b[:4] {
+		switch {
+		case c >= '0' && c <= '9':
+			c -= '0'
+		case c >= 'a' && c <= 'f':
+			c = c - 'a' + 10
+		default:
+			c = c - 'A' + 10
+		}
+		v = v<<4 | rune(c)
+	}
+	return v
 }

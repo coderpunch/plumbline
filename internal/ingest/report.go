@@ -132,11 +132,11 @@ func (w *ReportWriter) Report(ctx context.Context, tx pgx.Tx, in Input) error {
 	// The list elements that the ingest converts (MaxReportItems):
 	// branches first, for step 5, then packageFiles.
 	items := newItemCap()
-	brs := branches(listOf(in.Report, "branches", warn), items, warn)
+	brs, allBranches := branches(listOf(in.Report, "branches", warn), items, warn)
 
 	// Step 5 (skipped for a dry run, Spec 7.6).
 	if !in.DryRun {
-		if err := w.pullRequests(ctx, tx, in, brs, warn); err != nil {
+		if err := w.pullRequests(ctx, tx, in, brs, allBranches, warn); err != nil {
 			return fmt.Errorf("step 5: %w", err)
 		}
 	}
@@ -181,8 +181,11 @@ func (w *ReportWriter) link(fullName string, n int64) string {
 // pullRequests is step 5 (Spec 7.6 "Pull requests"): the bot pull requests
 // of the repository cache, the report branches with a pull request, and the
 // ignored flag of the closed rows whose branch has the result
-// already-existed in this report.
-func (w *ReportWriter) pullRequests(ctx context.Context, tx pgx.Tx, in Input, brs []branch, warn warnf) error {
+// already-existed in this report. When the cap of the list elements left
+// out branches (allBranches false), the ignored flags stay: the names of
+// the other branches are not known (Spec 7.6 "Ingest steps").
+func (w *ReportWriter) pullRequests(ctx context.Context, tx pgx.Tx, in Input, brs []branch, allBranches bool,
+	warn warnf) error {
 	for _, p := range cachePullRequests(in.Cache, warn) {
 		if _, err := pullreq.Upsert(ctx, tx, pullreq.Row{RepoID: in.RepoID, Number: p.number, Title: p.title,
 			Branch: p.branch, State: p.state, CreatedAt: p.created, Link: w.link(in.FullName, p.number),
@@ -207,6 +210,11 @@ func (w *ReportWriter) pullRequests(ctx context.Context, tx pgx.Tx, in Input, br
 		if err := pullreq.InsertOpen(ctx, tx, in.RepoID, b.prNo, b.title, b.name, w.link(in.FullName, b.prNo)); err != nil {
 			return err
 		}
+	}
+	if !allBranches {
+		warn(fmt.Sprintf("the report has more than %d branches; the other branches are ignored, "+
+			"the ignored flags of the pull requests stay", MaxReportItems))
+		return nil
 	}
 	return pullreq.SetIgnored(ctx, tx, in.RepoID, existed)
 }
@@ -370,23 +378,27 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 	var problemList []any
 	if v, ok := rep.Get("problems"); !ok || v == nil {
 		problemsJSON = []byte("[]")
-	} else if list, isList := v.([]any); isList && len(list) <= MaxProblems && storable(list) {
-		b, fits, err := MarshalLimit(list, MaxStoredJSONBytes)
-		if err != nil {
-			return err
-		}
-		// Design choice: the limit of the JSON text is a check of the
-		// stored value only. The notes of the dashboard read the problems
-		// with the limits of the dashboard (MaxReportItems, the 4 MiB of
-		// MarshalLimit).
-		problemList = list
-		if fits {
-			problemsJSON = b
-		} else {
-			warn("problems is above 4 MiB as JSON and fails its check; the stored problems stay")
-		}
-	} else {
+	} else if list, isList := v.([]any); !isList || len(list) > MaxProblems {
 		warn("problems fails its check; the stored problems stay")
+	} else {
+		// The limit of the JSON text comes before storable: it bounds the
+		// memory of the key check (storable).
+		b, fits, err := MarshalLimit(list, MaxStoredJSONBytes)
+		switch {
+		case err != nil:
+			return err
+		case !fits:
+			// Design choice: the limit of the JSON text is a check of the
+			// stored value only. The notes of the dashboard read the
+			// problems with the limits of the dashboard (MaxReportItems,
+			// the 4 MiB of MarshalLimit).
+			problemList = list
+			warn("problems is above 4 MiB as JSON and fails its check; the stored problems stay")
+		case !storable(list):
+			warn("problems fails its check; the stored problems stay")
+		default:
+			problemList, problemsJSON = list, b
+		}
 	}
 
 	// repo_report.dashboard: NULL when the conversion ignored list
@@ -426,18 +438,18 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 	// check (with at most MaxStoredJSONBytes as JSON); else NULL.
 	var libyearsJSON []byte
 	if v, ok := rep.Get("libYearsWithStatus"); ok && v != nil {
-		if checkLibYears(v) {
-			b, fits, err := MarshalLimit(v, MaxStoredJSONBytes)
-			if err != nil {
-				return err
-			}
-			if fits {
-				libyearsJSON = b
-			} else {
-				warn("libYearsWithStatus is above 4 MiB as JSON and fails its check; stored as NULL")
-			}
-		} else {
+		// The limit of the JSON text comes before the check: it bounds the
+		// memory of the key check (storable).
+		b, fits, err := MarshalLimit(v, MaxStoredJSONBytes)
+		switch {
+		case err != nil:
+			return err
+		case !fits:
+			warn("libYearsWithStatus is above 4 MiB as JSON and fails its check; stored as NULL")
+		case !checkLibYears(v):
 			warn("libYearsWithStatus fails its check; stored as NULL")
+		default:
+			libyearsJSON = b
 		}
 	}
 
