@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -380,7 +381,8 @@ func TestMarshalLimit(t *testing.T) {
 // Thus the cap makes NULL only a dashboard that the limit of 4 MiB also
 // makes NULL. A dependency with only a depName is smaller; with that form,
 // a report above the cap loses a dashboard below 4 MiB (the shape "deps at
-// the cap" of conversionShapes).
+// the cap" of conversionShapes). A report with no base branch has no deps
+// in the dashboard, so its deps do not count against the cap.
 func TestReportItemsRealistic(t *testing.T) {
 	for _, dep := range []string{
 		`{"depName":"a","currentValue":"1","datasource":"go"}`,
@@ -398,6 +400,21 @@ func TestReportItemsRealistic(t *testing.T) {
 		d, _ := dashboard.Build(dashboard.Input{PackageFiles: mf, BaseBranch: "main", Limit: MaxDashboardBytes})
 		if _, fits, err := dashboard.MarshalLimit(d, MaxDashboardBytes); err != nil || fits {
 			t.Errorf("%s: %d deps give a dashboard in 4 MiB (%v)", dep, MaxReportItems-2, err)
+		}
+
+		// Without a base branch (BaseBranch ""), the dashboard has no
+		// deps, so the ingest reads only the names (a nil cap): the deps
+		// above the cap do not count, and the dashboard stays in 4 MiB
+		// (VR-NOBASE-01).
+		v = decodeObject(t, `{"gomod":[{"packageFile":"go.mod","deps":[`+
+			strings.Repeat(dep+",", MaxReportItems)+dep+`]}]}`)
+		mf, names, ok := packageFiles(v, nil)
+		if !ok || mf != nil || !slices.Equal(names, []string{"go.mod"}) {
+			t.Fatalf("%s: no base branch: ok %v, %d managers converted, names %v", dep, ok, len(mf), names)
+		}
+		d, _ = dashboard.Build(dashboard.Input{PackageFiles: mf, BaseBranch: "", Limit: MaxDashboardBytes})
+		if b, fits, err := dashboard.MarshalLimit(d, MaxDashboardBytes); err != nil || !fits || len(d.Deps) != 0 {
+			t.Errorf("%s: no base branch: a dashboard of %d bytes, fits %v, %d deps (%v)", dep, len(b), fits, len(d.Deps), err)
 		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -759,6 +760,11 @@ func conversionShapes(fullName string) []struct {
 			list(`{"branchName":"renovate/a","result":"needs-approval","prBlockedBy":"BranchAutomerge"}`, MaxReportItems) + `]` + tail)},
 		{"deps at the cap", false, []byte(head + `"packageFiles":{"npm":[{"packageFile":"a","deps":[` +
 			list(`{"depName":"a"}`, MaxReportItems-2) + `]}]}` + tail)},
+		// No defaultBranch and no repository cache: no base branch, so the
+		// dashboard has no deps and the deps do not count against the cap
+		// (VR-NOBASE-01).
+		{"deps without a base branch", false, []byte(`{"repositories":{"` + fullName + `":{` +
+			`"packageFiles":{"npm":[{"packageFile":"a","deps":[` + list(`{"depName":"a"}`, 2*MaxReportItems) + `]}]}` + tail)},
 	}
 }
 
@@ -881,12 +887,16 @@ func storedShapes(fullName string) []struct {
 	}
 }
 
+// heapUseGOGC is the GOGC of heapUse: the heap can grow by this percent of
+// the live heap before a GC cycle starts.
+const heapUseGOGC = 20
+
 // heapUse runs fn and gives the peak growth of the live heap and the
 // allocation in all. A low GOGC keeps the garbage small, so that the heap
 // shows the live values (the soft memory limit of Spec 10.2.3 does this in
 // a replica); a goroutine reads the heap every 2 ms.
 func heapUse(fn func()) (peak int64, alloc uint64) {
-	defer debug.SetGCPercent(debug.SetGCPercent(20))
+	defer debug.SetGCPercent(debug.SetGCPercent(heapUseGOGC))
 	runtime.GC()
 	var base runtime.MemStats
 	runtime.ReadMemStats(&base)
@@ -994,6 +1004,12 @@ func TestReportBomb(t *testing.T) {
 			if wantLarge := h.name == "branches at the cap"; tooLarge != wantLarge {
 				t.Errorf("dashboard above 4 MiB %v", tooLarge)
 			}
+			if h.name == "deps without a base branch" {
+				if got := e.text(t, `SELECT array_to_string(package_files, ',') || '|' || (r.dashboard->'deps')::text
+ FROM plumbline.repo JOIN plumbline.repo_report r ON r.repo_id = repo.id WHERE repo.id = $1`, j.RepoID); got != "a|{}" {
+					t.Errorf("package files and dashboard deps %q", got)
+				}
+			}
 			if e.g.reportMemUsed.Load() != 0 {
 				t.Errorf("%d bytes of the report memory budget are still reserved", e.g.reportMemUsed.Load())
 			}
@@ -1039,18 +1055,21 @@ func TestReportBomb(t *testing.T) {
 
 // TestReportBombConcurrent checks the report memory budget of a process
 // (Spec 7.6 step 2) with the task workers of a plumbline-api replica (Spec
-// 10.2.3): ingests of hostile reports of 16 MiB, of the conversion shapes
-// and of the fixture report run at the same time. The reservations never
-// pass the budget, so the decoded entries in memory stay below it; the
-// conversion of each ingest is in the cap of MaxReportItems, so the heap
-// grows by at most the budget and reportConvertHeap for each ingest that
-// converts. Each ingest finishes, the fixture report is used.
+// 10.2.3): ingests of hostile reports of 16 MiB, of the conversion shapes,
+// of reports of 16 MiB with invalid UTF-8 in problems and
+// libYearsWithStatus (storedShapes, ST-14) and of the fixture report run
+// at the same time. The reservations never pass the budget, so the decoded
+// entries in memory stay below it; the conversion of each ingest is in the
+// cap of MaxReportItems and the stored values stop at MaxStoredJSONBytes,
+// so the heap grows by at most the budget and reportConvertHeap for each
+// ingest that converts or stores. Each ingest finishes, the fixture report
+// is used.
 func TestReportBombConcurrent(t *testing.T) {
 	e := newReportEnv(t, reportConfig())
 	o := e.g.o
 	o.ReportMemoryBytes = ReportMemoryFactor * ReportMaxBytes // one entry at its limit
 	g := New(o)
-	var hostile, convert, valid []logstoretest.Job
+	var hostile, convert, stored, valid []logstoretest.Job
 	for i := range 4 {
 		j := e.ActiveJob(t, fmt.Sprintf("coderpunch/bomb%d", i))
 		h := hostileShapes()[i]
@@ -1062,15 +1081,27 @@ func TestReportBombConcurrent(t *testing.T) {
 		e.uploadReport(t, j, conversionShapes(j.FullName)[i].body)
 		convert = append(convert, j)
 	}
+	for i, name := range []string{"problems of invalid UTF-8", "libYearsWithStatus of invalid UTF-8"} {
+		j := e.ActiveJob(t, fmt.Sprintf("coderpunch/stored%d", i))
+		for _, h := range storedShapes(j.FullName) {
+			if h.name == name {
+				e.uploadReport(t, j, h.body)
+				stored = append(stored, j)
+			}
+		}
+	}
+	if len(stored) != 2 {
+		t.Fatalf("%d stored shapes", len(stored))
+	}
 	for i := range 2 {
 		j := e.ActiveJob(t, fmt.Sprintf("coderpunch/valid%d", i))
 		e.upload(t, j, logstore.KindReport, strings.ReplaceAll(string(readFixture(t, "report.json")), fixtureRepo, j.FullName))
 		valid = append(valid, j)
 	}
 	var wg sync.WaitGroup
-	errs := make(chan error, 10)
+	errs := make(chan error, len(hostile)+len(convert)+len(stored)+len(valid))
 	growth, _ := heapUse(func() {
-		for _, j := range append(append(append([]logstoretest.Job{}, hostile...), convert...), valid...) {
+		for _, j := range slices.Concat(hostile, convert, stored, valid) {
 			wg.Go(func() { errs <- g.Run(context.Background(), j.ID) })
 		}
 		wg.Wait()
@@ -1088,7 +1119,7 @@ func TestReportBombConcurrent(t *testing.T) {
 		t.Errorf("%d bytes are still reserved", g.reportMemUsed.Load())
 	}
 	t.Logf("peak heap growth %d MiB with a budget of %d MiB", growth>>20, o.ReportMemoryBytes>>20)
-	if bound := 3*o.ReportMemoryBytes + int64(len(convert))*(reportConvertHeap-ReportMemoryFactor*ReportMaxBytes); growth > bound {
+	if bound := 3*o.ReportMemoryBytes + int64(len(convert)+len(stored))*(reportConvertHeap-ReportMemoryFactor*ReportMaxBytes); growth > bound {
 		t.Errorf("the heap grew by %d MiB, above %d MiB", growth>>20, bound>>20)
 	}
 	for _, j := range hostile[:3] {
@@ -1096,9 +1127,17 @@ func TestReportBombConcurrent(t *testing.T) {
 			t.Errorf("job %s: a hostile report was used", j.FullName)
 		}
 	}
-	for _, j := range append(append([]logstoretest.Job{}, convert...), valid...) {
+	for _, j := range slices.Concat(convert, stored, valid) {
 		if !e.row(t, j).report {
 			t.Errorf("job %s: the report was not used", j.FullName)
+		}
+	}
+	// The values above MaxStoredJSONBytes are not stored: problems keeps
+	// the stored value, libYearsWithStatus is NULL.
+	for _, j := range stored {
+		if got := e.text(t, `SELECT problems::text || '|' || (libyears IS NULL)::text FROM plumbline.repo_report
+ WHERE repo_id = $1`, j.RepoID); got != "[]|true" {
+			t.Errorf("job %s: problems and libyears IS NULL: %.100s", j.FullName, got)
 		}
 	}
 }

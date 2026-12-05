@@ -60,6 +60,8 @@ const (
 // (DecodeMaxMemory). The facts that the ingest keeps from all lines have
 // limits of their own (MaxArtifactErrorBytes, maxDatasourceCounts,
 // maxLogWarnings, MaxHosts), so their memory does not grow with the log.
+// Of the line "Repository finished" they keep only strings and short
+// numbers (finishedValue).
 
 var hostRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
 
@@ -74,10 +76,40 @@ func validHost(h string) (string, bool) {
 }
 
 // finishedLine holds the fields of the line "Repository finished"
-// (renovate/lib/workers/repository/index.ts:L229-L240).
+// (renovate/lib/workers/repository/index.ts:L229-L240), as finishedValue
+// keeps them.
 type finishedLine struct {
 	status, result any
 	durationMs     any
+}
+
+// maxFinishedNumber is the longest durationMs text that the ingest keeps:
+// the text of each int64 has at most 20 bytes.
+const maxFinishedNumber = 20
+
+// invalidValue stands for a field of the line "Repository finished" that is
+// not a string or a short number. The check of the field fails on it.
+type invalidValue struct{}
+
+// finishedValue is what the ingest keeps of a field of the line "Repository
+// finished" for check: nil (absent or null), a copy of a string (at most
+// MaxStringBytes), a copy of a number of at most maxFinishedNumber bytes, or
+// invalidValue. The facts are live to the end of the ingest, so they keep
+// no decoded object, list or long number: these can take up to
+// DecodeMaxMemory (MEM-FINISHED-RETAINED).
+func finishedValue(v any) any {
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case string:
+		// A copy: the decoded string can share the memory of a longer one.
+		return strings.Clone(x)
+	case json.Number:
+		if len(x) <= maxFinishedNumber {
+			return json.Number(strings.Clone(string(x)))
+		}
+	}
+	return invalidValue{}
 }
 
 // hostCount is one entry of HTTP statistics or HTTP cache statistics.
@@ -175,7 +207,9 @@ func scanLog(r io.Reader, finishedOnly bool) (*logFacts, error) {
 }
 
 // readLine reads one line without its end. A line above maxLineBytes is
-// read to its end and dropped (tooLong).
+// read to its end and dropped (tooLong). The buffer of the line has a
+// capacity of at most maxLineBytes (appendLine), so the text of a line
+// takes at most maxLineBytes while it decodes (Spec 10.2.3).
 func readLine(br *bufio.Reader) (line []byte, tooLong bool, err error) {
 	var buf []byte
 	for {
@@ -184,7 +218,7 @@ func readLine(br *bufio.Reader) (line []byte, tooLong bool, err error) {
 			if len(buf)+len(chunk) > maxLineBytes {
 				tooLong, buf = true, nil
 			} else {
-				buf = append(buf, chunk...)
+				buf = appendLine(buf, chunk)
 			}
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
@@ -192,6 +226,18 @@ func readLine(br *bufio.Reader) (line []byte, tooLong bool, err error) {
 		}
 		return bytes.TrimRight(buf, "\r\n"), tooLong, err
 	}
+}
+
+// appendLine appends chunk to buf, with len(buf)+len(chunk) at most
+// maxLineBytes. A new buffer doubles the capacity, at most to maxLineBytes;
+// append can grow a buffer above that limit.
+func appendLine(buf, chunk []byte) []byte {
+	if n := len(buf) + len(chunk); n > cap(buf) {
+		grown := make([]byte, len(buf), min(max(2*cap(buf), n), maxLineBytes))
+		copy(grown, buf)
+		buf = grown
+	}
+	return append(buf, chunk...)
 }
 
 var targets = [][]byte{
@@ -231,7 +277,7 @@ func (f *logFacts) line(b []byte, finishedOnly bool) {
 		st, _ := rec.Get("status")
 		res, _ := rec.Get("result")
 		dur, _ := rec.Get("durationMs")
-		f.finished = &finishedLine{status: st, result: res, durationMs: dur}
+		f.finished = &finishedLine{status: finishedValue(st), result: finishedValue(res), durationMs: finishedValue(dur)}
 	case msgHTTPStats:
 		f.httpStats(rec)
 	case msgHTTPCache:
@@ -247,7 +293,10 @@ func (f *logFacts) line(b []byte, finishedOnly bool) {
 	case msgRepoConfig, msgPackageConfig:
 		if f.branchPrefix == "" {
 			cfg, _ := rec.Object("config")
-			f.branchPrefix, _ = cfg.String("branchPrefix")
+			prefix, _ := cfg.String("branchPrefix")
+			// A copy: the decoded string can share the memory of a longer
+			// one.
+			f.branchPrefix = strings.Clone(prefix)
 		}
 	}
 }

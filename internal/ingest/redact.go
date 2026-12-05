@@ -61,5 +61,12 @@ func redactCut(s string) string {
 	if maybeCut {
 		s = cutUserinfo.ReplaceAllString(s, "${1}"+redacted)
 	}
-	return cut(s)
+	if len(s) > MaxStringBytes {
+		// A copy of the exact size: the replacements can make the string
+		// up to 3 times longer (U+0000 to U+FFFD), and cut gives a part
+		// of it that keeps all of it in memory. The facts count only the
+		// cut text (MaxArtifactErrorBytes).
+		return strings.Clone(cut(s))
+	}
+	return s
 }

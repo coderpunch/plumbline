@@ -70,15 +70,21 @@ const (
 	// example deps with a depName only, can have more elements and a
 	// dashboard below 4 MiB; the dashboard is then NULL. The fixture report
 	// of 16 MiB of TestReportItemsValid has 94852 elements.
+	//
+	// A report with no base branch (no scan of the repository cache with
+	// package files and no defaultBranch, for example a dry run with no
+	// stored cache) has no deps in the dashboard (dashboard.Build), so the
+	// ingest does not convert its deps and updates, and they do not count
+	// against the cap (packageFiles with a nil cap).
 	MaxReportItems = 100000
 	MaxInt32       = 2147483647
 )
 
 // itemCap counts the list elements of the report entry that the ingest
-// converts: the elements of branches, of the upgrades of each branch, the
-// members of packageFiles, their package files, the deps of each package
-// file, the updates of each dep, and the problems with their warnings and
-// files, in all. Above MaxReportItems, the
+// converts: the elements of branches, of the upgrades of each branch, with
+// a base branch the members of packageFiles, their package files, the deps
+// of each package file and the updates of each dep, and the problems with
+// their warnings and files, in all. Above MaxReportItems, the
 // conversion ignores the elements and sets cut.
 type itemCap struct {
 	left int
@@ -394,7 +400,9 @@ func branches(list []any, items *itemCap, warn warnf) (out []branch, all bool) {
 // bytes each). The conversion for the dashboard stops at the cap of items;
 // the list of names does not depend on the cap, and it stops after
 // MaxPackageFiles+1 names (the check then fails), so its memory is bounded
-// too.
+// too. A nil items gives only the names: the report has no base branch, so
+// the dashboard has no deps (dashboard.Build) and the elements do not count
+// against the cap.
 func packageFiles(v any, items *itemCap) (mf []dashboard.ManagerFiles, names []string, ok bool) {
 	managers, isObj := v.(Object)
 	if !isObj {
@@ -402,13 +410,17 @@ func packageFiles(v any, items *itemCap) (mf []dashboard.ManagerFiles, names []s
 	}
 	seen := map[string]bool{}
 	ok = true
-	mf = make([]dashboard.ManagerFiles, 0, items.room(len(managers)))
+	if items != nil {
+		mf = make([]dashboard.ManagerFiles, 0, items.room(len(managers)))
+	}
 	for _, m := range managers {
-		convert := items.take()
+		convert := items != nil && items.take()
 		list, _ := m.Value.([]any)
 		entry := dashboard.ManagerFiles{Manager: m.Key}
-		if n := items.room(len(list)); convert && n > 0 {
-			entry.Files = make([]dashboard.PackageFile, 0, n)
+		if convert {
+			if n := items.room(len(list)); n > 0 {
+				entry.Files = make([]dashboard.PackageFile, 0, n)
+			}
 		}
 		for _, e := range list {
 			convertFile := convert && items.take()

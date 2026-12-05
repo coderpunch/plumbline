@@ -347,11 +347,18 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 		}
 	}
 
-	// repo.package_files and the deps of the dashboard.
+	// repo.package_files and the deps of the dashboard. Without a base
+	// branch the dashboard has no deps (dashboard.Build), so the ingest
+	// reads only the names, and the deps do not count against the cap of
+	// the list elements (MaxReportItems).
 	pkgNames := s.packageFiles
 	var managerFiles []dashboard.ManagerFiles
 	if v, ok := rep.Get("packageFiles"); ok {
-		mf, names, valid := packageFiles(v, items)
+		depItems := items
+		if base == "" {
+			depItems = nil
+		}
+		mf, names, valid := packageFiles(v, depItems)
 		managerFiles = mf
 		if valid {
 			pkgNames = names
