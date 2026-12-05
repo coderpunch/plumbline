@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/coderpunch/plumbline/internal/apierr"
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/model"
 )
@@ -178,7 +177,7 @@ func (h *Handler) getStatus(c *call) error {
 	if err != nil {
 		return err
 	}
-	apierr.WriteJSON(c.w, http.StatusOK, st)
+	h.writeJSON(c, http.StatusOK, st)
 	return nil
 }
 

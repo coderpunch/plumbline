@@ -42,6 +42,9 @@ env:
   # The pinned Valkey image of depot-kv: equal to the VALKEY_IMAGE line of
   # images/test/dt01_tls.sh (Section 13.1.2; test/kind/config_test.go checks it).
   PLUMBLINE_TEST_VALKEY_IMAGE: docker.io/valkey/valkey:9.0.8@sha256:80def298b278d20a574e6b68d34e244c785f4600c7902fccd5f22c55743d5420
+  # The pinned versitygw image of the s3 log store tests: equal to
+  # s3test.Image (Section 13.1.2, ADR-037; internal/logstore/s3test checks it).
+  PLUMBLINE_TEST_S3_IMAGE: docker.io/versity/versitygw:v1.11.0@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
   # A digest-pinned test tag for the renders; the value is not pulled.
   TEST_IMAGE_TAG: 0.1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 
@@ -102,6 +105,10 @@ jobs:
       # fail without Docker (Section 13.1.2, M2 Q-16).
       - name: Pull the pinned Valkey image
         run: docker pull -q "$PLUMBLINE_TEST_VALKEY_IMAGE"
+      # The s3 log store tests start the pinned versitygw image; in CI they
+      # fail without Docker (Section 13.1.2, ADR-037).
+      - name: Pull the pinned S3 test image
+        run: docker pull -q "$PLUMBLINE_TEST_S3_IMAGE"
       - name: gofmt
         run: |
           set -euo pipefail

@@ -1,5 +1,7 @@
 package platform
 
+import "time"
+
 // The Go types of the map (Spec 4.5.3), verbatim.
 
 // RepoView is the read-only data of one repository for the map.
@@ -134,9 +136,13 @@ type PullRequestEvent struct {
 	Merged       bool
 	MergeCommit  string // pull_request.merge_commit_sha; "" if not merged
 	Body         string
-	BodyFrom     *string // changes.body.from; nil if the body did not change
-	TitleChanged bool    // changes.title is present
-	Label        string  // label.name of a labeled action
+	BodyFrom     *string   // changes.body.from; nil if the body did not change
+	TitleChanged bool      // changes.title is present
+	Label        string    // label.name of a labeled action
+	Title        string    // pull_request.title
+	URL          string    // pull_request.html_url
+	CreatedAt    time.Time // pull_request.created_at
+	UpdatedAt    time.Time // pull_request.updated_at; orders two deliveries (Design choice: M3 Q-63)
 }
 
 type IssueEvent struct {

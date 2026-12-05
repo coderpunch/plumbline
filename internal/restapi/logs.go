@@ -37,14 +37,9 @@ func (h *Handler) downloadJobLogs(c *call) error {
 	// Spec 7.3.4: the path is checked first, so that the 404 of an unknown
 	// repository can carry the jobId of the only 404 schema of the
 	// operation, LogsNotFound (Spec 7.3.1 row 10, OA:L2198-L2203).
-	latest := raw == JobIDLatest
-	var id uuid.UUID
-	if !latest {
-		parsed, err := uuid.Parse(raw)
-		if err != nil || len(raw) != 36 {
-			return apierr.New(apierr.CodeInvalidParameter, "jobId must be a UUID or latest")
-		}
-		id = parsed
+	id, latest, err := parseLogJobID(raw)
+	if err != nil {
+		return err
 	}
 	repoName := c.r.URL.Query().Get("repository")
 	var ref *repoRef
@@ -52,7 +47,6 @@ func (h *Handler) downloadJobLogs(c *call) error {
 		// Spec 7.3.4: a name that no row can have (Spec 3.2.4) is an unknown
 		// repository, so the lookup finds no row and the answer is the 404
 		// below, not a 400 invalid-org-repo.
-		var err error
 		if err = h.readTx(ctx, func(tx pgx.Tx) error {
 			ref, err = lookupRepo(ctx, tx, repoName)
 			return err
@@ -67,11 +61,27 @@ func (h *Handler) downloadJobLogs(c *call) error {
 		}
 	}
 
+	if latest && ref == nil {
+		return apierr.New(apierr.CodeLatestNeedsRepository, "jobId latest needs the query parameter repository")
+	}
+	var repoID int64
+	if ref != nil {
+		repoID = ref.ID
+	}
+	return h.sendJobLog(c, id, latest, repoID)
+}
+
+// sendJobLog sends the log of the job id, or with latest the log of the
+// finished job of the repository repoID with the newest completedAt
+// (OA:L1795-L1800, U-43), in the source order of Spec 7.3.4. repoID 0
+// means no repository. With a repository, a job of another repository
+// gets 404 LogsNotFound job-not-found (EE-132). The other 404 answers are
+// LogsNotFound of Spec 7.3.4: log-not-found, log-expired (U-27) with the
+// full address of the log (Spec 3.5.3).
+func (h *Handler) sendJobLog(c *call, id uuid.UUID, latest bool, repoID int64) error {
+	ctx := c.ctx()
 	if latest {
-		if ref == nil {
-			return apierr.New(apierr.CodeLatestNeedsRepository, "jobId latest needs the query parameter repository")
-		}
-		found, err := h.logs.LatestJob(ctx, ref.ID)
+		found, err := h.logs.LatestJob(ctx, repoID)
 		if errors.Is(err, logstore.ErrJobNotFound) {
 			// Spec 7.3.4, Spec 7.11: the body is LogsNotFound, whose jobId
 			// has the schema JobId (format uuid, OA:L2846-L2856,
@@ -94,7 +104,7 @@ func (h *Handler) downloadJobLogs(c *call) error {
 		apierr.WriteLogsNotFound(c.w, apierr.CodeJobNotFound, id.String(), "")
 		return nil
 	case errors.As(err, &nf):
-		if ref != nil && nf.RepoID != ref.ID {
+		if repoID != 0 && nf.RepoID != repoID {
 			apierr.WriteLogsNotFound(c.w, apierr.CodeJobNotFound, id.String(), "")
 			return nil
 		}
@@ -108,11 +118,25 @@ func (h *Handler) downloadJobLogs(c *call) error {
 		return err
 	}
 	defer jl.Body.Close()
-	if ref != nil && jl.RepoID != ref.ID {
+	if repoID != 0 && jl.RepoID != repoID {
 		apierr.WriteLogsNotFound(c.w, apierr.CodeJobNotFound, id.String(), "")
 		return nil
 	}
 	return h.streamLog(c, jl.Body)
+}
+
+// parseLogJobID parses the path parameter jobId of the log operations: a
+// UUID or latest (OA:L1795-L1800). Any other value gets 400
+// invalid-parameter.
+func parseLogJobID(raw string) (id uuid.UUID, latest bool, err error) {
+	if raw == JobIDLatest {
+		return uuid.Nil, true, nil
+	}
+	id, err = uuid.Parse(raw)
+	if err != nil || len(raw) != 36 {
+		return uuid.Nil, false, apierr.New(apierr.CodeInvalidParameter, "jobId must be a UUID or latest")
+	}
+	return id, false, nil
 }
 
 // streamLog sends the stored lines without change (Spec 7.3.4) with the

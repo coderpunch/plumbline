@@ -84,7 +84,7 @@ func (h *Handler) getDepotStats(c *call) error {
 	if !ok {
 		return depotPartial(results)
 	}
-	apierr.WriteJSON(c.w, http.StatusOK, DepotStatsResponse{Total: total, Replicas: results})
+	h.writeJSON(c, http.StatusOK, DepotStatsResponse{Total: total, Replicas: results})
 	return nil
 }
 
@@ -213,7 +213,7 @@ func (h *Handler) purgeDepotHTTP(c *call) error {
 	if err := h.inTx(ctx, func(tx pgx.Tx) error { return h.audit(ctx, tx, c, auditOK, c.details) }); err != nil {
 		return err
 	}
-	apierr.WriteJSON(c.w, http.StatusOK, depotwire.PurgeResponse{Deleted: deleted})
+	h.writeJSON(c, http.StatusOK, depotwire.PurgeResponse{Deleted: deleted})
 	return nil
 }
 
@@ -280,7 +280,7 @@ func (h *Handler) purgeDepotKv(c *call) error {
 		if id == "" {
 			continue // the waiting task was claimed since the insert: insert again
 		}
-		apierr.WriteJSON(c.w, http.StatusAccepted, TaskIDResponse{TaskID: id})
+		h.writeJSON(c, http.StatusAccepted, TaskIDResponse{TaskID: id})
 		return nil
 	}
 	return errors.New("restapi: the depot-kv-purge task changed its state in each round")

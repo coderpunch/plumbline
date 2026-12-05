@@ -1,0 +1,37 @@
+{
+  "repoFingerprint": "generated",
+  "configFileName": "renovate.json",
+  "semanticCommits": null,
+  "revision": 13,
+  "scan": {
+    "develop": {"sha": "1111111111111111111111111111111111111111", "configHash": "c1", "packageFiles": {}},
+    "main": {"sha": "2222222222222222222222222222222222222222", "configHash": "c2",
+             "packageFiles": {"npm": [{"packageFile": "package.json", "deps": []}]}}
+  },
+  "branches": [
+    {"branchName": "renovate/patch-updates", "sha": "3333333333333333333333333333333333333333", "baseBranch": "main",
+     "automerge": true, "prNo": null, "isModified": false, "pristine": true, "result": "done", "upgrades": []},
+    {"branchName": "renovate/typescript-5.x", "sha": "4444444444444444444444444444444444444444", "baseBranch": "main",
+     "automerge": false, "prNo": 44, "isModified": false, "pristine": true, "result": "done", "upgrades": []},
+    {"branchName": "renovate/semver-7.x", "sha": "5555555555555555555555555555555555555555", "baseBranch": "main",
+     "automerge": true, "prNo": null, "isModified": false, "pristine": true, "result": "done", "upgrades": []}
+  ],
+  "platform": {
+    "github": {
+      "pullRequestsCache": {
+        "items": {
+          "39": {"number": 39, "title": "Update dependency left-pad to v2", "sourceBranch": "renovate/left-pad-2.x",
+                 "state": "merged", "createdAt": "2026-11-20T08:00:00Z", "updated_at": "2026-11-21T08:00:00Z",
+                 "node_id": "PR_39", "targetBranch": "main"},
+          "40": {"number": 40, "title": "Update dependency lodash to v4.18.1", "sourceBranch": "renovate/lodash-4.x",
+                 "state": "closed", "createdAt": "2026-11-22T08:00:00Z", "updated_at": "2026-11-23T08:00:00Z",
+                 "node_id": "PR_40", "targetBranch": "main"},
+          "41": {"number": 41, "title": "Update dependency chalk to v5", "sourceBranch": "renovate/chalk-5.x",
+                 "state": "open", "createdAt": "2026-11-24T08:00:00Z", "updated_at": "2026-11-25T08:00:00Z",
+                 "node_id": "PR_41", "targetBranch": "main"}
+        },
+        "lastModified": "2026-11-25T08:00:00Z"
+      }
+    }
+  }
+}

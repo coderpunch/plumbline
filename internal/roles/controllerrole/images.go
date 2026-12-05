@@ -89,6 +89,31 @@ func (r *RegistryImages) Supported(pool string) bool {
 	return ok && res == nil
 }
 
+// ImageResult implements dispatch.ImageResults: the result of the image
+// check of pool for its pool_state row (Spec 5.3.2 step 6, Spec 3.2.14).
+// ok is false while the pool has no result (no check yet, or the last
+// registry read failed before any result).
+func (r *RegistryImages) ImageResult(pool string) (dispatch.ImageResult, bool) {
+	ref, known := r.pools[pool]
+	if !known {
+		return dispatch.ImageResult{}, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	res, ok := r.results[pool]
+	if !ok {
+		return dispatch.ImageResult{}, false
+	}
+	out := dispatch.ImageResult{Image: ref, State: dispatch.ImageUsable}
+	if res != nil {
+		out.State = dispatch.ImageRefused
+	}
+	if _, digest, err := parseRef(ref); err == nil {
+		out.RenovateVersion = r.byDigest[digest].labels[dispatch.LabelRenovateVersion]
+	}
+	return out, true
+}
+
 // Run checks each pool image at once and reads the images whose registry
 // read failed again each ImageRecheckEvery, until ctx ends.
 func (r *RegistryImages) Run(ctx context.Context) {

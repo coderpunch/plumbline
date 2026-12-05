@@ -132,9 +132,19 @@ api:
     depotHttpAdmin: ""
     oidcClientSecret: ""
     githubOauth: ""
+    # The Secret of the S3 keys (access-key-id, secret-access-key); required
+    # with config.logStore.type: s3 (Spec 10.9.4). Only the api role mounts it.
     s3: ""
     eventsHttp: ""
   extraSecretMounts: []
+  # Host names of an extra egress rule of the plumbline-api network policy:
+  # toFQDNs on the port of config.logStore.s3.endpoint, default 443. With
+  # config.logStore.type: s3 and networkPolicies.enabled the render fails
+  # when the list is empty, or when it misses the S3 host of the inline
+  # config (the endpoint host, or s3.<region>.amazonaws.com, with the bucket
+  # in front for the virtual host style). The event sinks of M5 use the
+  # same list (Spec 10.9.4).
+  egressHosts: []
   # terminationGracePeriodSeconds of the Pods; 0 derives it from
   # config.server.shutdownGrace (ceil + 10 s, at least 30). Set it with
   # config.existingConfigMap and a shutdownGrace above 20s (Spec 9.2).

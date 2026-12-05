@@ -38,6 +38,22 @@ type HandlerFunc func(ctx context.Context, r Run) error
 // Handle implements Handler.
 func (f HandlerFunc) Handle(ctx context.Context, r Run) error { return f(ctx, r) }
 
+// FinalFailer is an optional interface of a Handler. The runner calls
+// FinalFailure once after its own write moved the task to task_history with
+// the result failed (Spec 4.10.3), on each path: the last failed attempt, a
+// Permanent error, and the claim after the last attempt whose lease expired
+// (the handler does not run again then). It runs after that write, so a task
+// that another worker completed does not call it. Its error is logged; the
+// task stays failed. The purge task writes its jobs.purge row with the
+// result failed here (Spec 8.3).
+//
+// Design choice: the hook runs after the result write, not in its
+// transaction (queue.Tasks has no transaction seam); a process that stops
+// between the two writes loses the hook.
+type FinalFailer interface {
+	FinalFailure(ctx context.Context, r Run) error
+}
+
 type permanent struct{ err error }
 
 func (p permanent) Error() string { return p.err.Error() }
@@ -258,11 +274,10 @@ func (r *Runner) execute(ctx context.Context, q queue.Tasks, f *queue.Fence, t *
 		}
 		log.Error("tasks: task failed; its lease expired after the last attempt")
 		r.count(t, string(model.TaskFailed))
+		r.finalFailure(ctx, log, r.handler(t.Action), Run{Task: t, Fence: f})
 		return nil
 	}
-	r.mu.RLock()
-	h := r.handlers[t.Action]
-	r.mu.RUnlock()
+	h := r.handler(t.Action)
 
 	start := time.Now()
 	hctx, cancel := context.WithCancelCause(ctx)
@@ -308,6 +323,7 @@ func (r *Runner) execute(ctx context.Context, q queue.Tasks, f *queue.Fence, t *
 		}
 		log.Error("tasks: task failed without a retry", "error", herr)
 		r.count(t, string(model.TaskFailed))
+		r.finalFailure(wctx, log, h, Run{Task: t, Fence: f})
 		return nil
 	}
 	final, err := q.Fail(wctx, t.ID, holder, text, r.cfg.MaxAttempts)
@@ -318,11 +334,38 @@ func (r *Runner) execute(ctx context.Context, q queue.Tasks, f *queue.Fence, t *
 		// Spec 4.10.3: after the last attempt the task moves to task_history.
 		log.Error("tasks: task failed after the last attempt", "error", herr)
 		r.count(t, string(model.TaskFailed))
+		r.finalFailure(wctx, log, h, Run{Task: t, Fence: f})
 	} else {
 		log.Warn("tasks: task attempt failed; it retries", "error", herr)
 		r.count(t, resultRetried)
 	}
 	return nil
+}
+
+func (r *Runner) handler(a model.TaskAction) Handler {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.handlers[a]
+}
+
+// finalFailure calls the FinalFailer hook of h, if it has one, after the
+// task moved to task_history with failed. A panic of the hook is an error.
+func (r *Runner) finalFailure(ctx context.Context, log *slog.Logger, h Handler, run Run) {
+	ff, ok := h.(FinalFailer)
+	if !ok {
+		return
+	}
+	err := func() (err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				err = fmt.Errorf("tasks: final failure hook of %q panicked: %v", run.Task.Action, p)
+			}
+		}()
+		return ff.FinalFailure(context.WithoutCancel(ctx), run)
+	}()
+	if err != nil {
+		log.Error("tasks: final failure hook failed", "error", err)
+	}
 }
 
 func (r *Runner) writeErr(log *slog.Logger, err error) error {

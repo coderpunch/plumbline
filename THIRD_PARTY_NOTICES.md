@@ -64,6 +64,11 @@ The directory `third_party/mend/` holds unchanged copies of these files
 | `events.md` | `docs/events.md` |
 | `LICENSE` | `LICENSE` |
 
+The contract file `api/plumbline-v1.yaml` (version 1.2.0) holds copies of
+two schemas of `openapi-enterprise.yaml`: `PostRunRepositoryInfo` and
+`PostRunPullRequestSummary`. Each copy carries the member `x-source`, which
+names the file and the schema (M3 Q-51; MIT license above).
+
 Generated code that derives from these files: the generators of Section 2.7
 and the conformance tests of Section 7.11 read only these copies. Each
 generated file keeps a source notice that names the file of
@@ -128,3 +133,16 @@ The license texts of the modules in `go.mod` come from a tool in CI: the job
 `go-licenses save` (github.com/google/go-licenses/v2 v2.0.1) over
 `./cmd/...` and `./internal/...`, and keeps the texts as the workflow
 artifact `third-party-licenses`. A release attaches that artifact.
+
+Modules that milestone M3 adds (Section 3.5.6, Section 7.6; M3 Q-58, Q-72).
+The CI job above keeps their license texts:
+
+| Module | Version | License | Used by |
+| --- | --- | --- | --- |
+| `github.com/minio/minio-go/v7` | v7.4.1 | Apache-2.0 | `internal/logstore` (the `s3` log store of the api role) |
+| `github.com/andybalholm/brotli` | v1.3.0 | MIT | `internal/ingest` (the Brotli payload of the repository cache) |
+
+The new indirect modules of `minio-go` (`klauspost/crc32`, `klauspost/cpuid/v2`,
+`minio/crc64nvme`, `minio/md5-simd`, `rs/xid`, `tinylib/msgp`, `philhofer/fwd`,
+`zeebo/xxh3`, `dustin/go-humanize`, `golang.org/x/crypto`, `gopkg.in/ini.v1`)
+are in the same report.

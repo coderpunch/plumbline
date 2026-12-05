@@ -69,10 +69,14 @@ type term struct {
 	// prune is set when rows of old checksums can exist or a check Pod of
 	// such a row ended (Spec 5.16.3, D-4); the next pass deletes them.
 	prune bool
+	// images are the image results that the term wrote into pool_state
+	// (Spec 5.3.2 step 6), by pool; each adoption clears them.
+	images map[string]dispatch.ImageResult
 }
 
 func newTerm(r *Runner, f leader.Fence, pods corelisters.PodNamespaceLister) *term {
-	return &term{r: r, f: f, pods: pods, checks: map[string]*check{}, cleanups: map[string]*cleanup{}}
+	return &term{r: r, f: f, pods: pods, checks: map[string]*check{}, cleanups: map[string]*cleanup{},
+		images: map[string]dispatch.ImageResult{}}
 }
 
 func checkName(sum string) string {
@@ -99,6 +103,11 @@ func (t *term) adopt(ctx context.Context) error {
 	}
 	var rows []row
 	err := r.fenced(ctx, t.f, func(tx pgx.Tx) error {
+		// Spec 5.16.3: the current checksum of each pool goes into
+		// pool_state before the rows are read; the rows of removed pools go.
+		if err := writePoolState(ctx, tx, r.cfg, pools); err != nil {
+			return err
+		}
 		var err error
 		if rows, err = readRows(ctx, tx, sums); err != nil {
 			return err
@@ -147,6 +156,7 @@ func (t *term) adopt(ctx context.Context) error {
 	now := time.Now()
 	t.pools, t.gen, t.prune = pools, gen, true
 	t.checks, t.others = map[string]*check{}, nil
+	t.images = map[string]dispatch.ImageResult{} // the upsert can reset an image result
 	for i := range pools {
 		p := &pools[i]
 		c := &check{pool: p.name, sum: p.sum, name: checkName(p.sum), current: true, in: p,
@@ -257,6 +267,9 @@ func (t *term) pass(ctx context.Context) error {
 		}
 	}
 	t.others = slices.DeleteFunc(t.others, func(c *check) bool { return c.phase != phaseRunning })
+	if err := t.writeImages(ctx); err != nil {
+		return err
+	}
 	if t.prune {
 		if err := t.pruneRows(ctx); err != nil {
 			if errors.Is(err, leader.ErrNotLeader) {

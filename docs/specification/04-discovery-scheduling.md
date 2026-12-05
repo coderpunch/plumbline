@@ -241,6 +241,8 @@ The GitHub calls of the server roles:
 | `DELETE /installation/token` | Job token | controller | Revoke (Section 5.5) |
 | User and permission calls | The token of the caller | api | RBAC (Section 8.4) |
 
+The adapter also builds the link of a pull request from the endpoint (`platform.LinkBuilder`). `https://api.github.com/` gives `https://github.com/<org>/<repo>/pull/<number>`. A GitHub Enterprise Server endpoint `https://<host>/api/v3/` gives `https://<host>/<org>/<repo>/pull/<number>`. The ingest and the inbox map write this link into `pull_request.link` ([Section 7.6](07-api-reporting-events.md)). (Design decision, ADR-037.)
+
 The server roles send the user agent `plumbline/<version>` on each platform call (EE-011, ADR-019). They never send `mend-renovate`. Jobs keep the default user agent of the CLI. A pool can set the CLI option `userAgent` in its Renovate admin configuration. This is the Plumbline form of the EE variable `RENOVATE_USER_AGENT` (EE-011).
 
 All GitHub calls of the server roles go through one HTTP client. It retries `429` and `5xx` answers and obeys `Retry-After`. It is a port of the prototype package `httpx` (r4 §6.1).
@@ -350,7 +352,7 @@ With `bot-token`, the job gets the token of the bot user, as in EE. It is an exp
 
 (Inference: the API paths and the field names of this subsection come from the public REST documentation of the two platforms. No file of this repository gives them. The adapter suite of M7 checks each call against a real test instance, [Section 13.2](13-testing-milestones.md).)
 
-Sources: ADR-002, ADR-008, ADR-011, ADR-013, ADR-017, ADR-019, ADR-032, ADR-034; OD-1, OD-2; r1 EE-001 to EE-011, EE-014, U-45, §4; r4 §6.1; Renovate spec Section 6.5, Renovate spec Section 6.6, Renovate spec Section 7.9; renovate/lib/modules/platform/github/readme.md:L118-L134; renovate/docs/usage/getting-started/running.md:L249-L254; prototype:internal/ghapp/ghapp.go, prototype:internal/config/config.go:L152-L193, prototype:internal/app/app.go:L208-L219, prototype:internal/httpserver/httpserver.go:L34-L47; mog:src/webhook/resolver.go:L170-L177, mog:src/webhook/bitbucket.go:L13-L25; OA:L2579-L2595; https://confluence.atlassian.com/bitbucketserver/event-payload-938025882.html and https://confluence.atlassian.com/bitbucketserver/managing-webhooks-in-bitbucket-server-938025878.html (accessed 2026-11-28); https://docs.github.com/en/rest/apps/apps, https://docs.github.com/en/rest/apps/installations, https://docs.github.com/en/rest/apps/webhooks (accessed 2026-11-28).
+Sources: ADR-002, ADR-008, ADR-011, ADR-013, ADR-017, ADR-019, ADR-032, ADR-034, ADR-037; OD-1, OD-2; r1 EE-001 to EE-011, EE-014, U-45, §4; r4 §6.1; Renovate spec Section 6.5, Renovate spec Section 6.6, Renovate spec Section 7.9; renovate/lib/modules/platform/github/readme.md:L118-L134; renovate/docs/usage/getting-started/running.md:L249-L254; prototype:internal/ghapp/ghapp.go, prototype:internal/config/config.go:L152-L193, prototype:internal/app/app.go:L208-L219, prototype:internal/httpserver/httpserver.go:L34-L47; mog:src/webhook/resolver.go:L170-L177, mog:src/webhook/bitbucket.go:L13-L25; OA:L2579-L2595; https://confluence.atlassian.com/bitbucketserver/event-payload-938025882.html and https://confluence.atlassian.com/bitbucketserver/managing-webhooks-in-bitbucket-server-938025878.html (accessed 2026-11-28); https://docs.github.com/en/rest/apps/apps, https://docs.github.com/en/rest/apps/installations, https://docs.github.com/en/rest/apps/webhooks (accessed 2026-11-28).
 
 ## 4.2 App Sync and start-up tasks
 
@@ -963,7 +965,7 @@ type Action struct {
 }
 ```
 
-`Event` holds the fields of one delivery that `Map` reads. The prototype type `Payload` is the start (prototype:internal/hook/hook.go:L242-L289). Plumbline adds the repository ID, the pull request and issue fields, `changes.title`, `changes.body` and `label.name`.
+`Event` holds the fields of one delivery that `Map` reads. The prototype type `Payload` is the start (prototype:internal/hook/hook.go:L242-L289). Plumbline adds the repository ID, the pull request and issue fields, `changes.title`, `changes.body` and `label.name`. The pull request fields include the title, the link (`html_url`) and the two times that the inbox writes into `pull_request` ([Section 7.6](07-api-reporting-events.md)). A time that is absent is the zero time. `UpdatedAt` orders two deliveries of one pull request (design decision, ADR-037).
 
 ```go
 // Event holds the fields of one delivery that Map reads.
@@ -1014,9 +1016,13 @@ type PullRequestEvent struct {
 	Merged       bool
 	MergeCommit  string // pull_request.merge_commit_sha; "" if not merged
 	Body         string
-	BodyFrom     *string // changes.body.from; nil if the body did not change
-	TitleChanged bool    // changes.title is present
-	Label        string  // label.name of a labeled action
+	BodyFrom     *string   // changes.body.from; nil if the body did not change
+	TitleChanged bool      // changes.title is present
+	Label        string    // label.name of a labeled action
+	Title        string    // pull_request.title
+	URL          string    // pull_request.html_url
+	CreatedAt    time.Time // pull_request.created_at; zero if absent
+	UpdatedAt    time.Time // pull_request.updated_at; zero if absent; orders two deliveries
 }
 
 type IssueEvent struct {
@@ -1280,7 +1286,7 @@ Notes on the Bitbucket Data Center map:
 
 (Inference: the header names and the payload fields of both maps come from the public webhook documentation of the two platforms. No file of this repository gives them. The adapter suite of M7 checks them against real payloads, [Section 13.2](13-testing-milestones.md).)
 
-Sources: ADR-004, ADR-012, ADR-013, ADR-021, ADR-026, ADR-028, ADR-029, ADR-032, ADR-034; OD-1; r1 EE-004, EE-036 to EE-043, U-03, U-42, §4; P2 §4.4; P1 §4.3; P3 §4.3; J §3.3; Renovate spec Section 2.23, Renovate spec Section 3.17, Renovate spec Section 6.5, Renovate spec Section 6.8, Renovate spec Section B.3; OA:L2744-L2748; prototype:internal/hook/hook.go, prototype:internal/hook/hook_test.go, prototype:internal/httpserver/httpserver.go:L32-L47, L155-L190, prototype:internal/config/config.go:L312-L382; mog:src/webhook/renovateCheckbox.go:L9-L59; renovate/lib/config/app-strings.ts:L6-L15; renovate/lib/config/options/index.ts:L346-L353, L2471-L2476; renovate/lib/instrumentation/types.ts:L53-L84; renovate/lib/util/cache/repository/types.ts:L68-L134; renovate/lib/modules/manager/types.ts:L138, L170-L171; https://docs.github.com/en/webhooks/webhook-events-and-payloads (25 MB cap, default `installation` events, 2048 commits for `push`, 10 branches for `status`) and https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks (2XX within 10 seconds), accessed 2026-11-28.
+Sources: ADR-004, ADR-012, ADR-013, ADR-021, ADR-026, ADR-028, ADR-029, ADR-032, ADR-034, ADR-037; OD-1; r1 EE-004, EE-036 to EE-043, U-03, U-42, §4; P2 §4.4; P1 §4.3; P3 §4.3; J §3.3; Renovate spec Section 2.23, Renovate spec Section 3.17, Renovate spec Section 6.5, Renovate spec Section 6.8, Renovate spec Section B.3; OA:L2744-L2748; prototype:internal/hook/hook.go, prototype:internal/hook/hook_test.go, prototype:internal/httpserver/httpserver.go:L32-L47, L155-L190, prototype:internal/config/config.go:L312-L382; mog:src/webhook/renovateCheckbox.go:L9-L59; renovate/lib/config/app-strings.ts:L6-L15; renovate/lib/config/options/index.ts:L346-L353, L2471-L2476; renovate/lib/instrumentation/types.ts:L53-L84; renovate/lib/util/cache/repository/types.ts:L68-L134; renovate/lib/modules/manager/types.ts:L138, L170-L171; https://docs.github.com/en/webhooks/webhook-events-and-payloads (25 MB cap, default `installation` events, 2048 commits for `push`, 10 branches for `status`) and https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks (2XX within 10 seconds), accessed 2026-11-28.
 
 ## 4.6 Job reasons and priorities
 
@@ -1423,14 +1429,14 @@ The EE `Job` and `JobInfo` objects come from the `job` row and its joins (OA:L25
 
 ### 4.7.6 Purge (EE-049, U-17)
 
-`POST /system/v1/jobs/purge` inserts one `purge` task (EE-115). The task runs in `plumbline-api` (I-07). It does these steps (U-17):
+`POST /system/v1/jobs/purge` inserts one `purge` task (EE-115). The task runs in `plumbline-api` (I-07). In the transaction of the purge, it writes the one audit row `jobs.purge` with `deleted` ([Section 8.3](08-auth-rbac-ui.md), ADR-037). It does these steps (U-17):
 
 1. Find each `pending` entry whose repository has `state = removed`, `enabled = false`, or an organization that is suspended or not enabled. Move the entry to `job_history` with outcome `purged`.
 2. Keep all `job_history` rows. Their retention is that of [Section 3.6](03-data-model.md).
 
 The purge touches only `pending` entries. It never stops an active job and never writes a history row for one (ADR-026). An active entry whose Pod does not exist belongs to the adoption step of the controller. Adoption maps it to `infra-failure` with the retry rule, at each lease take and at each resync of the Pod watch ([Section 5.10](05-execution.md)). An active job of a suspended or removed repository gets a system stop from App Sync (Section 4.3.4). [Section 3.3](03-data-model.md) gives the SQL.
 
-Sources: ADR-004, ADR-008, ADR-022, ADR-026; r1 EE-044 to EE-049, U-14, U-17; P2 §3.3, §4.6, §4.9; P1 §4.5; P3 §4.4, §4.8; r4 §2.5; OA:L165-L224, OA:L2296-L2336, OA:L2464-L2488, OA:L2554-L2626; renovate/lib/config/options/index.ts:L3901-L3910; prototype:internal/store/store.go:L8-L17, L147-L226.
+Sources: ADR-004, ADR-008, ADR-022, ADR-026, ADR-037; r1 EE-044 to EE-049, U-14, U-17; P2 §3.3, §4.6, §4.9; P1 §4.5; P3 §4.4, §4.8; r4 §2.5; OA:L165-L224, OA:L2296-L2336, OA:L2464-L2488, OA:L2554-L2626; renovate/lib/config/options/index.ts:L3901-L3910; prototype:internal/store/store.go:L8-L17, L147-L226.
 
 ## 4.8 Worker queues, assignments, declared objects and pools
 
@@ -1486,7 +1492,7 @@ The dispatcher resolves the effective queue at the claim, not at the enqueue (U-
 | A `pending` entry has the queue as its effective queue | `queue-in-use` |
 | The YAML file declares the queue (Section 4.8.4) | `declared-in-config` |
 
-Else the API deletes the queue and answers `204`.
+Else the API deletes the queue and answers `204`. The API checks the cases in the order of the table, in one transaction. The case `queue-in-use` normally does not occur after the check `queue-assigned`, because the effective queue of a `pending` entry comes from an assignment or is `main`. It stays as a guard ([Section 7.3.3](07-api-reporting-events.md); design decision, ADR-037).
 
 ### 4.8.4 Declared objects
 
@@ -1496,6 +1502,7 @@ The YAML file can declare queues and assignments (ADR-016). At start, the leader
 | --- | --- |
 | API `PATCH` or `DELETE` of a declared queue or assignment | `409` with the error code `declared-in-config` (Section 7.2) |
 | API create of a queue whose name the YAML file declares | `409` with the error code `declared-in-config` |
+| What "declared" means for these API checks | The row has `declared = true`, or the loaded YAML file declares the queue name or the assignment. Thus the API refuses the change also before the reconcile of a new YAML file (ADR-037). |
 | A declared queue leaves the YAML file | At the next start, the leader deletes it if no assignment and no `pending` entry uses it. Else it keeps it as an API-managed queue and logs a warning. |
 | A declared assignment leaves the YAML file | At the next start, the leader deletes it. |
 
@@ -1552,7 +1559,7 @@ pools:
     maxConcurrentJobs: 6
 ```
 
-Sources: ADR-004, ADR-016; r1 EE-050 to EE-057, U-21, U-22, U-24; P2 §4.7; P1 §4.6; P3 §4.6; r3 §5.9; Renovate spec Section 7.5; OA:L407-L721, OA:L2344-L2463, OA:L1902-L1918.
+Sources: ADR-004, ADR-016, ADR-037; r1 EE-050 to EE-057, U-21, U-22, U-24; P2 §4.7; P1 §4.6; P3 §4.6; r3 §5.9; Renovate spec Section 7.5; OA:L407-L721, OA:L2344-L2463, OA:L1902-L1918.
 
 ## 4.9 Dispatcher: claim order, caps, gates and fairness
 

@@ -47,7 +47,7 @@ A test counts at the level of its family. A CT, ST, DT or SP test also counts at
 | Code | Environment | Content |
 | --- | --- | --- |
 | `go` | Go unit tests | The CI of `coderpunch/plumbline`. No network, no database, no container. |
-| `pg` | Go tests with containers | PostgreSQL 18 (the major version of `plumbline-pg`), Valkey (the image of `depot-kv`), a local Kafka broker, a local S3 store and HTTP test servers. Each image has a digest pin. `PLUMBLINE_TEST_DATABASE_URL` points to the PostgreSQL container. In CI, the tests fail if it is absent ([Section 3.7](03-data-model.md)). The Valkey tests start the pinned image of `depot-kv` with `docker run` and the TLS and ACL files of [Section 6.2](06-depot.md). `PLUMBLINE_TEST_VALKEY_IMAGE` replaces the pinned Valkey image of the depot-kv tests. The default is the `VALKEY_IMAGE` pin of `images/test/dt01_tls.sh`. In CI, these tests fail without Docker; outside CI, they skip. A certificate change restarts the test Valkey, as in Section 6.2. (Design decision, ADR-036.) |
+| `pg` | Go tests with containers | PostgreSQL 18 (the major version of `plumbline-pg`), Valkey (the image of `depot-kv`), a local Kafka broker, a local S3 store and HTTP test servers. Each image has a digest pin. `PLUMBLINE_TEST_DATABASE_URL` points to the PostgreSQL container. In CI, the tests fail if it is absent ([Section 3.7](03-data-model.md)). The Valkey tests start the pinned image of `depot-kv` with `docker run` and the TLS and ACL files of [Section 6.2](06-depot.md). `PLUMBLINE_TEST_VALKEY_IMAGE` replaces the pinned Valkey image of the depot-kv tests. The default is the `VALKEY_IMAGE` pin of `images/test/dt01_tls.sh`. In CI, these tests fail without Docker; outside CI, they skip. A certificate change restarts the test Valkey, as in Section 6.2. (Design decision, ADR-036.) The local S3 store is the Apache-2.0 server `versitygw`, pinned by digest. The S3 tests start it with `docker run`, random keys and a new bucket. `PLUMBLINE_TEST_S3_IMAGE` replaces the pinned image. A Go test keeps the pin of `.github/workflows/ci.yml` equal to the pin of the test helper. The Docker rule of the Valkey tests applies. (Design decision, ADR-037.) |
 | `kind` | A kind cluster in CI | One control-plane node and three worker nodes for jobs. The worker nodes have the label `h3xinfra.io/kata-ci=true` of a Kata node. A RuntimeClass `kata-ci` with the handler `runc`, only in this test cluster. The chart `plumbline-job-namespace` of the product repository, with the admission policy and the other objects of the job namespace ([Section 10.9](10-operations.md), ADR-027). Layer 35 applies the output of the same chart on h3xinfra. A read-only fake registry for `ghcr.io`. It gives the objects of the stub job image to the image check of the controller. The fake GitHub. |
 | `img` | The image build job | The CI of `coderpunch/plumbline` builds, checks and attests the server image and the job image ([Section 10.9](10-operations.md)). It can also run the job image against local HTTP test servers, without a network to the internet (SP-10, SP-19). |
 | `tf` | The CI of `h3xinfra-private` | `terraform test` with mocked plans, `tests/terraform`, `tests/helm` and `tests/monitoring` (`promtool`). No cluster. |
@@ -75,7 +75,7 @@ The CI of `coderpunch/plumbline` also runs `promtool test rules` against the rul
 | Test OIDC provider | New. It signs ID tokens with a test key and serves its JWKS. | IT-23, ST-05 |
 | Fake Mend server | New. It answers `GET /api/mc/availability` and `GET /api/mc/json/...` and records the request headers. | UT-17, IT-25, ET-14 |
 | OSV fixture | A small file in the format of `osv-offline` | IT-24 |
-| Recorded reports and repository caches | The dry runs of the pinned CLI (Section 12.9.3), with the secrets removed | UT-13, IT-16, CT-07 |
+| Recorded reports and repository caches | The reports and debug logs of the dry runs of the pinned CLI (Section 12.9.3), with the secrets removed. A dry run writes no repository cache ([Section 6.2](06-depot.md)). Thus, until the M3 exit, the repository cache fixture is a generated file in the envelope of the pinned CLI, with a file `SOURCE` that tells how it was made. Before the M3 exit, the owner adds a recording of a normal run of a sandbox repository (report, debug log and repository cache with `pullRequestsCache`), with the secrets removed. It replaces the generated file. CT-07 checks each recording at each CLI pin. (Design decision, ADR-037.) | UT-13, IT-16, CT-07 |
 | Seeded database | Section 7.11, step 2 | CT-04, CT-05, MT-05, MT-06 |
 
 ### 13.1.4 Prototype tests and their Plumbline IDs
@@ -126,7 +126,7 @@ Each job of the CI of `coderpunch/plumbline` runs on the runner of the repositor
 
 Each CLI update runs CT-07 in CI and ET-12 on h3xinfra before the default pool changes ([Section 10.7.3](10-operations.md)).
 
-Sources: OD-1; ADR-025, ADR-027, ADR-031, ADR-035, ADR-036; design.md Part D.0; ctx (Kata hardening `vmx` off); P1 §8.3; r3 §5.8; prototype:internal/app/e2e_test.go:L1-L20, L73-L120, L271-L286; prototype:internal/dbtest/dbtest.go:L1-L83; prototype:internal/*/*_test.go (90 test functions at 9a1b608); Section 1.3, Section 1.4, Section 2.8.4, Section 3.3.8, Section 3.7, Section 7.11, Section 10.7.3, Section 10.9; Section 12.8.4.
+Sources: OD-1; ADR-025, ADR-027, ADR-031, ADR-035, ADR-036, ADR-037; design.md Part D.0; ctx (Kata hardening `vmx` off); P1 §8.3; r3 §5.8; prototype:internal/app/e2e_test.go:L1-L20, L73-L120, L271-L286; prototype:internal/dbtest/dbtest.go:L1-L83; prototype:internal/*/*_test.go (90 test functions at 9a1b608); Section 1.3, Section 1.4, Section 2.8.4, Section 3.3.8, Section 3.7, Section 7.11, Section 10.7.3, Section 10.9; Section 12.8.4.
 
 ## 13.2 Test catalogue
 
@@ -240,7 +240,7 @@ Other sections name these checks with "verify", "check in M0" or "the M1 test".
 
 | ID | Test | Method and pass condition | Env | M | Requirements |
 | --- | --- | --- | --- | --- | --- |
-| UT-01 | Configuration loader and start checks | Feed the loader good and bad YAML files and environments. Each rule CHK-01 to CHK-25 of [Section 9.8](09-configuration.md) must refuse its bad case with one problem line. Each warning of Section 9.8 must give a warning and no stop. The file format rules (YAML 1.2 booleans, duplicate keys, unknown keys) must stop the start, for example `enabled: yes`. The bad cases include CHK-10 (an exec pool that lists `main`, `all` or an undeclared queue) and CHK-15 (the Kafka keys of [Section 7.9](07-api-reporting-events.md)). | `go` | M1 | FR-PLAT-004, FR-DISC-004, FR-DISC-006, FR-CFG-001, FR-CFG-002, FR-CFG-003, FR-CFG-004, FR-CFG-005, FR-CFG-007, FR-CFG-008, FR-API-003, FR-AUTH-012, FR-UI-013, FR-SUB-005, FR-SUB-013, FR-JOBCFG-003, FR-JOBCFG-008, FR-EXEC-015, FR-RPT-015, FR-EVT-009, NFR-SEC-002, NFR-SCALE-004 |
+| UT-01 | Configuration loader and start checks | Feed the loader good and bad YAML files and environments. Each rule CHK-01 to CHK-26 of [Section 9.8](09-configuration.md) must refuse its bad case with one problem line. Each warning of Section 9.8 must give a warning and no stop. The file format rules (YAML 1.2 booleans, duplicate keys, unknown keys) must stop the start, for example `enabled: yes`. The bad cases include CHK-10 (an exec pool that lists `main`, `all` or an undeclared queue) and CHK-15 (the Kafka keys of [Section 7.9](07-api-reporting-events.md)). | `go` | M1 | FR-PLAT-004, FR-DISC-004, FR-DISC-006, FR-CFG-001, FR-CFG-002, FR-CFG-003, FR-CFG-004, FR-CFG-005, FR-CFG-007, FR-CFG-008, FR-API-003, FR-AUTH-012, FR-UI-013, FR-SUB-005, FR-SUB-013, FR-JOBCFG-003, FR-JOBCFG-008, FR-EXEC-015, FR-RPT-015, FR-EVT-009, NFR-SEC-002, NFR-SCALE-004 |
 | UT-02 | Schedulers | Check the status selection, the default crons, `off` and `always`, the time zone, the spread and the boost of 5. Use a fake clock. | `go` | M1 | FR-SCHED-001, FR-SCHED-002, FR-SCHED-003, FR-SCHED-004, FR-SCHED-005, FR-DISC-002, FR-SUB-006 |
 | UT-03 | Reasons, priorities and claim order | Check the ADR-021 table, the overrides, the queue type of each reason and the claim order of U-23. | `go` | M1 | FR-SCHED-010, FR-SCHED-011, FR-DISP-003, FR-QUEUE-010, FR-QUEUE-006 |
 | UT-04 | GitHub event map | Port the 23 hook tests of the prototype and change the expected reasons to the EE reasons. Add one case for each row of the event map of Section 4.5. | `go` | M1 | FR-HOOK-004, FR-HOOK-005, FR-HOOK-006, FR-HOOK-007, FR-HOOK-008, FR-HOOK-009, FR-HOOK-013, FR-DISC-008, FR-SCHED-009, FR-SUB-007 |
@@ -252,7 +252,7 @@ Other sections name these checks with "verify", "check in M0" or "the M1 test".
 | UT-10 | EE REST common contract | Check the `orgRepo` split at `/-/`, the cursors and the error body. Also check the timestamps, the version header, both modes and the extension fields. | `go` | M1 | FR-API-005, FR-API-006, FR-API-007, FR-API-008, FR-API-010, FR-API-011, FR-API-012 |
 | UT-11 | RBAC model | Check the GitHub and Bitbucket maps and the permission matrix of [Section 8.4](08-auth-rbac-ui.md). Check the scope rule and the bypass users. Also check the cache keys, the cache lifetimes and the list filter. | `go` | M3 | FR-AUTH-004, FR-AUTH-006, FR-AUTH-007, FR-AUTH-008, FR-AUTH-010, FR-AUTH-011 |
 | UT-12 | Server API secret and API keys | Check the length rule, the public defaults and the constant-time compare. Also check `Bearer ` with and without the prefix, and the key format and hash. | `go` | M1 | FR-AUTH-001, FR-AUTH-002, FR-AUTH-013 |
-| UT-13 | Report model | Feed recorded reports. Check the LibYears sums, the `ignored` count, `isStale` and the status counts. Check the dashboard map of the 11 lists ([Section 7.6](07-api-reporting-events.md)) and the pattern redaction of artifact errors. | `go` | M3 | FR-RPT-002, FR-RPT-004, FR-RPT-007, FR-RPT-010, FR-RPT-011, FR-RPT-012 |
+| UT-13 | Report model | Feed recorded reports. Check the LibYears sums, the `ignored` count, `isStale` and the status counts. The `isStale` cases include HOT, COLD, a scheduler of a repository rule, `off`, `always`, the fallback to ALL, a time zone with a daylight saving change, and repositories that no scheduler selects: a disabled repository, a removed repository and a repository of a suspended organization ([Section 7.4](07-api-reporting-events.md)). Check the dashboard map of the 11 lists ([Section 7.6](07-api-reporting-events.md)) and the pattern redaction of artifact errors. | `go` | M3 | FR-RPT-002, FR-RPT-004, FR-RPT-007, FR-RPT-010, FR-RPT-011, FR-RPT-012 |
 | UT-14 | GraphQL limits and filters | Check the depth limit, the cost limit, the filter rules and the cursor of each result type. | `go` | M5 | FR-PKG-005, FR-PKG-006 |
 | UT-15 | Event types and sink settings | Check the fields of each typed event, the sink values, `file://` and `base64://`, and the map of the Kafka keys. | `go` | M5 | FR-EVT-003, FR-EVT-006, FR-EVT-007, FR-EVT-009 |
 | UT-16 | `depot-http` cache core | Check the store key, the TTL classes and the negative entries. Check that a request with a credential header gets `400` `credentials-not-allowed` (ADR-030). Also check the redirect allowlist, the budgets and the single flight. | `go` | M2 | FR-DEPOT-006, FR-DEPOT-007, FR-DEPOT-008, FR-DEPOT-009, FR-DEPOT-010 |
@@ -284,7 +284,7 @@ Other sections name these checks with "verify", "check in M0" or "the M1 test".
 | IT-14 | Rate governance | Feed `GET /rate_limit` answers from the fake GitHub. Check the stale read, the hold at 10 %, the refresh, the cold-L1 rule and the content counter. | `pg` | M2 | FR-GOV-003, FR-GOV-004, FR-GOV-005, FR-GOV-006, FR-GOV-007 |
 | IT-15 | Metrics and probes of the roles | Scrape port 9090 of each role. Check the EE path `GET /metrics` with its switch on and off. | `pg` | M1 | FR-API-019, FR-API-023, FR-OPS-010, FR-UI-014, NFR-OBS-001 |
 | IT-16 | Result ingest | Feed the reports and repository caches of the pinned CLI through the ingest steps of [Section 7.6](07-api-reporting-events.md). Check the stored rows, `job_result.http_requests`, `job_result.content_created`, the aggregates, the repair task and the pull request updates. Check the derivation of `repo.effective_branch_prefix`, because the CLI report has no `branchPrefix` field (Section 7.6). | `pg` | M3 | FR-RPT-001, FR-RPT-003, FR-RPT-006 |
-| IT-17 | Log stores | Store and read logs with `postgres`, `s3` (a local S3 container) and `filesystem`. Check the key layout and the one-writer rule. | `pg` | M3 | FR-RPT-014, FR-RPT-015, FR-RPT-016 |
+| IT-17 | Log stores | Store and read logs with `postgres`, `s3` (the local S3 container of Section 13.1.2) and `filesystem`. Check the key layout, the full address, the cut at the cap, one `PutObject` for each log, the delete of the task `log-expire` (also of an orphan object of a `writing` row) and the read after a change of the type. Check the one-writer rule: two writers on one directory stay safe, and only `plumbline-api` holds a store and the S3 keys ([Section 3.5](03-data-model.md)). | `pg` | M3 | FR-RPT-014, FR-RPT-015, FR-RPT-016 |
 | IT-18 | Retention | Move the clock. Logs older than 30 days and history older than 120 days must go in every store. Other rows must stay. | `pg` | M1 | FR-RPT-017, NFR-DATA-005 |
 | IT-19 | Package index and package jobs | Index two jobs. Remove a repository. Trigger a package job. Each repository must get one `package-api-request` job. | `pg` | M5 | FR-PKG-001, FR-PKG-002, FR-PKG-007 |
 | IT-20 | Event outbox and publisher | Write state changes. Stop the publisher replica. Each event must arrive one or more times. The backlog limit and the drop counter must work. | `pg` | M5 | FR-EVT-001, FR-EVT-002, FR-EVT-004, FR-EVT-007 |
@@ -414,7 +414,7 @@ ST-01 to ST-19 are the rows with "New" of the table in [Section 11.14](11-securi
 | ST-11 | Cross-tenant Valkey access | A job user of tenant A must get `NOPERM` on a key of tenant B. | `pg` | M2 | NFR-ISO-005 |
 | ST-12 | `depot-http` refusals | Ask for a host outside the allowlist, an internal address and a redirect to a host outside the allowlist. Each must get a refusal. | `go` | M2 | FR-DEPOT-007 |
 | ST-13 | Job API scope | The token of job A must not read or write the cache of job B. An upload above the cap must get `413`. | `pg` | M1 | FR-API-022, FR-EXEC-006 |
-| ST-14 | Hostile report | Upload reports with wrong types and with data of another repository. The API must refuse them, and the stored data must not change. | `pg` | M3 | FR-RPT-001, NFR-SEC-001 |
+| ST-14 | Hostile report | Upload reports with wrong types and with data of another repository. The job API must refuse a report that is not JSON and a repository cache of another repository. The ingest must use no such data, and the stored data of the other repositories must not change. A value that fails its check must never stop the ingest transaction ([Section 7.6](07-api-reporting-events.md)). | `pg` | M3 | FR-RPT-001, NFR-SEC-001 |
 | ST-15 | Import boundary of the controller | A Go test must fail if the controller package imports the ingest or the webhook decoders. | `go` | M1 | NFR-SEC-001 |
 | ST-16 | Log redaction | A job prints its token, its Valkey password (M2, [Section 6.3](06-depot.md)) and its job API token. The stored chunks must show `**redacted**` in place of each value. The uploaded debug log and report must also show `**redacted**` for each value of the Secret key `redact` (Section 5.3.3). | `kind` | M1 | NFR-SEC-007, FR-EXEC-025 |
 | ST-17 | TLS options and job `env` names | A client setting with `rejectUnauthorized: false` or a job `env` with `NODE_TLS_REJECT_UNAUTHORIZED` must stop the start. A pool `env` or a tenant `jobEnvFile` with each converted `RENOVATE_X_*` name of [Section 9.2](09-configuration.md), for example `RENOVATE_X_MERGE_CONFIDENCE_API_BASE_URL`, must also stop the start. | `go` | M1 | FR-JOBCFG-008, FR-OPS-015 |
@@ -480,7 +480,7 @@ Other sections name a rule and say that "Section 13 gives the test". This table 
 | Dashboard map | Section 7.6 | UT-13, ET-08 | FR-RPT-007 |
 | Event sinks | [Section 7.9](07-api-reporting-events.md) | UT-15, IT-20, IT-21, XT-09 | FR-EVT-003, FR-EVT-004, FR-EVT-005 |
 | Job API | [Section 7.5](07-api-reporting-events.md) | IT-09, ST-13, KT-03 | FR-API-022, FR-EXEC-006 |
-| Start checks CHK-01 to CHK-25 | [Section 9.8](09-configuration.md) | UT-01, ST-04, ST-17 | FR-CFG-001, FR-CFG-002, NFR-SEC-002 |
+| Start checks CHK-01 to CHK-26 | [Section 9.8](09-configuration.md) | UT-01, ST-04, ST-17 | FR-CFG-001, FR-CFG-002, NFR-SEC-002 |
 | RBAC map and permission matrix | [Section 8.4](08-auth-rbac-ui.md) | UT-11, IT-22, ET-09 | FR-AUTH-004, FR-AUTH-007 |
 | Gateway token checks | [Section 8.5](08-auth-rbac-ui.md) | ST-05, IT-23, ET-10 | FR-UI-005 |
 | CSRF | [Section 8.7](08-auth-rbac-ui.md) | ST-06, IT-23 | FR-UI-015 |
@@ -1220,9 +1220,16 @@ Estimate: 5 person-weeks (4 to 6). Cumulative: approximately 15.
 
 Deliverables:
 
-- All other EE operations except the 5 package operations of M5, the worker queue API, GitHub RBAC with its caches and the Plumbline API keys.
+- All other EE operations. Only the 5 package operations of M5 stay out (rows 5, 6, 23, 24 and 25 of [Section 7.3.1](07-api-reporting-events.md)). The M3 operations include these items:
+  - the worker queue API: the 8 operations of rows 11 to 18 of Section 7.3.1
+  - the purge, the repository job operations, the reporting operations and the rate-limit operations
+  - row 19 with RBAC (row 19 with the server API secret came in M1)
+- GitHub RBAC with its caches ([Section 8.4](08-auth-rbac-ui.md)).
+- The Plumbline API keys ([Section 8.3](08-auth-rbac-ui.md)).
 - The report ingest: pull requests, dashboard lists, LibYears and aggregates.
 - The log store `s3`, the purge and the other operations of the extension API. The cancel and the job detail came in M1, and the depot operations came in M2. The live log stream comes in M4.
+
+This list gives the deliverables of M3. It does not give exclusions. The 30 operations of CT-04 are the 35 operations of OA minus the 5 package operations. (Design decision, ADR-037.)
 
 Exit criteria:
 
@@ -1295,7 +1302,7 @@ Exit criteria:
 
 Estimate: 7 person-weeks (6 to 8).
 
-Sources: design.md Part D.0; P2 §12; P1 §10.6, §12; P3 §12.1; OD-1 to OD-4; ADR-017, ADR-018, ADR-024, ADR-025, ADR-027, ADR-028, ADR-031, ADR-032; Q5, Q11, Q12; Section 2.8, Section 5.16, Section 7.4, Section 7.11, Section 10.4, Section 10.9, Section 11.7, Section 11.8, Section 12.1.3, Section 12.2.5, Section 12.5, Section 12.7, Section 12.8, Section 12.9.
+Sources: design.md Part D.0; P2 §12; P1 §10.6, §12; P3 §12.1; OD-1 to OD-4; ADR-017, ADR-018, ADR-024, ADR-025, ADR-027, ADR-028, ADR-031, ADR-032, ADR-037; Q5, Q11, Q12; Section 2.8, Section 5.16, Section 7.4, Section 7.11, Section 10.4, Section 10.9, Section 11.7, Section 11.8, Section 12.1.3, Section 12.2.5, Section 12.5, Section 12.7, Section 12.8, Section 12.9.
 
 ## 13.5 Cut-over acceptance
 

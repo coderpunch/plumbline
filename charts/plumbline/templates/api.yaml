@@ -19,6 +19,11 @@ logStore.filesystem.dir (readOnlyRootFilesystem, Spec 11.4.3): api.logStoreClaim
 {{- if and $fsStore (not $vals.logStoreClaim) }}
 {{- fail "config.logStore.type filesystem needs api.logStoreClaim: a PersistentVolumeClaim for config.logStore.filesystem.dir (Spec 3.5)" }}
 {{- end }}
+{{- /* Spec 10.9.4 (ADR-037): the type s3 needs the Secret of the S3 keys.
+Only the api Deployment mounts it (Spec 3.5.2, FR-RPT-016). */}}
+{{- if and (eq (toString ($logStore.type | default "postgres")) "s3") (not $vals.secretMounts.s3) }}
+{{- fail "config.logStore.type s3 needs api.secretMounts.s3: the Secret with the keys access-key-id and secret-access-key (Spec 10.9.4)" }}
+{{- end }}
 {{- /* With config.existingConfigMap the chart cannot read logStore: a given
 api.logStoreClaim mounts at the default directory, and the operator keeps the
 replica rule of Spec 3.5. The api role checks at start that the directory of

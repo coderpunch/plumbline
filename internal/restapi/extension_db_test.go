@@ -11,9 +11,11 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/logstore/logstoretest"
 	"github.com/coderpunch/plumbline/internal/queue"
+	"github.com/coderpunch/plumbline/internal/restapi/auth"
 )
 
 // storeLines stores lines as the stdout chunks of attempt 1 of the job,
@@ -403,5 +405,37 @@ func TestExtensionSwitchOff(t *testing.T) {
 	}
 	if n := env.Int(t, `SELECT count(*) FROM plumbline.job_cancel`); n != 0 {
 		t.Fatal("a cancel ran with the switch off")
+	}
+}
+
+// Spec 8.4 "Plumbline operations" (ADR-037, M3 critic addition C-6) and
+// Spec 8.1 order of the checks: with rbac.enabled false, a platform token
+// (here an allowlist user, who has System) gets 403 on each scoped row of
+// /plumbline/v1, before the handler reads the job or the repository: an
+// unknown jobId, a malformed jobId and a known jobId all give 403, so the
+// answer does not show which job IDs exist (M3 round 3 R3-AUTH-1).
+func TestExtensionScopedRowsPlatformTokenRBACOff(t *testing.T) {
+	e := newEnv(t)
+	run := e.ActiveJob(t, "coderpunch/running")
+	alice := auth.NewPlatformPrincipal(&auth.PlatformUser{ID: 9, Login: "alice"}, "gho_x", true, nil)
+	unknown := "00000000-0000-4000-8000-000000000000"
+	for _, mode := range []string{"strict", "ee"} {
+		h := e.as(mode, alice, nil, func(cfg *config.Config) { cfg.RBAC.Enabled = false })
+		for _, tc := range []struct{ method, path string }{
+			{"GET", "/plumbline/v1/jobs/" + unknown},
+			{"POST", "/plumbline/v1/jobs/" + unknown + "/cancel"},
+			{"GET", "/plumbline/v1/jobs/not-a-uuid"},
+			{"GET", "/plumbline/v1/jobs/" + run.ID.String()},
+			{"POST", "/plumbline/v1/jobs/" + run.ID.String() + "/cancel"},
+			{"GET", "/plumbline/v1/repos/coderpunch/no-such-repo/-/post-run"},
+			{"GET", "/plumbline/v1/repos/coderpunch/running/-/post-run"},
+		} {
+			if w := do(h, tc.method, tc.path, "", authBearer); w.Code != 403 {
+				t.Fatalf("%s %s %s: %d %s, want 403", mode, tc.method, tc.path, w.Code, w.Body.String())
+			}
+		}
+	}
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.job_cancel`); n != 0 {
+		t.Fatal("a cancel ran for a platform token with RBAC off")
 	}
 }

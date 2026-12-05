@@ -37,7 +37,8 @@ type checkInput struct {
 
 func (in *checkInput) devMode() bool { return in.cfg.Process.DevMode }
 
-// Checks are CHK-01 to CHK-25 of Spec 9.8, in order. Load runs each check
+// Checks are CHK-01 to CHK-26 of Spec 9.8, in order (CHK-26: Design
+// choice M3 Q-76, Q-78 until the Spec 9.8 text lands). Load runs each check
 // for its roles and collects all problems into one list.
 var Checks = []Check{
 	{ID: "CHK-01", Run: chk01},
@@ -65,6 +66,7 @@ var Checks = []Check{
 	{ID: "CHK-23", Run: chk23},
 	{ID: "CHK-24", Run: chk24},
 	{ID: "CHK-25", Run: chk25},
+	{ID: "CHK-26", Roles: []Role{RoleAPI, RoleCheck}, Run: chk26},
 }
 
 func (l *loader) runChecks() {
@@ -174,9 +176,15 @@ func roleSecretFiles(c *Config, role Role) []secretFile {
 		if c.Depot.HTTP.Enabled {
 			add("depot.http.adminTokenFile", c.Depot.HTTP.AdminTokenFile)
 		}
-		if c.LogStore.Type == "s3" {
-			add("logStore.s3.accessKeyIdFile", c.LogStore.S3.AccessKeyIDFile)
-			add("logStore.s3.secretAccessKeyFile", c.LogStore.S3.SecretAccessKeyFile)
+		// Design choice: M3 Q-75. The api role builds the s3 store and reads
+		// the S3 key files whenever logStore.s3.url is set, so that old logs
+		// stay readable after a change of logStore.type. The files are
+		// required for type s3 and optional otherwise.
+		if c.LogStore.S3.URL != "" {
+			optional := c.LogStore.Type != "s3"
+			out = append(out,
+				secretFile{key: "logStore.s3.accessKeyIdFile", path: c.LogStore.S3.AccessKeyIDFile, optional: optional},
+				secretFile{key: "logStore.s3.secretAccessKeyFile", path: c.LogStore.S3.SecretAccessKeyFile, optional: optional})
 		}
 		if contains(c.Events.Sinks, "http") {
 			add("events.http.hmacSecretFile", c.Events.HTTP.HMACSecretFile)

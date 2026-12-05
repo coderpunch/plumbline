@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"regexp"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -48,8 +49,14 @@ var cutUserinfo = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@'"]*$`)
 //
 // Design choice: a string of that length that the decoder did not cut is
 // treated the same; it loses at most the host of a URL at its end.
+//
+// Design choice: U+0000 becomes U+FFFD, because PostgreSQL refuses U+0000
+// in jsonb (Spec 7.6 "Ingest steps": a value that fails its check never
+// stops the transaction; ST-14). The value is a redacted copy, not the CLI
+// value, so the replacement changes no stored CLI value.
 func redactCut(s string) string {
 	maybeCut := len(s) >= MaxStringBytes-(utf8.UTFMax-1)
+	s = strings.ReplaceAll(s, "\x00", "\uFFFD")
 	s = Redact(s)
 	if maybeCut {
 		s = cutUserinfo.ReplaceAllString(s, "${1}"+redacted)

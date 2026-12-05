@@ -310,3 +310,81 @@ func counter(t *testing.T, v *prometheus.CounterVec, labels ...string) float64 {
 	}
 	return m.GetCounter().GetValue()
 }
+
+// TestM3Actions: M3 (Spec 13.4.5) adds rollup-repair to the M2 actions; the
+// controller passes them as Required (M3 plan Section 2.2).
+func TestM3Actions(t *testing.T) {
+	if len(M3Actions) != len(M2Actions)+1 || M3Actions[len(M3Actions)-1] != model.TaskRollupRepair ||
+		slices.Contains(M2Actions, model.TaskRollupRepair) {
+		t.Fatalf("M3Actions %v", M3Actions)
+	}
+	if _, err := New(Config{Executor: model.ExecutorController, Holder: "pod/0123456789abcdef", Required: M3Actions}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// finalHandler is a Handler with the optional FinalFailer hook.
+type finalHandler struct {
+	err   error
+	calls int
+	final []Run
+}
+
+func (h *finalHandler) Handle(context.Context, Run) error { h.calls++; return h.err }
+
+func (h *finalHandler) FinalFailure(_ context.Context, r Run) error {
+	h.final = append(h.final, r)
+	return errors.New("hook error is logged only")
+}
+
+// TestRunnerFinalFailureHook: Spec 4.10.3 (final failure) and Spec 8.3
+// jobs.purge ("The task writes a `failed` row only at its final failure").
+// The runner calls FinalFailure once after its write moved the task to
+// task_history with failed, on each path: the last failed attempt, a
+// Permanent error, and the claim after the last attempt whose lease expired
+// (the handler does not run then). A retried attempt and a success do not
+// call it; an error of the hook does not change the result.
+func TestRunnerFinalFailureHook(t *testing.T) {
+	ctx := context.Background()
+	boom := errors.New("boom")
+	cases := map[string]struct {
+		err          error
+		attempts     int // attempts before the claim of the test
+		wantResult   string
+		wantFinal    int
+		wantHandle   int
+		wantAttempts int
+	}{
+		"success":                 {err: nil, wantResult: "success", wantHandle: 1},
+		"first failure retries":   {err: boom, wantResult: "", wantHandle: 1},
+		"last attempt fails":      {err: boom, attempts: queue.TaskMaxAttempts - 1, wantResult: "failed", wantFinal: 1, wantHandle: 1, wantAttempts: queue.TaskMaxAttempts},
+		"permanent error":         {err: Permanent(boom), wantResult: "failed", wantFinal: 1, wantHandle: 1, wantAttempts: 1},
+		"lease expired after max": {err: nil, attempts: queue.TaskMaxAttempts, wantResult: "failed", wantFinal: 1, wantAttempts: queue.TaskMaxAttempts + 1},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newRunner(t, model.ExecutorAPI, nil)
+			h := &finalHandler{err: c.err}
+			if err := r.Register(model.TaskPurge, h); err != nil {
+				t.Fatal(err)
+			}
+			tk := task("t", model.TaskPurge)
+			tk.Attempts = c.attempts
+			q := newFake(tk)
+			// The fake counts Fail calls per id: the earlier failed attempts.
+			if c.err != nil && c.attempts > 0 {
+				q.failed["t"] = c.attempts
+			}
+			if ran, err := r.RunOnce(ctx, q, nil); !ran || err != nil {
+				t.Fatalf("RunOnce = %v, %v", ran, err)
+			}
+			if q.completed["t"] != c.wantResult || h.calls != c.wantHandle || len(h.final) != c.wantFinal {
+				t.Fatalf("result %q, %d handle calls, %d final calls; want %q, %d, %d",
+					q.completed["t"], h.calls, len(h.final), c.wantResult, c.wantHandle, c.wantFinal)
+			}
+			if c.wantFinal == 1 && (h.final[0].Task == nil || h.final[0].Task.ID != "t" || h.final[0].Task.Attempts != c.wantAttempts) {
+				t.Fatalf("FinalFailure run %+v", h.final[0].Task)
+			}
+		})
+	}
+}

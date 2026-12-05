@@ -131,6 +131,36 @@ func TestBodyLimitAllRoutes(t *testing.T) {
 		{opDepotKVPurge, "POST", "/plumbline/v1/depot/kv/purge", true},
 		{opRollbackRC, "POST", "/plumbline/v1/repos/coderpunch/pending/-/repo-cache/rollback", true},
 		{opDeleteRC, "DELETE", "/plumbline/v1/repos/coderpunch/pending/-/repo-cache", true},
+		// The M3 routes (Spec 7.3.1 rows 3, 11 to 18, 20 to 22 and 26 to 35;
+		// Spec 7.4).
+		{"purgeFailedJobs", "POST", "/system/v1/jobs/purge", false},
+		{"listWorkerQueues", "GET", "/system/v1/queues", false},
+		{"createWorkerQueue", "POST", "/system/v1/queues", false},
+		{"updateWorkerQueue", "PATCH", "/system/v1/queues/batch", false},
+		{"deleteWorkerQueue", "DELETE", "/system/v1/queues/batch", false},
+		{"assignOrgQueue", "PATCH", "/system/v1/orgs/coderpunch/queue", false},
+		{"clearOrgQueue", "DELETE", "/system/v1/orgs/coderpunch/queue", false},
+		{"assignRepoQueue", "PATCH", "/system/v1/repos/coderpunch/pending/queue", false},
+		{"clearRepoQueue", "DELETE", "/system/v1/repos/coderpunch/pending/queue", false},
+		{"downloadJobLogsPublic", "GET", "/api/v1/repos/coderpunch/running/-/jobs/" + run.ID.String(), false},
+		{"getRepoJobs", "GET", "/api/v1/repos/coderpunch/pending/-/jobs", false},
+		{"repoLibYears", "GET", "/api/v1/repos/coderpunch/pending/-/libyears", false},
+		{"getPullRequests", "GET", "/api/v1/repos/coderpunch/pending/-/pulls", false},
+		{"getRepositoryDashboard", "GET", "/api/v1/repos/coderpunch/pending/-/dashboard", false},
+		{"getRepositoryStats", "GET", "/api/v1/repos/coderpunch/pending", false},
+		{"getOrgs", "GET", "/api/v1/orgs", false},
+		{"systemLibYears", "GET", "/api/v1/orgs/-/libyears", false},
+		{"getOrgRateLimitSnapshots", "GET", "/api/v1/orgs/-/rate-limit", false},
+		{"getOrgStats", "GET", "/api/v1/orgs/coderpunch", false},
+		{"orgLibYears", "GET", "/api/v1/orgs/coderpunch/-/libyears", false},
+		{"getOrgRateLimitSnapshot", "GET", "/api/v1/orgs/coderpunch/-/rate-limit", false},
+		{"getOrgRepos", "GET", "/api/v1/orgs/coderpunch/-/repos", false},
+		{opPostRun, "GET", "/plumbline/v1/repos/coderpunch/pending/-/post-run", true},
+		{opListPools, "GET", "/plumbline/v1/pools", true},
+		{opListAPIKeys, "GET", "/plumbline/v1/api-keys", true},
+		{opCreateAPIKey, "POST", "/plumbline/v1/api-keys", true},
+		{opRevokeAPIKey, "DELETE", "/plumbline/v1/api-keys/0123456789abcdef", true},
+		{opListAudit, "GET", "/plumbline/v1/audit", true},
 	}
 	covered := map[string]bool{}
 	for _, tc := range cases {
@@ -156,8 +186,11 @@ func TestBodyLimitAllRoutes(t *testing.T) {
 			}
 		}
 	}
-	if n := e.Int(t, `SELECT count(*) FROM plumbline.task WHERE action IN ('app-sync', 'depot-kv-purge')`); n != 0 {
-		t.Fatalf("%d app-sync or depot-kv-purge tasks after refused requests", n)
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.task WHERE action IN ('app-sync', 'depot-kv-purge', 'purge')`); n != 0 {
+		t.Fatalf("%d app-sync, depot-kv-purge or purge tasks after refused requests", n)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.worker_queue`); n != 1 {
+		t.Fatalf("%d worker queues after refused requests, want main only", n)
 	}
 	if n := e.Int(t, `SELECT count(*) FROM plumbline.job_cancel`); n != 0 {
 		t.Fatalf("%d cancel rows after refused requests", n)
@@ -190,6 +223,9 @@ func TestEnqueueRepoJob(t *testing.T) {
 	_ = orgRemoved
 	orgSusp, _ := e.Repo(t, "susp/repo")
 	e.Exec(t, `UPDATE plumbline.org SET suspended = true WHERE id = $1`, orgSusp)
+	// Spec 7.3.2 rule 2, Spec 4.7.2: an enqueue needs enabled = true.
+	_, disabled := e.Repo(t, "coderpunch/disabled")
+	e.Exec(t, `UPDATE plumbline.repo SET enabled = false, disabled_reason = 'filter' WHERE id = $1`, disabled)
 
 	const path = "/system/v1/jobs/add"
 	bad := []struct {
@@ -203,6 +239,9 @@ func TestEnqueueRepoJob(t *testing.T) {
 		{"unknown field", `{"repository":"coderpunch/h3xinfra","x":1}`, 400, "invalid-body", ""},
 		{"not JSON", `{"repository":`, 400, "invalid-body", ""},
 		{"wrong type", `{"repository":"coderpunch/h3xinfra","checkedBranches":"main"}`, 400, "invalid-body", ""},
+		// Spec 7.2 "a field fails the schema": OA AddJobRequest gives
+		// checkedBranches type array without null (M3 review M3R2-API-01).
+		{"branches null", `{"repository":"coderpunch/h3xinfra","checkedBranches":null}`, 400, "invalid-body", MessageBranchesNotArray},
 		// Spec 7.2 "Extension fields": AddJobRequest has additionalProperties
 		// false, and JSON Schema keys are case-sensitive.
 		{"key case", `{"REPOSITORY":"coderpunch/h3xinfra","checkedbranches":["renovate/x"]}`, 400, "invalid-body", ""},
@@ -219,6 +258,7 @@ func TestEnqueueRepoJob(t *testing.T) {
 		{"unknown", `{"repository":"coderpunch/nothing"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
 		{"removed", `{"repository":"gone/repo"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
 		{"suspended", `{"repository":"susp/repo"}`, 404, "installation-suspended", MessageRepoNotInstalled},
+		{"disabled", `{"repository":"coderpunch/disabled"}`, 404, "repo-not-installed", MessageRepoNotInstalled},
 		{"too large", `{"repository":"` + strings.Repeat("a", BodyLimit) + `"}`, 400, "body-too-large", ""},
 		// Spec 7.3.2, Spec 11.5.5 TM-22: each checkedBranches item is checked
 		// before the enqueue; a bad item is a client error, not 500.
@@ -240,6 +280,30 @@ func TestEnqueueRepoJob(t *testing.T) {
 			}
 			if b.Reason != http.StatusText(tc.status) {
 				t.Fatalf("%s %s: reason %q", mode, tc.name, b.Reason)
+			}
+		}
+	}
+
+	// Spec 8.3: the target is set before the error check, so the failed
+	// job.enqueue row of a bad checkedBranches list carries repo:<org>/<repo>
+	// (the stored full_name, else the spelling of the request if a repo row
+	// can have it, else NULL). Spec 7.3.2: the 400 comes before the 404 of
+	// an unknown repository (M3 review finding SW-02).
+	branchFailed := 0
+	for mode, h := range e.handlers() {
+		for _, tc := range []struct{ repo, target string }{
+			{"coderpunch/h3xinfra", "repo:CoderPunch/H3xinfra"},
+			{"CODERPUNCH/H3XINFRA", "repo:CoderPunch/H3xinfra"},
+			{"coderpunch/nothing", "repo:coderpunch/nothing"},
+			{"a//b", "NULL"},
+		} {
+			for _, branches := range []string{`[""]`, `["a\u0000b"]`, branchList(MaxCheckedBranches + 1), `null`} {
+				body := `{"repository":"` + tc.repo + `","checkedBranches":` + branches + `}`
+				wantError(t, do(h, "POST", path, body, authBearer), 400, "invalid-body")
+				if r := e.lastAudit(t, "job.enqueue"); r.Result != "failed" || r.Details["code"] != "invalid-body" || r.target() != tc.target {
+					t.Fatalf("%s %s %s: audit row %+v target %s", mode, tc.repo, branches, r, r.target())
+				}
+				branchFailed++
 			}
 		}
 	}
@@ -329,7 +393,7 @@ func TestEnqueueRepoJob(t *testing.T) {
 			}
 		}
 	}
-	if okRows != 4+2 || failed != 2*len(bad) {
+	if okRows != 4+2 || failed != 2*len(bad)+branchFailed {
 		t.Fatalf("audit rows: %d ok, %d failed", okRows, failed)
 	}
 	// Spec 8.3: a 404 repo-not-installed for a name that the database does
@@ -347,7 +411,7 @@ func TestEnqueueRepoJob(t *testing.T) {
 		}
 		targets[key]++
 	}
-	wantTargets := map[string]int{"repo:coderpunch/nothing": 2, "repo:a/-": 2, "repo:gone/repo": 2,
+	wantTargets := map[string]int{"repo:coderpunch/nothing": 2, "repo:a/-": 2, "repo:gone/repo": 2, "repo:coderpunch/disabled": 2,
 		"repo:a/" + strings.Repeat("b", 600): 2, "NULL": 8}
 	if !maps.Equal(targets, wantTargets) {
 		t.Fatalf("repo-not-installed targets %v, want %v", targets, wantTargets)
@@ -371,6 +435,11 @@ func TestEnqueueRepoJobPublic(t *testing.T) {
 		wantError(t, do(h, "POST", path, `{"CheckedBranches":["main"]}`, authBearer), 400, "invalid-body")
 		wantError(t, do(h, "POST", path, `null`, authBearer), 400, "invalid-body")
 		wantError(t, do(h, "POST", path, `[]`, authBearer), 400, "invalid-body")
+		// Spec 7.2: OA EnqueueJobOptions gives checkedBranches type array
+		// without null (M3 review M3R2-API-01).
+		if b := wantError(t, do(h, "POST", path, `{"checkedBranches":null}`, authBearer), 400, "invalid-body"); b.Message != MessageBranchesNotArray {
+			t.Fatalf("%s: null checkedBranches: message %q", mode, b.Message)
+		}
 		// Spec 11.5.5 TM-22: the checkedBranches items are checked as in enqueueRepoJob.
 		wantError(t, do(h, "POST", path, `{"checkedBranches":["a\u0000b"]}`, authBearer), 400, "invalid-body")
 		wantError(t, do(h, "POST", path, `{"checkedBranches":[""]}`, authBearer), 400, "invalid-body")
@@ -398,6 +467,113 @@ func TestEnqueueRepoJobPublic(t *testing.T) {
 	}
 	if n := e.Int(t, `SELECT count(*) FROM plumbline.audit_log`); n != 0 {
 		t.Fatalf("%d audit rows", n)
+	}
+}
+
+// EE-131, Spec 7.3.1 row 19, Spec 8.4: enqueueRepoJobPublic with the
+// static grants of an API key and the platform RBAC of the Authorizer
+// (M3). repo:write or org:write on the repository passes; a static grant
+// for one name, or a platform scope, gives 403 for a repository without a
+// row (Spec 8.4 "List filters": the answer does not show whether a private
+// repository exists), while a grant on * gives 404 repo-not-installed like
+// the server API secret; a removed or disabled repository with a row gives
+// 404 (Spec 7.3.2 rule 2, Spec 4.7.2); an Authorizer that the platform does
+// not answer gives rbac-unavailable: 503 in strict mode, 500 in ee mode,
+// each with Retry-After (Spec 7.2). The operation writes no audit row.
+func TestEnqueueRepoJobPublicGrants(t *testing.T) {
+	e := newEnv(t)
+	e.Repo(t, "coderpunch/warren")
+	_, gone := e.Repo(t, "coderpunch/gone")
+	e.Exec(t, `UPDATE plumbline.repo SET state = 'removed', removed_at = now() WHERE id = $1`, gone)
+	_, off := e.Repo(t, "coderpunch/off")
+	e.Exec(t, `UPDATE plumbline.repo SET enabled = false, disabled_reason = 'rule' WHERE id = $1`, off)
+	key := func(grants ...auth.Grant) *auth.Principal {
+		return &auth.Principal{Kind: auth.KindAPIKey, Subject: "api-key:3f9c0a7e5d1b2c48", ActorKind: "api-key", Grants: grants}
+	}
+	handler := func(mode string, p *auth.Principal, az auth.Authorizer) http.Handler {
+		o := testOptions(e.API, testConfig(mode))
+		o.Authenticator = seamAuth{p: p}
+		o.Authorizer = az
+		return New(o)
+	}
+	path := func(repo string) string { return "/api/v1/repos/coderpunch/" + repo + "/-/jobs/run" }
+	cases := []struct {
+		name   string
+		p      *auth.Principal
+		repo   string
+		status int
+		code   string
+	}{
+		{"repo:write on the repository", key(auth.Grant{Scope: auth.ScopeRepoWrite, Org: "coderpunch", Repo: "warren"}), "warren", 0, ""},
+		{"repo:read only", key(auth.Grant{Scope: auth.ScopeRepoRead, Org: "coderpunch", Repo: "warren"}), "warren", 403, ""},
+		{"org:read only", key(auth.Grant{Scope: auth.ScopeOrgRead, Org: "coderpunch"}), "warren", 403, ""},
+		{"org:write on the organization", key(auth.Grant{Scope: auth.ScopeOrgWrite, Org: "CoderPunch"}), "warren", 0, ""},
+		{"grant of another organization", key(auth.Grant{Scope: auth.ScopeOrgWrite, Org: "other"}), "warren", 403, ""},
+		{"one-name grant, no row", key(auth.Grant{Scope: auth.ScopeRepoWrite, Org: "coderpunch", Repo: "none"}), "none", 403, ""},
+		{"org grant, no row", key(auth.Grant{Scope: auth.ScopeOrgWrite, Org: "coderpunch"}), "none", 403, ""},
+		{"org:write on *, no row", key(auth.Grant{Scope: auth.ScopeOrgWrite, Org: auth.Any}), "none", 404, "repo-not-installed"},
+		{"repo:write on */*, no row", key(auth.Grant{Scope: auth.ScopeRepoWrite, Org: auth.Any, Repo: auth.Any}), "none", 404,
+			"repo-not-installed"},
+		{"one-name grant, removed row", key(auth.Grant{Scope: auth.ScopeRepoWrite, Org: "coderpunch", Repo: "gone"}), "gone", 404,
+			"repo-not-installed"},
+		{"one-name grant, disabled row", key(auth.Grant{Scope: auth.ScopeRepoWrite, Org: "coderpunch", Repo: "off"}), "off", 404,
+			"repo-not-installed"},
+	}
+	for _, mode := range []string{"strict", "ee"} {
+		for _, tc := range cases {
+			w := do(handler(mode, tc.p, nil), "POST", path(tc.repo), "", "Bearer x")
+			// status 0: the enqueue runs (201 inserted, then 200 unchanged).
+			if tc.status >= 400 {
+				wantError(t, w, tc.status, tc.code)
+			} else if w.Code != http.StatusCreated && w.Code != http.StatusOK {
+				t.Fatalf("%s %s: %d %s", mode, tc.name, w.Code, w.Body.String())
+			}
+		}
+	}
+	// The secret: 404 for an unknown, a removed and a disabled repository.
+	for _, h := range e.handlers() {
+		for _, repo := range []string{"none", "gone", "off"} {
+			wantError(t, do(h, "POST", path(repo), "", authBearer), 404, "repo-not-installed")
+		}
+	}
+
+	// Platform RBAC through the Authorizer (Spec 8.4): the scope comes from
+	// the platform, so a repository without a row gives 403.
+	gh := auth.NewPlatformPrincipal(&auth.PlatformUser{ID: 42, Login: "octo"}, "ghp_test", false, nil)
+	var asked []auth.Requirement
+	platform := checkAuthz{check: func(p *auth.Principal, req auth.Requirement) error {
+		asked = append(asked, req)
+		if p != gh || req.System || !slices.Contains(req.AnyOf, auth.ScopeRepoWrite) || !slices.Contains(req.AnyOf, auth.ScopeOrgWrite) {
+			return auth.ErrForbidden
+		}
+		if req.Repo == "denied" {
+			return auth.ErrForbidden
+		}
+		return nil
+	}}
+	if w := do(handler("strict", gh, platform), "POST", path("warren"), "", "Bearer ghp_test"); w.Code != 200 {
+		t.Fatalf("platform repo:write: %d %s", w.Code, w.Body.String())
+	}
+	if len(asked) != 1 || asked[0].Org != "coderpunch" || asked[0].Repo != "warren" {
+		t.Fatalf("requirements %+v", asked)
+	}
+	wantError(t, do(handler("strict", gh, platform), "POST", path("denied"), "", "Bearer ghp_test"), 403, "")
+	wantError(t, do(handler("ee", gh, platform), "POST", path("none"), "", "Bearer ghp_test"), 403, "")
+	unavailable := checkAuthz{check: func(*auth.Principal, auth.Requirement) error {
+		return &auth.UnavailableError{RetryAfter: 30 * time.Second}
+	}}
+	for mode, status := range map[string]int{"strict": 503, "ee": 500} {
+		w := do(handler(mode, gh, unavailable), "POST", path("warren"), "", "Bearer ghp_test")
+		b := wantError(t, w, status, "rbac-unavailable")
+		if w.Header().Get("Retry-After") != "30" || b.Reason != http.StatusText(status) {
+			t.Fatalf("%s: Retry-After %q, body %+v", mode, w.Header().Get("Retry-After"), b)
+		}
+	}
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.audit_log`); n != 0 {
+		t.Fatalf("%d audit rows; row 19 needs only RBAC scopes", n)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM plumbline.job WHERE repo_id = ANY($1)`, []int64{gone, off}); n != 0 {
+		t.Fatal("an enqueue reached a removed or disabled repository")
 	}
 }
 

@@ -27,6 +27,8 @@ import (
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/platform"
+	"github.com/coderpunch/plumbline/internal/platform/github"
 	"github.com/coderpunch/plumbline/internal/queue"
 	"github.com/coderpunch/plumbline/internal/restapi"
 	"github.com/coderpunch/plumbline/internal/retention"
@@ -127,28 +129,34 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 		return nil // ctx ended before the schema was ready
 	}
 
-	stores, err := logstore.NewStores(cfg.LogStore, pool)
+	// Port 8080: the REST API of Spec 7.3 and 7.4 beside the probes, with
+	// the authentication chain of Spec 8.2 and the log stores.
+	depot, err := depotAdmin(cfg, d.ReadFile, d.DepotDial)
 	if err != nil {
 		return err
 	}
-	artifacts := logstore.NewArtifacts(stores, cfg.Retention.JobLogDays, d.Log.With("component", "logstore"))
-	reader := logstore.NewReader(pool, stores, cfg.Retention.JobLogDays)
-	jobs := queue.New(pool, nil)
-	taskQueue := queue.NewTasks(pool, nil)
-
-	// Port 8080: the REST API of Spec 7.3 and 7.4 beside the probes.
-	ro := restapi.Options{
-		Pool: pool, Queue: jobs, Tasks: taskQueue, Logs: reader, Config: cfg,
-		Metrics: &restapi.Metrics{Common: p.Common, API: am, Gatherer: d.Registry},
-		Log:     d.Log.With("component", "restapi"), Version: d.Version, Revision: d.Revision, BootTime: boot,
-	}
-	if ro.Depot, err = depotAdmin(cfg, d.ReadFile, d.DepotDial); err != nil {
+	api, err := BuildAPI(APIOptions{
+		Config: cfg, Pool: pool, Metrics: &restapi.Metrics{Common: p.Common, API: am, Gatherer: d.Registry},
+		GitHubRequests: p.Common.GitHubRequests, HTTPClient: d.HTTPClient, Depot: depot,
+		Log: d.Log, Version: d.Version, Revision: d.Revision, BootTime: boot, Now: d.Now,
+	})
+	if err != nil {
 		return err
 	}
-	rest := restapi.New(ro)
+	if err := CheckS3(ctx, cfg.LogStore, api.Stores, d.Log.With("component", "logstore")); err != nil {
+		return err
+	}
+	stores, reader := api.Stores, api.Reader
+	artifacts := logstore.NewArtifacts(stores, cfg.Retention.JobLogDays, d.Log.With("component", "logstore"))
+	jobs := queue.New(pool, nil)
+	taskQueue := queue.NewTasks(pool, nil)
+	links, err := github.NewLinkBuilder(string(cfg.Platform.Endpoint))
+	if err != nil {
+		return err
+	}
 	// No http.ServeMux in front of restapi: a mux redirects a path that is
 	// not clean before the router of Spec 7.2 sees it (Probes.Route).
-	public.set(p.Probes.Route(true, rest))
+	public.set(p.Probes.Route(true, api.Handler))
 
 	// Port 8444: the job API (Spec 7.5).
 	svc, err := jobapi.NewService(jobapi.Options{
@@ -172,14 +180,14 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 		Pool: pool, Mapper: d.Platform.NewEventMapper(), Jobs: jobs, Tasks: taskQueue,
 		Settings: inbox.SettingsFrom(cfg), Priority: priority,
 		SuspectPush: am.SuspectPush, JobsEnqueued: p.Common.JobsEnqueued, Log: d.Log.With("component", "inbox"),
-		CleanupDone: inboxDone(recorder(am, d.Now)),
+		CleanupDone: inboxDone(recorder(am, d.Now)), Links: links,
 	})
 	if err != nil {
 		return err
 	}
 
 	// The api task runner (Spec 4.10.2, I-07).
-	runner, err := newTaskRunner(&d, pool, stores, reader, jobs, am)
+	runner, err := newTaskRunner(&d, pool, stores, reader, links, am)
 	if err != nil {
 		return err
 	}
@@ -223,30 +231,41 @@ func named(what string, err error) error {
 
 // ingestOptions are the options of the ingest handler. The datasource label
 // values are the datasource names of the pinned CLI (Spec 10.4.1), from the
-// embedded name extract of the job base image (D-11).
-func ingestOptions(d *rolebase.Deps, pool *pgxpool.Pool, reader *logstore.Reader, am *metrics.API) (ingest.Options, error) {
+// embedded name extract of the job base image (D-11). The report writer
+// runs the ingest steps 5 to 7 of Spec 7.6 (pull requests, dashboard,
+// LibYears and aggregates) with the pull request links of the platform.
+func ingestOptions(d *rolebase.Deps, pool *pgxpool.Pool, reader *logstore.Reader, links platform.LinkBuilder,
+	am *metrics.API) (ingest.Options, error) {
 	sources, err := config.RenovateDatasources()
 	if err != nil {
 		return ingest.Options{}, err
 	}
-	return ingest.Options{
+	o := ingest.Options{
 		DB: pool, Logs: reader, ReportMaxBytes: d.Config.Limits.Uploads.ReportMaxBytes.Bytes(),
 		Metrics: am, Log: d.Log.With("component", "ingest"), DepotHosts: d.Config.Depot.HTTP.Hosts,
-		Datasources: sources,
-	}, nil
+		Datasources: sources, Config: d.Config, Links: links,
+	}
+	rw, err := ingest.NewReporter(o)
+	if err != nil {
+		return ingest.Options{}, err
+	}
+	o.Reporter = rw
+	return o, nil
 }
 
 // apiTaskWorkers is the number of task workers in each plumbline-api
 // replica: Spec 10.2.3, "Task workers in each API replica | 4 (initial)".
 const apiTaskWorkers = 4
 
-// newTaskRunner registers the handlers of the api actions of M1 (Spec 4.10.2):
-// ingest, purge, log-expire and session-expire. A missing handler stops the
+// newTaskRunner registers the handlers of the api actions (Spec 4.10.2):
+// ingest, purge, log-expire and session-expire. The purge deletes and writes
+// its audit row jobs.purge in one transaction (Spec 8.3 "Written at"); the
+// failed row comes only at the last failure. A missing handler stops the
 // start. Each of the apiTaskWorkers workers claims with its own claimed_by
 // value (holder/w<n>, tasks.Runner), so the claimed_by guard of Spec 3.3.10
 // also tells apart two workers of this replica.
 func newTaskRunner(d *rolebase.Deps, pool *pgxpool.Pool, stores *logstore.Stores, reader *logstore.Reader,
-	jobs queue.Queue, am *metrics.API) (*tasks.Runner, error) {
+	links platform.LinkBuilder, am *metrics.API) (*tasks.Runner, error) {
 	holder, err := leader.NewHolder(d.Replica)
 	if err != nil {
 		return nil, err
@@ -258,13 +277,14 @@ func newTaskRunner(d *rolebase.Deps, pool *pgxpool.Pool, stores *logstore.Stores
 	if err != nil {
 		return nil, err
 	}
-	opts, err := ingestOptions(d, pool, reader, am)
+	opts, err := ingestOptions(d, pool, reader, links, am)
 	if err != nil {
 		return nil, err
 	}
 	handlers := cleanupHandlers(pool, stores.Delete, recorder(am, d.Now))
 	handlers[model.TaskIngest] = ingest.New(opts)
-	handlers[model.TaskPurge] = tasks.PurgeHandler{Queue: jobs}
+	handlers[model.TaskPurge] = tasks.PurgeHandler{Queue: queue.New(pool, nil), DB: pool,
+		Done: tasks.AuditPurgeDone, Failed: tasks.AuditPurgeFailed}
 	for a, h := range handlers {
 		if err := r.Register(a, h); err != nil {
 			return nil, err

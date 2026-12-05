@@ -126,7 +126,7 @@ func (h *Handler) rollbackRepoCache(c *call) error {
 	if err != nil {
 		return err
 	}
-	apierr.WriteJSON(c.w, http.StatusOK, res)
+	h.writeJSON(c, http.StatusOK, res)
 	return nil
 }
 
@@ -147,6 +147,6 @@ func (h *Handler) deleteRepoCache(c *call) error {
 	if err != nil {
 		return err
 	}
-	apierr.WriteJSON(c.w, http.StatusOK, res)
+	h.writeJSON(c, http.StatusOK, res)
 	return nil
 }

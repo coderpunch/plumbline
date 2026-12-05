@@ -110,7 +110,7 @@ type Request struct {
 	UserAgent              string
 	Accept                 string
 	APIVersion             string // X-GitHub-Api-Version
-	Auth                   string // "app" (valid App JWT), "token" (valid installation token) or "none"
+	Auth                   string // "app" (valid App JWT), "token" (valid installation token), "user" (user token) or "none"
 }
 
 // Config sets up a fake.
@@ -127,6 +127,17 @@ type Config struct {
 	TokenLife time.Duration
 	// RateLimit is the body of GET /rate_limit. Default: core and graphql with 5000.
 	RateLimit map[string]any
+	// Users are the users with a personal access token for the RBAC calls
+	// of Spec 8.4 (users.go).
+	Users []User
+	// MembershipPageSize caps per_page of GET /user/memberships/orgs, so a
+	// test can make many pages with few memberships. Default: per_page.
+	MembershipPageSize int
+	// CollaboratorPermissionNeedsPush makes GET
+	// /repos/{owner}/{repo}/collaborators/{username}/permission answer 403
+	// to a caller without push access (the refusal that spike SP-21 tests,
+	// Spec 8.4 "Lookup method").
+	CollaboratorPermissionNeedsPush bool
 }
 
 // Server is a running fake GitHub API.
@@ -144,7 +155,8 @@ type Server struct {
 	redelivered []int64
 	requests    []Request
 	nextToken   int
-	failures    map[string][]int // "METHOD path" → status codes to answer first
+	failures    map[string][]Failure // "METHOD path" → answers to give first
+	userCalls   map[string]int       // "<SHA-256 of the token> METHOD path" → calls
 
 	// MintHook can change a mint answer before the fake sends it, for the
 	// checks of Spec 5.5.2. It runs under the lock of the fake.
@@ -214,13 +226,14 @@ func New(t testing.TB, cfg Config) *Server {
 		}
 	}
 	s := &Server{
-		Key:      key,
-		KeyPEM:   pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}),
-		cfg:      cfg,
-		tokens:   map[string]*issued{},
-		failures: map[string][]int{},
-		payloads: map[int64]payload{},
-		nextID:   1_000_000,
+		Key:       key,
+		KeyPEM:    pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}),
+		cfg:       cfg,
+		tokens:    map[string]*issued{},
+		failures:  map[string][]Failure{},
+		userCalls: map[string]int{},
+		payloads:  map[int64]payload{},
+		nextID:    1_000_000,
 
 		rateBodies: map[int64]map[string]any{},
 		rateCalls:  map[int64]int{},
@@ -262,7 +275,25 @@ func (s *Server) WriteKeyFile(t testing.TB, dir string) string {
 func (s *Server) FailNext(route string, statuses ...int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.failures[route] = append(s.failures[route], statuses...)
+	for _, st := range statuses {
+		s.failures[route] = append(s.failures[route], Failure{Status: st})
+	}
+}
+
+// Failure is one injected answer of FailNextWith.
+type Failure struct {
+	Status int               // 0 with a Delay: the route answers normally after the delay
+	Header map[string]string // for example Retry-After or X-RateLimit-Remaining
+	Delay  time.Duration     // wait before the answer (the request context ends it)
+}
+
+// FailNextWith makes the next calls of "METHOD path" (the pattern of the
+// route, for example "GET /user/memberships/orgs") give the failures in
+// order, one for each call.
+func (s *Server) FailNextWith(route string, failures ...Failure) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failures[route] = append(s.failures[route], failures...)
 }
 
 // Mints returns the recorded mint calls.
@@ -337,8 +368,9 @@ func message(w http.ResponseWriter, status int, msg string) {
 type handler func(w http.ResponseWriter, r *http.Request, auth authResult)
 
 type authResult struct {
-	kind  string // "app", "token" or "none"
+	kind  string // "app", "token", "user" or "none"
 	token *issued
+	user  *User
 }
 
 func (s *Server) routes() http.Handler {
@@ -348,15 +380,33 @@ func (s *Server) routes() http.Handler {
 		method, path, _ := strings.Cut(pattern, " ")
 		mux.HandleFunc(method+" "+p+path, func(w http.ResponseWriter, r *http.Request) {
 			a := s.record(r)
-			if status, ok := s.takeFailure(pattern); ok {
-				message(w, status, "injected failure")
-				return
+			if a.user != nil {
+				s.countUserCall(a.user.Token, pattern)
+			}
+			if f, ok := s.takeFailure(pattern); ok {
+				if f.Delay > 0 {
+					select {
+					case <-time.After(f.Delay):
+					case <-r.Context().Done():
+						return
+					}
+				}
+				if f.Status != 0 {
+					for k, v := range f.Header {
+						w.Header().Set(k, v)
+					}
+					message(w, f.Status, "injected failure")
+					return
+				}
 			}
 			switch {
 			case need == "app" && a.kind != "app":
 				message(w, http.StatusUnauthorized, "A JSON web token could not be decoded")
 				return
 			case need == "token" && a.kind != "token":
+				message(w, http.StatusUnauthorized, "Bad credentials")
+				return
+			case need == "user" && a.kind != "user":
 				message(w, http.StatusUnauthorized, "Bad credentials")
 				return
 			}
@@ -371,6 +421,10 @@ func (s *Server) routes() http.Handler {
 	route("GET /installation/repositories", "token", s.listRepositories)
 	route("GET /rate_limit", "token", s.rateLimit)
 	route("DELETE /installation/token", "", s.revokeToken)
+	route("GET /user", "user", s.authenticatedUser)
+	route("GET /user/memberships/orgs", "user", s.memberships)
+	route("GET /repos/{owner}/{repo}/collaborators/{username}/permission", "user", s.collaboratorPermission)
+	route("GET /repos/{owner}/{repo}", "user", s.getRepo)
 	route("GET /app/hook/deliveries", "app", s.listDeliveries)
 	route("POST /app/hook/deliveries/{id}/attempts", "app", s.redeliver)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -380,12 +434,12 @@ func (s *Server) routes() http.Handler {
 	return mux
 }
 
-func (s *Server) takeFailure(route string) (int, bool) {
+func (s *Server) takeFailure(route string) (Failure, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	q := s.failures[route]
 	if len(q) == 0 {
-		return 0, false
+		return Failure{}, false
 	}
 	s.failures[route] = q[1:]
 	return q[0], true
@@ -402,6 +456,8 @@ func (s *Server) record(r *http.Request) authResult {
 			s.mu.Lock()
 			if t, ok := s.validToken(bearer); ok {
 				a = authResult{kind: "token", token: t}
+			} else if u := s.userByToken(bearer); u != nil {
+				a = authResult{kind: "user", user: u}
 			}
 			s.mu.Unlock()
 		}

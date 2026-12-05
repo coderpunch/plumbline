@@ -39,6 +39,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/platform/github"
 	"github.com/coderpunch/plumbline/internal/poolcheck"
 	"github.com/coderpunch/plumbline/internal/queue"
+	"github.com/coderpunch/plumbline/internal/report/aggregate/repair"
 	"github.com/coderpunch/plumbline/internal/retention"
 	"github.com/coderpunch/plumbline/internal/roles/rolebase"
 	"github.com/coderpunch/plumbline/internal/scheduler"
@@ -236,8 +237,12 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 	if err != nil {
 		return nil, err
 	}
+	entries, err := schedulerEntries(cfg)
+	if err != nil {
+		return nil, err
+	}
 	c.scheduler, err = scheduler.New(scheduler.Options{
-		Config: cfg, Fires: leader.NewFireStore(pool, c.fencer), Fencer: c.fencer, Queue: c.queue,
+		Config: cfg, Entries: entries, Fires: leader.NewFireStore(pool, c.fencer), Fencer: c.fencer, Queue: c.queue,
 		RenewEvery: timings.RenewEvery, Metrics: m, JobsEnqueued: p.Common.JobsEnqueued,
 		Log: d.Log.With("component", "scheduler"),
 	})
@@ -282,16 +287,31 @@ func redactHook(cfg *config.Config, w *rolebase.RedactWriter) (func([]byte), err
 	return func(b []byte) { w.AddFor(ttl, string(b)) }, nil
 }
 
-// newTaskRunner registers the controller actions of M2 (Spec 4.10.2):
-// app-sync, schedule-fire, retention and depot-kv-purge. A missing handler
-// stops the start.
+// schedulerEntries are the schedulers of the controller: the M1 entries
+// (scheduler.Entries) and rollup-repair of M3 (Spec 3.4.4, Spec 7.6
+// "LibYears"), whose task handler newTaskRunner registers.
+func schedulerEntries(cfg *config.Config) ([]scheduler.Entry, error) {
+	entries, err := scheduler.Entries(cfg)
+	if err != nil {
+		return nil, err
+	}
+	repair, err := scheduler.RollupRepairEntry(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return append(entries, repair), nil
+}
+
+// newTaskRunner registers the controller actions of M3 (Spec 4.10.2):
+// app-sync, schedule-fire, retention, depot-kv-purge and rollup-repair. A
+// missing handler stops the start.
 // The runner counts plumbline_tasks_total{type, action, result} and
 // plumbline_task_duration_seconds{type, action} of the controller (Spec
 // 10.4.5, D-2, D-12).
 func (c *controller) newTaskRunner() (*tasks.Runner, error) {
 	r, err := tasks.New(tasks.Config{
 		Executor: model.ExecutorController, Holder: c.holder, Log: c.log.With("component", "tasks"),
-		Results: c.m.Tasks, Duration: c.m.TaskDuration, Required: tasks.M2Actions,
+		Results: c.m.Tasks, Duration: c.m.TaskDuration, Required: tasks.M3Actions,
 	})
 	if err != nil {
 		return nil, err
@@ -301,6 +321,7 @@ func (c *controller) newTaskRunner() (*tasks.Runner, error) {
 		model.TaskScheduleFire: c.scheduler,
 		model.TaskRetention:    tasks.HandlerFunc(c.retention),
 		model.TaskDepotKVPurge: c.purgeHandler(),
+		model.TaskRollupRepair: repair.Handler{Pool: c.pool, Fence: c.fencer},
 	} {
 		if err := r.Register(a, h); err != nil {
 			return nil, err

@@ -62,9 +62,11 @@ RETURNING j.id, j.repo_id, c.org_id, c.tenant_id, j.reason, j.priority, j.attemp
 // parameters: $1 id, $2 attempts, $3 repo_id, $4 epoch, $5 pool,
 // $6 queue_at_dequeue, $7 log_key.
 const (
+	// Design choice: M3 Q-57. $8 is the dry-run flag of the pool
+	// (job_attempt.dry_run, migration 0002).
 	claimAttemptSQL = `INSERT INTO plumbline.job_attempt
-       (job_id, attempt, repo_id, claimed_at, claimed_epoch, pool, queue_name, log_key)
-VALUES ($1, $2, $3, now(), $4, $5, $6, $7)`
+       (job_id, attempt, repo_id, claimed_at, claimed_epoch, pool, queue_name, log_key, dry_run)
+VALUES ($1, $2, $3, now(), $4, $5, $6, $7, $8)`
 	claimTenantSQL = `UPDATE plumbline.tenant SET last_dispatch_at = now() WHERE id = $1`
 	claimOrgSQL    = `UPDATE plumbline.org    SET last_dispatch_at = now() WHERE id = $1`
 	// Design choice: the claim statement of Spec 3.3.5 stays verbatim; the
@@ -96,7 +98,7 @@ func (q *PG) Claim(ctx context.Context, f Fence, c ClaimFilter) (*Claimed, error
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, claimAttemptSQL, cl.JobID, cl.Attempt, cl.RepoID, f.Epoch, c.Pool, cl.Queue, cl.LogKey); err != nil {
+		if _, err := tx.Exec(ctx, claimAttemptSQL, cl.JobID, cl.Attempt, cl.RepoID, f.Epoch, c.Pool, cl.Queue, cl.LogKey, c.DryRun); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, claimTenantSQL, cl.TenantID); err != nil {

@@ -1,6 +1,6 @@
 // Package logstore keeps the logs and the artifacts of the jobs (Spec 3.5,
-// Spec 5.11): the stores of the debug log of record (postgres, filesystem;
-// s3 is milestone M3), the job_artifact rows and their parts, the key layout
+// Spec 5.11): the stores of the debug log of record (postgres, s3,
+// filesystem), the job_artifact rows and their parts, the key layout
 // of EE-097, the stdout chunks of job_log_chunk, and the read path of the
 // log operations of the System API (Spec 7.3.4).
 //
@@ -16,13 +16,35 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/coderpunch/plumbline/internal/config"
 )
+
+// Rewinder lets a store read an upload body two times: the checksum and
+// the body of an s3 PutObject (Spec 3.5.4). The spool of the job API
+// implements it.
+type Rewinder interface {
+	// Rewind returns a reader of the body from its first byte.
+	Rewind() (io.Reader, error)
+}
+
+// StoresOptions are the inputs of the stores that the configuration does
+// not hold (M3 plan Section 2.9): the S3 keys from the secret files of
+// logStore.s3 (Spec 9.8), the client HTTPS transport of the s3 store (nil:
+// the default transport of the client library) and the development mode
+// (PLUMBLINE_DEV_MODE, Spec 9.3).
+type StoresOptions struct {
+	S3AccessKeyID, S3SecretAccessKey config.Secret
+	Transport                        http.RoundTripper // the reloading transport of the client HTTPS options
+	DevMode                          bool
+}
 
 // Store keeps debug logs. Only plumbline-api uses it (Spec 3.5.6, verbatim).
 type Store interface {
@@ -77,8 +99,6 @@ const DefaultFilesystemDir = "/var/lib/plumbline/logs"
 var (
 	// ErrNotFound is the error of Open for an object that does not exist.
 	ErrNotFound = errors.New("logstore: object not found")
-	// ErrS3NotSupported refuses the store type s3 before milestone M3 (EE-099).
-	ErrS3NotSupported = errors.New("logstore: the log store s3 is milestone M3")
 	// ErrInvalidKey is the error for a key that does not have the layout of Spec 3.5.3.
 	ErrInvalidKey = errors.New("logstore: the key does not have the layout of Section 3.5.3")
 )

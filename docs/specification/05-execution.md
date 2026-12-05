@@ -556,6 +556,7 @@ The Dockerfile of Section 5.3.1 uses `45.3.2`, the newest CLI release on 2026-11
    - The tag of the reference equals the label.
 4. Else the controller marks the pool `image-refused`. It claims no job for that pool and raises an alert. The jobs of the pool wait in the queue. An image that the registry does not give without credentials also gets this state. Its message tells that the image needs credentials.
 5. The controller keeps the result for each digest in memory. The digest pins the content, so the result does not change.
+6. The controller leader writes the result into the `pool_state` row of the pool: `image`, `renovate_version` and `image_state` ([Section 3.2.14](03-data-model.md)). `GET /plumbline/v1/pools` reads it ([Section 7.4](07-api-reporting-events.md); design decision, ADR-037).
 
 `GET /system/v1/status` reports the CLI version of the pool `default` as `renovateVersion` ([Section 7.3](07-api-reporting-events.md)).
 
@@ -931,7 +932,7 @@ The wrapper measures the disks after the CLI ends. At the end of a run, the CLI 
 - The server embeds only a derived extract of `renovate-global-schema.json` of the pinned CLI, not the full file. The script `tools/renovate-schema` reads the file from the pinned base image and writes `internal/config/renovate/global-schema-extract.json`. It also writes `internal/config/renovate/cli-names-extract.json`, which holds the datasource names (the keys of `dist/modules/datasource/api.js`) and the converted `RENOVATE_X_*` names (`dist/workers/global/config/parse/env.js`) of the pinned CLI. From M2, it also writes `internal/depot/kvadmin/namespaces-extract.json`, the namespace list of the package cache for the key count of [Section 6.10](06-depot.md) (ADR-036). CI makes the files again from the pinned image and fails on a difference. The same pull request that updates the base digest thus also updates the extracts ([Section 9.5](09-configuration.md), ADR-018). (Design decision.)
 - The release workflow refuses to push an image with the label `plumbline.h3x.cat/stub="true"`. Only the stub job image of the tests has this label. CI and `kind` load the stub into the nodes. No workflow pushes it to a registry ([Section 13.1](13-testing-milestones.md), ADR-035).
 
-Sources: ADR-006, ADR-007, ADR-018, ADR-025, ADR-027, ADR-033, ADR-035, ADR-036; EE-061, EE-068, EE-071, EE-072, EE-073; U-38, U-52; r2 §8.8; r3 §2.3, §5.3, §5.4; P2 §5.4; P3 §5.5; P1 §13.1; Renovate spec Sections 2.7, 2.25, 5.1, 5.7, 5.8, 5.9, 5.13, 7.17, 10.4; renovate/tools/docker/Dockerfile:L87-L121; renovate/tools/docker/bin/renovate:L13; renovate/lib/util/exec/common.ts:L261-L268; renovate/lib/logger/bunyan.ts:L51-L84; renovate/lib/workers/repository/index.ts:L204-L240; renovate/lib/config/options/index.ts:L1256-L1262; renovate/lib/proxy.ts:L7-L40; renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate-ce-ee/docs/tls.md:L293-L298; tests/tool-versions.env:L28; design Part C.1; context.md.
+Sources: ADR-006, ADR-007, ADR-018, ADR-025, ADR-027, ADR-033, ADR-035, ADR-036, ADR-037; EE-061, EE-068, EE-071, EE-072, EE-073; U-38, U-52; r2 §8.8; r3 §2.3, §5.3, §5.4; P2 §5.4; P3 §5.5; P1 §13.1; Renovate spec Sections 2.7, 2.25, 5.1, 5.7, 5.8, 5.9, 5.13, 7.17, 10.4; renovate/tools/docker/Dockerfile:L87-L121; renovate/tools/docker/bin/renovate:L13; renovate/lib/util/exec/common.ts:L261-L268; renovate/lib/logger/bunyan.ts:L51-L84; renovate/lib/workers/repository/index.ts:L204-L240; renovate/lib/config/options/index.ts:L1256-L1262; renovate/lib/proxy.ts:L7-L40; renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate-ce-ee/docs/tls.md:L293-L298; tests/tool-versions.env:L28; design Part C.1; context.md.
 
 ## 5.4 Job configuration
 
@@ -2347,7 +2348,7 @@ stateDiagram-v2
   error --> pending: next start of the controller
 ```
 
-At each start, and after each new computation of the checksums (Section 5.16.2), the controller reads the row of each pool and its current checksum:
+At each start, and after each new computation of the checksums (Section 5.16.2), the controller leader writes the current checksum of each pool into `pool_state`, in a fenced transaction. It deletes the `pool_state` row of a pool that the configuration does not have. The API cannot compute the checksum, because only the controller reads the files of the check configuration ([Section 3.2.14](03-data-model.md), ADR-013, ADR-037). Then the controller reads the row of each pool and its current checksum:
 
 | Row found | Action |
 | --- | --- |
@@ -2462,4 +2463,4 @@ Adoption at each lease take (Section 5.10.6):
 - `GET /plumbline/v1/pools` shows the state and the message of each pool ([Section 7.4](07-api-reporting-events.md)).
 - The tests of [Section 13.2](13-testing-milestones.md) run the check with the stub job image. They check each row of the result table, the gate and the refusal of a check Pod with a wrong shape.
 
-Sources: ADR-002, ADR-016, ADR-018, ADR-025; r4 §7; P1 §1.3; Renovate spec Sections 3.8, 5.13; RFC 8785, JSON Canonicalization Scheme (not accessed for this text).
+Sources: ADR-002, ADR-016, ADR-018, ADR-025, ADR-037; r4 §7; P1 §1.3; Renovate spec Sections 3.8, 5.13; RFC 8785, JSON Canonicalization Scheme (not accessed for this text).

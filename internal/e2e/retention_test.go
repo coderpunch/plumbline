@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coderpunch/plumbline/internal/logstore/s3test"
 	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/queue"
 	"github.com/coderpunch/plumbline/internal/tasks"
@@ -64,6 +65,16 @@ func (f *fleet) rowsOf(jobID string) jobRows {
 	}
 }
 
+// writeFile writes a file of the test directory and returns its path.
+func writeFile(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 // filesOf lists the files of the filesystem log store that name the job.
 func filesOf(t *testing.T, dir, jobID string) []string {
 	t.Helper()
@@ -82,19 +93,47 @@ func filesOf(t *testing.T, dir, jobID string) []string {
 // one and 29 days for the third one. The fires of log-cleanup (log-expire,
 // plumbline-api) and history-cleanup (retention, the controller) remove the
 // logs older than retention.jobLogDays (30) and the history older than
-// retention.historyDays (120) in each log store; the other rows stay. The
+// retention.historyDays (120) in each log store (postgres, filesystem and s3); the other rows stay. The
 // job of 60 days is between the two limits, so a rule that takes the wrong
 // one of the two settings fails.
 func TestRetention(t *testing.T) {
 	t.Parallel()
-	for _, store := range []string{"postgres", "filesystem"} {
+	for _, store := range []string{"postgres", "filesystem", "s3"} {
 		t.Run(store, func(t *testing.T) {
 			dir := t.TempDir()
 			yaml := ""
-			if store == "filesystem" {
+			// objects lists the stored objects of a job in the filesystem
+			// or s3 store (nil for postgres).
+			objects := func(string) []string { return nil }
+			var keyEnv map[string]string
+			switch store {
+			case "filesystem":
 				yaml = "logStore:\n  type: filesystem\n  filesystem:\n    dir: " + dir + "\n"
+				objects = func(id string) []string { return filesOf(t, dir, id) }
+			case "s3":
+				// Spec 3.5.2: the s3 store of the api role, with its key
+				// files, on the throwaway S3 server of Spec 13.1.2.
+				srv := s3test.Start(t)
+				c := srv.Config("it18")
+				yaml = "logStore:\n  type: s3\n  s3:\n    url: " + c.URL + "\n    endpoint: " + string(c.Endpoint) + "\n    forcePathStyle: true\n"
+				keyEnv = map[string]string{
+					"PLUMBLINE_S3_ACCESS_KEY_ID_FILE":     writeFile(t, dir, "s3-access-key-id", srv.AccessKeyID.Value()+"\n"),
+					"PLUMBLINE_S3_SECRET_ACCESS_KEY_FILE": writeFile(t, dir, "s3-secret-access-key", srv.SecretAccessKey.Value()+"\n"),
+				}
+				objects = func(id string) []string {
+					var out []string
+					for _, o := range srv.Objects(t, srv.Bucket, "it18/") {
+						if strings.Contains(o.Key, id) {
+							out = append(out, o.Key)
+						}
+					}
+					return out
+				}
 			}
 			f := newFleet(t, fleetOptions{YAML: yaml, Installations: fourRepos()})
+			for k, v := range keyEnv {
+				f.env[k] = v
+			}
 			_, _, hook := f.startAll()
 			f.waitPoolCheck()
 			s := script{Stdout: []string{`{"level":30,"msg":"a line of the job"}`}}
@@ -111,8 +150,8 @@ func TestRetention(t *testing.T) {
 				if r.history != 1 || r.chunks == 0 || r.stored != 2 || r.results != 1 {
 					t.Fatalf("rows of %s before the cleanup: %+v", id, r)
 				}
-				if store == "filesystem" && len(filesOf(t, dir, id)) == 0 {
-					t.Fatalf("no debug log file of %s in the filesystem store", id)
+				if store != "postgres" && len(objects(id)) == 0 {
+					t.Fatalf("no debug log object of %s in the %s store", id, store)
 				}
 			}
 
@@ -144,15 +183,15 @@ func TestRetention(t *testing.T) {
 			if kept := f.rowsOf(newID); kept.history != 1 || kept.attempts != 1 || kept.results != 1 || kept.chunks == 0 || kept.stored != 2 {
 				t.Errorf("rows of the new job after the cleanup: %+v, want all", kept)
 			}
-			if store == "filesystem" {
+			if store != "postgres" {
 				for _, id := range []string{oldID, midID} {
-					if files := filesOf(t, dir, id); len(files) != 0 {
-						t.Errorf("files of the expired job %s are still in the store: %v", id, files)
+					if objs := objects(id); len(objs) != 0 {
+						t.Errorf("objects of the expired job %s are still in the %s store: %v", id, store, objs)
 					}
 				}
 				for _, id := range []string{recentID, newID} {
-					if len(filesOf(t, dir, id)) == 0 {
-						t.Errorf("the debug log file of the job %s is gone", id)
+					if len(objects(id)) == 0 {
+						t.Errorf("the debug log object of the job %s is gone from the %s store", id, store)
 					}
 				}
 			}

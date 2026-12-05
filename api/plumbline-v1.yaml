@@ -19,11 +19,44 @@ info:
     purgeDepotKv, rollbackRepoCache and deleteRepoCache. Each needs the
     grant system; the server API secret meets it. The four operations that
     change state write one audit row each; the stats read writes none.
-  version: 1.1.0
+    Version 1.2.0 of milestone M3 adds getPostRunRepositoryInfo, listPools,
+    listApiKeys, createApiKey, revokeApiKey and listAuditLog (14
+    operations). The live log stream comes in M4.
+
+    A platform token (githubRoleBasedAccessControl) can call only the
+    scoped operations (getJobDetail, cancelJob, getPostRunRepositoryInfo),
+    and only with rbac.enabled true (Spec 8.4). The identity lookup of a
+    platform token comes first, in the authentication step of each
+    operation with authentication: if the platform does not answer it, the
+    operation answers 503 with plumblineCode rbac-unavailable and
+    Retry-After, also an operation that needs system. Only after an
+    identity lookup with an answer does such an operation refuse the
+    platform token with 403. If the platform does not answer the permission
+    lookup, a scoped operation answers 503 in the same way.
+
+    The schemas PostRunRepositoryInfo and PostRunPullRequestSummary are
+    copies of the Mend Renovate EE OpenAPI file (x-source), under its MIT
+    license: Copyright 2020 Mend Ltd. Permission is hereby granted, free of
+    charge, to any person obtaining a copy of this software and associated
+    documentation files (the "Software"), to deal in the Software without
+    restriction, including without limitation the rights to use, copy,
+    modify, merge, publish, distribute, sublicense, and/or sell copies of the
+    Software, and to permit persons to whom the Software is furnished to do
+    so, subject to the following conditions: The above copyright notice and
+    this permission notice shall be included in all copies or substantial
+    portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT
+    WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+    THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+    NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+    LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+    OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+    WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+  version: 1.2.0
 servers:
   - url: /
 security:
   - serverApiSecret: []
+  - plumblineApiKey: []
 paths:
   /plumbline/v1/openapi.yaml:
     get:
@@ -37,10 +70,16 @@ paths:
             application/yaml:
               schema:
                 type: string
+        '400':
+          $ref: '#/components/responses/InvalidBody'
   /plumbline/v1/jobs/{jobId}:
     get:
       operationId: getJobDetail
       summary: One job with all Plumbline fields
+      security:
+        - serverApiSecret: []
+        - plumblineApiKey: []
+        - githubRoleBasedAccessControl: []
       description: |
         The source is the job row of an active job, or the job_history row of a
         finished job. The caller needs repo:read or org:write on the
@@ -70,10 +109,16 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/RBACUnavailable'
   /plumbline/v1/jobs/{jobId}/cancel:
     post:
       operationId: cancelJob
       summary: Cancel a job
+      security:
+        - serverApiSecret: []
+        - plumblineApiKey: []
+        - githubRoleBasedAccessControl: []
       description: |
         No request body. A pending job moves into the history with outcome
         cancelled and EE status purged (200). An active job gets a cancel
@@ -129,6 +174,8 @@ paths:
                     plumblineCode: job-finished
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/RBACUnavailable'
   /plumbline/v1/depot/stats:
     get:
       operationId: getDepotStats
@@ -150,6 +197,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DepotStatsResponse'
+        '400':
+          $ref: '#/components/responses/InvalidBody'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -160,6 +209,8 @@ paths:
           $ref: '#/components/responses/InternalServerError'
         '502':
           $ref: '#/components/responses/DepotPartial'
+        '503':
+          $ref: '#/components/responses/RBACUnavailable'
   /plumbline/v1/depot/purge:
     post:
       operationId: purgeDepotHttp
@@ -209,6 +260,8 @@ paths:
           $ref: '#/components/responses/InternalServerError'
         '502':
           $ref: '#/components/responses/DepotPartial'
+        '503':
+          $ref: '#/components/responses/RBACUnavailable'
   /plumbline/v1/depot/kv/purge:
     post:
       operationId: purgeDepotKv
@@ -253,6 +306,8 @@ paths:
           $ref: '#/components/responses/DepotNotFound'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/RBACUnavailable'
   /plumbline/v1/repos/{orgRepo}/-/repo-cache/rollback:
     post:
       operationId: rollbackRepoCache
@@ -286,6 +341,8 @@ paths:
           $ref: '#/components/responses/RepoCacheNotFound'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/RBACUnavailable'
   /plumbline/v1/repos/{orgRepo}/-/repo-cache:
     delete:
       operationId: deleteRepoCache
@@ -317,6 +374,219 @@ paths:
           $ref: '#/components/responses/RepoCacheNotFound'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/RBACUnavailable'
+  /plumbline/v1/repos/{orgRepo}/-/post-run:
+    get:
+      operationId: getPostRunRepositoryInfo
+      summary: PostRunRepositoryInfo of the last finished job of one repository (EE-083)
+      description: |
+        status is the mapped status of the repository (Spec 7.3.5). result
+        is the CLI result of the newest attempt of the last finished job, ""
+        if null. prStats counts the bot pull requests at the request; it is
+        always present. isStale is true if the last finished job is older
+        than two intervals of the scheduler that selects the repository now
+        (U-10). A repository without a finished job gets 404 job-not-found;
+        an unknown repository gets 404 repo-not-installed; a removed
+        repository is served. The caller needs repo:read or org:write.
+      security:
+        - serverApiSecret: []
+        - plumblineApiKey: []
+        - githubRoleBasedAccessControl: []
+      parameters:
+        - $ref: '#/components/parameters/OrgRepo'
+      responses:
+        '200':
+          description: The post-run information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostRunRepositoryInfo'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/PostRunNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/RBACUnavailable'
+  /plumbline/v1/pools:
+    get:
+      operationId: listPools
+      summary: Pools, their queues, caps and active jobs
+      description: |
+        One object for each pool of the configuration, in the order of the
+        YAML file. No parameters and no cursor. The caller needs system.
+      responses:
+        '200':
+          description: The pools
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Pool'
+        '400':
+          $ref: '#/components/responses/InvalidBody'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/APIDisabled'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/RBACUnavailable'
+  /plumbline/v1/api-keys:
+    get:
+      operationId: listApiKeys
+      summary: List the API keys
+      description: |
+        Newest createdAt first, without a cursor. An item never has the
+        secret and never has the hash. The caller needs system.
+      responses:
+        '200':
+          description: The API keys
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ApiKey'
+        '400':
+          $ref: '#/components/responses/InvalidBody'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/APIDisabled'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/RBACUnavailable'
+    post:
+      operationId: createApiKey
+      summary: Create an API key
+      description: |
+        Without expiresIn, the lifetime is api.keys.defaultLifetime. Each
+        positive duration up to api.keys.maxLifetime is valid; another value
+        gets 400 invalid-body. A name with a control character or with more
+        than 100 code points, or a scope that fails the grammar of Spec 8.3,
+        gets 400 invalid-body. A duplicate scope goes; the order of the first
+        occurrences stays. A scope that the caller does not hold gets 403.
+        The answer has the field secret, the full key plb_<id>_<secret>,
+        only in this response. The caller needs system. One audit row
+        api-key.create (target api-key:<id>).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApiKeyCreateRequest'
+            examples:
+              reader:
+                value:
+                  name: dashboard reader
+                  scopes:
+                    - org:read@coderpunch
+                  expiresIn: 2160h
+      responses:
+        '201':
+          description: The new key with its secret
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiKeyCreated'
+        '400':
+          $ref: '#/components/responses/InvalidBody'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/APIDisabled'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/RBACUnavailable'
+  /plumbline/v1/api-keys/{id}:
+    delete:
+      operationId: revokeApiKey
+      summary: Revoke an API key
+      description: |
+        204 also for a key that is revoked already. An unknown id gets 404
+        api-key-not-found. The caller needs system. One audit row
+        api-key.revoke (target api-key:<id>).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The key ID, the <id> part of the key
+          schema:
+            type: string
+      responses:
+        '204':
+          description: The key is revoked
+        '400':
+          $ref: '#/components/responses/InvalidBody'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/APIKeyNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/RBACUnavailable'
+  /plumbline/v1/audit:
+    get:
+      operationId: listAuditLog
+      summary: The audit log, newest first
+      description: |
+        The source is the table audit_log. from and to accept each RFC 3339
+        form; another value gets 400 invalid-parameter. A from value after
+        the to value gives an empty list. An actor or action value above 256
+        bytes gets 400 invalid-parameter. The caller needs system.
+      parameters:
+        - $ref: '#/components/parameters/Actor'
+        - $ref: '#/components/parameters/Action'
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: The audit items of the page
+          headers:
+            Link:
+              $ref: '#/components/headers/Link'
+            x-next-cursor:
+              $ref: '#/components/headers/XNextCursor'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AuditItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/APIDisabled'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/RBACUnavailable'
 components:
   securitySchemes:
     serverApiSecret:
@@ -326,6 +596,21 @@ components:
       description: |
         The server API secret of api.serverSecretFile, with or without the
         prefix "Bearer " (Spec 8.2). It meets every operation of this file.
+    plumblineApiKey:
+      type: http
+      scheme: bearer
+      bearerFormat: plb_<id>_<secret>
+      description: |
+        A Plumbline API key (Spec 8.3), with or without the prefix "Bearer ".
+        Its scopes decide the operations: system for the System rows,
+        repo:read, repo:write or org:write for the scoped rows.
+    githubRoleBasedAccessControl:
+      type: http
+      scheme: bearer
+      description: |
+        A GitHub user token. Only with rbac.enabled true, and only on the
+        scoped operations; the platform permission of the user gives the
+        scope (Spec 8.4).
   headers:
     PlumblineVersion:
       description: The Plumbline SemVer version. Every response has it.
@@ -336,7 +621,64 @@ components:
       schema:
         type: string
         format: uuid
+    Link:
+      description: The relative URL of the next page with rel="next"; the last page has none
+      schema:
+        type: string
+    XNextCursor:
+      description: The cursor of the next page; the last page has none
+      schema:
+        type: string
   parameters:
+    Actor:
+      name: actor
+      in: query
+      required: false
+      description: Exact match of actor; at most 256 bytes
+      schema:
+        type: string
+    Action:
+      name: action
+      in: query
+      required: false
+      description: Exact match of action; at most 256 bytes
+      schema:
+        type: string
+    From:
+      name: from
+      in: query
+      required: false
+      description: Only items with at at or after the value (RFC 3339)
+      schema:
+        type: string
+        format: date-time
+    To:
+      name: to
+      in: query
+      required: false
+      description: Only items with at before the value (RFC 3339)
+      schema:
+        type: string
+        format: date-time
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: |
+        1 to 10000, default 100; a larger value becomes 10000. A value that is
+        not an integer, or a value below 1, gets 400 invalid-limit with the
+        message "Invalid limit".
+      schema:
+        type: integer
+        minimum: 1
+        default: 100
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: The opaque cursor of x-next-cursor; a bad cursor gets 400 invalid-cursor
+      schema:
+        type: string
     JobId:
       name: jobId
       in: path
@@ -356,7 +698,7 @@ components:
         type: string
   responses:
     BadRequest:
-      description: A parameter fails its check (plumblineCode invalid-parameter)
+      description: A parameter fails its check (plumblineCode invalid-parameter), or the request body is above the limit (body-too-large)
       content:
         application/json:
           schema:
@@ -421,6 +763,40 @@ components:
                     deleted: 3
                   - replica: depot-http-1
                     error: timeout
+    APIDisabled:
+      description: The operation is off (api-disabled)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    PostRunNotFound:
+      description: |
+        The repository has no finished job (job-not-found), the database has
+        no repository with this name (repo-not-installed), or the operation
+        is off (api-disabled)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    APIKeyNotFound:
+      description: No API key has this ID (api-key-not-found), or the operation is off (api-disabled)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    RBACUnavailable:
+      description: |
+        The platform did not answer the identity or the permission lookup
+        of a platform token (rbac-unavailable). The header Retry-After has
+        the seconds to wait.
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
     InternalServerError:
       description: Any internal fault; the message is "internal error"
       content:
@@ -872,6 +1248,7 @@ components:
           type:
             - object
             - 'null'
+          additionalProperties: true
         attemptList:
           description: One entry for each job_attempt row, oldest first; [] in state pending before the first claim
           type: array
@@ -917,3 +1294,264 @@ components:
         - result
         - artifactErrors
         - attemptList
+    PostRunPullRequestSummary:
+      x-source: third_party/mend/openapi-enterprise.yaml#/components/schemas/PostRunPullRequestSummary
+      type: object
+      required:
+        - merged
+        - open
+        - closed
+        - total
+      properties:
+        merged:
+          type: integer
+        open:
+          type: integer
+        closed:
+          type: integer
+        total:
+          type: integer
+    PostRunRepositoryInfo:
+      x-source: third_party/mend/openapi-enterprise.yaml#/components/schemas/PostRunRepositoryInfo
+      type: object
+      required:
+        - status
+        - result
+        - isStale
+      properties:
+        status:
+          type: string
+        result:
+          type: string
+        isStale:
+          type: boolean
+        prStats:
+          $ref: '#/components/schemas/PostRunPullRequestSummary'
+    PoolActiveJob:
+      type: object
+      properties:
+        jobId:
+          $ref: '#/components/schemas/JobId'
+        repository:
+          type: string
+        state:
+          type: string
+          enum:
+            - claimed
+            - starting
+            - running
+            - finishing
+        sizeClass:
+          description: s, m or l; null in the state claimed (the change to starting writes it)
+          $ref: '#/components/schemas/NullableString'
+        startedAt:
+          description: null before the start
+          $ref: '#/components/schemas/NullableTimestamp'
+      required:
+        - jobId
+        - repository
+        - state
+        - sizeClass
+        - startedAt
+    ConfigCheck:
+      type: object
+      properties:
+        state:
+          type: string
+          enum:
+            - pending
+            - running
+            - passed
+            - failed
+            - error
+        configChecksum:
+          description: pool_state.config_checksum; else the newest pool_check checksum of the pool; else ""
+          type: string
+        message:
+          $ref: '#/components/schemas/NullableString'
+        finishedAt:
+          $ref: '#/components/schemas/NullableTimestamp'
+      required:
+        - state
+        - configChecksum
+        - message
+        - finishedAt
+    Pool:
+      type: object
+      properties:
+        name:
+          type: string
+        queues:
+          description: pools[].queues; all is the wildcard
+          type: array
+          items:
+            type: string
+        class:
+          type: string
+          enum:
+            - s
+            - m
+            - l
+        image:
+          description: The job image with its digest, from the configuration
+          type: string
+        renovateVersion:
+          description: The CLI version label of the image; null if the controller did not read it yet
+          $ref: '#/components/schemas/NullableString'
+        exec:
+          description: true if the pool allows commands
+          type: boolean
+        caps:
+          type: object
+          properties:
+            maxConcurrentJobs:
+              type: integer
+            jobTimeoutMinutes:
+              type: integer
+          required:
+            - maxConcurrentJobs
+            - jobTimeoutMinutes
+        depot:
+          description: The effective depot switches of the pool (Spec 6.8)
+          type: object
+          properties:
+            kv:
+              type: string
+              enum:
+                - rw
+                - ro
+                - 'off'
+            http:
+              type: boolean
+            state:
+              type: boolean
+            mergeConfidence:
+              type: boolean
+          required:
+            - kv
+            - http
+            - state
+            - mergeConfidence
+        activeJobs:
+          description: The active jobs of the pool by claimedAt, then jobId; [] if empty
+          type: array
+          items:
+            $ref: '#/components/schemas/PoolActiveJob'
+        configCheck:
+          $ref: '#/components/schemas/ConfigCheck'
+      required:
+        - name
+        - queues
+        - class
+        - image
+        - renovateVersion
+        - exec
+        - caps
+        - depot
+        - activeJobs
+        - configCheck
+    ApiKey:
+      type: object
+      properties:
+        id:
+          description: The key ID, the <id> part of the key
+          type: string
+        name:
+          type: string
+        scopes:
+          description: Scopes in the grammar of Spec 8.3
+          type: array
+          minItems: 1
+          items:
+            type: string
+        createdBy:
+          type: string
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+        expiresAt:
+          $ref: '#/components/schemas/Timestamp'
+        lastUsedAt:
+          $ref: '#/components/schemas/NullableTimestamp'
+        revokedAt:
+          $ref: '#/components/schemas/NullableTimestamp'
+      required:
+        - id
+        - name
+        - scopes
+        - createdBy
+        - createdAt
+        - expiresAt
+        - lastUsedAt
+        - revokedAt
+    ApiKeyCreated:
+      allOf:
+        - $ref: '#/components/schemas/ApiKey'
+        - type: object
+          properties:
+            secret:
+              description: The full key plb_<id>_<secret>; only in this response
+              type: string
+          required:
+            - secret
+    ApiKeyCreateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          description: 1 to 100 Unicode code points, without a control character
+          type: string
+          minLength: 1
+          maxLength: 100
+        scopes:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        expiresIn:
+          description: A positive duration up to api.keys.maxLifetime, for example 2160h
+          type: string
+      required:
+        - name
+        - scopes
+    AuditItem:
+      type: object
+      properties:
+        id:
+          description: The row ID as a decimal string
+          type: string
+        at:
+          $ref: '#/components/schemas/Timestamp'
+        actor:
+          type: string
+        actorKind:
+          type: string
+          enum:
+            - server-secret
+            - api-key
+            - oidc
+            - gateway
+            - github
+            - system
+        action:
+          type: string
+        target:
+          $ref: '#/components/schemas/NullableString'
+        result:
+          type: string
+          enum:
+            - ok
+            - denied
+            - failed
+        details:
+          description: More data of the action; {} if empty
+          type: object
+          additionalProperties: true
+      required:
+        - id
+        - at
+        - actor
+        - actorKind
+        - action
+        - target
+        - result
+        - details

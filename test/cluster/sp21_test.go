@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"strings"
 	"testing"
 )
 
@@ -22,19 +21,7 @@ import (
 // answer. The tokens are never logged.
 func TestSP21PermissionLookup(t *testing.T) {
 	v := need(t, envSP21FineToken, envSP21Classic, envSP21User, envSP21Repos)
-	repos := map[string]string{}
-	for _, item := range list(v[envSP21Repos]) {
-		access, repo, ok := strings.Cut(item, "=")
-		if !ok {
-			t.Fatalf("%s: %q is not <access>=<owner>/<repo>", envSP21Repos, item)
-		}
-		repos[access] = repo
-	}
-	for _, access := range []string{"read", "write", "none"} {
-		if repos[access] == "" {
-			t.Fatalf("%s has no %s=<owner>/<repo>", envSP21Repos, access)
-		}
-	}
+	repos := accessRepos(t, envSP21Repos, v[envSP21Repos], "read", "write", "none")
 	user := v[envSP21User]
 	tokens := []struct{ kind, value string }{{"fine-grained", v[envSP21FineToken]}, {"classic", v[envSP21Classic]}}
 	t.Logf("%-13s %-6s %-40s %-14s %6s %s", "token", "access", "repository", "operation", "status", "answer")

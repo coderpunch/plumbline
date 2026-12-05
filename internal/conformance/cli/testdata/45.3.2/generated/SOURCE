@@ -1,0 +1,27 @@
+Generated fixtures of Spec 13.1.3 ("Recorded reports and repository caches") for the CLI pin 45.3.2.
+They are not a recording: a dry run of the CLI writes no repository cache (Spec 6.2), and the dry
+runs of record.sh give a report without branches. Until the owner records a normal run of a sandbox
+repository (report, debug log and repository cache with pullRequestsCache), these files stand in.
+
+- report.json: written by hand in the shape of the report of the pinned CLI (reportType file,
+  renovate/lib/instrumentation/types.ts:L49-L84, the branch fields of
+  renovate/lib/workers/repository/finalize/repository-statistics.ts:L87-L150). It covers the 11
+  BranchUpdates lists of Spec 7.6, problems with warnings, files, depName and packageFile, an
+  artifactErrors problem, an updateType outside the OA enum, and libYearsWithStatus with two managers.
+- log.ndjson: written by hand in the bunyan form of the CLI debug log: the lines Repository config
+  (with branchPrefix), PR created, HTTP statistics and Repository finished.
+- repo-cache-payload.json: written by hand in the shape of the repository cache data
+  (renovate/lib/util/cache/repository/types.ts:L147-L183): scan, branches with automerge,
+  configFileName and platform.github.pullRequestsCache.items (GhPr with updated_at).
+- repo-cache.json: made from repo-cache-payload.json by the test TestGeneratedFixtures of
+  internal/ingest (go test ./internal/ingest -run TestGeneratedFixtures -update-fixtures): the
+  compact payload JSON, Brotli quality 8, Base64, in the envelope of
+  renovate/lib/util/cache/repository/impl/base.ts:L80-L101.
+Repository name: coderpunch/plumbline-sandbox-ct07. The files hold no secret; the stderr of the
+artifactErrors problem has a fake password that the redaction test needs.
+
+SHA-256 of each generated file:
+5f28a73174b428ec62de74aa69291dd9d93bf7613c07a7502f8ea4acf1e037c2  report.json
+08dc4b6e6d7eda986dfc9f576986fec1564942b468a774e60183ac76f5842119  log.ndjson
+eb8cfdd8d908f8f92e333af4f42988bac0a43390fedef7e7587bcbafd83d18c9  repo-cache-payload.json
+b4870fe7fb1ace31a1244c490bd329431e75367979592d12602c37146099e4ca  repo-cache.json

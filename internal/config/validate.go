@@ -370,6 +370,16 @@ func (l *loader) validateKeys() {
 	if c.Depot.MergeConfidence.Enabled {
 		l.warn("depot.mergeConfidence.enabled", "true in a release before milestone M5: the Merge Confidence proxy comes in M5, and until then each /mc/ path of depot-http gets 404 (Spec 6.6, Spec 13.4.7)")
 	}
+	// Design choice: M3 Q-32. The typed event writers come together in M5;
+	// until then no outbox row is written, so a configured sink gets no event.
+	if len(c.Events.Sinks) > 0 {
+		l.warn("events.sinks", "is not empty in a release before milestone M5: the event writers come in M5, and until then no event reaches a sink (Section 7.9, Section 13.4.7)")
+	}
+	// Design choice: M3 Q-12. The 5 package operations come in M5; until then
+	// they have no route and get a plain 404.
+	if c.API.BetaPackagesEnabled {
+		l.warn("api.betaPackagesEnabled", "true in a release before milestone M5: the package operations come in M5, and until then they get 404 (Section 7.3.6, Section 13.4.7)")
+	}
 	declared := map[string]bool{}
 	for _, q := range c.Queues {
 		declared[q.Name] = true

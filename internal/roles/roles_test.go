@@ -41,6 +41,10 @@ var webhookSecret = strings.Repeat("w", 40)
 // fixture holds the files and the environment of one test fleet: the
 // configuration file, the secret files of each role and the job API
 // certificate.
+// rbacToken is the classic token of the platform user of the api metrics
+// test (Spec 8.4).
+const rbacToken = "ghp_rolesRBAC000000000000000000000000000"
+
 type fixture struct {
 	dir  string
 	gh   *ghfake.Server
@@ -293,7 +297,7 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 			`plumbline_build_info{go_version=`, `role="webhook",version="1.0.0-test"`,
 			`plumbline_config_info{config_sha256="abc",role="webhook"} 1`,
 			`plumbline_http_requests_total{code="202",listener="api",method="POST",role="webhook",route="/webhook"} 1`,
-			`plumbline_schema_version{role="webhook"} 1`, "go_goroutines", "process_cpu_seconds_total",
+			fmt.Sprintf(`plumbline_schema_version{role="webhook"} %d`, store.SchemaVersion), "go_goroutines", "process_cpu_seconds_total",
 		} {
 			if !strings.Contains(m, want) {
 				t.Errorf("metrics of plumbline-webhook have no %s", want)
@@ -306,7 +310,8 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 
 	for _, on := range []bool{false, true} {
 		t.Run(fmt.Sprintf("api metrics switch %v", on), func(t *testing.T) {
-			f := newFixture(t, fmt.Sprintf("api:\n  enablePrometheusMetrics: %v\n", on))
+			f := newFixture(t, fmt.Sprintf("api:\n  enabled: true\n  enableReporting: true\n  enablePrometheusMetrics: %v\nrbac:\n  enabled: true\n", on))
+			f.gh.AddUser(ghfake.User{ID: 4242, Login: "rbac-user", Token: rbacToken, Orgs: map[string]string{"coderpunch": "member"}})
 			r := start(t, config.RoleAPI, roles.Deps{Config: f.load(t, config.RoleAPI), OpenPool: openAs(u, dbtest.RoleAPI, t)},
 				"api", "metrics", "job-api")
 			waitBody(t, r.url("api", "/readyz"), 200, "ready")
@@ -323,10 +328,52 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 				`plumbline_worker_queue_size{queue="main",schedule="requested",status="pending"} 0`,
 				`plumbline_worker_queue_max_wait{queue="main",schedule="schedule-all"} 0`,
 				`plumbline_worker_queue_pools{queue="main"} 1`, `plumbline_repositories{status="new"} 0`,
-				`plumbline_task_queue_size{executor="api",type="internal"}`} {
+				`plumbline_task_queue_size{executor="api",type="internal"}`,
+				// Spec 10.4.1 fixed label sets (M3, C-16): the RBAC cache and
+				// the authentication schemes exist with 0 from the start.
+				`plumbline_rbac_cache_requests_total{cache="identity",result="hit"} 0`,
+				`plumbline_rbac_cache_requests_total{cache="identity",result="miss"} 0`,
+				`plumbline_rbac_cache_requests_total{cache="scope",result="hit"} 0`,
+				`plumbline_rbac_cache_requests_total{cache="scope",result="miss"} 0`,
+				`plumbline_auth_requests_total{result="ok",scheme="api-key"} 0`,
+				`plumbline_auth_requests_total{result="denied",scheme="platform-token"} 0`} {
 				if !strings.Contains(m, want) {
 					t.Errorf("metrics of plumbline-api have no %s; series of the metric:\n%s", want, seriesOf(m, want))
 				}
+			}
+			// plumbline_github_requests_total has the open label code, so it
+			// has no series before the first RBAC call (Spec 10.4.1).
+			if strings.Contains(m, `plumbline_github_requests_total{`) {
+				t.Errorf("plumbline-api has GitHub request series before any call:\n%s", seriesOf(m, "plumbline_github_requests_total"))
+			}
+			// Spec 8.4, Spec 10.4.2 (C-16): a platform token resolves the user
+			// with GET /user, counted under its route template; the identity
+			// cache counts a miss, then a hit.
+			for range 2 {
+				req, err := http.NewRequest(http.MethodGet, r.url("api", "/api/v1/orgs"), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Authorization", "Bearer "+rbacToken)
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("GET /api/v1/orgs with a platform token: %d", resp.StatusCode)
+				}
+			}
+			m = waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_github_requests_total{code="200",endpoint="/user",role="api"} 1`)
+			for _, want := range []string{`plumbline_rbac_cache_requests_total{cache="identity",result="miss"} 1`,
+				`plumbline_rbac_cache_requests_total{cache="identity",result="hit"} 1`,
+				`plumbline_auth_requests_total{result="ok",scheme="platform-token"}`} {
+				if !strings.Contains(m, want) {
+					t.Errorf("metrics of plumbline-api have no %s; series of the metric:\n%s", want, seriesOf(m, want))
+				}
+			}
+			if strings.Contains(m, rbacToken) || strings.Contains(m, "rbac-user") {
+				t.Error("a metric label holds the token or the user name (Spec 10.4.2)")
 			}
 			c, b, ct := get(t, r.url("api", "/metrics"))
 			switch {
@@ -358,6 +405,10 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 			`plumbline_dispatch_total{pool="default",result="claimed"} 0`, `plumbline_scheduler_fires_total`,
 			// D-2, D-3, D-7 and D-12 (Spec 10.4.2, Spec 10.4.5).
 			`plumbline_tasks_total{action="retention",result="retried",type="internal"} 0`,
+			// M3 (Spec 3.4.4, Spec 4.10.2): the task and the scheduler
+			// rollup-repair of the controller.
+			`plumbline_tasks_total{action="rollup-repair",result="retried",type="internal"} 0`,
+			`plumbline_scheduler_fires_total{result="fired",scheduler="rollup-repair"} 0`,
 			`plumbline_job_wrapper_input_refused_total{pool="default"} 0`,
 			`plumbline_github_requests_total{code="200",endpoint="/app",role="controller"} 1`} {
 			if !strings.Contains(m, want) {

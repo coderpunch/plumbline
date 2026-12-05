@@ -43,6 +43,28 @@ func (s RepoStatus) EEStatus() RepoStatus {
 	return s
 }
 
+// RepoStatusesForEE is the inverse of EEStatus for a filter on the EE
+// RepositoryStatus (Spec 7.3.5; Design choice: M3 Q-41): "unknown" selects
+// the internal values new and unknown, "resource-limit" selects
+// resource-limit and kernel-out-of-memory, and each other EE value selects
+// itself. ok is false for a value that is not an EE RepositoryStatus (new
+// and kernel-out-of-memory are internal values).
+func RepoStatusesForEE(ee string) ([]RepoStatus, bool) {
+	switch s := RepoStatus(ee); s {
+	case RepoStatusUnknown:
+		return []RepoStatus{RepoStatusNew, RepoStatusUnknown}, true
+	case RepoStatusResourceLimit:
+		return []RepoStatus{RepoStatusResourceLimit, RepoStatusKernelOutOfMemory}, true
+	case RepoStatusNew, RepoStatusKernelOutOfMemory:
+		return nil, false
+	default:
+		if s.Valid() {
+			return []RepoStatus{s}, true
+		}
+		return nil, false
+	}
+}
+
 // RepoState is the column repo.state (Spec 3.2.4). The EE value
 // "org-suspended" is derived by the API, not stored.
 type RepoState string

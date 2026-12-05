@@ -81,6 +81,8 @@ Failover targets (no measurement exists; [Section 13](13-testing-milestones.md) 
 | Both `depot-http` replicas are down | Tool and OSV downloads fail. | Fail closed. The gate `depot-http` closes only when all replicas fail 3 `/readyz` checks in a row (ADR-009, ADR-027). | Kubernetes restarts the Pods. | `PlumblineDepotHttpDown` |
 | One upstream of `depot-http` fails | Tool installs or OSV downloads from that host fail. | Stale entries inside `stale-if-error`, else `502` or `504` to the client (Section 6.9). | Wait for the upstream, or remove the host from the allowlist. | `PlumblineDepotUpstreamErrors` |
 | GitHub API errors | Token mint fails. | `access-token-error`, one retry after 60 s (ADR-022, [Section 5.10.2](05-execution.md)). | Automatic. | `PlumblineJobFailureRatioHigh` |
+| GitHub API errors on RBAC calls | Platform-token callers get no answer. | `429` (also a rate-limit `403`), `5xx` or a timeout gives `503` `rbac-unavailable` (`strict` mode and the extension API) or `500` (`ee` mode), with `Retry-After` ([Section 8.4](08-auth-rbac-ui.md)). No identity cache entry is removed. The server API secret and the API keys continue to work. | Automatic when GitHub answers again (Section 10.10.20). | None. Signal: `plumbline_github_requests_total` with `code` `429`, `5xx`, `error` (no answer) or `403` on the RBAC endpoints. A `403` with `Retry-After` or `x-ratelimit-remaining: 0` is a rate limit (Section 8.4). The metric does not separate it from a `403` for the scope `none`. |
+| The `s3` log store is down | Log uploads get `5xx`. | The job wrapper retries the upload until its deadline ([Section 5.3](05-execution.md)). Then the stdout chunks serve the log ([Section 3.5](03-data-model.md)). An ingest whose debug log the store cannot serve retries; its last attempt reads the stdout chunks ([Section 7.6](07-api-reporting-events.md)). | Automatic when the store answers again (Section 10.10.21). | None. Signal: `plumbline_ingest_total{kind="log",result="error"}` |
 | The roles read different configuration files | Roles with different settings, for example during the two update steps of [Section 12.2.6](12-h3xinfra-deployment.md) | Each role exports the SHA-256 of its file (`plumbline_config_info`). | Finish the update order of Section 10.7.1. | `PlumblineConfigMismatch` |
 | GitHub budget low | The `remaining` value of `core` or `graphql` is at or below 10 %. | The dispatch gate `rate-hold` holds for that organization until the reset (ADR-009, EE-013). | Automatic at the reset time. | `PlumblineRateHoldLong` |
 | Keycloak is down | No UI sign-in through OIDC | The EE API secret and the Plumbline API keys continue to work. | Keycloak recovers. | Keycloak alerts |
@@ -330,6 +332,8 @@ Sources: ADR-005; r3 §4.4, §7; P1 §4.3, §8.3; P2 §8.3; P3 §8.3; Section 13
 The `endpoint` values of `plumbline_tls_certificate_expiry_timestamp_seconds` for the depot are `depot-kv` (the certificate that `depot-kv` sends, reported by the controller), and `mirror` and `admin` (the two listeners of `depot-http`). Only the leader exports the `depot-kv` series. It sets the value after each good `INFO` read of its term and removes the series when the term ends. (Design decision, ADR-036.)
 
 The role `depot-http` has no database. Thus it does not export `plumbline_db_pool_connections`, `plumbline_db_errors_total`, `plumbline_schema_version` and `plumbline_jobs_enqueued_total`. (Design decision, ADR-036.)
+
+`plumbline_github_requests_total` also counts the RBAC calls of `plumbline-api` ([Section 8.4](08-auth-rbac-ui.md)). Their `endpoint` values are `/user`, `/user/memberships/orgs`, `/repos/{owner}/{repo}/collaborators/{username}/permission` and `/repos/{owner}/{repo}`. No label holds a token or a user name. The `code` value of a call without an answer (a timeout or a network error) is `error`, for the RBAC calls and for the calls of the controller. In `plumbline_rbac_cache_requests_total` (Section 10.4.4), a lookup in the refused-token cache counts as `cache="identity"`. (Design decision, ADR-037.)
 
 ### 10.4.3 Metrics of `plumbline-webhook`
 
@@ -597,7 +601,7 @@ groups:
 
 The memory peak of one job is `max_over_time(plumbline:job_memory_working_set_bytes{job_id="<jobId>"}[1h])`. The working set is a sample each 30 s. A short peak between two samples does not show. Use these values to size the classes, together with the outcome `kernel-out-of-memory`.
 
-Sources: ADR-010, ADR-011, ADR-015, ADR-019, ADR-022, ADR-023, ADR-025, ADR-026, ADR-030, ADR-031, ADR-034, ADR-036; OD-4; Appendix A; I-03, I-08 (Section 2.5); r1 EE-013, EE-033, EE-035, EE-043, EE-068, EE-092, EE-113, EE-198 to EE-205, U-24; r2 §7.5; r3 §5.11, §7; P1 §7.8; P2 §6.8, §7.11; Renovate spec Section 6.11; Sections 3.2.8, 3.6, 3.9.2, 5.5.3, 6.10, 7.6, 7.9, 12.2.6, 12.7.1; `renovate-ce-ee/docs/prometheus-metrics.md:L1-L154`; `renovate-ce-ee/docs/openapi-enterprise.yaml:L59-L71` (`/metrics` without security); `renovate-ce-ee/docs/openapi-enterprise.yaml:L2528-L2553` (23 job reasons); `terraform/layers/22-monitoring/gha-runners-monitoring.tf:L1-L24`; `terraform/layers/22-monitoring/kube-prometheus-stack-values.yaml:L287-L300`.
+Sources: ADR-010, ADR-011, ADR-015, ADR-019, ADR-022, ADR-023, ADR-025, ADR-026, ADR-030, ADR-031, ADR-034, ADR-036, ADR-037; OD-4; Appendix A; I-03, I-08 (Section 2.5); r1 EE-013, EE-033, EE-035, EE-043, EE-068, EE-092, EE-113, EE-198 to EE-205, U-24; r2 §7.5; r3 §5.11, §7; P1 §7.8; P2 §6.8, §7.11; Renovate spec Section 6.11; Sections 3.2.8, 3.6, 3.9.2, 5.5.3, 6.10, 7.6, 7.9, 12.2.6, 12.7.1; `renovate-ce-ee/docs/prometheus-metrics.md:L1-L154`; `renovate-ce-ee/docs/openapi-enterprise.yaml:L59-L71` (`/metrics` without security); `renovate-ce-ee/docs/openapi-enterprise.yaml:L2528-L2553` (23 job reasons); `terraform/layers/22-monitoring/gha-runners-monitoring.tf:L1-L24`; `terraform/layers/22-monitoring/kube-prometheus-stack-values.yaml:L287-L300`.
 
 ## 10.5 Alerts
 
@@ -958,6 +962,7 @@ A rolling update of the controller does not stop job VMs (U-15). The new leader 
 ### 10.7.2 Rollback
 
 - Binary N-1 works with schema N (expand and contract). Thus the owner can set the previous image again after a migration.
+- A task payload that release N writes must also decode in binary N-1, because the task decoder refuses unknown keys and replicas of N and N-1 claim from the same task table. (Design decision.)
 - Plumbline has no down migrations. A rollback to N-2 or older needs a restore (Section 10.8).
 - A contract step (a column or table that a migration deletes) comes one version after the last binary that reads it ([Section 3.7](03-data-model.md)). The release notes name each contract step.
 
@@ -1191,6 +1196,7 @@ Values of each component:
 | `depotKv.restartOnCertificateChange` | `bool` | `true` | The liveness check of Section 10.1.4 that restarts `depot-kv` after a certificate renewal |
 | `depotHttp.storage.storageClass` | `string` | `""` (the default class of the cluster) | Storage class of the cache volume of each replica |
 | `depotHttp.storage.size` | `quantity` | `20Gi` (initial) | Size of that volume. The chart mounts it at `depot.http.cacheDir` (with `config.existingConfigMap`: `/var/cache/depot-http`). It must be larger than `depot.http.cacheMaxBytes`. With an inline configuration the render fails otherwise. (Design decision.) |
+| `api.egressHosts` | `list<string>` | `[]` | Host names of an extra egress rule of the `plumbline-api` network policy: `toFQDNs` on the port of the endpoint, default 443. With `logStore.type: s3` and `networkPolicies.enabled`, the render fails when the list is empty, or when the list misses the S3 host of the inline configuration: the host of `logStore.s3.endpoint`, else `s3.<region>.amazonaws.com`, with `<bucket>.` in front when the store uses the virtual host style (Section 3.5.2). With `logStore.type: s3`, the render also fails when `api.secretMounts.s3` is empty. The event sinks of M5 use the same list. (Design decision, ADR-037.) |
 | `depotHttp.egressHosts` | `list<string>` | `[]` | Host names of the egress rule of the `depot-http` network policy. The list must cover `depot.http.hosts` and the Merge Confidence upstream. Required with `depotHttp.enabled` and `networkPolicies.enabled`. With an inline configuration, the render fails when a host or a redirect target of `config.depot.http.hosts` is not in the list. With `config.existingConfigMap`, the chart cannot see the hosts, and IN-17 checks the list. Without `depot.http.hosts` in the inline configuration, the chart checks the host list of the release (Section 6.6). (Design decision, ADR-036.) |
 
 Secret mounts. The chart mounts each key of a Secret at the default path of its configuration key in Section 9.2. Thus the configuration needs no path keys.
@@ -1276,7 +1282,7 @@ The product repository has a second chart, `plumbline-job-namespace`, beside the
 - The `kind` tests of [Section 13.1](13-testing-milestones.md) install this chart. Thus the tests and each deployment use the same policy.
 - On h3xinfra, Terraform layer `35-plumbline` renders the chart and applies the output (Section 12.2). Argo CD does not install it. Thus the ownership split of ADR-020 stays.
 
-Sources: ADR-007, ADR-013, ADR-016, ADR-018, ADR-019, ADR-020, ADR-025, ADR-027, ADR-036; Q1; r1 EE-061, EE-238 to EE-247, U-38; Renovate spec Sections 5.1, 7.1, 7.17; Sections 12.3, 12.4, 12.7.1; `renovate/tools/docker/Dockerfile:L86-L89`, `:L121`; `renovate-ce-ee/helm-charts/mend-renovate-ee/Chart.yaml:L3-L4`; `renovate-ce-ee/.github/workflows/main.yml:L53`; `renovate-ce-ee/docs/installation-helm.md:L19`; `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/server-deployment.yaml:L21-L22`; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L40-L42 (no PodDisruptionBudget).
+Sources: ADR-007, ADR-013, ADR-016, ADR-018, ADR-019, ADR-020, ADR-025, ADR-027, ADR-036, ADR-037; Q1; r1 EE-061, EE-238 to EE-247, U-38; Renovate spec Sections 5.1, 7.1, 7.17; Sections 12.3, 12.4, 12.7.1; `renovate/tools/docker/Dockerfile:L86-L89`, `:L121`; `renovate-ce-ee/helm-charts/mend-renovate-ee/Chart.yaml:L3-L4`; `renovate-ce-ee/.github/workflows/main.yml:L53`; `renovate-ce-ee/docs/installation-helm.md:L19`; `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/server-deployment.yaml:L21-L22`; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L40-L42 (no PodDisruptionBudget).
 
 ## 10.10 Runbooks
 
@@ -1575,7 +1581,35 @@ Actions:
 1. For different protocols, set the pool image to the job image of the release, or update the controller (Section 10.7.1).
 2. For a changed Secret, set `PLUMBLINE_DISPATCH_ENABLED=false`. Then follow the incident steps of [Section 11.3](11-security.md).
 
-Sources: ADR-005, ADR-008, ADR-009, ADR-015, ADR-016, ADR-019, ADR-022, ADR-025, ADR-026, ADR-027, ADR-034, ADR-035; r2 §7.4, §9; r3 §9; P1 §4.1, §13.1; P2 §9.4 (S5); Sections 6.3, 6.5, 6.10, 7.4, 12.2.4, 12.2.6; `renovate/lib/util/merge-confidence/index.ts:L284-L298`; `terraform/layers/22-monitoring/platform-health-rules.yaml`; `valkey-cli` variable `VALKEYCLI_AUTH` (https://valkey.io/topics/cli/, accessed 2026-11-28).
+### 10.10.20 GitHub errors on RBAC calls
+
+Callers with a platform token get `503` or `500` with `rbac-unavailable` ([Section 7.2](07-api-reporting-events.md)). This runbook has no alert. The signal is `plumbline_github_requests_total` with `code` `429`, `5xx`, `error` (no answer) or `403` on the RBAC endpoints of Section 10.4.2. GitHub often gives a rate limit as `403` with `Retry-After` or `x-ratelimit-remaining: 0`, and Plumbline counts it as `429` ([Section 8.4](08-auth-rbac-ui.md)). The metric holds the status of GitHub, so it does not separate this `403` from a `403` for the scope `none`.
+
+Checks:
+
+1. Read `Retry-After` of the answer. A long value is often the rate limit of the user who owns the token (Section 8.4). A `403` from GitHub with `Retry-After` is also a rate limit.
+2. Check the GitHub status page.
+
+Actions:
+
+1. For a rate limit, tell the user to wait or to use fewer requests. All tokens of one GitHub user share one limit.
+2. For a GitHub outage, use the server API secret or an API key for urgent work. Plumbline needs no action.
+
+### 10.10.21 `s3` log store down
+
+Log uploads of `logStore.type: s3` fail with `5xx`. This runbook has no alert. The signal is `plumbline_ingest_total{kind="log",result="error"}`.
+
+Checks:
+
+1. Read the API log. The error text names the store and the status, never a credential ([Section 3.5](03-data-model.md)).
+2. Check the S3 service, its certificate and the network policy of `api.egressHosts` (Section 10.9.4).
+
+Actions:
+
+1. Restore the S3 service. Plumbline needs no other action. The stdout chunks serve the logs of the jobs that ended during the outage.
+2. After a credential change, update the Secret of `api.secretMounts.s3` and restart `plumbline-api`.
+
+Sources: ADR-005, ADR-008, ADR-009, ADR-015, ADR-016, ADR-019, ADR-022, ADR-025, ADR-026, ADR-027, ADR-034, ADR-035, ADR-037; r2 §7.4, §9; r3 §9; P1 §4.1, §13.1; P2 §9.4 (S5); Sections 6.3, 6.5, 6.10, 7.4, 12.2.4, 12.2.6; `renovate/lib/util/merge-confidence/index.ts:L284-L298`; `terraform/layers/22-monitoring/platform-health-rules.yaml`; `valkey-cli` variable `VALKEYCLI_AUTH` (https://valkey.io/topics/cli/, accessed 2026-11-28).
 
 ## 10.11 Parity rows of this section
 

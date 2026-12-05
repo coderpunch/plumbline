@@ -79,7 +79,9 @@ func (f *fleet) readStored(jobID string, attempt int) (chunks, debugLog, report 
 	_ = rc.Close()
 	chunks = string(b)
 	cfg := f.load(config.RoleAPI)
-	stores, err := logstore.NewStores(cfg.LogStore, f.admin)
+	stores, err := logstore.NewStores(cfg.LogStore, f.admin, logstore.StoresOptions{
+		S3AccessKeyID: cfg.Secrets.S3AccessKeyID, S3SecretAccessKey: cfg.Secrets.S3SecretAccessKey, DevMode: cfg.Process.DevMode,
+	})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -181,6 +183,16 @@ func TestCredentialLeakScan(t *testing.T) {
 		}
 		jobs = append(jobs, id)
 	}
+	f.scanLeaks(secrets, jobs)
+}
+
+// scanLeaks is the scan of IT-10: every table of the schema plumbline (as
+// text and as hex for bytea), the stored stdout chunks, the debug logs and
+// the reports of the jobs (attempt 1), and the component logs of all roles
+// hold none of the secret values.
+func (f *fleet) scanLeaks(secrets map[string]string, jobs []string) {
+	t := f.t
+	t.Helper()
 	for k, v := range secrets {
 		if len(v) < 10 {
 			t.Fatalf("secret %s %q is too short for the scan", k, v)

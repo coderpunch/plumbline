@@ -16,7 +16,8 @@ import (
 // main (EE-051, U-24). The dispatcher claims for a pool only entries whose
 // effective queue the pool lists (EE-056).
 func poolFilter(p config.Pool) queue.ClaimFilter {
-	f := queue.ClaimFilter{Pool: p.Name}
+	// Design choice: M3 Q-57: the claim records the dry-run mode of the pool.
+	f := queue.ClaimFilter{Pool: p.Name, DryRun: p.DryRun == "full"}
 	for _, q := range p.Queues {
 		if q == config.QueueAll {
 			f.AllQueues = true

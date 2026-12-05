@@ -240,14 +240,31 @@ func (q *PG) PurgePending(ctx context.Context, actor string) (int, error) {
 	}
 	var n int64
 	err := inTx(ctx, q.pool, WriteTimeout, func(ctx context.Context, tx pgx.Tx) error {
-		ct, err := tx.Exec(ctx, purgeSQL, actor)
-		n = ct.RowsAffected()
+		var err error
+		n, err = q.PurgePendingTx(ctx, tx, actor)
 		return err
 	})
 	if err != nil {
 		return 0, err
 	}
 	return int(n), nil
+}
+
+// PurgePendingTx implements Queue: the purge SQL of Spec 3.3.9 in the
+// transaction of the caller (Design choice: M3 Q-34). The purge task writes
+// the jobs.purge audit row with the count in the same transaction.
+func (q *PG) PurgePendingTx(ctx context.Context, tx pgx.Tx, actor string) (int64, error) {
+	if actor == "" {
+		return 0, fmt.Errorf("%w: purge without an actor", ErrInvalid)
+	}
+	if tx == nil {
+		return 0, fmt.Errorf("%w: purge without a transaction", ErrInvalid)
+	}
+	ct, err := tx.Exec(ctx, purgeSQL, actor)
+	if err != nil {
+		return 0, err
+	}
+	return ct.RowsAffected(), nil
 }
 
 // OrgPurger is the purge of one organization (Spec 4.3.1, Spec 4.3.4,

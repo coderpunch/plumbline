@@ -12,7 +12,7 @@ Each caller has one credential kind. Each credential kind has one use. Plumbline
 | --- | --- | --- | --- | --- |
 | EE API client | `plumbline-api` port 8080: `/api`, `/system` | Server API secret (`serverApiSecret`) | Constant-time comparison | Full access (Section 8.2) |
 | Plumbline automation | `plumbline-api` port 8080: `/api`, `/system`, `/plumbline` | Plumbline API key `plb_<id>_<secret>` | Hash lookup | The scopes of the key (Section 8.3) |
-| Platform user (EE RBAC) | `plumbline-api` port 8080: `/api`, `/system` | GitHub personal access token (M3); Bitbucket Data Center HTTP token (M7) | Identity call, then permission calls | Allowlist, bypass list or RBAC scopes (Section 8.4) |
+| Platform user (EE RBAC) | `plumbline-api` port 8080: `/api`, `/system`, `/plumbline` (only the scoped rows of Section 8.4) | GitHub personal access token (M3); Bitbucket Data Center HTTP token (M7) | Identity call, then permission calls | Allowlist, bypass list or RBAC scopes (Section 8.4) |
 | Browser user | `plumbline-api` port 8080: `/ui`, `/oauth` | Session cookie, or the ID token that the Gateway forwards | Session lookup, or ID token verification | Role from the group map, plus an optional GitHub account link (Section 8.5) |
 | GitHub | `plumbline-webhook` port 8080: `/webhook` | HMAC signature `X-Hub-Signature-256` | Constant-time comparison | Inbox row ([Section 4.5](04-discovery-scheduling.md)) |
 | Job VM | `plumbline-api` port 8444: `/job/v1` | Job API token (one job) | Hash lookup | One repository, until the job ends plus the grace period ([Section 7.5](07-api-reporting-events.md)) |
@@ -28,9 +28,12 @@ These rules apply to all credentials (design decision):
 - Plumbline never trusts a user name header, for example `X-Forwarded-User`. In gateway mode, it verifies a signed ID token (ADR-012).
 - The order of the checks is: route, API switch ([Section 7.1](07-api-reporting-events.md)), authentication, authorization, handler.
 - A request without a credential, or with a credential that Plumbline cannot verify, gets `401` without a body (EE-106).
+- A fault of the check itself, for example a database that is not reachable, is not such a credential: it gives `500` `internal` ([Section 7.2](07-api-reporting-events.md)), and the role logs the error ([Section 10.6](10-operations.md)). (Design decision, ADR-037.)
 - A caller that Plumbline knows, but that does not have the grant, gets `403` with an `ErrorResponse` body (EE-106).
 - No response and no log line contains a token, a secret or a database error text. The owner's prototype has the same rule for database errors (prototype:internal/httpserver/httpserver.go:L88-L89).
 - The job VMs never get the server API secret, an API key, a session or the Valkey admin password (ADR-008, ADR-013).
+- The REST layer maps the result of `Check` as follows: `ErrForbidden` gives `403`, `ErrUnauthenticated` gives `401` without a body (the platform refused the token at a scope refresh, Section 8.4 "Caches"), `*UnavailableError` gives `rbac-unavailable` ([Section 7.2](07-api-reporting-events.md)), and each other error gives `500` `internal`. A list filter leaves out a name without a scope. It fails the full request on `*UnavailableError` and on `ErrUnauthenticated` (Section 8.4). (Design decision, ADR-037.)
+- The principal keeps the platform token only in memory, for the RBAC calls of the same request. Only the `rbac` package reads it. The string form of a principal shows only `Kind` and `Subject`. (Design decision, ADR-037.)
 
 The code of `plumbline-api` uses one principal type for all callers. The UI and the REST handlers call the same service layer with the principal (ADR-014, EE-179).
 
@@ -55,12 +58,21 @@ type Grant struct {
 }
 
 type Principal struct {
-	Kind     string       // "server-secret", "api-key", "platform-token", "ui-session"
-	Subject  string       // audit name, never a secret
-	System   bool         // System API and the admin operations of /plumbline/v1
-	Grants   []Grant      // API key scopes, UI role, bypass list
-	Platform *PlatformUser // set when Plumbline resolved a platform user
-	tokenSum [32]byte     // SHA-256 of the platform token: the RBAC cache key
+	Kind      string        // "server-secret", "api-key", "platform-token", "ui-session"
+	Subject   string        // audit name, never a secret
+	ActorKind string        // audit_log.actor_kind of the caller (Section 8.3)
+	System    bool          // System API and the admin operations of /plumbline/v1
+	Grants    []Grant       // API key scopes, UI role, bypass list
+	Platform  *PlatformUser // set when Plumbline resolved a platform user
+	tokenSum  [32]byte      // SHA-256 of the platform token: the RBAC cache key
+	token     string        // the platform token for the RBAC calls of this request; never logged, printed or cached
+}
+
+// UnavailableError: the platform did not answer an identity or permission
+// lookup (429, 5xx, a rate-limit 403 or the timeout). The REST layer maps it
+// to rbac-unavailable (Section 7.2, Section 8.4). No cache keeps it.
+type UnavailableError struct {
+	RetryAfter time.Duration // Retry-After of the platform, else 60 s
 }
 
 type Requirement struct {
@@ -76,13 +88,13 @@ type Authenticator interface {
 }
 
 type Authorizer interface {
-	Check(ctx context.Context, p *Principal, req Requirement) error // nil or ErrForbidden
+	Check(ctx context.Context, p *Principal, req Requirement) error // nil, ErrForbidden, ErrUnauthenticated or *UnavailableError
 	FilterOrgs(ctx context.Context, p *Principal, anyOf []Scope, orgs []string) ([]string, error)
 	FilterRepos(ctx context.Context, p *Principal, anyOf []Scope, org string, repos []string) ([]string, error)
 }
 ```
 
-Sources: ADR-008; ADR-012; ADR-013; ADR-014; ADR-024; ADR-033; r1 §4, EE-106, EE-179; design.md Part B, C.1, C.2; OD-4; prototype:internal/httpserver/httpserver.go:L88-L89; renovate-ce-ee/docs/openapi-enterprise.yaml:L1553-L1703; Section 7.10.
+Sources: ADR-008; ADR-012; ADR-013; ADR-014; ADR-024; ADR-033; ADR-037; r1 §4, EE-106, EE-179; design.md Part B, C.1, C.2; OD-4; prototype:internal/httpserver/httpserver.go:L88-L89; renovate-ce-ee/docs/openapi-enterprise.yaml:L1553-L1703; Section 7.2, Section 7.10, Section 10.6.
 
 ## 8.2 EE authentication schemes
 
@@ -141,7 +153,7 @@ Plumbline offers the five security schemes of the MIT OpenAPI file with the same
 4. A value that starts with `ghs_` gives `401`.
 5. If `rbac.enabled` is `false`, and `rbac.systemAllowedUsers` and `rbac.bypassUsers` are both empty, the result is `401`. Plumbline then resolves no platform user.
 6. Plumbline resolves the platform user (Section 8.4). If the platform refuses the token, the result is `401`.
-7. Plumbline builds the principal. A user on the allowlist gets `system`. With RBAC on, a user on the bypass list gets all write scopes. With RBAC on, other users get RBAC scopes. With RBAC off, a user who is not on the allowlist gets no grant. Each request of that user gets `403` in the authorization step.
+7. Plumbline builds the principal. A user on the allowlist gets `system`. With RBAC on, the same user also gets the RBAC scopes for the scoped operations (Section 8.4). With RBAC on, a user on the bypass list gets all write scopes. With RBAC on, other users get RBAC scopes. With RBAC off, a user who is not on the allowlist gets no grant. Each request of that user gets `403` in the authorization step.
 
 ```mermaid
 flowchart TD
@@ -158,7 +170,7 @@ flowchart TD
   F -- "user known" --> G["Allowlist, bypass list, RBAC scopes"]
 ```
 
-Sources: ADR-011; ADR-012; ADR-017; ADR-034; OD-2; OD-3; r1 §4, EE-167 to EE-174, U-32, U-45; renovate-ce-ee/docs/openapi-enterprise.yaml:L1555-L1703; renovate-ce-ee/docs/rbac.md:L9-L122; renovate-ce-ee/docs/configuration-options.md:L156; Renovate spec Section 7.17; renovate/lib/util/check-token.ts:L64-L74; prototype:internal/httpserver/httpserver.go:L100-L115; Renovate spec Section 7.8.
+Sources: ADR-011; ADR-012; ADR-017; ADR-034; ADR-037; OD-2; OD-3; r1 §4, EE-167 to EE-174, U-32, U-45; renovate-ce-ee/docs/openapi-enterprise.yaml:L1555-L1703; renovate-ce-ee/docs/rbac.md:L9-L122; renovate-ce-ee/docs/configuration-options.md:L156; Renovate spec Section 7.17; renovate/lib/util/check-token.ts:L64-L74; prototype:internal/httpserver/httpserver.go:L100-L115; Renovate spec Section 7.8.
 
 ## 8.3 Plumbline API keys
 
@@ -174,7 +186,7 @@ API keys are the credential for new automation. They have scopes, an expiry and 
 | Secret | Plumbline shows the full key one time, in the create response. It stores only the SHA-256 of `<secret>` in `secret_hash`. A 256-bit random secret needs no slow hash. (Design decision.) |
 | Check | Plumbline gets the row by `<id>`. It compares the SHA-256 values with `crypto/subtle.ConstantTimeCompare`. For an unknown `<id>`, it compares against a fixed value, so the time is the same. |
 | Failure | Unknown, expired or revoked key: `401`. |
-| `last_used_at` | Plumbline writes it at most one time each minute for each key (initial). |
+| `last_used_at` | Plumbline writes it at most one time each minute for each key (initial). The limit is in the statement: `UPDATE ... SET last_used_at = now() WHERE id = $id AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')`. Thus the limit applies to all replicas together. (Design decision, ADR-037.) |
 
 ### Scopes
 
@@ -202,6 +214,12 @@ On GitHub and Bitbucket Data Center, `org` has one segment. On GitLab (M7), `org
 - A key never resolves platform RBAC. Its scopes are static.
 - A key for an organization that Plumbline does not know grants nothing. It does not cause an error.
 - A key with full access has the two scopes `system` and `org:write@*`.
+- **Held scopes.** The create rule "a caller can give only scopes that it holds" uses these rules (design decision, ADR-037):
+  - `system` needs the `system` grant of the caller.
+  - Another scope is held when each organization and repository that it can name has a static grant of the caller with an equal or higher scope. `org:write@<org>` covers `org:read@<org>` and each `repo` scope in `<org>`. `*` is covered only by `*`.
+  - The server API secret, and a caller with both `system` and `org:write@*`, hold all scopes.
+  - Platform RBAC scopes do not count, because they are not static.
+  - A requested scope that the caller does not hold gives `403` for the create.
 
 ### Lifetime and management
 
@@ -209,7 +227,7 @@ On GitHub and Bitbucket Data Center, `org` has one segment. On GitLab (M7), `org
 | --- | --- |
 | Default lifetime | `api.keys.defaultLifetime`, initial `2160h` (90 days) |
 | Maximum lifetime | `api.keys.maxLifetime`, initial `8760h` (365 days). A key without an expiry is not possible. |
-| Create | `POST /plumbline/v1/api-keys` with `name`, `scopes` and `expiresIn` ([Section 7.4](07-api-reporting-events.md)), or the API keys screen (Section 8.6). The caller needs `system`. A caller can give only scopes that it holds. The response field `secret` holds the full key `plb_<id>_<secret>`. Plumbline shows it only this one time. |
+| Create | `POST /plumbline/v1/api-keys` with `name`, `scopes` and `expiresIn` ([Section 7.4](07-api-reporting-events.md)), or the API keys screen (Section 8.6). The caller needs `system`. A caller can give only scopes that it holds. The response field `secret` holds the full key `plb_<id>_<secret>`. Plumbline shows it only this one time. `name`, `expiresIn` and duplicate scopes follow the rules of [Section 7.4](07-api-reporting-events.md): `expiresIn` accepts each positive duration up to `api.keys.maxLifetime`, and a duplicate scope is removed. |
 | Revoke | `DELETE /plumbline/v1/api-keys/{id}`, or the screen. The effect is immediate on each replica, because each check reads the row. An `id` that has no row gets `404` with `plumblineCode: api-key-not-found` (Section 7.4). |
 | List | `GET /plumbline/v1/api-keys` returns all fields except `secret_hash`. |
 | First key | The owner creates it in the UI with the `admin` role, or with the server API secret. No command-line tool is necessary. |
@@ -243,7 +261,7 @@ Rules for the columns:
 | --- | --- | --- | --- |
 | `api-key.create` | `POST /plumbline/v1/api-keys`; the API keys screen | `api-key:<id>` | `name`, `scopes`, `expiresAt` |
 | `api-key.revoke` | `DELETE /plumbline/v1/api-keys/{id}`; the API keys screen | `api-key:<id>` | — |
-| `api-key.check-failed` | A failed check of a `plb_` value. The result is `denied`. | `api-key:<id>`; `api-key:unknown` for an ID that has no row | `cause`: `unknown`, `expired`, `revoked` or `secret` |
+| `api-key.check-failed` | A failed check of a `plb_` value. The result is `denied`. The `actor` is `unknown` with the `actor_kind` `api-key`, for each cause. | `api-key:<id>`; `api-key:unknown` for an ID that has no row | `cause`: `unknown`, `expired`, `revoked` or `secret` |
 | `session.sign-in` | The callback of the mode `oidc` or `github`; the first valid request of a `gateway` session. A sign-in that fails has the result `denied`. | `session:<subject>`, or `NULL` if no subject is known | `mode`; `cause` for `denied` |
 | `session.sign-out` | Sign-out | `session:<subject>` | `mode` |
 | `session.delete` | The Sessions screen | `session:<subject>` | — |
@@ -251,7 +269,7 @@ Rules for the columns:
 | `queue.create`, `queue.update`, `queue.delete` | `createWorkerQueue`, `updateWorkerQueue`, `deleteWorkerQueue`; the Queues screen; the reconcile of Section 9.6 | `queue:<name>` | The fields that changed: `description`, `locked`, `declared` |
 | `assignment.set`, `assignment.clear` | `assignOrgQueue`, `clearOrgQueue`, `assignRepoQueue`, `clearRepoQueue`; the Queues screen; the reconcile of Section 9.6 | `org:<org>` or `repo:<org>/<repo>` | `queue` |
 | `sync.request` | `requestAppSync` | `NULL` | — |
-| `jobs.purge` | `purgeFailedJobs` | `NULL` | `deleted`, the number of entries |
+| `jobs.purge` | The purge task, in the transaction that deletes the entries. The `actor` is the `requestedBy` of the task payload. The `actor_kind` follows from the form of the actor in the caller table: `server-secret`, `api-key` for `api-key:<id>`, `github` for `github:<user id>`, else `system`. The payload holds only `requestedBy`, so that a plumbline-api replica of the release before can run the task (Section 3.7.5, Section 10.7.2). The API writes only `denied` and `failed` rows. A request that the API merges with a waiting task has no own row. The task writes a `failed` row only at its final failure. (Design decision.) | `NULL` | `deleted`, the number of entries |
 | `job.enqueue` | `enqueueRepoJob` (System API) | `repo:<org>/<repo>` | `jobId`, `enqueueResult` |
 | `package-jobs.enqueue` | `enqueueSystemPackageJobs` | `package:<datasource>/<packageName>` | `repositories`, the number of repositories |
 | `depot.purge` | `POST /plumbline/v1/depot/purge`; the Rate limits and depot screen | `depot-http:<host>` | `url` without its query, or `host`; `deleted` |
@@ -261,12 +279,18 @@ Rules for the columns:
 - Each row of the action table is an operation that changes state and needs `system` (Section 8.4), or a sign-in event, or a key event.
 - A read operation writes no row. An operation that needs only RBAC scopes writes no row.
 - A System operation of the table that gets `403` writes one row with the result `denied`.
+- When the platform does not answer an RBAC lookup (`rbac-unavailable`), the authorization did not decide and the action did not start: the API writes no audit row, at the authentication step and at the authorization step. (Design decision.)
 - A `denied` or `failed` row has the `details` keys that Plumbline knew at the refusal or the error, and `code`. For `depot.purge`, these are `url` or `host`, and for `failed`, `deleted` with the sum of the replicas that answered. (Design decision, ADR-036.)
 - The target `repo:<org>/<repo>` uses the stored `repo.full_name`, also for a `404` answer about a repository that the database has (for example `repo-cache-not-found`). When the database has no repository with this name (`404` `repo-not-installed`), the target uses the spelling of the request. A name that no `repo` row can have ([Section 3.2.4](03-data-model.md)) gives the target `NULL`. (Design decision, ADR-036.)
-- Plumbline writes at most one `api-key.check-failed` row each minute for each target (initial). Thus a caller cannot fill the table with false key IDs.
+- Plumbline writes at most one `api-key.check-failed` row each minute for each target (initial). Thus a caller cannot fill the table with false key IDs. The limit applies to all replicas together, also for checks that run at the same time: in one READ COMMITTED transaction, Plumbline first runs `SELECT pg_advisory_xact_lock(1886151019, hashtext(<target>))` and then, as the next statement, a conditional `INSERT ... SELECT ... WHERE NOT EXISTS` for a row with the same `action` and `target` and `at > now() - interval '1 minute'`. The INSERT takes its snapshot after the lock is granted, so it sees the row of a check that committed before it. (Design decision, ADR-037.)
+- Each successful call of an operation of the action table writes one `ok` row, also when the call changes nothing (for example, the same values, a clear without an assignment or the revoke of a revoked key). For `queue.*` and `assignment.*`, `details` then holds only the fields that changed, and `{}` if none changed. (Design decision, ADR-037.)
+- An error after the authorization (`400`, `404` or `409`) writes one `failed` row with `code`. A `403` writes one `denied` row. Plumbline sets the target before it checks for the error, so `failed` and `denied` rows have the target. (Design decision, ADR-037.)
+- The target `api-key:<id>` uses the ID of the request if an `api_key` row can have it, else `NULL`. A `denied` or `failed` row of `api-key.create` has the target `NULL`, because the key has no ID yet. (Design decision, ADR-037.)
+- The target `queue:<name>` uses the name of the request if the name matches the queue name pattern ([Section 4.8](04-discovery-scheduling.md)), else `NULL`. The target `org:<org>` uses the stored organization name when the row exists, else the spelling of the request if a row can have it, else `NULL`. (Design decision, ADR-037.)
+- For `queue.create` and `job.enqueue` the target is in the request body. For a denied row, Plumbline reads the body after the authorization refused the request, up to the body limit of Section 7.1. A body above the limit, or one that does not decode, gives the target NULL. (Design decision.)
 - The reconcile of Section 9.6 writes a row only for an object that it changes.
 
-Sources: ADR-011; ADR-012; ADR-032; ADR-036; P2 §7.4; P3 §7.6; design.md Part B, C.2 (E-04); TM-12 ([Section 11.5](11-security.md)); Section 3.2; Section 7.3; Section 7.4; Section 9.6.
+Sources: ADR-011; ADR-012; ADR-032; ADR-036; ADR-037; P2 §7.4; P3 §7.6; design.md Part B, C.2 (E-04); TM-12 ([Section 11.5](11-security.md)); Section 3.2; Section 7.3; Section 7.4; Section 9.6.
 
 ## 8.4 RBAC model
 
@@ -290,6 +314,8 @@ Sources: ADR-011; ADR-012; ADR-032; ADR-036; P2 §7.4; P3 §7.6; design.md Part 
 | Bypass user (`rbac.enabled` only) | no | `org:write@*` | not used |
 | Other platform user (`rbac.enabled` only) | no | none | yes |
 | UI user | from the role | from the role | only with a GitHub account link, or in `github` sign-in mode |
+
+An allowlist user with `rbac.enabled: true` has `system` and the platform RBAC scopes. With RBAC off, the user has `system` only. (ADR-037.)
 
 UI roles (Section 8.5):
 
@@ -333,6 +359,8 @@ Answers of the GitHub calls that are not `200` (ADR-034):
 | `429`, `5xx` or a timeout of 10 s (initial) | Each call | In the `strict` mode, the request gets `503` with an `ErrorResponse`, `plumblineCode: rbac-unavailable` and `Retry-After`. In the `ee` mode, it gets `500` with the EE `ErrorResponse` and the header `Retry-After`. The value is the `Retry-After` of GitHub, else `60` (initial). In both modes, no cache keeps this answer. |
 
 - The status `503` is not in the MIT OpenAPI file. Plumbline uses it only in the `strict` mode, and the table of allowed differences in [Section 7.11](07-api-reporting-events.md) lists it. In the `ee` mode, the status `500` keeps each response inside that file (OD-3, ADR-034).
+- The answer for `429`, `5xx` or a timeout also applies to `GET /user` for each platform token on a System operation. Plumbline knows if the user is on the allowlist only after `GET /user` answers. On the extension API, the status is always `503` ([Section 7.2](07-api-reporting-events.md)). No identity cache entry is removed. (ADR-037.)
+- The platform lookups of one request share one budget: the identity lookup, the permission lookups and the lookups of a list filter end 25 s after the start of the request, 5 s before the write deadline of 30 s ([Section 7.1](07-api-reporting-events.md)). A lookup that the budget ends gives the answer of a timeout, with `Retry-After` `60`. No cache keeps it, and `plumbline_github_requests_total` does not count it with `code` `error`. (Design decision.)
 - A `403` with the header `Retry-After` or with `x-ratelimit-remaining: 0` is a rate limit. It counts as `429` (GitHub REST documentation "Rate limits for the REST API").
 - A list call can have more than one page. Plumbline follows the `Link` header for at most 10 pages (initial), thus 1,000 memberships. If more pages exist, Plumbline logs one warning and ignores the rest.
 - A list filter (see "List filters") that gets `429`, `5xx` or a timeout for one item returns the same answer for the full request: `503` in the `strict` mode, `500` in the `ee` mode. It never returns a partial list without a mark.
@@ -344,6 +372,7 @@ Lookup method for the repository scope (ADR-034, spike SP-21):
 - The `permissions` object of that answer has the booleans `admin`, `maintain`, `push`, `triage` and `pull`. The highest value that is `true` gives the scope.
 - `admin`, `maintain` and `push` give `repo:write`. `triage` follows the U-33 rule. `pull` gives `repo:read`. No value that is `true` gives `none`.
 - The answer table above applies to both calls.
+- The default is the EE call. The code has the second call behind a release constant. A release turns it on only after a record of SP-21 shows the refusal. (ADR-037.)
 
 ### Bitbucket Data Center map (EE-173, M7)
 
@@ -354,7 +383,7 @@ Lookup method for the repository scope (ADR-034, spike SP-21):
 | `PROJECT_READ` | `org:read` |
 | `PROJECT_WRITE`, `PROJECT_ADMIN` | `org:write` |
 
-The calls are "Search for repositories" and "Search for projects". For more than one repository, the lowest permission applies (r1 EE-173).
+The calls are "Search for repositories" and "Search for projects". For more than one repository, the lowest permission applies (r1 EE-173). The map and the rule of the lowest permission are pure functions from M3, and UT-11 tests them. The calls come in M7. (ADR-037.)
 
 ### Caches (EE-175, U-54)
 
@@ -368,7 +397,7 @@ The calls are "Search for repositories" and "Search for projects". For more than
 - **U-54 rule.** The cache key is the SHA-256 of the token. Plumbline never keeps the token itself in a cache.
 - **U-54 rule.** Each scope refresh calls the platform with the token. A `401` there deletes the identity entry, and the request gets `401`. Thus, a revoked token fails within the `rbac` lifetime on scoped operations.
 - A System operation uses an identity entry only if the entry is younger than the `rbac` lifetime. Else Plumbline calls `GET /user` again. (Design decision: an allowlist user has full System access, so the shorter limit applies.)
-- `rbac.cacheTtl` changes the lifetimes. The environment form is `PLUMBLINE_CACHE_TTL_OVERRIDES_MAP`, for example `rbac=15m,rbac-identity=1h` (EE-175). An unknown name or a value above the maximum stops the start.
+- `rbac.cacheTtl` changes the lifetimes. The environment form is `PLUMBLINE_CACHE_TTL_OVERRIDES_MAP`, for example `rbac=15m,rbac-identity=1h` (EE-175). An unknown name or a value above the maximum stops the start. A value of `0s` turns that cache off: Plumbline keeps no entry, and with `rbac: 0s` each System operation calls `GET /user` again. (Design decision: as for the other `0s` durations of Section 9.2.)
 - `rbac.cacheMaxEntries` limits the entries of each replica, initial `10000`. The cache removes the least recently used entry.
 - The allowlist and the bypass list are configuration. A change takes effect at the rolling restart that the configuration change starts (ADR-016). In EE, a removal takes effect immediately (r1 EE-175).
 - The RBAC calls use the rate limit of the user who owns the token, not the budget of the App installation. GitHub has one limit of 5,000 requests each hour for each user. All tokens and applications that act for the user share it (GitHub REST documentation "Rate limits for the REST API", accessed 2026-11-28).
@@ -376,7 +405,9 @@ The calls are "Search for repositories" and "Search for projects". For more than
 
 ### List filters (U-34, U-53)
 
-**U-34 rule.** A list operation returns only the items that meet the scope of the operation. It never returns `403` for a partial list.
+**U-34 rule.** A list operation returns only the items that meet the scope of the operation. It never returns `403` for a partial list. A principal that has no static grant, no `system` grant and no platform RBAC gets `403` on a list operation. Each other principal gets the filtered list, which can be empty. (ADR-034, ADR-037.)
+
+`getOrgRepos` names one organization, so the rule for a named organization below also applies to it. A caller has a scope on the organization when it meets the scope of the operation on each name (the server API secret, a static grant on `*`), has the `system` grant, has `org:write` on the organization, or has `repo:read` on one of its repositories in any state. Such a caller gets the filtered list, which can be empty after the filters `state`, `status` and `q`. Each other caller gets `403`, also when the organization has a row. Thus, the status does not show if Plumbline has the organization. (Design decision.)
 
 | Operation | Items in the answer |
 | --- | --- |
@@ -390,7 +421,7 @@ The calls are "Search for repositories" and "Search for projects". For more than
 - A caller with `system` but without RBAC scopes gets empty lists from the `/api` operations. System access does not give RBAC scopes (EE-171).
 - `getOrgRepos` makes one permission call for each repository that is not in the cache. Not measured: the call count for a large organization. The coderpunch fleet has 8 repositories (context.md).
 - An operation that names one organization or repository returns `403` if the caller has no scope on it. This is also true for a name that does not exist. Thus, the answer does not show if a private repository exists. (Design decision.)
-- This rule is for an RBAC caller: a caller whose scope on the name comes from the platform or from a scope for one name. Such a caller never gets `404` `org-not-found`.
+- This rule is for an RBAC caller: a caller whose scope on the name comes from the platform or from a scope for one name. Such a caller never gets `404` `org-not-found`. Thus a static grant for one name (API key, UI role) on an organization or repository that has no row gives `403`, not `404` `org-not-found` or `repo-not-installed`. (ADR-037.)
 - `404` `org-not-found` is only for a caller with the server API secret, or with the `system` grant on a System operation ([Section 7.2](07-api-reporting-events.md)). The same applies to a static grant on `*` of an API key or a UI role, because it passes the scope check for each name, as the server API secret does.
 
 ### Permission matrix
@@ -435,7 +466,7 @@ The table gives the grant that each operation needs. "System" means the `system`
 | `getRepositoryStats` | `GET /api/v1/repos/{orgRepo}` | secret, bypass, RBAC | `repo:read` or `org:write` | all |
 | `getRepositoryDashboard` | `GET /api/v1/repos/{orgRepo}/-/dashboard` | secret, bypass, RBAC | `repo:read` or `org:write` | all |
 
-Plumbline operations. Section 7.4 owns the paths. This table owns the grants. An API key and a UI session can call them. Platform tokens can call only the scoped rows, with RBAC on.
+Plumbline operations. Section 7.4 owns the paths. This table owns the grants. An API key and a UI session can call them. Platform tokens can call only the scoped rows, with RBAC on. A principal of the kind `platform-token` gets `403` on each System row of this table, also an allowlist user who has `system`. It also gets `403` on the scoped rows when `rbac.enabled` is `false`. (ADR-037.)
 
 | Operation | Plumbline grant | Roles |
 | --- | --- | --- |
@@ -454,7 +485,7 @@ Plumbline operations. Section 7.4 owns the paths. This table owns the grants. An
 
 This part adds no operation. The table names each operation of Section 7.4. If Section 7.4 adds an operation and this table does not name it yet, the operation needs System. Thus an operation without a row fails closed. The job API on port 8444 accepts only job API tokens. No other credential works there (Section 7.5).
 
-Sources: ADR-012; ADR-013; ADR-034; OD-2; OD-3; r1 EE-113 to EE-147, EE-171 to EE-176, U-33, U-34, U-53, U-54; renovate-ce-ee/docs/openapi-enterprise.yaml:L60-L1552, L1613-L1703; renovate-ce-ee/docs/rbac.md:L20-L144; renovate/lib/modules/platform/github/user.ts:L50; https://docs.github.com/en/rest/collaborators/collaborators (accessed 2026-11-28); https://docs.github.com/en/rest/orgs/members (accessed 2026-11-28); https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api (accessed 2026-11-28); Section 7.4; Renovate spec Section 7.8; context.md.
+Sources: ADR-012; ADR-013; ADR-034; ADR-037; OD-2; OD-3; r1 EE-113 to EE-147, EE-171 to EE-176, U-33, U-34, U-53, U-54; renovate-ce-ee/docs/openapi-enterprise.yaml:L60-L1552, L1613-L1703; renovate-ce-ee/docs/rbac.md:L20-L144; renovate/lib/modules/platform/github/user.ts:L50; https://docs.github.com/en/rest/collaborators/collaborators (accessed 2026-11-28); https://docs.github.com/en/rest/orgs/members (accessed 2026-11-28); https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api (accessed 2026-11-28); Section 7.4; Renovate spec Section 7.8; context.md.
 
 ## 8.5 OIDC sign-in, sessions, gateway mode, group map, GitHub sign-in and account link
 

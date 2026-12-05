@@ -97,7 +97,7 @@ func TestCHK03(t *testing.T) {
 			f.files["/etc/plumbline/secrets/depot-http/admin-token"] = secret40 + "\nshort"
 		}), "depot.http.adminTokenFile", "line 2 has 5 bytes"},
 		// One fault: the secret key file is there, the access key file is not.
-		{"s3 keys", nil, with(newFixture(RoleAPI, minimalYAML+"logStore: {type: s3, s3: {url: \"s3://bucket/logs\"}}\n"), func(f *fixture) {
+		{"s3 keys", nil, with(newFixture(RoleAPI, minimalYAML+"logStore: {type: s3, s3: {url: \"s3://bucket/logs\", region: eu-central-1}}\n"), func(f *fixture) {
 			f.files["/etc/plumbline/secrets/s3/secret-access-key"] = secret40 + "\n"
 		}), "logStore.s3.accessKeyIdFile", "needs this secret file"},
 		{"tenant host rules", newFixture(RoleController, minimalYAML+"tenants: [{id: t, orgs: [o]}]\n"),
@@ -709,10 +709,10 @@ func ruleKey(f *fixture, key string) *fixture {
 	return f
 }
 
-// TestChecksTable: the list has CHK-01 to CHK-25 in order (Spec 9.8; CHK-22
-// to CHK-25: M2 plan Section 2.4).
+// TestChecksTable: the list has CHK-01 to CHK-26 in order (Spec 9.8; CHK-22
+// to CHK-25: M2 plan Section 2.4; CHK-26: M3 Q-76, Q-78).
 func TestChecksTable(t *testing.T) {
-	if len(Checks) != 25 {
+	if len(Checks) != 26 {
 		t.Fatalf("%d checks", len(Checks))
 	}
 	for i, c := range Checks {

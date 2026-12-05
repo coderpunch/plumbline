@@ -1,10 +1,13 @@
 package dispatch
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // The labels of a job image that the image check reads (Spec 5.3.2 step 2).
@@ -81,4 +84,58 @@ func cliMajor(v string) (int, error) {
 		}
 	}
 	return major, nil
+}
+
+// ImageState is the column pool_state.image_state (Spec 3.2.14): the
+// result of the image check of Spec 5.3.2 for the image of a pool.
+type ImageState string
+
+// The values of pool_state.image_state (Spec 3.2.14).
+const (
+	ImagePending ImageState = "pending"       // before the image check
+	ImageUsable  ImageState = "usable"        // the image passed step 3
+	ImageRefused ImageState = "image-refused" // step 4
+)
+
+// ImageResult is the result of the image check of one pool (Spec 5.3.2
+// step 6): the image reference that was checked, the CLI version label of
+// the image ("" if the check did not read it) and the state.
+type ImageResult struct {
+	Image           string
+	RenovateVersion string
+	State           ImageState
+}
+
+// ImageResults is the optional part of an Images implementation that gives
+// the result of the image check of each pool, for the pool_state row of
+// Spec 5.3.2 step 6. ok is false while the check of the pool has no result.
+type ImageResults interface {
+	ImageResult(pool string) (ImageResult, bool)
+}
+
+// writeImageStateSQL writes the result of the image check into the
+// pool_state row of the pool (Spec 5.3.2 step 6, Spec 3.2.14). A pool
+// without a row gets one with the checksum "": the controller writes the
+// current checksum at its start (Spec 5.16.3), and the column is NOT NULL.
+const writeImageStateSQL = `INSERT INTO plumbline.pool_state (pool, config_checksum, image, renovate_version, image_state)
+VALUES ($1, '', $2, $3, $4)
+ON CONFLICT (pool) DO UPDATE
+   SET image = EXCLUDED.image, renovate_version = EXCLUDED.renovate_version,
+       image_state = EXCLUDED.image_state, updated_at = now()`
+
+// WriteImageState writes the image result r of pool into its pool_state
+// row in tx (Spec 5.3.2 step 6). The controller leader calls it in a fenced
+// transaction (Spec 3.4.3), at each image check, for a pool of the
+// configuration only. renovate_version is NULL when r has no version.
+func WriteImageState(ctx context.Context, tx pgx.Tx, pool string, r ImageResult) error {
+	var version *string
+	if r.RenovateVersion != "" {
+		version = &r.RenovateVersion
+	}
+	state := r.State
+	if state == "" {
+		state = ImagePending
+	}
+	_, err := tx.Exec(ctx, writeImageStateSQL, pool, r.Image, version, string(state))
+	return err
 }

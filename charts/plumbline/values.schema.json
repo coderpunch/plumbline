@@ -15,6 +15,15 @@
           "description": "ConfigMap with ca.crt for this component; empty: caConfigMap",
           "type": "string"
         },
+        "egressHosts": {
+          "default": [],
+          "description": "Host names of an extra egress rule of the plumbline-api network policy (toFQDNs on the port of the endpoint, default 443): the S3 host of the log store s3 (Spec 10.9.4)",
+          "items": {
+            "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$",
+            "type": "string"
+          },
+          "type": "array"
+        },
         "enabled": {
           "default": true,
           "type": "boolean"

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -85,4 +86,48 @@ func nullText(s string) *string {
 		return nil
 	}
 	return &s
+}
+
+// The audit targets of Spec 8.3 that G2 and G5 set on c.target before the
+// checks of the operation, so that the denied and failed rows have them.
+
+// queueTargetRe is the queue name pattern of Spec 4.8 (OA QueueName).
+var queueTargetRe = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
+
+// queueTarget is the target queue:<name> of Spec 8.3: the name of the
+// request if it matches the queue name pattern, else "" (NULL).
+func queueTarget(name string) string {
+	if !queueTargetRe.MatchString(name) {
+		return ""
+	}
+	return "queue:" + name
+}
+
+// storableOrgRe is the CHECK of org.name (migration 0001, Spec 3.2.4).
+var storableOrgRe = regexp.MustCompile(`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`)
+
+// orgTarget is the target org:<org> of Spec 8.3: the stored name when the
+// row exists (stored is not ""), else the spelling of the request if an org
+// row can have it, else "" (NULL).
+func orgTarget(stored, requested string) string {
+	switch {
+	case stored != "":
+		return "org:" + stored
+	case storableOrgRe.MatchString(requested):
+		return "org:" + requested
+	}
+	return ""
+}
+
+// repoTarget is the target repo:<org>/<repo> of Spec 8.3: the stored
+// repo.full_name when the row exists (stored is not ""), else the spelling
+// of the request if a repo row can have it, else "" (NULL).
+func repoTarget(stored, requested string) string {
+	switch {
+	case stored != "":
+		return "repo:" + stored
+	case storableRepoName(requested):
+		return "repo:" + requested
+	}
+	return ""
 }

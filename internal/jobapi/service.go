@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/semaphore"
@@ -119,6 +120,8 @@ type Service struct {
 
 	uploadMem     *semaphore.Weighted // the upload memory budget (reserveMemory)
 	uploadMemSize int64
+
+	logWriteTimeout time.Duration // logWriteBound
 }
 
 var _ JobAPI = (*Service)(nil)
@@ -134,6 +137,9 @@ type Options struct {
 	// UploadMemoryBytes is the upload memory budget of the process
 	// (reserveMemory); 0 gives DefaultUploadMemoryBytes.
 	UploadMemoryBytes int64
+	// LogWriteTimeout is the bound of the store write of an empty debug
+	// log (logWriteBound); 0 gives DefaultLogWriteTimeout.
+	LogWriteTimeout time.Duration
 }
 
 // DefaultUploadMemoryBytes is the upload memory budget of one process: the
@@ -144,6 +150,31 @@ type Options struct {
 // of it is for the upload bodies, the rest for the REST API, the api task
 // workers (an ingest decodes a report of up to 16 MiB) and the Go heap.
 const DefaultUploadMemoryBytes = 512 << 20
+
+// DefaultLogWriteTimeout is the bound of the store write of an empty debug
+// log; logWriteBound adds the time of the body at logWriteMinRate (Spec 7.5
+// "Upload rules": 30 s plus 1 s for each MiB, then 500).
+//
+// Spec 10.1.2 row "The s3 log store is down" limits the
+// effect of an S3 outage to the log uploads ("Log uploads get 5xx"). An S3
+// endpoint that accepts the connection and never answers would otherwise
+// hold each log upload until the wrapper gives up (the upload deadline of
+// 300 s, Spec 7.1). The bound of a debug log at limits.uploads.logMaxBytes
+// (128 MiB) is 158 s, so the API answers 5xx before that deadline and the
+// wrapper retries (Spec 5.11).
+const DefaultLogWriteTimeout = 30 * time.Second
+
+// logWriteMinRate is the lowest write rate of the store that logWriteBound
+// allows: 1 MiB/s.
+const logWriteMinRate = 1 << 20
+
+// spoolReadMemory is the upload memory that the write of a debug log uses
+// besides its spool: the zstd decoders of the two reads of the spool
+// (window spoolWindow each, Spec 3.5.4 two passes) and the buffers of the
+// store client.
+//
+// Design choice: 4 x spoolWindow; the spec gives no figure.
+const spoolReadMemory = 4 * spoolWindow
 
 // NewService returns the job API service.
 func NewService(o Options) (*Service, error) {
@@ -171,9 +202,20 @@ func NewService(o Options) (*Service, error) {
 	if o.UploadMemoryBytes <= 0 {
 		o.UploadMemoryBytes = DefaultUploadMemoryBytes
 	}
+	if o.LogWriteTimeout <= 0 {
+		o.LogWriteTimeout = DefaultLogWriteTimeout
+	}
 	return &Service{pool: o.Pool, artifacts: o.Artifacts, tasks: o.Tasks, limits: o.Limits, filters: filters,
 		metrics: o.Metrics, log: o.Log, zenc: enc, zdec: dec, running: map[uploadKey]struct{}{},
-		uploadMem: semaphore.NewWeighted(o.UploadMemoryBytes), uploadMemSize: o.UploadMemoryBytes}, nil
+		uploadMem: semaphore.NewWeighted(o.UploadMemoryBytes), uploadMemSize: o.UploadMemoryBytes,
+		logWriteTimeout: o.LogWriteTimeout}, nil
+}
+
+// logWriteBound is the time limit of the store write of a debug log of
+// size raw bytes: LogWriteTimeout plus the time of the body at
+// logWriteMinRate (DefaultLogWriteTimeout).
+func (s *Service) logWriteBound(size int64) time.Duration {
+	return s.logWriteTimeout + time.Duration(max(size, 0))*time.Second/logWriteMinRate
 }
 
 // reserveMemory reserves n bytes of the upload memory budget before the
@@ -191,11 +233,42 @@ func NewService(o Options) (*Service, error) {
 // (Spec 7.5 has no 503); the reservation is the worst case, taken in one
 // step, so two waiting uploads never hold parts of the budget each.
 func (s *Service) reserveMemory(ctx context.Context, n int64) (release func(), err error) {
+	r, err := s.reserve(ctx, n)
+	if err != nil {
+		return nil, err
+	}
+	return r.release, nil
+}
+
+// reserve is reserveMemory with a reservation that can shrink.
+func (s *Service) reserve(ctx context.Context, n int64) (*reservation, error) {
 	n = min(max(n, 1), s.uploadMemSize)
 	if err := s.uploadMem.Acquire(ctx, n); err != nil {
 		return nil, err
 	}
-	return func() { s.uploadMem.Release(n) }, nil
+	return &reservation{sem: s.uploadMem, n: n}, nil
+}
+
+// reservation is a part of the upload memory budget. One goroutine uses it.
+type reservation struct {
+	sem *semaphore.Weighted
+	n   int64
+}
+
+// shrink returns the part of the reservation above n bytes to the budget.
+func (r *reservation) shrink(n int64) {
+	if n = max(n, 1); n < r.n {
+		r.sem.Release(r.n - n)
+		r.n = n
+	}
+}
+
+// release ends the reservation; a second call does nothing.
+func (r *reservation) release() {
+	if r.n > 0 {
+		r.sem.Release(r.n)
+		r.n = 0
+	}
 }
 
 // Limits returns the caps of the service.
@@ -435,7 +508,8 @@ type uploadKey struct {
 //
 // Design choice: an upload of another replica that is still in its body
 // read is not seen; the later write replaces the earlier one, as a second
-// upload does (Spec 7.5). withLock refuses an overlapping write.
+// upload does (Spec 7.5). withLock refuses an overlapping write; the write
+// of a debug log takes the lock in each of its transactions (uploadDB).
 func (s *Service) startUpload(ctx context.Context, kind string, job JobIdentity) (release func(), err error) {
 	k := uploadKey{kind: kind, jobID: job.JobID, attempt: job.Attempt}
 	s.mu.Lock()
@@ -466,7 +540,8 @@ func (s *Service) startUpload(ctx context.Context, kind string, job JobIdentity)
 // withLock runs fn on one connection that holds the upload lock of kind
 // for the attempt. A held lock gives ErrUploadInProgress. The lock ends
 // with the session, so a connection whose unlock fails is closed. fn must
-// not read from the network: the body of an upload is read before.
+// not read from the network: the body of an upload is read before, and
+// the write of a debug log, which can send it to S3, uses uploadDB.
 func (s *Service) withLock(ctx context.Context, kind string, job JobIdentity, fn func(conn *pgxpool.Conn) error) error {
 	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
@@ -492,6 +567,58 @@ func (s *Service) withLock(ctx context.Context, kind string, job JobIdentity, fn
 		conn.Release()
 	}()
 	return fn(conn)
+}
+
+// uploadDB is the database of the write of a debug log (logstore.DB). Each
+// transaction is a short use of the pool that first takes the upload lock
+// of the attempt for the transaction; a held lock gives
+// ErrUploadInProgress. Between the transaction of step 2 and the final
+// transaction of Spec 3.5.4 the store writes the data, for the store s3 a
+// request to S3: during it the upload holds no connection of the pool.
+//
+// Spec 7.5 "Upload rules": the write of a debug log holds no database
+// connection during its request to the log store. Spec 10.1.2 row "The s3
+// log store is down" limits the effect of an S3 outage to the log uploads;
+// a write that held one of the 16 connections of plumbline-api (Spec
+// 3.1.1) for the whole S3 request would take the pool from the other
+// uploads and the EE API. A write of
+// another replica is thus seen during the transactions of the write, not
+// during its S3 request; in this process the rule upload-in-progress holds
+// for the whole upload (startUpload). The wrapper sends one upload of a
+// kind at a time and retries only after its request ended (Spec 5.11).
+type uploadDB struct {
+	pool *pgxpool.Pool
+	key  int64
+}
+
+var _ logstore.DB = uploadDB{}
+
+func (d uploadDB) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := d.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var free bool
+	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, d.key).Scan(&free); err != nil || !free {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		if err == nil {
+			err = ErrUploadInProgress
+		}
+		return nil, err
+	}
+	return tx, nil
+}
+
+func (d uploadDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return d.pool.Exec(ctx, sql, args...)
+}
+
+func (d uploadDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return d.pool.Query(ctx, sql, args...)
+}
+
+func (d uploadDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return d.pool.QueryRow(ctx, sql, args...)
 }
 
 // ---------------------------------------------------------------------------
@@ -661,26 +788,32 @@ func (s *Service) PutLog(ctx context.Context, job JobIdentity, body io.Reader, c
 		return err
 	}
 	defer release()
-	free, err := s.reserveMemory(ctx, s.limits.LogMaxBytes)
+	mem, err := s.reserve(ctx, s.limits.LogMaxBytes)
 	if err != nil {
 		return err
 	}
-	defer free()
+	defer mem.release()
 	sp, err := spoolBody(body, s.limits.LogMaxBytes)
 	if err != nil {
 		return err
 	}
-	return s.withLock(ctx, KindLog, job, func(conn *pgxpool.Conn) error {
-		r, err := sp.reader()
-		if err != nil {
-			return err
-		}
-		defer r.Close()
-		// The spool cuts at LogMaxBytes, the Max of the store, so the store
-		// cuts nothing more: sp.truncated is the only cut of the API.
-		return s.putArtifact(ctx, conn, job, logstore.KindDebugLog, r, s.limits.LogMaxBytes, contentSHA256,
-			truncated || sp.truncated, sp.truncated)
-	})
+	// The write keeps only the spool and its reads: the rest of the worst
+	// case goes back to the budget, so a slow store does not hold it from
+	// the other uploads (Spec 10.1.2).
+	mem.shrink(sp.memBytes() + spoolReadMemory)
+	r, err := sp.reader()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	// Spec 10.1.2 "The s3 log store is down": the write ends within its
+	// bound with an error, a 5xx answer that the wrapper retries.
+	wctx, cancel := context.WithTimeout(ctx, s.logWriteBound(sp.size))
+	defer cancel()
+	// The spool cuts at LogMaxBytes, the Max of the store, so the store
+	// cuts nothing more: sp.truncated is the only cut of the API.
+	return s.putArtifact(wctx, uploadDB{pool: s.pool, key: lockKey(KindLog, job)}, job, logstore.KindDebugLog, r,
+		s.limits.LogMaxBytes, contentSHA256, truncated || sp.truncated, sp.truncated)
 }
 
 // PutReport implements JobAPI: the report goes to the postgres store as a
@@ -718,7 +851,7 @@ func (s *Service) PutReport(ctx context.Context, job JobIdentity, body io.Reader
 // cut the body: then the body differs from the one the wrapper hashed, and
 // the hash is not checked. In all other cases a hash mismatch is a warning
 // (Spec 7.5 "Content hash").
-func (s *Service) putArtifact(ctx context.Context, conn *pgxpool.Conn, job JobIdentity, kind string, body io.Reader,
+func (s *Service) putArtifact(ctx context.Context, conn logstore.DB, job JobIdentity, kind string, body io.Reader,
 	max int64, contentSHA256 string, truncated, serverCut bool) error {
 	jobID, err := uuid.Parse(job.JobID)
 	if err != nil {

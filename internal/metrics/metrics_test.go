@@ -798,3 +798,35 @@ func TestHostRuleValueLabel(t *testing.T) {
 		t.Errorf("%d series of plumbline_host_rule_value, want 3", n)
 	}
 }
+
+// TestM3ZeroInit: the M3 producers write series that exist with 0 from the
+// start of the role or the lease take (Spec 10.4.1; M3 plan Section 2.2): the
+// auth schemes api-key and platform-token, the RBAC caches (identity and
+// scope x hit and miss, C-16), plumbline_tasks_total{action="rollup-repair"}
+// of the controller and plumbline_scheduler_fires_total{scheduler="rollup-repair"}.
+func TestM3ZeroInit(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	if _, err := NewCommon(reg, Info{Role: "api"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewAPI(reg, APISets{}); err != nil {
+		t.Fatal(err)
+	}
+	checkZero(t, gather(t, reg), []zeroCase{
+		{"plumbline_auth_requests_total", map[string]string{"scheme": "api-key"}, 3, 0},
+		{"plumbline_auth_requests_total", map[string]string{"scheme": "platform-token"}, 3, 0},
+		{"plumbline_rbac_cache_requests_total", map[string]string{"cache": "identity"}, 2, 0},
+		{"plumbline_rbac_cache_requests_total", map[string]string{"cache": "scope"}, 2, 0},
+	})
+
+	reg = prometheus.NewPedanticRegistry()
+	ctl, err := NewController(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl.TakeLease(1, LeaderSets{Pools: []string{"default"}, Schedulers: strs(model.SchedulerNames)})
+	checkZero(t, gather(t, reg), []zeroCase{
+		{"plumbline_tasks_total", map[string]string{"type": "internal", "action": "rollup-repair", "result": "success"}, 1, 0},
+		{"plumbline_scheduler_fires_total", map[string]string{"scheduler": "rollup-repair"}, len(schedulerResults), 0},
+	})
+}

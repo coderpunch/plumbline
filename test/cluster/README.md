@@ -3,9 +3,10 @@
 End-to-end tests of Plumbline spec Section 13.2 at the level `h3x`: they run
 on h3xinfra against the deployed Plumbline. The Go tests have the build tag
 `cluster` (Spec 13.1.5). They never run in the CI of a pull request. The M1
-exit (Spec 13.4.3) runs the M1 tests and the M2 exit (Spec 13.4.4) the tests
-of the section [M2 tests](#m2-tests), and a change that touches a component runs the
-tests of that component again (Spec 13.3.1).
+exit (Spec 13.4.3) runs the M1 tests, the M2 exit (Spec 13.4.4) the tests
+of the section [M2 tests](#m2-tests), the M3 exit (Spec 13.4.5) the tests of
+the section [M3 tests](#m3-tests), and a change that touches a component runs
+the tests of that component again (Spec 13.3.1).
 
 | Test | File | What it checks |
 | --- | --- | --- |
@@ -28,7 +29,7 @@ API key or the GitHub token.
 | --- | --- | --- |
 | `H3X_KUBE_CONTEXT` | all except ST-03 | The kubectl context of h3xinfra, with the rights of an administrator (`exec` in `plumbline-jobs`, `cordon`, the node proxy) |
 | `H3X_API_URL` | ET-01, ET-04, ET-05, ST-10 | The base URL of port 8080 of `plumbline-api`. The API has no internet route (Spec 12.5.1): use `kubectl -n plumbline port-forward svc/plumbline-api 8080` and `http://127.0.0.1:8080`, or a LAN route |
-| `H3X_API_KEY` | ET-01, ET-04, ET-05, ST-10 | `serverApiSecret`, or an API key with the grant `system` |
+| `H3X_API_KEY` | ET-01, ET-04, ET-05, ST-10 | `serverApiSecret`, or an API key with full access: the scopes `system` and `org:write@*`. From M3 the job detail and the cancel of `/plumbline/v1` need a repository scope, and `system` alone gives none (Spec 8.3, Spec 8.4) |
 | `H3X_SANDBOX_REPOS` | ET-01, ET-04, ET-05, ST-10 | Comma-separated sandbox repository full names. ET-01, ET-04 and ST-10 use the first one; ET-05 uses the first 8 |
 | `H3X_GITHUB_TOKEN` | ET-01 | A token that can push to the first sandbox repository and read its pull requests |
 | `H3X_ET01_PUSH_FILE` | ET-01 | The configuration file that the push changes; default `renovate.json` |
@@ -233,3 +234,71 @@ SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM j.added_a
   JOIN plumbline.job_history j ON j.trigger_ref = w.delivery_id
  WHERE w.received_at >= $1 AND w.received_at < $2;
 ```
+
+## M3 tests
+
+The M3 tests check the reporting API and RBAC with real GitHub tokens
+(Spec 13.4.5). `go vet -tags cluster ./test/cluster/` is the only CI step
+for them; the owner runs them on h3xinfra after the M3 deployment.
+
+| Test | File | What it checks |
+| --- | --- | --- |
+| ET-08 | `et08_test.go` | `TestET08DashboardModel`: for each repository of `H3X_ET08_REPOS`, one job (`POST /system/v1/jobs/add`) with the outcome `success`, then the 11 lists of `GET /api/v1/repos/{orgRepo}/-/dashboard` (Spec 7.6) equal to the lists of the open Dependency Dashboard issue: the same branches in each list and the same item text (title, pull request link, packages). The issue sections map to the lists by the heading table of ET-08; the subsections of a category belong to their list. A section with branch items and a heading that no table names fails. `TestET08HeadingTable`: the heading table against the dashboard source of the pinned CLI (Spec 7.6; run it at each CLI update with CT-07) |
+| ET-09 | `et09_test.go` | With a fine-grained and a classic token of a test user: the scopes from GitHub match the precondition (read on one repository, write on the other), then each request of the Spec 8.4 permission matrix gives its status: the reads of both repositories `200`, the enqueue `201` or `200` on the write repository and `403` on the read repository, the organization rows by the organization scope, the filtered lists `200` without an item that the token has no scope for (U-34), `403` on the System rows and on the System rows of `/plumbline/v1` (pools, API keys, audit, depot), job detail and cancel of `/plumbline/v1` on a job of each repository. A token that GitHub refuses, a `ghs_` token, an empty value and no header give `401` |
+| SP-13 | `sp13_test.go` | The permission answer for an internal repository: the visibility `internal` and `private: true` of `GET /repos/{owner}/{repo}`, the collaborator-permission operation and the scope of each lookup (logged); with `H3X_API_URL`, `GET /api/v1/repos/{orgRepo}` with the token gives `200` for `repo:read` or higher, else `403`. Without the variables it skips with the record line "no internal repository" |
+
+### Environment of the M3 tests
+
+The variables of the M1 and M2 tests stay. The tests never log a token.
+
+| Variable | Used by | Value |
+| --- | --- | --- |
+| `H3X_ET08_REPOS` | ET-08 | Comma-separated sandbox repositories with the Dependency Dashboard on, in a pool without `dryRun` |
+| `H3X_ET08_TITLE` | ET-08 (optional) | The `dependencyDashboardTitle` of the repositories; default `Dependency Dashboard` |
+| `H3X_ET08_CLI_DASHBOARD` | ET-08 heading table | The path of `dependency-dashboard.js` of the job image (see "Run of the M3 tests") or of `lib/workers/repository/dependency-dashboard.ts` of the CLI tag |
+| `H3X_ET09_FINE_TOKEN`, `H3X_ET09_CLASSIC_TOKEN` | ET-09 | A fine-grained and a classic token of the test user. The fine-grained token has the organization as its resource owner, the organization permission `Members: Read-only` and the repository permission `Metadata: Read-only`; the classic token has `repo` and `read:org` (Spec 8.2). The SP-21 tokens can be used |
+| `H3X_ET09_REPOS` | ET-09 | `read=<owner>/<repo>,write=<owner>/<repo>`, optional `,none=<owner>/<repo>` (a repository without access) |
+| `H3X_SP13_TOKEN`, `H3X_SP13_USER`, `H3X_SP13_REPO` | SP-13 | A token of a user with access to the internal repository, the login of that user, and the internal repository |
+
+ET-08 also uses `H3X_API_URL`, `H3X_API_KEY` (full access: it enqueues and
+reads the dashboard), `H3X_GITHUB_TOKEN` (reads the issues of the
+repositories) and, optional, `H3X_BOT_LOGIN` (the issue must be of the
+bot). ET-09 uses `H3X_API_URL` and `H3X_API_KEY` (it enqueues the job of
+the read repository and cancels the jobs at the end). SP-13 uses
+`H3X_API_URL` when it is set.
+
+### Run of the M3 tests
+
+```sh
+go test -tags cluster -count=1 -run 'TestET08Rules|TestET09Matrix' ./test/cluster/   # the rules on fixed data, no cluster
+id=$(docker create ghcr.io/coderpunch/plumbline-job:45.3.2)                          # the job image of the pin
+docker cp "$id":/usr/local/renovate/dist/workers/repository/dependency-dashboard.js /tmp/ && docker rm "$id"
+H3X_ET08_CLI_DASHBOARD=/tmp/dependency-dashboard.js go test -tags cluster -count=1 -v -run 'TestET08HeadingTable' ./test/cluster/
+go test -tags cluster -count=1 -timeout 2h -v -run 'TestET08DashboardModel|TestET09|TestSP13' ./test/cluster/
+```
+
+Preconditions:
+
+- `rbac.enabled: true` (Spec 12.10). The test user of ET-09 is on neither
+  `rbac.systemAllowedUsers` nor `rbac.bypassUsers`, is a member (not an
+  owner) of the organization, has the repository role `read` (not
+  `triage`) on the read repository and `write` on the write repository.
+  The repositories are installed in the App. The test stops with the
+  reason if GitHub gives other scopes.
+- ET-08: the repositories run in a pool without `dryRun` (a dry run writes
+  no issue), have no other job during the test, and have no branch whose
+  remediation is not possible (Spec 7.6 limit, ADR-037). Branches in
+  several lists make the test stronger: for example a schedule (Awaiting
+  Schedule), `dependencyDashboardApproval` (Pending Approval), open pull
+  requests (Open) and a closed pull request (PR Closed (Blocked)).
+- SP-13: the internal repository is installed in the App if `H3X_API_URL`
+  is set.
+
+### Owner procedures of M3
+
+| Test | Procedure | Pass condition |
+| --- | --- | --- |
+| ET-08, judgment | Read the logged list counts of each repository next to the issue. | Each list of the issue has its branches in the same model list. If a difference comes from a case of the Spec 7.6 limits (remediation not possible), record it in `docs/milestones/M3.md` with the branch name and choose a sandbox repository without that case. |
+| ET-08, CLI update | At each CLI update, run `TestET08HeadingTable` with the new job image before the image goes to a pool (Spec 7.6, CT-07). | The test passes. Else change the heading table of `et08_test.go` and Spec 7.6 in the same pull request. |
+| ET-09 | Run `TestET09RealTokens` with `-v`. | The test passes. Copy the logged status table into `docs/milestones/M3.md`. |
+| SP-13 | Run `TestSP13InternalRepoPermission` with an internal repository of the organization, if it has one. | Copy the logged lines into `docs/milestones/M3.md`. Without an internal repository, copy the record line of the skip ("SP-13 record: no internal repository"). |

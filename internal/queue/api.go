@@ -85,6 +85,9 @@ type ClaimFilter struct {
 	AllQueues bool
 	Tenants   []string
 	HeldOrgs  []int64 // organizations that the content-creation gate holds ($6)
+	// DryRun is pools[].dryRun: full of the pool; the claim writes it to
+	// job_attempt.dry_run (Design choice: M3 Q-57, migration 0002).
+	DryRun bool
 }
 
 type Claimed struct {
@@ -234,6 +237,10 @@ type Queue interface {
 	// scope is "org" or "repo". reason is "suspend" or "removed" (Section 3.3.9).
 	RequestSystemCancel(ctx context.Context, f Fence, scope string, id int64, reason string) (int, error) // [controller]
 	PurgePending(ctx context.Context, actor string) (int, error)                                          // [api]
+	// PurgePendingTx runs the purge SQL of Spec 3.3.9 in tx, so that the
+	// caller writes its audit row in the same transaction (Design choice: M3
+	// Q-34). PurgePending calls it in its own transaction. [api]
+	PurgePendingTx(ctx context.Context, tx pgx.Tx, actor string) (int64, error)
 }
 
 // ErrCancelRequested is the error of Release and Retry for a job with a

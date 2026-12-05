@@ -51,6 +51,19 @@ spec:
         - ports: [{port: "5432", protocol: TCP}]
 {{- end }}
 {{- if .Values.api.enabled }}
+{{- /* Spec 10.9.4, Spec 12.4.5 (ADR-037): with the log store s3 the api
+policy allows the hosts of api.egressHosts on the port of the endpoint.
+The list must not be empty, and it must hold the S3 host of the inline
+configuration (plumbline.s3Address). */}}
+{{- $s3addr := include "plumbline.s3Address" . | fromJson }}
+{{- if eq (toString ((((.Values.config).logStore).type) | default "postgres")) "s3" }}
+{{- if not .Values.api.egressHosts }}
+{{- fail "api.egressHosts is required with config.logStore.type s3 and networkPolicies.enabled: the host of the S3 store (Spec 10.9.4, Spec 12.4.5)" }}
+{{- end }}
+{{- if and $s3addr.host (not (has $s3addr.host .Values.api.egressHosts)) }}
+{{- fail (printf "api.egressHosts has no entry %s, the S3 host of config.logStore.s3: the plumbline-api network policy would block it (Spec 10.9.4, Spec 12.4.5)" $s3addr.host) }}
+{{- end }}
+{{- end }}
 ---
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
@@ -98,6 +111,15 @@ spec:
         - matchName: github.com
       toPorts:
         - ports: [{port: "443", protocol: TCP}]
+    {{- with .Values.api.egressHosts }}
+    # The S3 store of the log store s3 (api.egressHosts, Spec 10.9.4).
+    - toFQDNs:
+        {{- range . }}
+        - matchName: {{ . | quote }}
+        {{- end }}
+      toPorts:
+        - ports: [{port: "{{ $s3addr.port }}", protocol: TCP}]
+    {{- end }}
 {{- end }}
 {{- if .Values.controller.enabled }}
 ---

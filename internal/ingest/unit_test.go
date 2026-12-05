@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 
@@ -48,8 +49,8 @@ func TestDecodeLimits(t *testing.T) {
 	}
 }
 
-// TestRedact checks the patterns of the artifact error redaction of Spec
-// 7.6 (EE-079).
+// TestRedact is UT-13 (the pattern redaction of artifact errors): the
+// patterns of the artifact error redaction of Spec 7.6 (EE-079).
 func TestRedact(t *testing.T) {
 	cases := map[string]string{
 		"fetch https://user:secret@registry.example.com/x": "fetch https://**redacted**@registry.example.com/x",
@@ -174,6 +175,30 @@ func TestArtifactErrorCutUserinfo(t *testing.T) {
 	}
 	if got := f.artifactErrors["b"][0].Stderr; got != "see https://example.com" {
 		t.Errorf("short stderr %q", got)
+	}
+}
+
+// TestArtifactErrorNUL checks Spec 7.6 "Artifact errors (EE-079)" and
+// "Ingest steps" (ST-14): PostgreSQL refuses U+0000 in jsonb, so a NUL in
+// fileName or stderr becomes U+FFFD in the redacted value, and a line whose
+// branch holds a NUL is dropped with a warning; the write of
+// job_result.artifact_errors cannot fail on it.
+func TestArtifactErrorNUL(t *testing.T) {
+	f, err := scanLog(strings.NewReader(`{"msg":"artifactErrors","branch":"b","artifactErrors":[{"fileName":"f\u0000","stderr":"a\u0000b"}]}
+{"msg":"artifactErrors","branch":"b\u0000","artifactErrors":[{"fileName":"g","stderr":"c"}]}
+`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errs := f.artifactErrors["b"]
+	if len(errs) != 1 || errs[0].FileName != "f\uFFFD" || errs[0].Stderr != "a\uFFFDb" {
+		t.Errorf("artifact errors %+v", errs)
+	}
+	if len(f.errorBranches) != 1 || len(f.artifactErrors) != 1 {
+		t.Errorf("branches %q", f.errorBranches)
+	}
+	if !slices.ContainsFunc(f.warnings, func(w string) bool { return strings.Contains(w, "branch") }) {
+		t.Errorf("no warning for the branch with U+0000: %v", f.warnings)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/platform"
@@ -72,6 +73,10 @@ type payload struct {
 		Merged         bool    `json:"merged"`
 		MergeCommitSHA *string `json:"merge_commit_sha"`
 		Body           *string `json:"body"`
+		Title          string  `json:"title"`
+		HTMLURL        string  `json:"html_url"`
+		CreatedAt      string  `json:"created_at"`
+		UpdatedAt      string  `json:"updated_at"`
 	} `json:"pull_request"`
 	Label *struct {
 		Name string `json:"name"`
@@ -126,6 +131,18 @@ func actor(a *accountJSON) platform.Actor {
 		return platform.Actor{}
 	}
 	return platform.Actor{Login: a.Login, ID: a.ID}
+}
+
+// timestamp parses an RFC 3339 time of a payload. A value that does not
+// parse gives the zero time, so that one bad field does not fail the map of
+// the delivery: the pull request writes of the inbox then skip the row
+// (Spec 7.6 "Pull requests").
+func timestamp(s string) time.Time {
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
 }
 
 func str(p *string) string {
@@ -192,6 +209,10 @@ func (Mapper) Parse(d platform.Delivery, body []byte) (platform.Event, error) {
 				Merged:      p.PullRequest.Merged,
 				MergeCommit: str(p.PullRequest.MergeCommitSHA),
 				Body:        str(p.PullRequest.Body),
+				Title:       p.PullRequest.Title,
+				URL:         p.PullRequest.HTMLURL,
+				CreatedAt:   timestamp(p.PullRequest.CreatedAt),
+				UpdatedAt:   timestamp(p.PullRequest.UpdatedAt),
 			}
 			if !pr.Merged {
 				pr.MergeCommit = "" // Spec 4.5.3: "" if not merged

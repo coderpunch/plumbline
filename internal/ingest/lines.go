@@ -23,6 +23,10 @@ const (
 	msgCommentAdded  = "Comment added"
 	msgIssueCreated  = "Issue created"
 	msgArtifactError = "artifactErrors"
+	// The parsed repository configuration file (Spec 7.6 "Branch prefix";
+	// renovate/lib/workers/repository/init/merge.ts:L156, L181-L184).
+	msgRepoConfig    = "Repository config"
+	msgPackageConfig = "package.json>renovate config"
 )
 
 // Limits of the ingest (Spec 7.6, Spec 6.10; initial).
@@ -86,7 +90,14 @@ type logFacts struct {
 	contentCreated int64
 	artifactErrors map[string][]artifactError
 	errorBranches  []string // the keys of artifactErrors in document order
-	warnings       []string
+	// branchPrefix is config.branchPrefix of the first configuration line
+	// with a string value (Spec 7.6 "Branch prefix", rule 1).
+	branchPrefix string
+	warnings     []string
+	// storeErr is the error of a debug log that its store could not serve
+	// on the last attempt of the task; the stdout chunks served the log
+	// (loadLog). nil otherwise.
+	storeErr error
 }
 
 func (f *logFacts) warn(s string) { f.warnings = append(f.warnings, s) }
@@ -135,6 +146,7 @@ func readLine(br *bufio.Reader) (line []byte, tooLong bool, err error) {
 var targets = [][]byte{
 	[]byte(msgFinished), []byte(msgHTTPStats), []byte(msgHTTPCache), []byte(msgDatasource),
 	[]byte(msgPRCreated), []byte(msgCommentAdded), []byte(msgIssueCreated), []byte(msgArtifactError),
+	[]byte(msgRepoConfig), []byte(msgPackageConfig),
 }
 
 // line handles one JSON line. Only a line that contains one of the target
@@ -181,6 +193,11 @@ func (f *logFacts) line(b []byte, finishedOnly bool) {
 		}
 	case msgArtifactError:
 		f.artifactErrorLine(rec)
+	case msgRepoConfig, msgPackageConfig:
+		if f.branchPrefix == "" {
+			cfg, _ := rec.Object("config")
+			f.branchPrefix, _ = cfg.String("branchPrefix")
+		}
 	}
 }
 
@@ -304,6 +321,12 @@ func (f *logFacts) artifactErrorLine(rec Object) {
 	branch, ok := rec.String("branch")
 	if !ok || branch == "" {
 		f.warn("artifactErrors: the line has no branch")
+		return
+	}
+	// Design choice: PostgreSQL refuses U+0000 in jsonb (ST-14), and the
+	// branch is a key of artifact_errors that is not redacted.
+	if strings.ContainsRune(branch, 0) {
+		f.warn("artifactErrors: the branch holds U+0000 and fails its check; the line is dropped")
 		return
 	}
 	items, ok := rec.Get("artifactErrors")

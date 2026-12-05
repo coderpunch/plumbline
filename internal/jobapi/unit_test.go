@@ -2,6 +2,7 @@ package jobapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,9 +12,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/klauspost/compress/gzip"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/logstore"
@@ -334,5 +337,54 @@ func TestLimitsConfigured(t *testing.T) {
 	got := LimitsFrom(config.Defaults())
 	if got.LogMaxBytes != want.LogMaxBytes || got.ReportMaxBytes != want.ReportMaxBytes || got.CacheMaxBytes != want.CacheMaxBytes {
 		t.Errorf("LimitsFrom(defaults) = %+v, want the caps of %+v", got, want)
+	}
+}
+
+// TestLogWriteBound checks the time limit of the store write of a debug log
+// (Spec 10.1.2 "The s3 log store is down": log uploads get 5xx): the base
+// plus the body at 1 MiB/s, below the upload deadline of 300 s (Spec 7.1)
+// at the initial logMaxBytes.
+func TestLogWriteBound(t *testing.T) {
+	s := &Service{logWriteTimeout: DefaultLogWriteTimeout}
+	for _, tc := range []struct {
+		size int64
+		want time.Duration
+	}{
+		{0, 30 * time.Second},
+		{-1, 30 * time.Second},
+		{1 << 20, 31 * time.Second},
+		{DefaultLogMaxBytes, 158 * time.Second},
+	} {
+		if got := s.logWriteBound(tc.size); got != tc.want {
+			t.Errorf("logWriteBound(%d) = %v, want %v", tc.size, got, tc.want)
+		}
+	}
+	if s.logWriteBound(DefaultLogMaxBytes) >= UploadReadDeadline {
+		t.Error("the bound of a full debug log is not below the upload deadline")
+	}
+}
+
+// TestReservationShrink checks the upload memory budget (reserveMemory):
+// shrink returns the part above n at once, never grows the reservation,
+// and release returns the rest once.
+func TestReservationShrink(t *testing.T) {
+	s := &Service{uploadMem: semaphore.NewWeighted(100), uploadMemSize: 100}
+	r, err := s.reserve(context.Background(), 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.uploadMem.TryAcquire(21) {
+		t.Fatal("the budget above the reservation was free")
+	}
+	r.shrink(30)
+	r.shrink(60) // no growth
+	if !s.uploadMem.TryAcquire(70) {
+		t.Fatal("shrink did not return the part above 30")
+	}
+	s.uploadMem.Release(70)
+	r.release()
+	r.release()
+	if !s.uploadMem.TryAcquire(100) || s.uploadMem.TryAcquire(1) {
+		t.Fatal("release did not return exactly the rest")
 	}
 }

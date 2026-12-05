@@ -522,7 +522,7 @@ The key names and the aliases are those of the `librdkafka` configuration list (
 | `logStore.s3.accessKeyIdFile` | `path` | `/etc/plumbline/secrets/s3/access-key-id` | `PLUMBLINE_S3_ACCESS_KEY_ID_FILE` | `plumbline-api` only. Never in a VM (EE-099). |
 | `logStore.s3.secretAccessKeyFile` | `path` | `/etc/plumbline/secrets/s3/secret-access-key` | `PLUMBLINE_S3_SECRET_ACCESS_KEY_FILE` | `plumbline-api` only |
 | `logStore.filesystem.dir` | `path` | `/var/lib/plumbline/logs` | `PLUMBLINE_LOG_HISTORY_DIR` | One writer or a ReadWriteMany volume (EE-098, partial) |
-| `logStore.sharedVolume` | `bool` | `false` | `PLUMBLINE_LOG_STORE_SHARED_VOLUME` | `true` states that `logStore.filesystem.dir` is a ReadWriteMany volume. Without it, the type `filesystem` with more than one `plumbline-api` replica stops the start ([Section 3.5](03-data-model.md)). |
+| `logStore.sharedVolume` | `bool` | `false` | `PLUMBLINE_LOG_STORE_SHARED_VOLUME` | `true` states that `logStore.filesystem.dir` is a ReadWriteMany volume. Without it, the chart render fails for the type `filesystem` with more than one `plumbline-api` replica ([Section 3.5](03-data-model.md), ADR-037). |
 
 ### `retention`
 
@@ -540,7 +540,7 @@ The key names and the aliases are those of the `librdkafka` configuration list (
 
 [Section 3.6](03-data-model.md) gives the cleanup of each table.
 
-Sources: ADR-004 to ADR-011; ADR-013; ADR-015; ADR-016; ADR-017; ADR-021; ADR-023; ADR-024; ADR-027; ADR-032; ADR-033; ADR-034; ADR-036; OD-1; OD-2; OD-4; Q5; Q6; Q8; Q9; Q14; Q16; Q17; TM-23; P2 §3.5, Appendix B; r2 §4, §8.2; r3 §5.5; Renovate spec Appendix C; renovate/lib/config/options/index.ts:L163-L182; renovate/lib/util/merge-confidence/index.ts:L37-L51; renovate/lib/config/presets/internal/merge-confidence.preset.ts:L3-L11; renovate/lib/workers/repository/process/vulnerabilities.ts:L764-L796; renovate/lib/workers/global/config/parse/env.ts:L159-L189; renovate/lib/workers/global/config/parse/index.ts:L109-L123; renovate-ce-ee/docs/events.md:L20-L58; https://raw.githubusercontent.com/confluentinc/librdkafka/6d8ce88c6a2d02881e6c93f405c4518dcec9570a/CONFIGURATION.md (accessed 2026-11-28); https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api (accessed 2026-11-28); Section 3.2; Section 3.3; Section 3.5; Section 5.3; Section 5.6; Section 6.3; Section 7.5; Section 7.9.
+Sources: ADR-004 to ADR-011; ADR-013; ADR-015; ADR-016; ADR-017; ADR-021; ADR-023; ADR-024; ADR-027; ADR-032; ADR-033; ADR-034; ADR-036; ADR-037; OD-1; OD-2; OD-4; Q5; Q6; Q8; Q9; Q14; Q16; Q17; TM-23; P2 §3.5, Appendix B; r2 §4, §8.2; r3 §5.5; Renovate spec Appendix C; renovate/lib/config/options/index.ts:L163-L182; renovate/lib/util/merge-confidence/index.ts:L37-L51; renovate/lib/config/presets/internal/merge-confidence.preset.ts:L3-L11; renovate/lib/workers/repository/process/vulnerabilities.ts:L764-L796; renovate/lib/workers/global/config/parse/env.ts:L159-L189; renovate/lib/workers/global/config/parse/index.ts:L109-L123; renovate-ce-ee/docs/events.md:L20-L58; https://raw.githubusercontent.com/confluentinc/librdkafka/6d8ce88c6a2d02881e6c93f405c4518dcec9570a/CONFIGURATION.md (accessed 2026-11-28); https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api (accessed 2026-11-28); Section 3.2; Section 3.3; Section 3.5; Section 5.3; Section 5.6; Section 6.3; Section 7.5; Section 7.9.
 
 ## 9.3 Environment variables and secret files
 
@@ -579,6 +579,8 @@ Test-only variables:
 | Name | Reader | Rule |
 | --- | --- | --- |
 | `PLUMBLINE_TEST_DATABASE_URL` | The Go test helper (port of `prototype:internal/dbtest`) | URL of the PostgreSQL test server. In CI, the tests fail if it is absent. Local runs skip the tests ([Section 3.7](03-data-model.md), [Section 13.1](13-testing-milestones.md)). |
+| `PLUMBLINE_TEST_VALKEY_IMAGE` | The Valkey test helper | Replaces the pinned Valkey image of the `depot-kv` tests (Section 13.1.2, ADR-036). |
+| `PLUMBLINE_TEST_S3_IMAGE` | The S3 test helper | Replaces the pinned `versitygw` image of the `s3` log store tests (Section 13.1.2, ADR-037). |
 
 Job names. The controller writes them into the job Pod or into the `env` file of the job Secret. The wrapper reads them. They are not settings of the Plumbline roles. `PLUMBLINE_RELEASE` is a build argument of the job image. It is not a runtime variable of a role or of a job. The table of job-internal `PLUMBLINE_*` names in [Section 5.2.5](05-execution.md) owns them and their values. This copy is for the search only.
 
@@ -642,7 +644,7 @@ The TLS files `server.jobApiCertFile`, `server.jobApiKeyFile`, `depot.http.tlsCe
 
 Make a key for `ui.sessionKeyFile` or `ui.encryptionKeyFile` with `openssl rand -hex 32`. A new session key ends all UI sessions ([Section 8.5](08-auth-rbac-ui.md)). The encryption key file can hold the new key in line 1 and the old key in line 2 for a change without a sign-out (Section 8.5, ADR-034).
 
-Sources: ADR-011; ADR-012; ADR-013; ADR-016; ADR-020; ADR-024; ADR-025; ADR-027; ADR-034; OD-4; Q14; design.md Part B, C.5; P2 Appendix B.1; r1 EE-012, EE-092, EE-178; Renovate spec Section 10.4; https://kubernetes.io/docs/concepts/services-networking/service/ (accessed 2026-11-28); prototype:charts/renovate-orchestrator/values.yaml:L386-L393; Section 3.7; Section 5.2; Section 5.3; Section 13.1.
+Sources: ADR-011; ADR-012; ADR-013; ADR-016; ADR-020; ADR-024; ADR-025; ADR-027; ADR-034; ADR-037; OD-4; Q14; design.md Part B, C.5; P2 Appendix B.1; r1 EE-012, EE-092, EE-178; Renovate spec Section 10.4; https://kubernetes.io/docs/concepts/services-networking/service/ (accessed 2026-11-28); prototype:charts/renovate-orchestrator/values.yaml:L386-L393; Section 3.7; Section 5.2; Section 5.3; Section 13.1.
 
 ## 9.4 Map of the Mend variables to Plumbline names
 
@@ -1105,7 +1107,7 @@ Sources: design.md Part C.5, F; owner-decisions.md (OD-4, Q5 to Q17); ADR-016; A
 | --- | --- |
 | CHK-01 | `schemaVersion` is `1` |
 | CHK-02 | `platform.type` is `github` before M7. `platform.endpoint` ends with `/`. |
-| CHK-03 | The role has each secret file that it needs (Section 9.3). The file is not empty. |
+| CHK-03 | The role has each secret file that it needs (Section 9.3). The file is not empty. The role `api` reads the two S3 key files whenever `logStore.s3.url` is set. They are necessary for `logStore.type: s3` and optional for the other types ([Section 3.5](03-data-model.md), ADR-037). |
 | CHK-04 | `api.serverSecretFile`, if present: one or two lines; each line 32 bytes or more; not `abc123`, `renovate` or `renovate-api-secret` ([Section 8.2](08-auth-rbac-ui.md)) |
 | CHK-05 | `webhook.secretFile`: 32 bytes or more; not `renovate` |
 | CHK-06 | `limits.jobTimeoutMinutes`, `pools[].jobTimeoutMinutes` and `repositoryRules[].jobTimeoutMinutes` from 1 to 50 |
@@ -1128,8 +1130,9 @@ Sources: design.md Part C.5, F; owner-decisions.md (OD-4, Q5 to Q17); ADR-016; A
 | CHK-23 | Each `depot.http.hosts[].host` and each `redirectTargets` value is a lowercase DNS name without a port, and not an IP address. Each rule `path` compiles as a glob of Section 6.6. With `depot.http.enabled: true`, the `URL_REPLACE_*` pairs keep the order rule of Section 6.8: no `TO` value starts with the `FROM` value of a later pair. With `depot.http.enabled: true`, the allowlist allows the `github.com` path of `OSV_OFFLINE_DATABASE_URL` (Section 6.8). `depot.http.forwardProxy.enabled` is `false` ([Section 6.11](06-depot.md)). The host of `depot.http.adminUrl` has the form `<service>.<namespace>.svc` or `<service>.<namespace>.svc.cluster.local` (Section 6.6). (Design decision, ADR-036.) |
 | CHK-24 | Each `rateLimits.hostBudgets` entry has a `budget` above 0 and a `matchHost` that names a host. The pair of the host name of `matchHost` and `option` is unique. A `concurrentRequestLimit` entry has an integer `budget` and a bare host name in `matchHost`. A `maxRequestsPerSecond` entry has an integer `budget` while the release constant for fractional values is off ([Section 6.7](06-depot.md)). (Design decision, ADR-036.) |
 | CHK-25 | No pool without `dryRun` serves a queue of a pool with `dryRun: full`. A pool with the queue `all` serves each queue. (Design decision, ADR-036.) |
+| CHK-26 | Role `api` with `logStore.type: s3`. No S3 key file has the value `minioadmin`, the example of the S3 documentation (constant-time comparison; the problem line never shows the value). `logStore.s3.region` is set when `logStore.s3.endpoint` is empty. Each segment of the prefix of `logStore.s3.url` matches `^[A-Za-z0-9._-]+$` and is not `.` or `..`, and no segment is empty, after the removal of a final `/`. An `http://` endpoint needs `PLUMBLINE_DEV_MODE` (the `url` rule of Section 9.3). (Design decision, ADR-037.) |
 
-CHK-21 needs the tenant files. Thus `plumbline config check` without the secret files does not run it. The controller reads the tenant files again at each dispatch (Section 9.3). CHK-21 thus sees a rotated value only at the next start of the controller. Use 8 characters or more for each rotated tenant secret value. (Design decision.)
+CHK-21 needs the tenant files. Thus `plumbline config check` without the secret files does not run it. For the same reason, it does not run the `minioadmin` part of CHK-26. The controller reads the tenant files again at each dispatch (Section 9.3). CHK-21 thus sees a rotated value only at the next start of the controller. Use 8 characters or more for each rotated tenant secret value. (Design decision.)
 
 The loader parses each cron with the parser of the schedulers. A step that is not less than the size of its range (for example `*/60` or `0 */24 * * *`) stops the start. Each `sync.autodiscoverFilter` and `repositoryRules[].match` pattern must compile as in Section 4.3.1. A numeric brace range of more than 1000 values stops the start.
 
@@ -1142,6 +1145,8 @@ Warnings that do not stop the start:
 - `schedulers.remediate.enabled: true` in a release before M5. The OSV scheduler comes in M5 ([Section 13.4.7](13-testing-milestones.md)). Until then, no OSV scan and no `remediate` job runs. But the `remediate` presets enter the check configuration and the checksum of each pool ([Section 5.16.2](05-execution.md), layer 5). Thus, a preset that the check refuses stops the dispatch of each pool. (Design decision.)
 - `tenants[].remediate.enabled: true` in a release before M5. Until then, the key has no effect. (Design decision.)
 - `depot.mergeConfidence.enabled: true` in a release before M5. Until then, `depot-http` answers `404` for each `/mc/` path ([Section 6.6](06-depot.md)). (Design decision, ADR-036.)
+- `events.sinks` is not empty in a release before M5. All typed event writers come in M5 ([Section 7.9](07-api-reporting-events.md)). Until then, no event reaches a sink. (Design decision, ADR-037.)
+- `api.betaPackagesEnabled: true` in a release before M5. The 5 package operations come in M5. Until then, they have no route and get the `404` of an unknown path, not `api-disabled` ([Section 7.11](07-api-reporting-events.md)). The coderpunch values of [Section 12.10](12-h3xinfra-deployment.md) turn all API switches on, so this warning is expected there. (Design decision, ADR-037.)
 - A `rateLimits.hostBudgets` entry for `api.github.com` with the scope `installation`, where the sum of `max(1, min(16, floor(B / n)))` for `n` from 1 to the largest tenant cap is above 100. `B` is the budget. The computed limits then do not meet NFR-RATE-002 ([Section 6.7](06-depot.md)). (Design decision, ADR-036.)
 
 ### Report
@@ -1163,7 +1168,7 @@ type Problem struct {
 func Load(path string, getenv func(string) string, role Role) (*Config, []Problem)
 ```
 
-Sources: ADR-002; ADR-008; ADR-016; ADR-021; ADR-027; ADR-036; TM-23; r1 §4, EE-243; P1 §3.2; prototype:internal/config/config.go:L221-L235, L394-L424; https://raw.githubusercontent.com/go-yaml/yaml/v3.0.1/README.md (accessed 2026-11-28); Section 4.4; Section 7.9; Section 4.11, Section 13.4.7.
+Sources: ADR-002; ADR-008; ADR-016; ADR-021; ADR-027; ADR-036; ADR-037; TM-23; r1 §4, EE-243; P1 §3.2; prototype:internal/config/config.go:L221-L235, L394-L424; https://raw.githubusercontent.com/go-yaml/yaml/v3.0.1/README.md (accessed 2026-11-28); Section 4.4; Section 7.9; Section 4.11, Section 13.4.7.
 
 ## 9.9 Product defaults for undocumented EE defaults (U-45)
 

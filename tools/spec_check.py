@@ -26,6 +26,9 @@ The script reads the files as text. It checks:
    third_party/mend/openapi-enterprise.yaml: method, path, operation ID and the
    line of the method. Each file of third_party/mend/ has the SHA-256 that the
    file SOURCE gives.
+10. Each backticked configuration key of the sections in CONFIG_SECTIONS that a
+   file cites (for example `schedulers.spread`) is a key of a table of
+   09-configuration.md (Section 9.2), or the prefix of such a key.
 
 The exit code is 0 if no check fails, and 1 if a check fails.
 """
@@ -307,6 +310,30 @@ def check_mend_copies(spec):
     return len(operations)
 
 
+# The top-level configuration sections whose dotted names in backticks are
+# always configuration keys. Other sections share their first word with chart
+# values, audit actions or Go names (for example `api.secretMounts.s3`,
+# `depot.purge`, `platform.LinkBuilder`), so the check leaves them out.
+CONFIG_SECTIONS = ("database", "logStore", "rateLimits", "rbac", "retention", "schedulers", "server", "ui")
+
+
+def check_config_keys(spec):
+    keys = set()
+    for _, line in lines_outside_fences(spec["09-configuration.md"]):
+        match = re.match(r"^\|\s*`([A-Za-z][^`]*)`\s*\|", line)
+        if match:
+            keys.add(match.group(1))
+    pattern = re.compile(r"`((?:%s)(?:\.[A-Za-z0-9]+)+)`" % "|".join(CONFIG_SECTIONS))
+    for name, text in spec.items():
+        for number, line in lines_outside_fences(text):
+            for key in pattern.findall(line):
+                if key.endswith(".md"):
+                    continue  # a file name such as `rbac.md`, not a key
+                if key not in keys and not any(k.startswith(key + ".") for k in keys):
+                    problem(f"{name}:{number}: `{key}` is not a configuration key of Section 9.2")
+    return len(keys)
+
+
 def main():
     spec = load(SPEC)
     ref = load(REF)
@@ -322,9 +349,10 @@ def main():
     check_sources(spec)
     counts = check_parity_counts(spec)
     operations = check_mend_copies(spec)
+    config_keys = check_config_keys(spec)
     print(f"files: {len(spec)}; numbered headings: {len(spec_headings)}; "
           f"requirements: {len(requirements)}; tests: {len(tests)}; EE rows: {sum(counts.values())}; "
-          f"OpenAPI operations: {operations}")
+          f"OpenAPI operations: {operations}; configuration keys: {config_keys}")
     for text in problems:
         print("PROBLEM:", text)
     print(f"{len(problems)} problem(s)")

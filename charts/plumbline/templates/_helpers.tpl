@@ -711,3 +711,38 @@ inline configuration, else its default /var/cache/depot-http (Spec 9.2).
 {{- end -}}
 {{- $dir | default "/var/cache/depot-http" -}}
 {{- end -}}
+
+{{/*
+The S3 address of the log store s3 of the inline configuration (Spec
+3.5.2, Spec 10.9.4) as JSON {"host", "port"}: the host that plumbline-api
+dials, as the store builds it (internal/logstore NewS3), and the port of
+the endpoint. host is the endpoint host, else s3.<region>.amazonaws.com;
+with the virtual host style (no forcePathStyle and a bucket name without a
+dot) the bucket comes in front. port is the endpoint port, else 443 (80 for
+an http:// endpoint of the development mode). host is "" when the inline
+configuration does not give it. charts/ops_test.go keeps the rule equal to
+the store.
+Call: include "plumbline.s3Address" . | fromJson
+*/}}
+{{- define "plumbline.s3Address" -}}
+{{- $s3 := ((((.Values.config).logStore).s3) | default dict) -}}
+{{- $bucket := (trimPrefix "s3://" (toString ($s3.url | default ""))) | splitList "/" | first -}}
+{{- $host := "" -}}
+{{- $port := "443" -}}
+{{- if $s3.endpoint -}}
+{{- $u := urlParse (toString $s3.endpoint) -}}
+{{- $parts := splitList ":" $u.host -}}
+{{- $host = first $parts -}}
+{{- if gt (len $parts) 1 -}}
+{{- $port = last $parts -}}
+{{- else if eq $u.scheme "http" -}}
+{{- $port = "80" -}}
+{{- end -}}
+{{- else if $s3.region -}}
+{{- $host = printf "s3.%s.amazonaws.com" (toString $s3.region) -}}
+{{- end -}}
+{{- if and $host $bucket (not $s3.forcePathStyle) (not (contains "." $bucket)) -}}
+{{- $host = printf "%s.%s" $bucket $host -}}
+{{- end -}}
+{{- dict "host" $host "port" $port | toJson -}}
+{{- end -}}
