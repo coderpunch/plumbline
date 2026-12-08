@@ -8,11 +8,14 @@ Real-cluster tests of Plumbline spec Section 13.2 on a kind cluster:
 | KT-02 | `kt02_test.go` (and the gate `quota` in `kt01_test.go`) | On three Kata nodes: the cluster cap min(`clusterMaxJobs`, ready Kata nodes x `perNodeMaxJobs`) and the per-node cap of the topology spread; the gate `config-check` of the other pools, and of the pool `slowcheck` while its check is `pending` and `running`, then its job after `passed` (`TestKT01ConfigCheckHoldGateAdopt` in `kt01_test.go`); the queue list; the start rate of a tenant; one node cordoned: 2 job Pods on each other node with `nodeTaintsPolicy: Honor`, and 1 each with 2 `Pending` for `Ignore`; a Pod that stays `Pending` until `maxPending` (`infra-failure`, revoke, retry); a full ResourceQuota: the answer `403` with `exceeded quota`, the release of the claim, the gate `quota` closed until the quota has room |
 | KT-03 | `kt03_test.go` | The real wrapper with the fake CLI: no DAD wait without a tentative address (the wait and its 10 s bound are cases of `images/job/test/wrapper_test.sh`, because a job Pod cannot make a tentative address), the cache restore and the upload rule of the cache, the disk report and its warning, the uploads over TLS with the internal CA, `RENOVATE_NODE_OPTIONS` as `NODE_OPTIONS`, the five CA names, `**redacted**` in the uploaded debug log and in a report that held the token and the tenant secret, `SIGTERM` |
 | KT-04 | `kt04_test.go` | Live stdout capture: the latency from the print to the stored chunk (target 1 s) and the redaction of the tenant secret |
+| KT-05 | `kt05_test.go`, `browser/kt05.mjs` | Playwright 1.63.0 with Chromium (section [Web UI](#web-ui)): the sign-in page and the return path, the sign-in in the modes `oidc` (PKCE `S256`), `github` and `gateway`, each screen with `200` for an admin, Create/Rebase on a seeded dashboard, Run job, the live log of `kt/ui-live` with a cut of the connection (a new stream request with `Last-Event-ID`, no line twice, the end status), the Jobs and Job log pages without JavaScript, dark mode (also with a blocked `localStorage`), the About page with the CLI version of `pool_state` and the documentation link, the RBAC filter of the roles admin, operator, viewer and of a user without a role who links a GitHub account, the sign-out of `oidc` and `gateway` over the end_session_endpoint, no CSP violation and no script of another origin; in the database: `reason` `web-ui`, `requested_by` `oidc:<issuer>#kt-admin` and `checked_branches` of the Create/Rebase job |
+| KT-05 (helpers) | `kt05_test.go` (`TestBrowserHelpers`), `browser/selftest.mjs` | The self test of the helpers of `browser/lib.mjs` against a local server whose final pages commit at once and send their body later: the sign-in helpers return only on the signed-in layout (the URL has left `/ui/sign-in` and `nav-account` is visible), the negative navigation check fails on a page without a navigation, and the GitHub account link waits for `/ui/account?result=linked` (a Playwright wait for a URL returns at once when the current URL already matches) |
 | KT-06 | `kt06_test.go` | The `depot-http` StatefulSet scaled to 0: the gate `depot-http` closes and holds a job of the pool `default`, which starts when the replicas are back; a delete of the `depot-kv` Pod (read-only root file system, exec liveness check without a restart): the running job of the pool `depot` keeps its Pod and ends with `success`, its Valkey user is created again (`op="recreate"`), and the cold-L1 rule lets one job of the domain `kt-depot` run until it ends |
 | KT-07 | `kt07_test.go` | Delete the leader Pod, restart both controllers, restart PostgreSQL while three stub jobs run; each job keeps its row and its Pod |
 | SP-16 | `sp16_test.go` | A declared assignment for a repository that the installation does not have; the test adds the repository and requests an App Sync; the first job runs from the declared queue in its pool |
 | SP-17 (in-repo part) | `sp17_test.go` | The job of the pool `dryrun` and the Secret of the configuration check of that pool have `dryRun: full` in `config.json` (the test deletes the check rows of the pool and restarts the controllers, so the check runs again) |
 | ST-07 | `st07_test.go` | The admission policy of the chart `plumbline-job-namespace`: the exact job Pod and the exact validate Pod pass; one Pod for each refused rule is refused (server-side dry run) |
+| ST-06 | `st06_test.go`, `browser/st06.mjs` | The test of record of ST-06 (M4 Q-94): the `Set-Cookie` of `__Host-plb_auth` (`Max-Age=600`) and `__Host-plb_session` with `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/` and no `Domain`; `POST`, `PUT`, `PATCH` and `DELETE` on paths under `/ui` and `/oauth` (also unknown paths), with and without a session, without the CSRF token: `403`; with the token but `Sec-Fetch-Site: cross-site`, a foreign Origin or `Origin: null`: `403`; the exact `Content-Security-Policy`, HSTS, `nosniff`, `Referrer-Policy` and `Cross-Origin-Opener-Policy` on `200`, `303`, `401`, `403` and `404` of both releases; the fake gateway drops an `X-Oidc-Id-Token` of the client; in Chromium: the cookies of a real sign-in, a form `POST` without `_csrf` and a cross-site form `POST` get `403`, each screen has the CSP in the modes `oidc` and `gateway`, no script of another origin |
 | ST-16 | `st16_test.go` | A stub job prints its token and its job API token and writes both into its report: the stored chunks, the uploaded debug log and the uploaded report show `**redacted**` in place of each value (the tenant secret in the report is in KT-03); M2: the job of the pool `depot` also prints the password of its Valkey user (`RENOVATE_REDIS_URL`) and writes it into its report, and the key `redact` holds it |
 
 ## Run
@@ -33,6 +36,61 @@ the host and packs it with `images/server-local.Dockerfile` instead of the
 root `Dockerfile`; use it where the build containers cannot reach the Go
 module proxy. The default `dockerfile` builds the root `Dockerfile`, whose
 final stage also runs `gofmt`, `go vet` and the unit tests.
+
+## Web UI
+
+KT-05 and ST-06 (M4) use two releases of the api role and the fakes of
+`fakes/ui.go`:
+
+- The release `plumbline` (namespace `plumbline`) has the HTTPS listener
+  (`api.secretMounts.httpsTls`, Secret `plumbline-api-https-tls`) and the
+  modes `oidc` and `github` (`ui` in `deploy/config.yaml.tmpl`, below the
+  line `# @UI@`).
+- The release `plumbline-gw` (namespace `plumbline-gw`, values
+  `deploy/gateway-values.yaml`) is api-only, uses the same database and a
+  ConfigMap `plumbline-gw-config`: the configuration of `plumbline` with the
+  lines from `# @UI@` replaced by `deploy/ui-gateway.yaml` (mode `gateway`
+  only, M4 Q-93).
+- The fakes Pod serves the test OIDC provider
+  (`https://fake-oidc.kt-infra.svc:38444/realms/kt`, client `plumbline`
+  for the mode `oidc` and the gateway audience), the OAuth web flow of the
+  fake GitHub (`https://fake-github-web.kt-infra.svc:38445`, also
+  `platform.webUrl`) and the fake gateway
+  (`https://fake-gateway.kt-infra.svc:38446`): a cookie session, the ID
+  token of the session in `X-Oidc-Id-Token` (any such header of the client
+  is dropped, a token near its expiry is replaced), `/oauth2/sign_out` to
+  the end_session_endpoint. The admin routes `/_fake/oidc/user`,
+  `/_fake/oauth/signin`, `/_fake/oidc/logouts` and `/_fake/gateway` are on
+  the fake GitHub API port 38443.
+- Names and ports: each in-cluster name has a NodePort whose host port
+  equals the port of the Service (`cluster.yaml`: 38444, 38445, 38446 and
+  38843 for the HTTPS port 8443 of `plumbline-api`). Chromium maps the names
+  to the loopback address with `--host-resolver-rules`; Go dials them on
+  127.0.0.1. KT-05 maps `plumbline-api.plumbline.svc` to a relay on
+  127.0.0.2:38843 that the live log step cuts (the offline mode of the
+  browser keeps open connections).
+- Users: OIDC `kt-admin` (group `kt-admins`: admin), `kt-operator`,
+  `kt-viewer`, `kt-nogroup` (no role; links the GitHub user `kt-linker`,
+  who has only `kt/ui-linked`); GitHub `kt-gh-admin`
+  (`rbac.systemAllowedUsers`) and `kt-gh-member` (member, read on
+  `kt/exit-0`). `kt/ui-live` runs 30 s with marker lines; the test seeds
+  the dashboard of `kt/ui-dash`.
+
+Install the browser once (the CI job does the same; never `npm install`):
+
+```sh
+cd test/kind/browser
+npm ci --ignore-scripts                    # playwright 1.63.0 exact, package-lock.json
+npx playwright install --with-deps chromium
+cd -
+go test -tags kind -count=1 -timeout 30m -v -run 'TestKT05|TestST06' ./test/kind/
+```
+
+The Go wrappers run `node` without `HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY` and `NO_PROXY` (Playwright would send the mapped names to the
+proxy) and with `NODE_EXTRA_CA_CERTS=$KT_WORK/pki/ca.crt`. A failed step
+saves a screenshot under `$KT_WORK/browser/<suite>/` (the CI job uploads it). The steps never print
+a cookie value, a token or a query string.
 
 ## What setup.sh builds
 
@@ -135,6 +193,11 @@ organization `kt-depot` (installation 102, tenant `kt-depot`, queue
 `kt-depot` of the pool `depot`) has `kt-depot/kv-0` (exit 0),
 `kt-depot/kv-sleep-1` to `-3` (60 s, for the cold-L1 rule of KT-06) and
 `kt-depot/st16` (the M2 part of ST-16: it also prints its Valkey password).
+M4: `kt/ui-live` (30 s, three marker lines, the live log of KT-05),
+`kt/ui-dash` (the seeded dashboard of Create/Rebase) and `kt/ui-linked`
+(the only repository of the GitHub user `kt-linker`). All repositories are
+private, so the GitHub user of a session sees only the repositories of its
+`Repos` list in `deploy/fake-github.json`.
 
 SP-16 needs the first App Sync that finds `kt/late-sp16`. A second run of
 the suite on the same cluster fails it with a message: run `teardown.sh` and

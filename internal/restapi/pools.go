@@ -228,6 +228,17 @@ func poolOf(cfg *config.Config, p config.Pool, r *poolReads) Pool {
 // (states claimed to finishing), by claimedAt, then by jobId.
 // renovateVersion comes from the pool_state row of the pool, else null.
 func (h *Handler) listPools(c *call) error {
+	out, err := h.pools(c)
+	if err != nil {
+		return err
+	}
+	h.writeJSON(c, http.StatusOK, out)
+	return nil
+}
+
+// pools reads the pools of listPools: the core of the REST operation and
+// of the Queues and pools screen of the UI (M4 Q-1).
+func (h *Handler) pools(c *call) ([]Pool, error) {
 	names := make([]string, 0, len(h.cfg.Pools))
 	for _, p := range h.cfg.Pools {
 		names = append(names, p.Name)
@@ -240,12 +251,11 @@ func (h *Handler) listPools(c *call) error {
 		return err
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	out := make([]Pool, 0, len(h.cfg.Pools))
 	for _, p := range h.cfg.Pools {
 		out = append(out, poolOf(h.cfg, p, r))
 	}
-	h.writeJSON(c, http.StatusOK, out)
-	return nil
+	return out, nil
 }

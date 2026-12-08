@@ -314,8 +314,16 @@ Call: include "plumbline.env" (list $ "api" "plumbline_api")
 {{- if or (eq $k "PLUMBLINE_ROLE") (eq $k "PLUMBLINE_CONFIG_FILE") (eq $k "PLUMBLINE_DISPATCH_ENABLED") (eq $k "PLUMBLINE_DEV_MODE") (eq $k "PGPASSWORD") (hasPrefix "PG" $k) }}
 {{- fail (printf "%s.env must not set %s: the chart sets it, or it is not allowed (Spec 9.3)" $comp $k) }}
 {{- end }}
-{{- if has $k (list "PLUMBLINE_SERVER_PORT" "PLUMBLINE_SERVER_HTTPS_PORT" "PLUMBLINE_SERVER_METRICS_PORT" "PLUMBLINE_SERVER_JOB_API_PORT" "PLUMBLINE_HTTP_SERVER_DISABLED") }}
-{{- fail (printf "%s.env must not set %s: the chart takes the ports, the probes and the network policy from config.server; set the key there (Spec 9.2, Spec 10.1.4)" $comp $k) }}
+{{- /* Spec 10.9.4 (ADR-038): with config.existingConfigMap, api.env and
+webhook.env can set PLUMBLINE_HTTP_SERVER_DISABLED (true or false, Spec
+9.8), because the chart cannot read server.httpDisabled there; the chart then
+takes the ports and the probes from it (plumbline.httpDisabled). */}}
+{{- $httpOffAllowed := and (eq $k "PLUMBLINE_HTTP_SERVER_DISABLED") ($root.Values.config).existingConfigMap (has $comp (list "api" "webhook")) }}
+{{- if and $httpOffAllowed (not (has (toString $v) (list "true" "false"))) }}
+{{- fail (printf "%s.env.%s must be true or false (Spec 9.8)" $comp $k) }}
+{{- end }}
+{{- if and (not $httpOffAllowed) (has $k (list "PLUMBLINE_SERVER_PORT" "PLUMBLINE_SERVER_HTTPS_PORT" "PLUMBLINE_SERVER_METRICS_PORT" "PLUMBLINE_SERVER_JOB_API_PORT" "PLUMBLINE_HTTP_SERVER_DISABLED")) }}
+{{- fail (printf "%s.env must not set %s: the chart takes the ports, the probes and the network policy from config.server; set the key there (Spec 9.2, Spec 10.1.4). Only api.env and webhook.env with config.existingConfigMap can set PLUMBLINE_HTTP_SERVER_DISABLED (Spec 10.9.4)" $comp $k) }}
 {{- end }}
 {{- /* An environment value wins over the YAML file (Spec 9.1); the chart
 derives the log-store volume and the replica rule (Spec 3.5, Spec 9.2
@@ -409,6 +417,9 @@ Call: include "plumbline.secretVolume" (dict "name" "pgpass" "secret" "x" "items
 Secret mounts of a component: the keys of secretMounts with their default
 paths (Spec 10.9.4) and extraSecretMounts. No mount uses subPath. Each
 entry of the spec table: value key, volume name, mount directory, keys.
+Design choice: httpsTls (Spec 11.8.4, ADR-038) has no items: the key ca.crt
+is optional, and an item whose key the Secret lacks stops the Pod; a
+cert-manager Secret has tls.crt, tls.key and ca.crt.
 */}}
 {{- define "plumbline.secretTable" -}}
 controller:
@@ -423,9 +434,11 @@ api:
   githubOauth: {vol: github-oauth, dir: /etc/plumbline/secrets/github-oauth, keys: [client-secret]}
   s3: {vol: s3, dir: /etc/plumbline/secrets/s3, keys: [access-key-id, secret-access-key]}
   eventsHttp: {vol: events-http, dir: /etc/plumbline/secrets/events, keys: [http-hmac]}
+  httpsTls: {vol: https-tls, dir: /etc/plumbline/tls/https, keys: []}
 webhook:
   pgpass: {vol: pgpass, dir: /etc/plumbline/secrets/pg, keys: [pgpass]}
   webhookSecret: {vol: webhook-secret, dir: /etc/plumbline/secrets/webhook, keys: [secret]}
+  httpsTls: {vol: https-tls, dir: /etc/plumbline/tls/https, keys: []}
 depotHttp:
   tls: {vol: depot-http-tls, dir: /etc/plumbline/tls/depot-http, keys: [tls.crt, tls.key]}
   adminToken: {vol: depot-http-admin, dir: /etc/plumbline/secrets/depot-http, keys: [admin-token]}
@@ -510,15 +523,22 @@ readinessProbe:
 
 {{/*
 The HTTPS listener of plumbline-webhook and plumbline-api (Spec 11.8.1,
-Spec 11.8.2): "true" when config.server.httpsConfigFile or the env value
-PLUMBLINE_SERVER_HTTPS_CONFIG of the component is set. Call:
+Spec 11.8.2): "true" when the env value PLUMBLINE_SERVER_HTTPS_CONFIG or
+PLUMBLINE_SERVER_HTTPS_CONFIG_PATH of the component is set, or, with an
+inline configuration, config.server.httpsConfigFile. With
+config.existingConfigMap the chart cannot read server.httpsConfigFile of
+the ConfigMap and ignores config.server.httpsConfigFile (Spec 10.9.4,
+ADR-038), as plumbline.httpDisabled does. Call:
 include "plumbline.httpsOn" (list $ "api")
 */}}
 {{- define "plumbline.httpsOn" -}}
 {{- $root := index . 0 -}}
 {{- $vals := index $root.Values (index . 1) -}}
-{{- $server := (($root.Values.config).server) | default dict -}}
-{{- if or $server.httpsConfigFile (($vals.env).PLUMBLINE_SERVER_HTTPS_CONFIG) (($vals.env).PLUMBLINE_SERVER_HTTPS_CONFIG_PATH) }}true{{ end -}}
+{{- $file := "" -}}
+{{- if not ($root.Values.config).existingConfigMap -}}
+{{- $file = ((($root.Values.config).server) | default dict).httpsConfigFile -}}
+{{- end -}}
+{{- if or $file (($vals.env).PLUMBLINE_SERVER_HTTPS_CONFIG) (($vals.env).PLUMBLINE_SERVER_HTTPS_CONFIG_PATH) }}true{{ end -}}
 {{- end -}}
 
 {{/*
@@ -544,6 +564,21 @@ include "plumbline.port" (list $ "httpPort")
 {{- end -}}
 
 {{/*
+"true" when the public listener of plumbline-webhook or plumbline-api serves
+no plain HTTP (EE-207): config.server.httpDisabled of the inline
+configuration, or with config.existingConfigMap the value of
+<component>.env.PLUMBLINE_HTTP_SERVER_DISABLED (Spec 10.9.4, ADR-038).
+Call: include "plumbline.httpDisabled" (list $ "api")
+*/}}
+{{- define "plumbline.httpDisabled" -}}
+{{- $root := index . 0 -}}
+{{- $vals := index $root.Values (index . 1) -}}
+{{- if ($root.Values.config).existingConfigMap -}}
+{{- if eq (toString (index (($vals.env) | default dict) "PLUMBLINE_HTTP_SERVER_DISABLED")) "true" }}true{{ end -}}
+{{- else if (($root.Values.config).server).httpDisabled }}true{{ end -}}
+{{- end -}}
+
+{{/*
 The public ports of plumbline-webhook and plumbline-api (Spec 10.9.1, Spec
 11.8.1): http (config.server.httpPort, default 8080) unless config.server.httpDisabled, and https
 (config.server.httpsPort, default 8443) with an HTTPS configuration. CHK-14
@@ -551,12 +586,14 @@ makes sure that httpDisabled has an HTTPS configuration; the chart refuses
 the render without one.
 Design choice: with httpDisabled the probes use the https port with the
 scheme HTTPS, because port 8080 is not served (EE-207); the kubelet does not
-verify the certificate. Call: include "plumbline.publicPorts" (list $ "api")
+verify the certificate. It connects by the Pod IP with no SNI name and no
+client certificate (Spec 10.1.4): CHK-14 (Spec 9.8) stops the role when the HTTPS configuration has
+no baseConfig or its baseConfig requires a client certificate. Call: include "plumbline.publicPorts" (list $ "api")
 */}}
 {{- define "plumbline.publicPorts" -}}
 {{- $root := index . 0 -}}
 {{- $server := (($root.Values.config).server) | default dict -}}
-{{- if not $server.httpDisabled }}
+{{- if not (include "plumbline.httpDisabled" .) }}
 - {name: http, containerPort: {{ include "plumbline.port" (list $root "httpPort") }}, protocol: TCP}
 {{- end }}
 {{- if include "plumbline.httpsOn" . }}
@@ -565,11 +602,13 @@ verify the certificate. Call: include "plumbline.publicPorts" (list $ "api")
 {{- end -}}
 
 {{- define "plumbline.publicProbes" -}}
-{{- $root := index . 0 -}}
-{{- $server := (($root.Values.config).server) | default dict -}}
-{{- if $server.httpDisabled }}
+{{- if include "plumbline.httpDisabled" . }}
 {{- if not (include "plumbline.httpsOn" .) }}
-{{- fail (printf "config.server.httpDisabled needs an HTTPS configuration: config.server.httpsConfigFile or %s.env.PLUMBLINE_SERVER_HTTPS_CONFIG (CHK-14, EE-207)" (index . 1)) }}
+{{- $comp := index . 1 -}}
+{{- if ((index . 0).Values.config).existingConfigMap }}
+{{- fail (printf "%s.env.PLUMBLINE_HTTP_SERVER_DISABLED=true needs an HTTPS configuration: with config.existingConfigMap set %s.env.PLUMBLINE_SERVER_HTTPS_CONFIG_PATH (the server.httpsConfigFile of the ConfigMap) or %s.env.PLUMBLINE_SERVER_HTTPS_CONFIG (CHK-14, EE-207, Spec 10.9.4)" $comp $comp $comp) }}
+{{- end }}
+{{- fail (printf "config.server.httpDisabled needs an HTTPS configuration: config.server.httpsConfigFile or %s.env.PLUMBLINE_SERVER_HTTPS_CONFIG (CHK-14, EE-207)" $comp) }}
 {{- end }}
 {{- include "plumbline.probes" (list "https" "HTTPS") }}
 {{- else }}
@@ -584,7 +623,7 @@ the ports of plumbline.publicPorts. */}}
 {{- $root := index . 0 -}}
 {{- $server := (($root.Values.config).server) | default dict -}}
 {{- $ports := list -}}
-{{- if not $server.httpDisabled }}{{ $ports = append $ports (printf `{port: "%s", protocol: TCP}` (include "plumbline.port" (list $root "httpPort"))) }}{{ end -}}
+{{- if not (include "plumbline.httpDisabled" .) }}{{ $ports = append $ports (printf `{port: "%s", protocol: TCP}` (include "plumbline.port" (list $root "httpPort"))) }}{{ end -}}
 {{- if include "plumbline.httpsOn" . }}{{ $ports = append $ports (printf `{port: "%v", protocol: TCP}` ($server.httpsPort | default 8443)) }}{{ end -}}
 {{- join ", " $ports -}}
 {{- end -}}

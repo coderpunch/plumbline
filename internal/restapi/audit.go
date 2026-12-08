@@ -30,7 +30,7 @@ const auditTimeout = 5 * time.Second
 // details holds only the keys of the catalogue; it never holds a token, a
 // secret, a request body or a URL query.
 func (h *Handler) audit(ctx context.Context, tx pgx.Tx, c *call, result string, details map[string]any) error {
-	if c.rt.audit == "" || c.p == nil {
+	if c.rt == nil || c.rt.audit == "" || c.p == nil {
 		return nil
 	}
 	if details == nil {
@@ -55,7 +55,7 @@ func (h *Handler) audit(ctx context.Context, tx pgx.Tx, c *call, result string, 
 // credential writes no row, because no row names an actor that Plumbline
 // cannot identify except the API key checks of M3.
 func (h *Handler) auditOutside(c *call, result string, code apierr.Code) {
-	if c.rt.audit == "" || c.p == nil || h.pool == nil {
+	if c.rt == nil || c.rt.audit == "" || c.p == nil || h.pool == nil {
 		return
 	}
 	details := map[string]any{}
@@ -70,7 +70,7 @@ func (h *Handler) auditOutside(c *call, result string, code apierr.Code) {
 	err := h.inTx(ctx, func(tx pgx.Tx) error { return h.audit(ctx, tx, c, result, details) })
 	if err != nil {
 		h.log.Error("audit row not written", "action", c.rt.audit, "result", result, "error", err.Error(),
-			"requestId", apierr.RequestID(c.w))
+			"requestId", c.requestID())
 	}
 }
 

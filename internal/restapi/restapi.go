@@ -34,6 +34,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/appsync/rules"
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/jobconfig"
+	"github.com/coderpunch/plumbline/internal/livelog"
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/model"
@@ -165,6 +166,10 @@ type Options struct {
 	// KnownDomains is the set of the known trust domains of the depot-kv
 	// purge (Spec 7.4). Nil: jobconfig.KnownDomainIDs(Config).
 	KnownDomains map[string]struct{}
+	// LiveLog serves the live log stream of streamJobLog (Spec 7.4). Nil:
+	// the stream route answers 500 internal (a wiring error; M4 plan
+	// Section 2.9).
+	LiveLog *livelog.Streamer
 }
 
 // openAPIFile is the contract file api/plumbline-v1.yaml (Spec 7.4).
@@ -191,18 +196,23 @@ type Handler struct {
 	keys     *apikey.Store
 	// knownDomains are the trust domains of the depot-kv purge (Spec 7.4).
 	knownDomains map[string]struct{}
+	// liveLog serves streamJobLog (Spec 7.4); nil answers 500 internal.
+	liveLog *livelog.Streamer
 }
 
 // New returns the handler of port 8080. Options.Config must be the loaded
 // configuration of the role api: the start checks (CHK-04, ST-04) already
 // refused a weak server secret. New checks the secret again; a line that
 // fails the rules of Spec 8.2 turns the scheme off and logs an error.
-func New(o Options) http.Handler {
+func New(o Options) http.Handler { return NewHandler(o) }
+
+// newHandler is New with the handler type (NewHandler).
+func newHandler(o Options) *Handler {
 	h := &Handler{
 		pool: o.Pool, queue: o.Queue, tasks: o.Tasks, logs: o.Logs, cfg: o.Config,
 		authn: o.Authenticator, authz: o.Authorizer, log: o.Log,
 		version: o.Version, revision: o.Revision, boot: o.BootTime, now: time.Now,
-		depot: o.Depot, knownDomains: o.KnownDomains, keys: o.Keys,
+		depot: o.Depot, knownDomains: o.KnownDomains, keys: o.Keys, liveLog: o.LiveLog,
 	}
 	if o.Now != nil {
 		h.now = o.Now
@@ -304,7 +314,15 @@ func (h *Handler) open(g gate) bool {
 	return true
 }
 
-// call is one request after the route step.
+// call is one operation: the operation context (the route, the principal,
+// the mode, the audit target and details, the contexts of the request and
+// of the platform lookups) and, for a REST request, its HTTP parts (w, r,
+// params). A call of the service layer (Service, Spec 8.1: "The UI and the
+// REST handlers call the same service layer with the principal"; M4 Q-1)
+// has no HTTP parts: svc is true, w and r are nil, and sctx is the context
+// of the caller. The operation cores that both paths share use only the
+// operation context; the REST handlers read the request and write the
+// answer.
 type call struct {
 	w      http.ResponseWriter
 	r      *http.Request
@@ -312,6 +330,15 @@ type call struct {
 	params []string // the escaped path parameters of the route
 	p      *auth.Principal
 	mode   apierr.Mode
+	// svc marks a call of the service layer (M4 Q-1): no HTTP parts.
+	svc bool
+	// sctx is the context of a service call (the request context of the
+	// UI handler); a REST call uses the context of r.
+	sctx context.Context
+	// next is the cursor of the next page that cutPage gave ("" on the last
+	// page): a service call returns it in Page.Next; a REST call also has it
+	// in the headers Link and x-next-cursor (Spec 7.2).
+	next string
 	// target is the audit target of the operation once the handler knows
 	// it (Spec 8.3), for the rows denied and failed.
 	target string
@@ -322,11 +349,96 @@ type call struct {
 	actx context.Context
 }
 
-func (c *call) ctx() context.Context { return c.r.Context() }
+func (c *call) ctx() context.Context {
+	if c.sctx != nil {
+		return c.sctx
+	}
+	return c.r.Context()
+}
+
+// op is the operation of c, "" for a service call without a REST
+// operation (Service.Authorize, Service.OrgHolds).
+func (c *call) op() string {
+	if c.rt == nil {
+		return ""
+	}
+	return c.rt.op
+}
+
+// requestID is the request ID of the log lines of c (Spec 7.2 "Errors",
+// Spec 10.6 rule 6): the header Plumbline-Request-Id of the answer; for a
+// service call, the request ID of the UI request that its context carries
+// (WithRequestID), so the log lines of the shared cores have the error ID
+// of the UI page (Spec 8.7 "Errors").
+func (c *call) requestID() string {
+	switch {
+	case c.w != nil:
+		return apierr.RequestID(c.w)
+	case c.sctx != nil:
+		return RequestIDFrom(c.sctx)
+	}
+	return ""
+}
+
+// requestIDKey is the context key of WithRequestID.
+type requestIDKey struct{}
+
+// WithRequestID returns ctx with the request ID of the UI request that
+// makes service calls with it (Spec 7.2 "Errors": the log has the request
+// ID). The UI handler sets the Plumbline-Request-Id of its response.
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey{}, id)
+}
+
+// RequestIDFrom returns the request ID of WithRequestID, or "".
+func RequestIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
+}
 
 // errAuthDeadline is the cause of the end of the lookup budget of a request
 // (AuthDeadline).
 var errAuthDeadline = errors.New("restapi: the platform lookups of the request used up their budget")
+
+// lookupBudgetKey is the context key of the end of the lookup budget of a
+// UI request (WithLookupBudget).
+type lookupBudgetKey struct{}
+
+// WithLookupBudget returns ctx with the lookup budget of a request that
+// started at start: its platform lookups end at start + AuthDeadline, 5 s
+// before the write deadline (Spec 8.4 "Caches"; Spec 7.1: the Web UI has
+// the same rules). The Web UI sets it once for each request; the identity
+// lookup of the session check (LookupContext) and each call of the
+// service layer (Service.run) then share it. The deadline of ctx itself
+// does not change, so the database calls of the request do not end with
+// the budget.
+//
+// Design choice: the budget runs on the wall clock, as the deadline of a
+// context must.
+func WithLookupBudget(ctx context.Context, start time.Time) context.Context {
+	return context.WithValue(ctx, lookupBudgetKey{}, start.Add(AuthDeadline))
+}
+
+// LookupContext returns the context of the platform lookups of the request
+// of ctx (Spec 8.4 "Caches"): ctx with the end of the budget that
+// WithLookupBudget put in ctx, or AuthDeadline from now without one (the
+// earlier of the two), and the cause errAuthDeadline.
+func LookupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	end := time.Now().Add(AuthDeadline)
+	if b, ok := ctx.Value(lookupBudgetKey{}).(time.Time); ok && b.Before(end) {
+		end = b
+	}
+	return context.WithDeadlineCause(ctx, end, errAuthDeadline)
+}
+
+// BudgetEnded reports whether lctx, the LookupContext of ctx, ended because
+// the lookup budget of the request ended while ctx is still live: an error
+// of a lookup on lctx is then no answer of the platform (Spec 8.4: a
+// timeout gives rbac-unavailable with Retry-After), not a client that went
+// away.
+func BudgetEnded(ctx, lctx context.Context) bool {
+	return ctx.Err() == nil && errors.Is(context.Cause(lctx), errAuthDeadline)
+}
 
 // authCtx is the context of the platform lookups of the request: the
 // request context with the deadline AuthDeadline after its start
@@ -345,7 +457,7 @@ func (c *call) authCtx() context.Context {
 // UnavailableError, and any error after the client went away stay as they
 // are.
 func (c *call) lookupErr(err error) error {
-	if err == nil || c.actx == nil || !errors.Is(context.Cause(c.actx), errAuthDeadline) || c.ctx().Err() != nil ||
+	if err == nil || c.actx == nil || !BudgetEnded(c.ctx(), c.actx) ||
 		errors.Is(err, auth.ErrForbidden) || errors.Is(err, auth.ErrUnauthenticated) {
 		return err
 	}
@@ -402,6 +514,8 @@ const (
 	opCreateAPIKey = "createApiKey"
 	opRevokeAPIKey = "revokeApiKey"
 	opListAudit    = "listAuditLog"
+	// The live log stream of M4 (Spec 7.4; M4 Q-41).
+	opStreamJobLog = "streamJobLog"
 )
 
 // routes is the route table of M1 to M3. The order is the order of the
@@ -487,6 +601,10 @@ var routes = []*route{
 		ext: true, match: matchExtJob(""), serve: (*Handler).getJobDetail},
 	{op: opCancelJob, method: http.MethodPost, template: "/plumbline/v1/jobs/{jobId}/cancel", gate: gateExtension,
 		ext: true, match: matchExtJob("cancel"), serve: (*Handler).cancelJob},
+	// Spec 7.4: the live log stream (M4): scoped, the write deadline moves
+	// at each write.
+	{op: opStreamJobLog, method: http.MethodGet, template: "/plumbline/v1/jobs/{jobId}/log/stream",
+		gate: gateExtension, ext: true, stream: true, match: matchExtJob("log/stream"), serve: (*Handler).streamJobLog},
 	// Spec 7.4: each depot operation needs system; the four that change
 	// state write one audit row (Spec 8.3); the stats read writes none.
 	{op: opDepotStats, method: http.MethodGet, template: "/plumbline/v1/depot/stats", gate: gateExtension,
@@ -727,21 +845,23 @@ func matchRepoRoute(tail string) func(string) ([]string, bool) {
 const repoPrefix = "/api/v1/repos/"
 
 // matchExtJob matches /plumbline/v1/jobs/{jobId} (tail "") and
-// /plumbline/v1/jobs/{jobId}/<tail>.
+// /plumbline/v1/jobs/{jobId}/<tail>, where tail has one or more segments
+// (cancel, log/stream). The parameter is the escaped jobId segment.
 func matchExtJob(tail string) func(string) ([]string, bool) {
+	var want []string
+	if tail != "" {
+		want = strings.Split(tail, "/")
+	}
 	return func(p string) ([]string, bool) {
 		rest, ok := strings.CutPrefix(p, "/plumbline/v1/jobs/")
 		if !ok {
 			return nil, false
 		}
 		segs := strings.Split(rest, "/")
-		switch {
-		case tail == "" && len(segs) == 1 && segs[0] != "":
-			return segs, true
-		case tail != "" && len(segs) == 2 && segs[0] != "" && segs[1] == tail:
-			return segs[:1], true
+		if len(segs) != 1+len(want) || segs[0] == "" || !slices.Equal(segs[1:], want) {
+			return nil, false
 		}
-		return nil, false
+		return segs[:1], true
 	}
 }
 
@@ -999,28 +1119,28 @@ func (errForbidden) Error() string { return "forbidden" }
 // when rbac.enabled is false (M3 critic addition C-6).
 func (h *Handler) authorize(c *call, req auth.Requirement) error {
 	if h.platformTokenRefused(c, req.System) {
-		h.countAuthResult(c.p.Kind, "denied")
+		h.countCall(c, "denied")
 		return errForbidden{}
 	}
 	err := c.lookupErr(h.authz.Check(c.authCtx(), c.p, req))
 	if err == nil {
-		h.countAuthResult(c.p.Kind, "ok")
+		h.countCall(c, "ok")
 		return nil
 	}
 	if ue, ok := errors.AsType[*auth.UnavailableError](err); ok {
-		return errUndecided{rbacUnavailable(c.mode, ue)}
+		return errUndecided{rbacUnavailable(c.mode, ue), ue}
 	}
 	if errors.Is(err, auth.ErrForbidden) {
-		h.countAuthResult(c.p.Kind, "denied")
+		h.countCall(c, "denied")
 		return errForbidden{}
 	}
 	if errors.Is(err, auth.ErrUnauthenticated) {
 		// Spec 8.1, Spec 8.4 "Caches": the platform refused the token at
 		// a scope refresh; the request gets 401 without a body.
-		h.countAuth(c.r, "invalid")
+		h.countCall(c, "invalid")
 		return errUnauthenticated{}
 	}
-	return fmt.Errorf("authorization of %s: %w", c.rt.op, err)
+	return fmt.Errorf("authorization of %s: %w", c.op(), err)
 }
 
 // platformTokenRefused is the rule of Spec 8.4 "Platform tokens can call
@@ -1042,7 +1162,10 @@ func (h *Handler) platformTokenRefused(c *call, system bool) bool {
 // the authentication step (an identity lookup without an answer) writes no
 // row either, so the audit log does not depend on the age of the identity
 // cache (M3 round 2 F-5).
-type errUndecided struct{ e *apierr.Error }
+type errUndecided struct {
+	e  *apierr.Error
+	ue *auth.UnavailableError // the answer of the lookup, for the service layer
+}
 
 func (u errUndecided) Error() string { return u.e.Error() }
 func (u errUndecided) Unwrap() error { return u.e }
@@ -1074,27 +1197,38 @@ func rbacUnavailable(mode apierr.Mode, ue *auth.UnavailableError) *apierr.Error 
 // failed for an action that started and gave an error). A 401 and an
 // authorization that did not decide (errUndecided) write no row.
 func (h *Handler) fail(c *call, err error) {
-	if _, ok := err.(errUnauthenticated); ok {
+	h.auditFailure(c, err)
+	switch err.(type) {
+	case errUnauthenticated:
 		apierr.WriteUnauthorized(c.w)
+	case errForbidden:
+		writePlain(c.w, c.r, http.StatusForbidden, "the credential does not have the scope of this operation")
+	default:
+		apierr.WriteError(c.w, c.r, c.mode, h.log, err)
+	}
+}
+
+// auditFailure writes the audit row of a refused or failed operation (Spec
+// 8.3): denied for a 403, failed with the code of the answer for an error
+// of an action that started; none for a 401 and for an authorization that
+// did not decide (errUndecided). fail and the service layer share it, so
+// the UI writes the rows of the REST operation (Spec 8.1, M4 Q-1).
+func (h *Handler) auditFailure(c *call, err error) {
+	if _, ok := err.(errUnauthenticated); ok {
 		return
 	}
 	if _, ok := err.(errForbidden); ok {
 		h.auditOutside(c, auditDenied, "")
-		writePlain(c.w, c.r, http.StatusForbidden, "the credential does not have the scope of this operation")
 		return
 	}
 	if _, ok := errors.AsType[errUndecided](err); ok {
-		apierr.WriteError(c.w, c.r, c.mode, h.log, err)
 		return
 	}
-	var code apierr.Code
+	code := apierr.CodeInternal
 	if e, ok := asAPIError(err); ok {
 		code = e.Code
-	} else {
-		code = apierr.CodeInternal
 	}
 	h.auditOutside(c, auditFailed, code)
-	apierr.WriteError(c.w, c.r, c.mode, h.log, err)
 }
 
 // writeJSON writes v as the JSON body of an answer with status. A value
@@ -1105,11 +1239,7 @@ func (h *Handler) fail(c *call, err error) {
 func (h *Handler) writeJSON(c *call, status int, v any) {
 	body, err := json.Marshal(v)
 	if err != nil {
-		op := ""
-		if c.rt != nil {
-			op = c.rt.op
-		}
-		apierr.WriteInternal(c.w, c.r, h.log, fmt.Errorf("encode the answer of %s: %w", op, err))
+		apierr.WriteInternal(c.w, c.r, h.log, fmt.Errorf("encode the answer of %s: %w", c.op(), err))
 		return
 	}
 	// json.Marshal of a RawMessage only checks and compacts the bytes, with
@@ -1174,6 +1304,24 @@ func credentialScheme(v string) string {
 		}
 	}
 	return auth.KindServerSecret
+}
+
+// countCall writes plumbline_auth_requests_total for the authorization
+// step of c: ok or denied with the kind of the principal, invalid for a
+// token that the platform refused at a scope refresh (with the scheme of
+// the Authorization header). A service call counts nothing.
+//
+// Design choice: M4 Q-1: the uiauth middleware counts each UI request once
+// with scheme ui-session (Spec 10.4.2); a count here would add a second
+// result for one UI request.
+func (h *Handler) countCall(c *call, result string) {
+	switch {
+	case c.svc:
+	case result == "invalid":
+		h.countAuth(c.r, result)
+	case c.p != nil:
+		h.countAuthResult(c.p.Kind, result)
+	}
 }
 
 func (h *Handler) countAuthResult(scheme, result string) {

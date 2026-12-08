@@ -118,8 +118,10 @@ func (c *Controller) runCapture(ctx context.Context, t *term, js *jobState, cp *
 		lastFlush time.Time
 		armed     bool
 		// Only a capture from the first line observes the start time; a
-		// resumed capture does not see the first CLI line.
-		first = next == 0
+		// resumed capture does not see the first CLI line. The seq counts
+		// across the attempts of the job (Spec 5.11.1), so the attempt
+		// starts from its first line when it has no stored line (zero time).
+		first = last.IsZero()
 	)
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()

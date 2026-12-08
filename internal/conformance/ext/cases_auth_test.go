@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
-	"slices"
 	"strings"
 	"testing"
 
@@ -30,6 +29,9 @@ func (s *suite) success(t *testing.T, op string) (harness.Request, http.Handler)
 		return ok(harness.Request{Expect: 200})
 	case "getJobDetail":
 		return ok(harness.Request{Path: p("jobId", e.Seed.Running.String()), Expect: 200})
+	case "streamJobLog":
+		// A finished job: the stream sends its lines and end, then closes.
+		return ok(harness.Request{Path: p("jobId", e.Seed.Finished.String()), Expect: 200})
 	case "cancelJob":
 		_, repo := e.Repo(t, "coderpunch/cancel-m-"+uuid.NewString()[:8])
 		id := uuid.New()
@@ -118,7 +120,7 @@ func (s *suite) platformCases(t *testing.T) {
 // round 4 R4-API-01).
 func (s *suite) unavailableCases(t *testing.T) {
 	c := s.creds()
-	for _, op := range append(slices.Clone(scopedOperations), systemOperations...) {
+	for _, op := range append(scopedOperations, systemOperations...) {
 		rq, _ := s.success(t, op)
 		w := s.do(t, s.hs.Down, c.reader, withExpect(rq, 503, true))
 		code(t, w, "rbac-unavailable")

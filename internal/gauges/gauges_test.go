@@ -106,6 +106,12 @@ func TestAPIGauges(t *testing.T) {
 VALUES (gen_random_uuid(), $1, 'schedule-cold', 10, 'running', now(), 1, 'default', 'main')`, r3)
 	e.Exec(`INSERT INTO plumbline.task (executor, type, action, reason) VALUES
   ('api', 'internal', 'purge', 'cron'), ('api', 'internal', 'purge', 'cron'), ('controller', 'internal', 'retention', 'cron')`)
+	// Spec 10.4.4 plumbline_ui_sessions (M4 critic C-3): sessions that did
+	// not expire; the expired row waits for session-expire and does not count.
+	e.Exec(`INSERT INTO plumbline.ui_session (id_hash, subject, mode, csrf_hash, expires_at) VALUES
+  ('\x01', 'oidc:i#a', 'oidc', '\x00', now() + interval '1 hour'),
+  ('\x02', 'github:1', 'github', '\x00', now() + interval '1 hour'),
+  ('\x03', 'oidc:i#b', 'gateway', '\x00', now() - interval '1 second')`)
 
 	reg := prometheus.NewPedanticRegistry()
 	m, err := metrics.NewAPI(reg, metrics.APISets{})
@@ -151,6 +157,7 @@ VALUES (gen_random_uuid(), $1, 'schedule-cold', 10, 'running', now(), 1, 'defaul
 		{"plumbline_task_queue_size", map[string]string{"type": "internal", "executor": "api"}, 2},
 		{"plumbline_task_queue_size", map[string]string{"type": "internal", "executor": "controller"}, 1},
 		{"plumbline_task_queue_size", map[string]string{"type": "external", "executor": "api"}, 0},
+		{"plumbline_ui_sessions", map[string]string{}, 2},
 	})
 	if n := count(t, reg, "plumbline_repositories"); n != len(model.RepoStatuses) {
 		t.Errorf("plumbline_repositories has %d series, want one per status (%d)", n, len(model.RepoStatuses))

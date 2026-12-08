@@ -1,0 +1,12 @@
+{{define "main"}}<h1>API key created</h1>
+<div class="flash" role="status" data-testid="key-created">
+<p>Copy the key now. Plumbline shows it this one time and stores only its hash.</p>
+<pre data-testid="key-secret">{{.Data.Secret}}</pre>
+</div>
+<dl class="fields">
+<dt>ID</dt><dd><code>{{.Data.Key.ID}}</code></dd>
+<dt>Name</dt><dd>{{.Data.Key.Name}}</dd>
+<dt>Scopes</dt><dd>{{range .Data.Key.Scopes}}<code>{{.}}</code> {{end}}</dd>
+<dt>Expires</dt><dd><time datetime="{{utc .Data.Key.ExpiresAt}}">{{utc .Data.Key.ExpiresAt}}</time></dd>
+</dl>
+<p><a href="/ui/admin/api-keys" data-testid="keys-back">Back to the API keys</a></p>{{end}}

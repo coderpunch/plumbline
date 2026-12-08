@@ -54,13 +54,15 @@ These rules apply to the table:
 - All other routes of `plumbline-api` keep the `ReadTimeout` of 60 s.
 - `depot-http` has no server limit for the time before the first write. Its request rules bound that time: the budget queue wait and the upstream timeouts (Section 6.6, [Section 6.8](06-depot.md)). Thus a queue wait and a long body are legal.
 - The values of `plumbline-controller` are a design decision. Its port 9090 has only short responses, thus it keeps the prototype values.
+- The Web UI on port 8080 has the same rules: a page has the write deadline of 30 s for the full response, and the UI log download and the UI live log stream move the deadline at each write ([Section 8.6](08-auth-rbac-ui.md)). (Design decision, ADR-038.)
+- Each `plumbline-api` replica serves at most 50 (initial) live log streams at one time: the streams of `/plumbline/v1` and of `/ui` together (Section 7.4). (Design decision, ADR-038.)
 
 | Body limit | Value | Scope |
 | --- | --- | --- |
 | EE API and extension API | 1 MiB (initial) | All request bodies on port 8080 |
 | Job API | Section 7.5 | Port 8444 |
 
-A request body above the limit gets `400` with `plumblineCode: body-too-large`. OA documents no `413` for the EE operations. (Design decision.)
+A request body above the limit gets `400` with `plumblineCode: body-too-large`. OA documents no `413` for the EE operations. (Design decision.) A UI form above the limit gets the `400` page ([Section 8.7](08-auth-rbac-ui.md)). (Design decision, ADR-038.)
 
 ### API switches
 
@@ -93,13 +95,15 @@ An operation runs only if the master switch and the switch of each gate are on:
 | Extension API (Section 7.4) | master, Extension |
 | Job API (Section 7.5) | none; always on |
 
+The Web UI ignores these switches. They gate only the REST exposure of the operations (EE-104). The UI calls the service layer in the process, also when a switch is off ([Section 8.6](08-auth-rbac-ui.md)). (Design decision, ADR-038.)
+
 The master switch alone turns on no EE operation, because no operation has only the tag `API`. This follows `renovate-ce-ee/docs/api.md:L21-L31`. The other EE text, that the master switch alone turns on three groups (CO:L193), does not apply (EE-104).
 
 A request to an operation that is off gets `404` with an `ErrorResponse` and `plumblineCode: api-disabled`. `GET /metrics` with the switch off gets `404` with `text/html`, as OA states.
 
 The ingest always writes the job result and the report data of Section 7.6. The status map of [Section 5.9](05-execution.md), the webhook rules of [Section 4.5](04-discovery-scheduling.md) and the Web UI need them. EE collects report data only with the Reporting switch on (EE-148). Only the package index follows the switches (EE-156). (Design decision.)
 
-Sources: OA:L9-L58, OA:L60-L84; renovate-ce-ee/docs/api.md:L17-L31; CO:L193-L213; r1 EE-104, EE-113, EE-156, EE-177, U-43; Renovate spec Section 6.9; prototype:cmd/renovate-orchestrator/main.go:L66-L74; ADR-011, ADR-013, ADR-014, ADR-020, ADR-030, ADR-033; OD-1; Q14, Q15; requirements FR-API-003, FR-API-019, FR-API-021.
+Sources: ADR-038; OA:L9-L58, OA:L60-L84; renovate-ce-ee/docs/api.md:L17-L31; CO:L193-L213; r1 EE-104, EE-113, EE-156, EE-177, U-43; Renovate spec Section 6.9; prototype:cmd/renovate-orchestrator/main.go:L66-L74; ADR-011, ADR-013, ADR-014, ADR-020, ADR-030, ADR-033; OD-1; Q14, Q15; requirements FR-API-003, FR-API-019, FR-API-021.
 
 ## 7.2 Common contract
 
@@ -181,7 +185,7 @@ The `409` errors have one more rule. OA gives no example for its `ConflictError`
 | `413`, `415`, `422` | `ErrorResponse` | The HTTP reason phrase | Job API only: an upload that the API refuses (Section 7.5). |
 | `500` | `ErrorResponse` with message `internal error` | `Internal Server Error` | Any internal fault, for example a database that is not reachable. |
 | `502` | `ErrorResponse` with the list `replicas` | `Bad Gateway` | Extension API only: a `depot-http` replica did not answer (Section 7.4). |
-| `503` | `ErrorResponse`, with the header `Retry-After` | `Service Unavailable` | The platform does not answer the permission lookup or the identity lookup of a caller with a platform token (Section 8.4). On `/api` and `/system`, only in `strict` mode. OA has no `503`. In `ee` mode, the same case gets `500` with `Retry-After` ("Compatibility modes", Section 7.11). The extension API is always `strict`, so it always answers `503` (ADR-037). |
+| `503` | `ErrorResponse`, with the header `Retry-After` | `Service Unavailable` | The platform does not answer the permission lookup or the identity lookup of a caller with a platform token (Section 8.4). On `/api` and `/system`, only in `strict` mode. OA has no `503`. In `ee` mode, the same case gets `500` with `Retry-After` ("Compatibility modes", Section 7.11). The extension API is always `strict`, so it always answers `503` (ADR-037). Extension API: also a live log stream above the cap of the replica (Section 7.4, ADR-038). |
 
 `url` is the URL of the request as the server received it: the scheme, the `Host` header and the escaped path. It has no query string. (Design decision.)
 
@@ -233,6 +237,7 @@ The `409` errors have one more rule. OA gives no example for its `ConflictError`
 | `log-expired` | `404` | The retention deleted the log (U-27). |
 | `latest-needs-repository` | `400` | `latest` on EE-122 without the `repository` query parameter (U-43). |
 | `job-finished` | `409` | A cancel request for a job that ended (Section 7.4). |
+| `too-many-streams` | `503` | Extension API: the replica serves the maximum number of live log streams. The response has `Retry-After` (Section 7.4, ADR-038). |
 | `internal` | `500` | Any internal fault. |
 
 ADR-016 names the code `declared-in-config`. Plumbline always puts the code in `plumblineCode`. For a `409`, the `reason` rule above applies.
@@ -362,7 +367,7 @@ Seven request schemas set `additionalProperties: false`: `EnqueueJobOptions`, `A
 - `/plumbline/v1` has its own OpenAPI file (Section 7.4) and follows SemVer.
 - Plumbline implements OA at commit `e0b0aba1cf7c`. A new OA version needs a manual review and a new conformance run (Section 7.11). (Design decision.)
 
-Sources: OA:L1555-L1703, OA:L1705-L1868, OA:L2038-L2058, OA:L2148-L2215, OA:L2243-L2262, OA:L2489-L2502, OA:L3612-L3614; renovate-ce-ee/docs/api.md:L50-L54; PKG:L12-L20; r1 EE-096, EE-105 to EE-110, EE-145, EE-164, EE-166, U-21, §4; TM-23; ADR-011, ADR-012, ADR-016, ADR-018, ADR-027, ADR-032, ADR-034, ADR-036, ADR-037; J §4.2; prototype:internal/httpserver/httpserver.go:L88-L89; prototype:docs/components/http-api.md:L204-L209; OD-1, OD-3; requirements FR-API-005 to FR-API-012.
+Sources: OA:L1555-L1703, OA:L1705-L1868, OA:L2038-L2058, OA:L2148-L2215, OA:L2243-L2262, OA:L2489-L2502, OA:L3612-L3614; renovate-ce-ee/docs/api.md:L50-L54; PKG:L12-L20; r1 EE-096, EE-105 to EE-110, EE-145, EE-164, EE-166, U-21, §4; TM-23; ADR-011, ADR-012, ADR-016, ADR-018, ADR-027, ADR-032, ADR-034, ADR-036, ADR-037, ADR-038; J §4.2; prototype:internal/httpserver/httpserver.go:L88-L89; prototype:docs/components/http-api.md:L204-L209; OD-1, OD-3; requirements FR-API-005 to FR-API-012.
 
 ## 7.3 The 35 EE REST operations
 
@@ -711,9 +716,9 @@ The contract file is `api/plumbline-v1.yaml` (OpenAPI 3.1) in the repository `co
 
 All paths except the OpenAPI file need the master switch and `api.enableExtension` (Section 7.1). The server API secret meets every row. [Section 8.4](08-auth-rbac-ui.md) owns the grants and the roles of the Web UI.
 
-The contract file holds only the operations that the release serves. Thus the live log stream comes into the file in M4. Test CT-05 checks that the paths of the file are the extension routes of the server. At M3, the file has the version `1.2.0` and 14 operations. (Design decision, ADR-037.)
+The contract file holds only the operations that the release serves. Thus the live log stream comes into the file in M4. Test CT-05 checks that the paths of the file are the extension routes of the server. At M3, the file has the version `1.2.0` and 14 operations. (Design decision, ADR-037.) At M4, the file has the version `1.3.0` and 15 operations: M4 adds the live log stream, a compatible change of the minor version. (Design decision, ADR-038.)
 
-The contract file declares three security schemes: `serverApiSecret`, `plumblineApiKey` (HTTP bearer, `bearerFormat: plb_<id>_<secret>`) and `githubRoleBasedAccessControl`. Only the scoped rows (job detail, cancel and post-run) list `githubRoleBasedAccessControl` (Section 8.4). The file copies the OA schemas `PostRunRepositoryInfo` and `PostRunPullRequestSummary` with the MIT notice of OA. A test checks that each copy has the same members as OA. (Design decision, ADR-037.)
+The contract file declares three security schemes: `serverApiSecret`, `plumblineApiKey` (HTTP bearer, `bearerFormat: plb_<id>_<secret>`) and `githubRoleBasedAccessControl`. Only the four scoped rows (job detail, cancel, the live log stream and post-run) list `githubRoleBasedAccessControl` (Section 8.4). Thus a platform token can read the live log stream with RBAC on, and gets `403` with RBAC off (ADR-038). The file copies the OA schemas `PostRunRepositoryInfo` and `PostRunPullRequestSummary` with the MIT notice of OA. A test checks that each copy has the same members as OA. (Design decision, ADR-037.)
 
 The contract file gives these operation IDs. "Depot administration" gives the IDs of the 5 depot operations (ADR-036, ADR-037):
 
@@ -722,6 +727,7 @@ The contract file gives these operation IDs. "Depot administration" gives the ID
 | `GET /plumbline/v1/openapi.yaml` | `getPlumblineOpenAPI` |
 | `GET /plumbline/v1/jobs/{jobId}` | `getJobDetail` |
 | `POST /plumbline/v1/jobs/{jobId}/cancel` | `cancelJob` |
+| `GET /plumbline/v1/jobs/{jobId}/log/stream` | `streamJobLog` |
 | `GET /plumbline/v1/repos/{orgRepo}/-/post-run` | `getPostRunRepositoryInfo` |
 | `GET /plumbline/v1/pools` | `listPools` |
 | `GET /plumbline/v1/api-keys` | `listApiKeys` |
@@ -754,6 +760,21 @@ data: {"jobId":"fd6e1e01-9b8c-4cf2-826e-7cd91e33c2eb","status":"success"}
 ```
 
 The event `id` is `<chunk seq>:<line number in the chunk>`. A client that reconnects sends `Last-Event-ID`. The stream then continues after that line. The event `end` follows when the job ends. A comment line `: keep-alive` goes out each 15 s (initial).
+
+These rules apply to the stream at `/plumbline/v1` and to the stream of the Web UI ([Section 8.6](08-auth-rbac-ui.md)). (Design decision, ADR-038.)
+
+- The chunk `seq` counts across the attempts of a job ([Section 5.11](05-execution.md)). Thus an `id` names one line of the job, also after a retry. The line number starts at 0 and counts each line of the chunk, also a line that is not JSON and thus has no event. Thus the `id` values stay the same at each read.
+- A JSON line holds one JSON object. A carriage return in a JSON line ends a `data:` field, so the line goes out as several `data:` fields.
+- `Last-Event-ID` has the form `<digits>:<digits>`. Another value gets `400` `invalid-parameter` before the stream starts. An `id` after the stored chunks is valid: the stream waits for these lines. The stream has no query parameter, and it starts at the first line without `Last-Event-ID`.
+- A job that does not exist, or that belongs to another repository on the UI path, gets `404` `job-not-found` before the stream starts. A `pending` job gets keep-alive comments until its first chunk.
+- A job that ended before the connection gets the stored lines after the position, then `end`, then the close. Without stored chunks, for example after the retention, it gets only `end`.
+- When the job ends, the server reads the chunks one more time and then sends `end`. A chunk that the controller commits after this read is only in the log of record (Section 5.11).
+- The `status` of `end` is the EE status of the job, as `JobReport` and the job detail show it.
+- The server closes each stream 4 minutes (initial) after its start, also while lines arrive. The close sends no event. The client then connects again with `Last-Event-ID`. The stream sends no `retry:` field. A client closes the connection at `end`. Thus a revoked key or a deleted session stops a stream within 4 minutes.
+- Each replica reads the chunks of one job one time each second for all its streams of that job.
+- A stream above the cap of the replica (Section 7.1) gets `503` with `Retry-After: 10` (initial) and `plumblineCode: too-many-streams`, before the stream starts. The UI path answers `503` with `Retry-After` and the error page. Plumbline has no metric for the cap.
+- At the start of the drain of a replica ([Section 10.1](10-operations.md)), the server ends each open stream without `end`. The clients then connect again to another replica. A stream that starts in the drain gets `200` and ends at once. A job that the retention removes during the stream ends it without `end`.
+- `HEAD` gets `200` with the headers of the stream and no body. It reads no chunk.
 
 ### Post-run repository information
 
@@ -991,7 +1012,7 @@ The create call applies these checks:
 
 The rules for `name`, for the lifetime and for a duplicate scope are a design decision (ADR-037).
 
-Sources: OA:L3097-L3127, OA:L3532-L3545; r1 EE-083, U-10; ADR-009, ADR-011, ADR-012, ADR-013, ADR-014, ADR-023, ADR-025, ADR-026, ADR-027, ADR-031, ADR-036, ADR-037; Section 4.4; P2 §7.9; P1 §7.1; P3 §7.6; I-04; Section 3.2, Section 5.9, Section 5.16, Section 6.2, Section 6.5, Section 6.6, Section 8.3, Section 9.2; requirements FR-API-020, FR-RPT-010, FR-DEPOT-011.
+Sources: OA:L3097-L3127, OA:L3532-L3545; r1 EE-083, U-10; ADR-009, ADR-011, ADR-012, ADR-013, ADR-014, ADR-023, ADR-025, ADR-026, ADR-027, ADR-031, ADR-036, ADR-037, ADR-038; Section 4.4; P2 §7.9; P1 §7.1; P3 §7.6; I-04; Section 3.2, Section 5.9, Section 5.16, Section 6.2, Section 6.5, Section 6.6, Section 8.3, Section 9.2; requirements FR-API-020, FR-RPT-010, FR-DEPOT-011.
 
 ## 7.5 Job API (I-02)
 

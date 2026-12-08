@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"sync"
@@ -36,6 +37,8 @@ import (
 	"github.com/coderpunch/plumbline/internal/server"
 	"github.com/coderpunch/plumbline/internal/store"
 	"github.com/coderpunch/plumbline/internal/tasks"
+	"github.com/coderpunch/plumbline/internal/ui"
+	"github.com/coderpunch/plumbline/internal/ui/websec"
 )
 
 // GaugeEvery is the refresh of the gauges that plumbline-api computes from
@@ -103,8 +106,12 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 	// Port 8080 starts before the database with the probes only; the API
 	// handler replaces the placeholder when the pool is open (Spec 10.1.4).
 	public := &swap{}
-	public.set(placeholder(p))
-	if err := p.ListenPublic(public, publicRoute); err != nil {
+	starting, err := placeholder(p.Probes, cfg, d.Version, d.Log)
+	if err != nil {
+		return err
+	}
+	public.set(starting)
+	if err := p.ListenPublic(public, publicRouteFunc(uiOn(cfg))); err != nil {
 		return err
 	}
 	if err := p.ListenMetrics(false); err != nil {
@@ -154,9 +161,16 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 	if err != nil {
 		return err
 	}
-	// No http.ServeMux in front of restapi: a mux redirects a path that is
-	// not clean before the router of Spec 7.2 sees it (Probes.Route).
+	// No http.ServeMux in front of restapi and the UI: a mux redirects a
+	// path that is not clean before the router of Spec 7.2 and the path
+	// check of Spec 8.7 see it (Probes.Route).
 	public.set(p.Probes.Route(true, api.Handler))
+	// Spec 10.1: at the start of the drain the open live log streams end
+	// without end, so the clients connect again to another replica.
+	p.Group.OnDrain(api.LiveLog.Stop)
+	// Spec 8.5: the discovery of the issuers runs in the background; it
+	// never changes readiness (Spec 7.10).
+	api.WarmUI(ctx)
 
 	// Port 8444: the job API (Spec 7.5).
 	svc, err := jobapi.NewService(jobapi.Options{
@@ -409,23 +423,37 @@ func (s *swap) ServeHTTP(w http.ResponseWriter, r *http.Request) { (*s.h.Load())
 // errStarting is the answer of port 8080 before the API is ready.
 var errStarting = errors.New("starting")
 
-// placeholder serves the probes before the database is open, and 503 for all
-// other paths. /readyz then answers "not ready".
-func placeholder(p *rolebase.Process) http.Handler {
-	return p.Probes.Route(true, server.WithWriteDeadline(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, errStarting.Error(), http.StatusServiceUnavailable)
-	})))
-}
+// startingRetryAfter is the Retry-After of the UI error page that the
+// placeholder answers.
+//
+// Design choice: 10 s, the order of the start of the pool and the schema
+// wait; the spec gives no value for this page.
+const startingRetryAfter = "10"
 
-// publicRoute is the route label of port 8080: the probe patterns that
-// Probes.Route sets. restapi counts its own requests (listener api, Spec
-// 10.4.2), so the listener leaves them out and no request counts twice.
-func publicRoute(r *http.Request) string {
-	switch r.Pattern {
-	case "GET /livez", "GET /readyz", "GET /health":
-		return server.PatternRoute(r) // Spec 10.4.2: the template, "/livez"
+// placeholder serves the probes before the database is open, and 503 for all
+// other paths. /readyz then answers "not ready". With the UI on, a path
+// under /ui or /oauth gets the 503 error page of the UI with the headers of
+// Spec 8.7 ("The headers of this section and of the CSP are on each
+// response under /ui and /oauth, also on ... the error pages"; "Order of the
+// UI checks" step 2) and no extra form-action origin: the page has no form.
+// The error page needs no database. The REST paths keep the plain 503.
+func placeholder(probes *server.Probes, cfg *config.Config, version string, log *slog.Logger) (http.Handler, error) {
+	var next http.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, errStarting.Error(), http.StatusServiceUnavailable)
+	})
+	if uiOn(cfg) {
+		page, err := ui.ErrorPage(cfg, version, log.With("component", "ui"))
+		if err != nil {
+			return nil, fmt.Errorf("the UI error page: %w", err)
+		}
+		uiH := websec.Headers(websec.Options{CSP: cfg.UI.CSP, PublicURL: string(cfg.UI.PublicURL)},
+			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Retry-After", startingRetryAfter)
+				page(w, r, http.StatusServiceUnavailable)
+			}))
+		next = dispatch(next, uiH)
 	}
-	return server.RouteSkip
+	return probes.Route(true, server.WithWriteDeadline(next)), nil
 }
 
 // depotAdmin returns the admin client of the depot-http replicas for the

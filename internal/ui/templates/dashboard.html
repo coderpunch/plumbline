@@ -1,0 +1,31 @@
+{{define "main"}}{{with .Data.Repo}}<h1 data-testid="repo-title">{{.Name}}</h1>
+<nav class="pager" aria-label="Repository" data-testid="repo-nav">{{range .Tabs}}<a href="{{.Path}}" data-testid="repo-tab-{{.ID}}"{{if .Active}} aria-current="page"{{end}}>{{.Label}}</a>
+{{end}}{{with .Link}}<a href="{{.}}" rel="noreferrer" data-testid="platform-link">Open on the platform</a>{{end}}</nav>{{end}}
+<h2>Dependency Dashboard</h2>
+{{if .Data.Empty}}<p class="muted" data-testid="dashboard-empty">The repository has no report yet.</p>{{end}}
+{{with .Data.Problems}}<div class="error-box" data-testid="dashboard-problems"><h3>Repository problems</h3><ul>{{range .}}<li>{{.}}</li>{{end}}</ul></div>{{end}}
+{{with .Data.Warnings}}<div class="error-box" data-testid="dashboard-warnings"><h3>Warnings</h3><ul>{{range .}}<li>{{.}}</li>{{end}}</ul>
+{{with $.Data.AffectedFiles}}<p>Files:</p><ul>{{range .}}<li><code>{{.}}</code></li>{{end}}</ul>{{end}}</div>{{end}}
+{{if .Data.Rebase}}<form method="post" action="{{.Data.RunPath}}" id="dashboard-form" data-testid="dashboard-form">
+<input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+<input type="hidden" name="action" value="rebase">
+<p class="pager"><button type="submit" id="rebase" data-testid="rebase">Create/Rebase</button>
+<span id="selected-count" data-testid="selected-count" hidden></span></p>{{end}}
+{{range $list := .Data.Lists}}<section data-testid="list-{{$list.ID}}" data-list="{{$list.ID}}">
+<h3>{{$list.Heading}} <span class="muted">({{len $list.Entries}})</span></h3>
+{{if $list.Entries}}{{if $.Data.Rebase}}<p class="pager" data-select="{{$list.ID}}" hidden><button type="button" class="secondary" data-select-all="{{$list.ID}}" data-testid="select-all-{{$list.ID}}">Select all</button><button type="button" class="secondary" data-select-none="{{$list.ID}}" data-testid="select-none-{{$list.ID}}">Select none</button></p>{{end}}
+<table>
+<thead><tr>{{if $.Data.Rebase}}<th>Select</th>{{end}}<th>Branch</th><th>Pull request</th><th>Upgrades</th><th>Result</th></tr></thead>
+<tbody>
+{{range $list.Entries}}<tr data-testid="entry">
+{{if $.Data.Rebase}}<td><input type="checkbox" name="branch" value="{{.Branch}}" data-list="{{$list.ID}}" aria-label="Select {{.Branch}}" data-testid="branch-checkbox"{{if not .Selectable}} disabled{{end}}></td>{{end}}
+<td>{{with .Branch}}<code>{{.}}</code>{{else}}<span class="muted">no branch name</span>{{end}}</td>
+<td>{{if .HasPR}}#{{.PRNo}} {{end}}{{.Title}}</td>
+<td>{{range .Upgrades}}<div>{{.}}</div>{{end}}</td>
+<td>{{.Result}}</td>
+</tr>
+{{end}}</tbody>
+</table>{{else}}<p class="muted">None.</p>{{end}}
+</section>
+{{end}}{{if .Data.Rebase}}</form>{{end}}{{end}}
+{{define "scripts"}}{{if .Data.Rebase}}<script type="module" src="{{asset "dashboard.js"}}"></script>{{end}}{{end}}

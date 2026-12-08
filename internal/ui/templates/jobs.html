@@ -1,0 +1,23 @@
+{{define "main"}}{{with .Data.Repo}}<h1 data-testid="repo-title">{{.Name}}</h1>
+<nav class="pager" aria-label="Repository" data-testid="repo-nav">{{range .Tabs}}<a href="{{.Path}}" data-testid="repo-tab-{{.ID}}"{{if .Active}} aria-current="page"{{end}}>{{.Label}}</a>
+{{end}}{{with .Link}}<a href="{{.}}" rel="noreferrer" data-testid="platform-link">Open on the platform</a>{{end}}</nav>{{end}}
+<h2>Jobs</h2>
+{{if .Data.RunJob}}<form method="post" action="{{.Data.RunPath}}" data-testid="run-job-form">
+<input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+<input type="hidden" name="action" value="run">
+<button type="submit" data-testid="run-job">Run job</button>
+</form>{{end}}
+<table data-testid="jobs-table">
+<thead><tr><th>Job ID</th><th>Status</th><th>Reason</th><th>Added</th><th>Completed</th></tr></thead>
+<tbody>
+{{range .Data.Rows}}<tr data-testid="job-row">
+<td><a href="{{.Path}}" data-testid="job-link"><code>{{.ID}}</code></a></td>
+<td><span class="status-{{.Status}}" data-testid="job-status">{{.Status}}</span>{{with .Outcome}} <span class="badge">{{.}}</span>{{end}}</td>
+<td>{{.Reason}}</td>
+<td>{{with utc .AddedAt}}<time datetime="{{.}}">{{.}}</time>{{end}}</td>
+<td>{{with utc .CompletedAt}}<time datetime="{{.}}">{{.}}</time>{{else}}—{{end}}</td>
+</tr>
+{{else}}<tr><td colspan="5" class="muted" data-testid="empty">No job.</td></tr>
+{{end}}</tbody>
+</table>
+<p class="pager" data-testid="pager">{{with .Data.Pager.First}}<a href="{{.}}" data-testid="page-first">First</a>{{end}}{{with .Data.Pager.Next}}<a href="{{.}}" data-testid="page-next">Next</a>{{end}}</p>{{end}}

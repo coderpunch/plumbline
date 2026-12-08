@@ -27,6 +27,10 @@ COPY cmd ./cmd
 COPY internal ./internal
 # The contract file of the extension API, embedded by package api (Spec 7.4).
 COPY api ./api
+# The root package plumbline (legal.go) embeds LICENSE and
+# THIRD_PARTY_NOTICES.md for the About page of the Web UI (Spec 8.6, Spec
+# 11.10.3); internal/ui imports it, so go build needs the files.
+COPY *.go LICENSE THIRD_PARTY_NOTICES.md ./
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=dev
@@ -50,9 +54,13 @@ COPY third_party ./third_party
 COPY images ./images
 # The file schema of Spec 9.8, checked against the Go types by charts/schema_test.go.
 COPY config.schema.json ./
+# The TypeScript sources of the Web UI: internal/ui checks that each module of
+# web/ui/src has its compiled file in internal/ui/static/js (Spec 8.6). The
+# image has no Node; the CI job ui compiles and compares the output.
+COPY web ./web
 # internal/logstore/s3test reads the S3 test image pin of the CI workflow.
 COPY .github/workflows/ci.yml ./.github/workflows/ci.yml
-RUN test -z "$(gofmt -l api cmd internal charts)" \
+RUN test -z "$(gofmt -l api cmd internal charts *.go)" \
     && go vet ./... \
     && CGO_ENABLED=1 go test -race ./...
 

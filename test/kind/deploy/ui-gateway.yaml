@@ -1,0 +1,13 @@
+# The ui section of the release plumbline-gw (M4 Q-93): the mode gateway
+# behind the fake gateway of test/kind/fakes (ui.go). setup.sh puts it in
+# place of the ui section of config.yaml.tmpl (the lines from the marker
+# @UI@ to the end). The fake gateway signs the user in at the test OIDC
+# provider with the client plumbline and sends the ID token in
+# X-Oidc-Id-Token (Spec 8.5 mode gateway). The default signOutPath
+# /oauth2/sign_out is the logout path of the fake gateway.
+ui:
+  signInModes: [gateway]
+  publicUrl: https://fake-gateway.kt-infra.svc:38446
+  gateway:
+    issuerUrl: https://fake-oidc.kt-infra.svc:38444/realms/kt
+    audience: plumbline

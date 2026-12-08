@@ -5,7 +5,8 @@ on h3xinfra against the deployed Plumbline. The Go tests have the build tag
 `cluster` (Spec 13.1.5). They never run in the CI of a pull request. The M1
 exit (Spec 13.4.3) runs the M1 tests, the M2 exit (Spec 13.4.4) the tests
 of the section [M2 tests](#m2-tests), the M3 exit (Spec 13.4.5) the tests of
-the section [M3 tests](#m3-tests), and a change that touches a component runs
+the section [M3 tests](#m3-tests), the M4 exit (Spec 13.4.6) the tests of the
+section [M4 tests](#m4-tests), and a change that touches a component runs
 the tests of that component again (Spec 13.3.1).
 
 | Test | File | What it checks |
@@ -302,3 +303,47 @@ Preconditions:
 | ET-08, CLI update | At each CLI update, run `TestET08HeadingTable` with the new job image before the image goes to a pool (Spec 7.6, CT-07). | The test passes. Else change the heading table of `et08_test.go` and Spec 7.6 in the same pull request. |
 | ET-09 | Run `TestET09RealTokens` with `-v`. | The test passes. Copy the logged status table into `docs/milestones/M3.md`. |
 | SP-13 | Run `TestSP13InternalRepoPermission` with an internal repository of the organization, if it has one. | Copy the logged lines into `docs/milestones/M3.md`. Without an internal repository, copy the record line of the skip ("SP-13 record: no internal repository"). |
+
+## M4 tests
+
+The M4 exit (Spec 13.4.6) runs these tests after the owner deploy of M4
+(Keycloak client `plumbline`, layer 35 `edge.tf` with the route
+`plumbline-ui` and the SecurityPolicy `plumbline-ui`, Spec 12.5).
+
+| Test | File | What it checks |
+| --- | --- | --- |
+| ET-10 | `et10_test.go` | A cookie-jar client follows Envoy Gateway and the Keycloak login form (form `kc-form-login`). Non-member of `k8s-admins`: the `403` of Envoy, no Plumbline answer, no `__Host-plb_session`. Member: `200` of the UI, `__Host-plb_session` with `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/` and no `Domain`, Account role `admin` in mode `gateway`; with `H3X_KUBE_CONTEXT` the `alg` and `kid` of the log line "a gateway session was created" (Spec 8.5) as the record; the session held past one ID token lifetime (`refreshToken`, Spec 12.5.2): a page load without a trip to Keycloak and a form `POST`; the sign-out `303` to `/oauth2/sign_out`, then the `end_session_endpoint` of Keycloak, then `/ui/` sends to Keycloak again |
+| ET-10 parsers | `et10_parse_test.go` | The login form and log line parsers on fixed data. No build tag: they run in each `go test ./...` |
+| ST-03 | `st03_test.go` | `TestST03PublicRoute` also checks `/`, `GET /webhook`, `/uiapi`, `/oauthx` and `/oauth2/other` (`404`). `TestST03UIRoute`: `/ui/...`, `/ui/static/...` and `/oauth/...` without a session get `302` to the Keycloak issuer with `client_id=plumbline`, also with a forged `X-Oidc-Id-Token`; path tricks sent byte for byte (`/ui/../api/...`, `%2e%2e`, `..%2f`, `//api`, `..;`) get `400`, `404` or that `302`, never `200` and never a Plumbline answer |
+
+### Environment of the M4 tests
+
+| Variable | Used by | Value |
+| --- | --- | --- |
+| `H3X_PUBLIC_URL` | ET-10, ST-03 | `https://plumbline.app.h3x.cat` |
+| `H3X_OIDC_ISSUER` | ET-10, ST-03 (optional) | The issuer of the realm; default `https://auth.app.h3x.cat/realms/h3xinfra` (Spec 12.5.2) |
+| `H3X_ET10_MEMBER_USER`, `H3X_ET10_MEMBER_PASSWORD` | ET-10 | A Keycloak test user in the group `k8s-admins`. Never logged |
+| `H3X_ET10_NONMEMBER_USER`, `H3X_ET10_NONMEMBER_PASSWORD` | ET-10 | A Keycloak test user not in `k8s-admins`. Never logged |
+| `H3X_ET10_ID_TOKEN_LIFETIME` | ET-10 (optional) | The ID token lifespan of the realm; default `5m`. The test holds the session for this time and 30 s |
+| `H3X_KUBE_CONTEXT` | ET-10 (optional) | Reads the `alg` line of the api Pods (`kubectl logs`) |
+
+The test users have no second factor and no required action (a password
+change or terms page stops the form flow). Keep the passwords out of the
+shell history, for example with `read -rs`.
+
+### Run of the M4 tests
+
+```sh
+go test -count=1 -run 'TestET10Parse' ./test/cluster/                 # parsers, no cluster
+read -rs H3X_ET10_MEMBER_PASSWORD; read -rs H3X_ET10_NONMEMBER_PASSWORD
+export H3X_ET10_MEMBER_PASSWORD H3X_ET10_NONMEMBER_PASSWORD
+go test -tags cluster -count=1 -timeout 30m -v -run 'TestET10|TestST03' ./test/cluster/
+```
+
+### Owner procedures of M4
+
+| Test | Procedure | Pass condition |
+| --- | --- | --- |
+| ET-10 | Run `TestET10GatewaySignIn` with `-v` and copy the `ET-10 record` lines (alg, kid) into `docs/milestones/M4.md`. | The test passes. |
+| ET-10, fallback | When the Keycloak login page changes (another theme, a second factor) and the form flow fails, do the test in a browser in a private window: (1) open `https://plumbline.app.h3x.cat/ui/` and sign in as the non-member: the page is the `403` of Envoy, not a Plumbline page, and the browser has no cookie `__Host-plb_session`; (2) in a new private window sign in as the member: the UI opens; the developer tools show `__Host-plb_session` with `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`; the Account page shows the role `admin` and the mode `gateway`; (3) `kubectl -n plumbline logs -l app.kubernetes.io/name=plumbline-api --since=10m \| grep 'a gateway session was created'` shows the `alg` and `kid`; (4) wait one ID token lifetime and 30 s, reload the Account page (no trip to Keycloak in the network tab) and press Sign out: the browser goes over `/oauth2/sign_out` to the Keycloak logout and `/ui/` asks for a sign-in again. | Each step as written. Record the steps, the `alg` and the `kid` in `docs/milestones/M4.md`, with the reason of the fallback. |
+| ST-03 | Run `TestST03PublicRoute` and `TestST03UIRoute` with `-v` after the deploy of the UI route. | Both pass. |

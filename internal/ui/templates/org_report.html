@@ -1,0 +1,23 @@
+{{define "main"}}<h1>Organization report: <a href="{{.Data.Path}}">{{.Data.Org}}</a></h1>
+{{with .Data.Link}}<p><a href="{{.}}" rel="noreferrer" data-testid="platform-link">Open on the platform</a></p>{{end}}
+{{with .Data.Report}}<h2>Repositories</h2>
+<dl class="fields" data-testid="org-report-repos">
+<dt>Installed</dt><dd data-testid="repos-installed">{{.Repositories.Installed}}</dd>
+<dt>Uninstalled</dt><dd data-testid="repos-uninstalled">{{.Repositories.Uninstalled}}</dd>
+<dt>Total</dt><dd data-testid="repos-total">{{.Repositories.Total}}</dd>
+</dl>
+<h2>Pull requests</h2>
+<dl class="fields" data-testid="org-report-pulls">
+<dt>Open</dt><dd data-testid="pulls-open">{{.PullRequests.Open}}</dd>
+<dt>Merged</dt><dd data-testid="pulls-merged">{{.PullRequests.Merged}}</dd>
+<dt>Ignored</dt><dd data-testid="pulls-ignored">{{.PullRequests.Ignored}}</dd>
+<dt>Total</dt><dd data-testid="pulls-total">{{.PullRequests.Total}}</dd>
+</dl>{{end}}
+<h2>Installed repositories by status</h2>
+<table data-testid="org-report-statuses">
+<thead><tr><th>Status</th><th>Repositories</th></tr></thead>
+<tbody>
+{{range .Data.Counts}}<tr><td class="status-{{.Status}}">{{.Status}}</td><td data-testid="status-{{.Status}}">{{.Count}}</td></tr>
+{{end}}<tr><th>Total</th><th data-testid="status-total">{{.Data.Report.RenovateStatuses.Total}}</th></tr>
+</tbody>
+</table>{{end}}

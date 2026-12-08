@@ -1,0 +1,27 @@
+{{define "main"}}<h1>About Plumbline</h1>
+<dl class="fields" data-testid="about">
+<dt>Plumbline version</dt><dd data-testid="about-version">{{.Data.Version}}</dd>
+<dt>Revision</dt><dd data-testid="about-revision">{{.Data.Revision}}</dd>
+</dl>
+<h2>Pools</h2>
+<table data-testid="about-pools">
+<thead><tr><th>Pool</th><th>Renovate CLI version</th><th>Job image digest</th><th>CLI documentation</th></tr></thead>
+<tbody>
+{{range .Data.Pools}}<tr data-testid="about-pool-{{.Name}}">
+<td>{{.Name}}</td>
+<td data-testid="about-cli-version">{{.CLIVersion}}</td>
+<td><code data-testid="about-digest">{{.Digest}}</code></td>
+<td>{{with .DocsURL}}<a href="{{.}}" rel="noreferrer" data-testid="cli-docs-link">Documentation</a>{{else}}—{{end}}</td>
+</tr>
+{{end}}</tbody>
+</table>
+<h2>Licenses</h2>
+<p>Plumbline is under the MIT license:</p>
+<pre class="notice" data-testid="license">{{.Data.License}}</pre>
+<h3>Renovate CLI</h3>
+<p data-testid="agpl-notice">The job image holds the Renovate CLI unchanged. The Renovate CLI is licensed under the GNU Affero General Public License version 3 (AGPL-3.0-only). Plumbline does not import, link or bundle Renovate code. The source code of the Renovate CLI is at <a href="{{.Data.RenovateSource}}" rel="noreferrer">{{.Data.RenovateSource}}</a>.</p>
+<ul data-testid="cli-source-links">
+{{range $p := .Data.Pools}}{{with $p.SourceURL}}<li><a href="{{.}}" rel="noreferrer" data-testid="cli-source-link">Source of the Renovate CLI {{$p.CLIVersion}}</a> (pool {{$p.Name}})</li>
+{{end}}{{end}}</ul>
+<h3>Third-party notices</h3>
+<pre class="notice" data-testid="third-party-notices">{{.Data.Notices}}</pre>{{end}}

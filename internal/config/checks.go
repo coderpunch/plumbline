@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -600,6 +602,11 @@ func chk11(in *checkInput) []Problem {
 		need("ui.gateway.issuerUrl", string(u.Gateway.IssuerURL))
 		need("ui.gateway.audience", u.Gateway.Audience)
 		need("ui.gateway.idTokenHeader", u.Gateway.IDTokenHeader)
+		// UI paths ignore the Authorization header (Spec 8.1), and in that
+		// header Envoy sends "Bearer <token>", not the raw token (Spec 8.5).
+		if strings.EqualFold(u.Gateway.IDTokenHeader, "Authorization") {
+			out = append(out, problem("ui.gateway.idTokenHeader", "must not be Authorization: UI paths ignore the Authorization header (Spec 8.1), and Envoy sends a Bearer value there, not the raw token (Spec 8.5)"))
+		}
 	}
 	// The rule "ui.publicUrl with https://" is the url check of Spec 9.2
 	// (http:// only with PLUMBLINE_DEV_MODE=true), which runs for each key
@@ -607,6 +614,13 @@ func chk11(in *checkInput) []Problem {
 	// problem line).
 	if u.PublicURL == "" {
 		out = append(out, problem("ui.publicUrl", "is required with a sign-in mode"))
+	} else if msg := originProblem(string(u.PublicURL)); msg != "" {
+		out = append(out, problem("ui.publicUrl", "%s", msg))
+	}
+	if seen["gateway"] {
+		if msg := signOutPathProblem(u.Gateway.SignOutPath, in.devMode()); msg != "" {
+			out = append(out, problem("ui.gateway.signOutPath", "%s", msg))
+		}
 	}
 	if in.role != RoleAPI || in.skipFiles {
 		return out
@@ -626,6 +640,49 @@ func chk11(in *checkInput) []Problem {
 		}
 	}
 	return out
+}
+
+// originProblem is the CHK-11 rule "ui.publicUrl is an origin": the path
+// is empty or /, and the value has no query and no fragment. The scheme
+// rule is the url check of Spec 9.2. Design choice: M4 Q-37 (the redirect
+// URIs and the CSP origins are built from the origin).
+func originProblem(v string) string {
+	pu, err := url.Parse(v)
+	if err != nil {
+		// The url check of Spec 9.2 already gives the problem line.
+		return ""
+	}
+	if (pu.Path != "" && pu.Path != "/") || pu.RawPath != "" || pu.RawQuery != "" || pu.ForceQuery ||
+		pu.Fragment != "" || strings.Contains(v, "#") {
+		return fmt.Sprintf("must be an origin (scheme and host, an optional port), without a path, a query or a fragment; got %q", v)
+	}
+	return ""
+}
+
+// signOutPathProblem is the CHK-11 rule for ui.gateway.signOutPath: an
+// absolute path that starts with / (not //), or an https:// URL with a
+// host; http:// only with PLUMBLINE_DEV_MODE (Spec 8.5, Spec 8.7: the CSP
+// form-action adds the origin of an absolute URL). Design choice: M4 plan
+// Section 2.4.
+func signOutPathProblem(v string, devMode bool) string {
+	const want = "must be an absolute path that starts with / or an https:// URL"
+	if strings.ContainsAny(v, "\\ \t\r\n") {
+		return fmt.Sprintf("%s; got %q", want, v)
+	}
+	if strings.HasPrefix(v, "/") && !strings.HasPrefix(v, "//") {
+		if pu, err := url.Parse(v); err == nil && pu.Scheme == "" && pu.Host == "" {
+			return ""
+		}
+		return fmt.Sprintf("%s; got %q", want, v)
+	}
+	pu, err := url.Parse(v)
+	switch {
+	case err != nil || pu.Host == "" || pu.User != nil:
+		return fmt.Sprintf("%s; got %q", want, v)
+	case pu.Scheme == "https", pu.Scheme == "http" && devMode:
+		return ""
+	}
+	return fmt.Sprintf("%s (http:// only with PLUMBLINE_DEV_MODE=true); got %q", want, v)
 }
 
 func checkHexKeyLines(s string, maxLines int) string {
@@ -653,14 +710,28 @@ func chk12(in *checkInput) []Problem {
 	for _, f := range []struct{ key, v string }{
 		{"ui.csp.formAction", csp.FormAction}, {"ui.csp.connectSrc", csp.ConnectSrc}, {"ui.csp.imgSrc", csp.ImgSrc},
 	} {
+		// CSP keyword sources are ASCII case-insensitive (CSP3 2.3.1):
+		// 'UNSAFE-INLINE' is the same keyword as 'unsafe-inline'.
+		l := strings.ToLower(f.v)
 		switch {
 		case strings.Contains(f.v, "*"):
 			out = append(out, problem(f.key, "must not contain *"))
-		case strings.Contains(f.v, "'unsafe-inline'"), strings.Contains(f.v, "'unsafe-eval'"):
+		case strings.Contains(l, "'unsafe-inline'"), strings.Contains(l, "'unsafe-eval'"):
 			out = append(out, problem(f.key, "must not contain 'unsafe-inline' or 'unsafe-eval'"))
 		case !cspSourceRe.MatchString(f.v):
 			out = append(out, problem(f.key, "%q is not a CSP source list (space-separated sources, no ; or ,)", f.v))
 		}
+	}
+	// Design choice: M4 Q-38. form-action 'none' with another source is
+	// not valid CSP, and alone it blocks the sign-in and sign-out forms.
+	// The keyword is compared without regard to case, as above.
+	if len(in.cfg.UI.SignInModes) > 0 && slices.Contains(strings.Fields(strings.ToLower(csp.FormAction)), "'none'") {
+		out = append(out, problem("ui.csp.formAction", "must not contain 'none' while ui.signInModes is not empty (the sign-in and sign-out forms post to the UI)"))
+	}
+	// Design choice: M4 Q-65. The About page puts the CLI version into the
+	// link template (Spec 8.6).
+	if t := in.cfg.UI.CLIDocsURLTemplate; !strings.HasPrefix(t, "https://") || !strings.Contains(t, "{version}") {
+		out = append(out, problem("ui.cliDocsUrlTemplate", "must start with https:// and contain {version}; got %q", t))
 	}
 	return out
 }
@@ -695,8 +766,28 @@ func chk13(in *checkInput) []Problem {
 // (Spec 9.8), so it cannot see PLUMBLINE_SERVER_HTTPS_CONFIG. Without
 // server.httpsConfigFile it gives a warning, not an error, so a correct file
 // that uses the environment form passes `plumbline config check`.
+//
+// Spec 9.8 CHK-14, Spec 10.1.4 (EE-207), Spec 11.8.2: with
+// server.httpDisabled the kubelet probes of webhook and api use the port
+// https by the Pod IP, so they send no SNI name and no client certificate.
+// The parsed HTTPS configuration then needs a baseConfig, and that
+// baseConfig must not set both requestCert and rejectUnauthorized (Spec
+// 11.8.2: a client certificate is necessary), else the Pod never gets
+// ready. An SNIConfig entry can still require a client certificate.
 func chk14(in *checkInput) []Problem {
-	if !in.cfg.Server.HTTPDisabled || in.cfg.Server.HTTPSConfigFile != "" {
+	if !in.cfg.Server.HTTPDisabled {
+		return nil
+	}
+	if sc := in.cfg.Process.ServerHTTPS; sc != nil {
+		switch {
+		case sc.BaseConfig == nil:
+			return []Problem{problem("server.httpDisabled", "true sends the probes to the port https, and the kubelet probes send no SNI name: the HTTPS configuration needs baseConfig (Spec 10.1.4, EE-207)")}
+		case sc.BaseConfig.RequestCert && sc.BaseConfig.RejectUnauthorized:
+			return []Problem{problem("server.httpDisabled", "true sends the probes to the port https, and the kubelet probes send no client certificate: baseConfig must not set both requestCert and rejectUnauthorized; require the client certificate in SNIConfig entries (Spec 10.1.4, Spec 11.8.2)")}
+		}
+		return nil
+	}
+	if in.cfg.Server.HTTPSConfigFile != "" {
 		return nil
 	}
 	if in.role == RoleCheck {
@@ -1023,23 +1114,36 @@ func sortedIntKeys[V any](m map[int]V) []int {
 
 // loadHTTPSConfigs reads the server HTTPS configuration (webhook, api) and
 // the client HTTPS configuration (all roles). The environment JSON wins over
-// the file (Spec 9.3, Spec 11.8).
+// the file (Spec 9.3, Spec 11.8). PLUMBLINE_SERVER_HTTPS_CONFIG is a variable
+// of the webhook and api roles only (Spec 9.3): another role does not parse
+// it and gives a warning. The parse warnings of Spec 11.8.2 (rejectUnauthorized
+// without requestCert) are start warnings.
 func (l *loader) loadHTTPSConfigs() {
 	c := l.cfg
-	if v, ok := l.env.lookup(EnvServerHTTPSConfig); ok {
-		sc, err := ParseServerHTTPSConfig([]byte(v), true)
+	serverRole := l.opts.Role == RoleWebhook || l.opts.Role == RoleAPI
+	parseServer := func(path string, data []byte, fromEnv bool) {
+		sc, warnings, err := ParseServerHTTPSConfig(data, fromEnv)
 		if err != nil {
-			l.add(EnvServerHTTPSConfig, "%v", err)
+			l.add(path, "%v", err)
+			return
+		}
+		for _, w := range warnings {
+			l.warn(path, "%s", w)
 		}
 		c.Process.ServerHTTPS = sc
-	} else if c.Server.HTTPSConfigFile != "" && (l.opts.Role == RoleWebhook || l.opts.Role == RoleAPI) && !l.opts.SkipSecretFiles {
+	}
+	if v, ok := l.env.lookup(EnvServerHTTPSConfig); ok {
+		if serverRole {
+			parseServer(EnvServerHTTPSConfig, []byte(v), true)
+		} else {
+			l.warn(EnvServerHTTPSConfig, "a variable of the webhook and api roles (Spec 9.3); this role does not read it")
+		}
+	} else if c.Server.HTTPSConfigFile != "" && serverRole && !l.opts.SkipSecretFiles {
 		data, err := readSecretFile(l.opts.ReadFile, string(c.Server.HTTPSConfigFile))
 		if err != nil {
 			l.add("server.httpsConfigFile", "%v", err)
-		} else if sc, err := ParseServerHTTPSConfig([]byte(data), false); err != nil {
-			l.add("server.httpsConfigFile", "%v", err)
 		} else {
-			c.Process.ServerHTTPS = sc
+			parseServer("server.httpsConfigFile", []byte(data), false)
 		}
 	}
 	if v, ok := l.env.lookup(EnvClientHTTPSConfig); ok {

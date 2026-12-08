@@ -480,6 +480,32 @@ func TestSystemIdentityFreshness(t *testing.T) {
 	}
 }
 
+// UT-11 (Spec 8.2 systemApiAllowedUser, Spec 8.4 UI user rules and
+// "Caches"): the system flag came from the login of the principal; when
+// the fresh identity check of a System operation sees the same id with
+// another login (a renamed GitHub account), the operation gets 403, not
+// 401 (the token stays valid).
+func TestSystemIdentityRename(t *testing.T) {
+	e := newEnv(t, fakegh.Config{}, nil)
+	ctx := context.Background()
+	a := e.principal(t, alice, true, nil)
+	sys := auth.Requirement{System: true}
+	if err := e.authz.Check(ctx, a, sys); err != nil {
+		t.Fatal(err)
+	}
+	renamed := alice
+	renamed.Token = "ghp_alice-old"
+	e.fake.SetUser(renamed)
+	e.fake.AddUser(fakegh.User{ID: alice.ID, Login: "alice-new", Token: alice.Token, Orgs: alice.Orgs})
+	e.clock.add(5 * time.Minute)
+	if err := e.authz.Check(ctx, a, sys); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("System after a rename: %v", err)
+	}
+	if u, err := e.g.Resolve(ctx, alice.Token); err != nil || u.Login != "alice-new" {
+		t.Fatalf("the identity entry is not renewed: %+v %v", u, err)
+	}
+}
+
 // UT-11 (Spec 8.4 "Caches", U-54): each scope refresh calls GitHub with the
 // token; a 401 there deletes the identity entry and the request gets 401;
 // 403/404 give none and the cache keeps it; 429/5xx is not kept.

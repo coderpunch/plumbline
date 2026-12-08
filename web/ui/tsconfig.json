@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "target": "ES2022",
+    "module": "ES2022",
+    "lib": ["ES2022", "DOM"],
+    "types": [],
+    "rootDir": "src",
+    "outDir": "../../internal/ui/static/js",
+    "noEmitOnError": true,
+    "newLine": "lf"
+  },
+  "include": ["src/*.ts"]
+}

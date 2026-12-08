@@ -15,6 +15,7 @@ package harness
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -570,7 +571,8 @@ func (h *Harness) Check(t Reporter, op *openapi.Operation, rq Request, r *http.R
 		t.Errorf("%s %s: Content-Type %q, the file documents %v", RuleContentType, name, ct, types)
 		return
 	}
-	want := map[string]string{"application/json": "application/json; charset=utf-8", "text/plain": "text/plain; charset=utf-8"}[mt]
+	want := map[string]string{"application/json": "application/json; charset=utf-8", "text/plain": "text/plain; charset=utf-8",
+		"text/event-stream": "text/event-stream"}[mt]
 	if want != "" && ct != want && !strings.HasPrefix(ct, "text/plain; version=") {
 		t.Errorf("%s %s: Content-Type %q, want %q (Spec 7.2)", RuleContentType, name, ct, want)
 	}
@@ -584,6 +586,13 @@ func (h *Harness) Check(t Reporter, op *openapi.Operation, rq Request, r *http.R
 	}
 	for _, pr := range res.Problems {
 		t.Errorf("%s %s: the body fails the file at %s; body %s", RuleBody, name, pr, Truncate(w.Body.String()))
+	}
+	if mt == "text/event-stream" {
+		// M4 Q-41: the schema of a stream is a string; the rules of the
+		// events are those of Spec 7.4.
+		for _, pr := range CheckEvents(w.Body.String()) {
+			t.Errorf("%s %s: %s; body %s", RuleBody, name, pr, Truncate(w.Body.String()))
+		}
 	}
 	for _, e := range res.Extensions {
 		if slices.Contains(h.P.Closed, e.Schema) || !slices.Contains(h.P.Extensions[e.Schema], e.Field) {
@@ -761,4 +770,91 @@ func (h *Harness) CheckSchemes(t Reporter, ops []string, schemes []string) {
 			}
 		}
 	}
+}
+
+// eventIDRe is the form of a log event id (Spec 7.4).
+var eventIDRe = regexp.MustCompile(`^([0-9]+):([0-9]+)$`)
+
+// CheckEvents returns the problems of a live log stream (Spec 7.4): each
+// event is log or end, or a comment; a log event has an id
+// <chunk seq>:<line>, larger than the id before it, and one JSON object as
+// data; the event end comes last, has no id and has the data
+// {"jobId":<uuid>,"status":<string>}; no event has a retry field.
+func CheckEvents(body string) []string {
+	var problems []string
+	if body != "" && !strings.HasSuffix(body, "\n\n") {
+		problems = append(problems, "the stream does not end with an empty line")
+	}
+	var lastSeq, lastLine int64 = -1, -1
+	ended := false
+	for _, block := range strings.Split(strings.TrimSuffix(body, "\n\n"), "\n\n") {
+		if block == "" {
+			continue
+		}
+		var id, event string
+		var data []string
+		comment := true
+		for _, line := range strings.Split(block, "\n") {
+			if line == "" || strings.HasPrefix(line, ":") {
+				continue
+			}
+			comment = false
+			field, value, _ := strings.Cut(line, ":")
+			value = strings.TrimPrefix(value, " ")
+			switch field {
+			case "id":
+				id = value
+			case "event":
+				event = value
+			case "data":
+				data = append(data, value)
+			default:
+				problems = append(problems, fmt.Sprintf("field %q (Spec 7.4 has id, event and data)", field))
+			}
+		}
+		if comment {
+			continue
+		}
+		if ended {
+			problems = append(problems, "an event after end")
+		}
+		payload := strings.Join(data, "\n")
+		switch event {
+		case "log":
+			m := eventIDRe.FindStringSubmatch(id)
+			if m == nil {
+				problems = append(problems, fmt.Sprintf("log event id %q is not <chunk seq>:<line>", id))
+				break
+			}
+			seq, _ := strconv.ParseInt(m[1], 10, 64)
+			line, _ := strconv.ParseInt(m[2], 10, 64)
+			if seq < lastSeq || (seq == lastSeq && line <= lastLine) {
+				problems = append(problems, fmt.Sprintf("log event id %s does not come after %d:%d", id, lastSeq, lastLine))
+			}
+			lastSeq, lastLine = seq, line
+			var obj map[string]any
+			if json.Unmarshal([]byte(payload), &obj) != nil {
+				problems = append(problems, fmt.Sprintf("log event %s: data is not one JSON object", id))
+			}
+		case "end":
+			ended = true
+			var end map[string]any
+			if id != "" {
+				problems = append(problems, "the event end has an id")
+			}
+			if json.Unmarshal([]byte(payload), &end) != nil || len(end) != 2 {
+				problems = append(problems, fmt.Sprintf("end data %q is not {jobId, status}", payload))
+				break
+			}
+			if j, _ := end["jobId"].(string); !uuidRe.MatchString(j) {
+				problems = append(problems, fmt.Sprintf("end jobId %v is not a UUID", end["jobId"]))
+			}
+			if st, ok := end["status"].(string); !ok || st == "" {
+				problems = append(problems, fmt.Sprintf("end status %v is not a string", end["status"]))
+			}
+		default:
+			problems = append(problems, fmt.Sprintf("event %q (Spec 7.4 has log and end)", event))
+		}
+	}
+	return problems
 }

@@ -1,0 +1,7 @@
+{{define "main"}}<h1 data-testid="error-title">{{.Data.Status}} {{.Data.Text}}</h1>
+<div class="error-box" role="alert" data-testid="error">
+<p>{{.Data.Message}}</p>
+{{with .Data.RequestID}}<p class="muted">Error ID: <code data-testid="error-id">{{.}}</code></p>{{end}}
+</div>
+{{with .Data.Reload}}<p><a class="button" href="{{.}}" data-testid="reload">Reload the page</a></p>{{end}}
+{{with .Data.SignIn}}<p><a class="button" href="{{.}}" data-testid="sign-in-link">Sign in</a></p>{{end}}{{end}}

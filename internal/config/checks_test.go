@@ -414,6 +414,11 @@ func TestCHK12(t *testing.T) {
 		{"star", csp("'self' https://avatars.githubusercontent.com"), csp("'self' https://*.example.com"), "ui.csp.imgSrc", "must not contain *"},
 		{"unsafe-inline", nil, csp("'self' 'unsafe-inline'"), "ui.csp.imgSrc", "unsafe"},
 		{"unsafe-eval", nil, csp("'unsafe-eval'"), "ui.csp.imgSrc", "unsafe"},
+		// CSP keyword sources are ASCII case-insensitive (CSP3 2.3.1), so
+		// another case is the same keyword and the start check refuses it
+		// too (Spec 8.7).
+		{"UNSAFE-INLINE", nil, csp("'self' 'UNSAFE-INLINE'"), "ui.csp.imgSrc", "unsafe"},
+		{"Unsafe-Eval", nil, csp("'self' 'Unsafe-Eval'"), "ui.csp.imgSrc", "unsafe"},
 		{"semicolon", nil, csp("'self'; script-src x"), "ui.csp.imgSrc", "not a CSP source list"},
 		{"empty", nil, csp(""), "ui.csp.imgSrc", "not a CSP source list"},
 	})
@@ -439,6 +444,29 @@ func TestCHK14(t *testing.T) {
 		{"no https", pass, newFixture(RoleAPI, minimalYAML+"server: {httpDisabled: true}\n"), "server.httpDisabled", "needs an HTTPS configuration"},
 		{"no https webhook", nil, newFixture(RoleWebhook, minimalYAML+"server: {httpDisabled: true}\n"), "server.httpDisabled", "needs an HTTPS configuration"},
 	})
+	// Spec 10.1.4 (EE-207), Spec 11.8.2 (EE-206): with server.httpDisabled
+	// the kubelet probes use the port https by the Pod IP, so without SNI
+	// and without a client certificate. The HTTPS configuration then needs
+	// a baseConfig that does not require a client certificate.
+	https := func(role Role, httpDisabled bool, value string) *fixture {
+		return with(newFixture(role, minimalYAML+fmt.Sprintf("server: {httpDisabled: %t}\n", httpDisabled)), func(f *fixture) {
+			f.env["PLUMBLINE_SERVER_HTTPS_CONFIG"] = value
+		})
+	}
+	const (
+		mTLS    = `{"baseConfig": {"cert": "file:///t/c", "key": "file:///t/k", "ca": "file:///t/ca", "requestCert": true, "rejectUnauthorized": true}}`
+		sniOnly = `{"SNIConfig": {"a.example": {"cert": "file:///t/c", "key": "file:///t/k"}}}`
+	)
+	runChk(t, "CHK-14", []chkCase{
+		{"client certificate required", https(RoleAPI, true, `{"baseConfig": {"cert": "file:///t/c", "key": "file:///t/k", "ca": "file:///t/ca", "requestCert": true}}`),
+			https(RoleAPI, true, mTLS), "server.httpDisabled", "the kubelet probes send no client certificate"},
+		{"client certificate required webhook", nil, https(RoleWebhook, true, mTLS), "server.httpDisabled", "the kubelet probes send no client certificate"},
+		{"no baseConfig", https(RoleAPI, true, `{"baseConfig": {"cert": "file:///t/c", "key": "file:///t/k"}, "SNIConfig": {"a.example": {"cert": "file:///t/c", "key": "file:///t/k", "ca": "file:///t/ca", "requestCert": true, "rejectUnauthorized": true}}}`),
+			https(RoleAPI, true, sniOnly), "server.httpDisabled", "the kubelet probes send no SNI name: the HTTPS configuration needs baseConfig"},
+	})
+	// With port 8080 the probes use it, so both forms are allowed.
+	https(RoleAPI, false, mTLS).mustLoad(t)
+	https(RoleAPI, false, sniOnly).mustLoad(t)
 	// Spec 9.3: PLUMBLINE_SERVER_HTTPS_CONFIG is a variable of the webhook
 	// and api roles only, and only they have the public listener (Spec
 	// 9.2 server.httpDisabled). The controller and depot-http do not get the

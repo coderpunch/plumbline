@@ -1,0 +1,29 @@
+{{define "main"}}<h1>API keys</h1>
+<table data-testid="keys-table">
+<thead><tr><th>ID</th><th>Name</th><th>Scopes</th><th>Created</th><th>Expires</th><th>Last used</th><th>State</th><th>Actions</th></tr></thead>
+<tbody>
+{{range .Data.Keys}}<tr data-testid="key-row">
+<td><code>{{.ID}}</code></td>
+<td>{{.Name}}</td>
+<td>{{range .Scopes}}<code>{{.}}</code> {{end}}</td>
+<td><time datetime="{{utc .CreatedAt}}">{{utc .CreatedAt}}</time> by {{.CreatedBy}}</td>
+<td><time datetime="{{utc .ExpiresAt}}">{{utc .ExpiresAt}}</time></td>
+<td>{{with utc .LastUsedAt}}<time datetime="{{.}}">{{.}}</time>{{else}}—{{end}}</td>
+<td>{{if .Revoked}}revoked <time datetime="{{utc .RevokedAt}}">{{utc .RevokedAt}}</time>{{else}}active{{end}}</td>
+<td>{{if not .Revoked}}<form class="inline" method="post" action="{{.RevokePath}}" data-testid="key-revoke-form">
+<input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
+<button type="submit" class="danger">Revoke</button>
+</form>{{end}}</td>
+</tr>
+{{else}}<tr><td colspan="8" class="muted" data-testid="empty">No API key.</td></tr>
+{{end}}</tbody>
+</table>
+<h2>Create a key</h2>
+<form method="post" action="/ui/admin/api-keys" data-testid="key-create-form">
+<input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+<p><label for="key-name">Name</label> <input id="key-name" name="name" required maxlength="255"></p>
+<p><label for="key-scopes">Scopes, separated by spaces (for example <code>repo:read@acme/web</code>)</label><br>
+<textarea id="key-scopes" name="scopes" rows="3" cols="60" required></textarea></p>
+<p><label for="key-expires">Expires in (for example <code>720h</code>; empty for the default)</label> <input id="key-expires" name="expiresIn" maxlength="32"></p>
+<button type="submit">Create</button>
+</form>{{end}}

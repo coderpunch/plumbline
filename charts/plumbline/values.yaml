@@ -29,6 +29,15 @@ image:
 config: {}
 #  existingConfigMap: ""   # a ConfigMap with the key config.yaml; the chart then renders none
 #  checksum: ""            # SHA-256 of that file for checksum/config; required with existingConfigMap
+# With existingConfigMap the chart cannot read the server keys of that file
+# and ignores config.server.httpsConfigFile and config.server.httpDisabled:
+# the port https of api and webhook follows <component>.env
+# PLUMBLINE_SERVER_HTTPS_CONFIG_PATH (point it at the same file as
+# server.httpsConfigFile of the ConfigMap) or PLUMBLINE_SERVER_HTTPS_CONFIG,
+# and http off follows <component>.env.PLUMBLINE_HTTP_SERVER_DISABLED. The
+# port keys of config.server (httpPort, httpsPort, metricsPort, jobApiPort)
+# still set the port numbers of the chart; they must match the file
+# (Spec 10.9.4, ADR-038).
 
 # ConfigMap with the key ca.crt, the internal CA. Each role mounts it at
 # /etc/plumbline/ca/ (server.internalCaFile). Each rendered component
@@ -80,6 +89,15 @@ grafanaDashboard:
   folder: Plumbline
 webhookRoute:
   # true renders the HTTPRoute plumbline-webhook for POST /webhook.
+  enabled: false
+  parentRefs: []
+  hostnames: []
+uiRoute:
+  # true renders the HTTPRoute plumbline-ui (PathPrefix /ui and /oauth/ to
+  # the port http of plumbline-api, timeouts 300 s) for the modes oidc and
+  # github. The render fails with the mode gateway, which needs the
+  # SecurityPolicy of the deployment, and with config.server.httpDisabled
+  # (Spec 10.9.4). h3xinfra keeps it false: layer 35-plumbline owns the route.
   enabled: false
   parentRefs: []
   hostnames: []
@@ -136,14 +154,21 @@ api:
     # with config.logStore.type: s3 (Spec 10.9.4). Only the api role mounts it.
     s3: ""
     eventsHttp: ""
+    # tls.crt, tls.key and the optional ca.crt of the HTTPS listener, at
+    # /etc/plumbline/tls/https/ (Spec 11.8.4); the server HTTPS options name
+    # the files (config.server.httpsConfigFile).
+    httpsTls: ""
   extraSecretMounts: []
   # Host names of an extra egress rule of the plumbline-api network policy:
-  # toFQDNs on the port of config.logStore.s3.endpoint, default 443. With
-  # config.logStore.type: s3 and networkPolicies.enabled the render fails
-  # when the list is empty, or when it misses the S3 host of the inline
-  # config (the endpoint host, or s3.<region>.amazonaws.com, with the bucket
-  # in front for the virtual host style). The event sinks of M5 use the
-  # same list (Spec 10.9.4).
+  # entries host or host:port, one toFQDNs rule for each port. A host without
+  # a port takes the port of config.logStore.s3.endpoint with the log store
+  # s3, else 443. With config.logStore.type: s3 and networkPolicies.enabled
+  # the render fails when the list is empty, or when it misses the S3 host of
+  # the inline config on the port of the endpoint (the endpoint host, or
+  # s3.<region>.amazonaws.com, with the bucket in front for the virtual host
+  # style). An OIDC issuer outside the cluster also belongs here (discovery
+  # and JWKS of the Web UI); one behind the in-cluster Gateway does not. The
+  # event sinks of M5 use the same list (Spec 10.9.4).
   egressHosts: []
   # terminationGracePeriodSeconds of the Pods; 0 derives it from
   # config.server.shutdownGrace (ceil + 10 s, at least 30). Set it with
@@ -172,6 +197,8 @@ webhook:
   secretMounts:
     pgpass: ""
     webhookSecret: ""
+    # As api.secretMounts.httpsTls (Spec 11.8.4).
+    httpsTls: ""
   extraSecretMounts: []
   # terminationGracePeriodSeconds of the Pods; 0 derives it from
   # config.server.shutdownGrace (ceil + 10 s, at least 30). Set it with

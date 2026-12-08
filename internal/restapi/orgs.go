@@ -134,14 +134,29 @@ func errOrgNotFound() error { return apierr.New(apierr.CodeOrgNotFound, MessageO
 // principal without a static grant, without system and without platform
 // RBAC gets 403. Each other principal gets the filtered list, which can be
 // empty.
+//
+// A UI session has platform RBAC with a GitHub token: the mode github or a
+// GitHub account link (Spec 8.4 "Grants of each principal", row "UI user").
 func (h *Handler) listAccess(c *call) error {
-	p := c.p
-	if p.System || len(p.Grants) > 0 || (p.Kind == auth.KindPlatformToken && h.cfg.RBAC.Enabled) {
-		h.countAuthResult(p.Kind, "ok")
+	if h.listAllowed(c.p) {
+		h.countCall(c, "ok")
 		return nil
 	}
-	h.countAuthResult(p.Kind, "denied")
+	h.countCall(c, "denied")
 	return errForbidden{}
+}
+
+// listAllowed is the U-34 test of listAccess: a static grant, system, or
+// platform RBAC.
+func (h *Handler) listAllowed(p *auth.Principal) bool {
+	if p.System || len(p.Grants) > 0 || (p.Kind == auth.KindPlatformToken && h.cfg.RBAC.Enabled) {
+		return true
+	}
+	if p.Kind == auth.KindUISession {
+		_, _, ok := auth.PlatformToken(p)
+		return ok
+	}
+	return false
 }
 
 // minFetch is the smallest batch of a filtered page read: a caller with
@@ -186,9 +201,13 @@ func collectVisible[T any](limit int, fetch func(last *T, n int) ([]T, error), k
 
 // cutPage cuts rows (up to limit + 1) to limit and sets the headers of the
 // next page with the keyset of the last row of the page (Spec 7.2).
+// A service call keeps the cursor in c.next (Page.Next).
 func cutPage[T any](c *call, op, filter string, rows []T, limit int, key func(T) []string) []T {
 	if len(rows) > limit {
-		SetNextPage(c.w.Header(), c.r, EncodeCursor(op, filter, key(rows[limit-1])))
+		c.next = EncodeCursor(op, filter, key(rows[limit-1]))
+		if c.w != nil {
+			SetNextPage(c.w.Header(), c.r, c.next)
+		}
 		rows = rows[:limit]
 	}
 	return rows
@@ -278,7 +297,7 @@ func (h *Handler) decodeStored(c *call, what string, raw []byte, v any, check fu
 	}
 	if err := json.Unmarshal(raw, v); err != nil || (check != nil && !check()) {
 		h.log.Warn("a stored value does not have the shape of its schema; the answer has the zero value",
-			"value", what, "operation", c.rt.op, "requestId", apierr.RequestID(c.w))
+			"value", what, "operation", c.op(), "requestId", c.requestID())
 		return false
 	}
 	return true
@@ -462,12 +481,24 @@ func (h *Handler) getOrgStats(c *call) error {
 	if err := h.authorize(c, orgRequirement(c, name)); err != nil {
 		return err
 	}
+	out, err := h.orgReport(c, name)
+	if err != nil {
+		return err
+	}
+	h.writeJSON(c, http.StatusOK, out)
+	return nil
+}
+
+// orgReport reads the OrgReport of getOrgStats after the authorization:
+// the core of the REST operation and of the Organization report of the UI
+// (Spec 8.6; M4 Q-1).
+func (h *Handler) orgReport(c *call, name string) (*OrgReport, error) {
 	ctx := c.ctx()
 	var (
 		org                    *orgRow
 		repoRaw, stRaw, prsRaw []byte
 	)
-	err = h.readTx(ctx, func(tx pgx.Tx) error {
+	err := h.readTx(ctx, func(tx pgx.Tx) error {
 		var err error
 		if org, err = lookupOrg(ctx, tx, name); err != nil || org == nil {
 			return err
@@ -479,10 +510,10 @@ func (h *Handler) getOrgStats(c *call) error {
 		return err
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if org == nil {
-		return notFoundOr(c, errOrgNotFound())
+		return nil, notFoundOr(c, errOrgNotFound())
 	}
 	out := OrgReport{OrgMeta: org.meta()}
 	var repos OrgInstallationStatusCounts
@@ -501,6 +532,5 @@ func (h *Handler) getOrgStats(c *call) error {
 	}) {
 		out.PullRequests = prs
 	}
-	h.writeJSON(c, http.StatusOK, out)
-	return nil
+	return &out, nil
 }

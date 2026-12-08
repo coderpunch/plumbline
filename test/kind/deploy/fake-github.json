@@ -11,247 +11,314 @@
     {
      "ID": 500001,
      "FullName": "kt/exit-0",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500002,
      "FullName": "kt/exit-0-noline",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500003,
      "FullName": "kt/exit-0-onboarding",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500004,
      "FullName": "kt/exit-1",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500005,
      "FullName": "kt/exit-1-noline",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500006,
      "FullName": "kt/exit-2",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500007,
      "FullName": "kt/exit-3-oom",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500008,
      "FullName": "kt/exit-3-disk",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500009,
      "FullName": "kt/exit-4",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500010,
      "FullName": "kt/exit-5",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500011,
      "FullName": "kt/exit-6",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500012,
      "FullName": "kt/exit-7",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500013,
      "FullName": "kt/exit-8",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500014,
      "FullName": "kt/exit-9",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500015,
      "FullName": "kt/exit-80",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500016,
      "FullName": "kt/exit-137",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500017,
      "FullName": "kt/exit-143",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500018,
      "FullName": "kt/timeout",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500019,
      "FullName": "kt/sleep-1",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500020,
      "FullName": "kt/sleep-2",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500021,
      "FullName": "kt/sleep-3",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500022,
      "FullName": "kt/sleep-4",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500023,
      "FullName": "kt/sleep-term",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500024,
      "FullName": "kt/cancel",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500025,
      "FullName": "kt/live",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500026,
      "FullName": "kt/quota",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500027,
      "FullName": "kt/cache-keep",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500028,
      "FullName": "kt/cache-write",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500029,
      "FullName": "kt/cache-fail",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500030,
      "FullName": "kt/check-failed",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500031,
      "FullName": "kt/check-error",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500032,
      "FullName": "kt/inspect",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500033,
      "FullName": "kt/sleep-5",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500034,
      "FullName": "kt/sleep-6",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500035,
      "FullName": "kt/rate-01",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500036,
      "FullName": "kt/rate-02",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500037,
      "FullName": "kt/rate-03",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500038,
      "FullName": "kt/rate-04",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500039,
      "FullName": "kt/rate-05",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500040,
      "FullName": "kt/rate-06",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500041,
      "FullName": "kt/rate-07",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500042,
      "FullName": "kt/rate-08",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500043,
      "FullName": "kt/rate-09",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500044,
      "FullName": "kt/rate-10",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500045,
      "FullName": "kt/pending",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500046,
      "FullName": "kt/late-sp16",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500047,
      "FullName": "kt/check-slow",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500048,
      "FullName": "kt/st16",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500049,
      "FullName": "kt/dryrun",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
+    },
+    {
+     "ID": 500106,
+     "FullName": "kt/ui-live",
+     "DefaultBranch": "main",
+     "Private": true
+    },
+    {
+     "ID": 500107,
+     "FullName": "kt/ui-linked",
+     "DefaultBranch": "main",
+     "Private": true
+    },
+    {
+     "ID": 500108,
+     "FullName": "kt/ui-dash",
+     "DefaultBranch": "main",
+     "Private": true
     }
    ]
   },
@@ -262,29 +329,64 @@
     {
      "ID": 500101,
      "FullName": "kt-depot/kv-0",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500102,
      "FullName": "kt-depot/kv-sleep-1",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500103,
      "FullName": "kt-depot/kv-sleep-2",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500104,
      "FullName": "kt-depot/kv-sleep-3",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     },
     {
      "ID": 500105,
      "FullName": "kt-depot/st16",
-     "DefaultBranch": "main"
+     "DefaultBranch": "main",
+     "Private": true
     }
    ]
+  }
+ ],
+ "Users": [
+  {
+   "ID": 9101,
+   "Login": "kt-gh-admin",
+   "Token": "ghp_kt_unused_gh_admin_0000000000000000"
+  },
+  {
+   "ID": 9102,
+   "Login": "kt-gh-member",
+   "Token": "ghp_kt_unused_gh_member_000000000000000",
+   "Orgs": {
+    "kt": "member"
+   },
+   "Repos": {
+    "kt/exit-0": {
+     "RoleName": "read"
+    }
+   }
+  },
+  {
+   "ID": 9103,
+   "Login": "kt-linker",
+   "Token": "ghp_kt_unused_linker_000000000000000000",
+   "Repos": {
+    "kt/ui-linked": {
+     "RoleName": "write"
+    }
+   }
   }
  ]
 }

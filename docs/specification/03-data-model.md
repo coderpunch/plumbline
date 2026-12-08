@@ -707,6 +707,7 @@ CREATE TABLE job_artifact_part (
 );
 ```
 
+- `job_log_chunk.seq` counts across the attempts of a job: the first chunk of a retry has the next value after the last chunk of the job ([Section 5.11](05-execution.md)). The `UNIQUE` constraint stays true, and the live log `id` names one line of the job ([Section 7.4](07-api-reporting-events.md)). (Design decision, ADR-038.)
 - A report always goes to the `postgres` store. Only the debug log follows the log store setting (Section 3.5.2).
 - The 1 MiB part size comes from P2 §3.2. It lets `plumbline-api` stream an upload into the database without a full copy in memory.
 
@@ -1018,7 +1019,7 @@ GRANT SELECT ON plumbline.pool_state TO plumbline_api;
 - A pool whose checksum the controller cannot compute gets `config_checksum` `''`; a row that the image check writes before the first checksum also has `''`. The API then answers `configCheck.state` `pending` and `configChecksum` `""`.
 - The file is forward-only. Its SHA-256 is in `schema_migrations.checksum` (Section 3.7.1). The owner reviews it before the release (IN-16).
 
-Sources: ADR-003, ADR-004, ADR-008, ADR-012, ADR-013, ADR-015, ADR-016, ADR-021, ADR-025, ADR-026, ADR-029, ADR-031, ADR-032, ADR-034, ADR-037; P2 §3.2, §4.7, §8.2; P1 §3.4; P3 §3.2; r1 EE-095, EE-096, U-07, U-09, U-14, U-21 to U-24, U-28, U-51; r2 §8.3; OA (openapi-enterprise.yaml:L2344-L2390, L2512-L2831, L2976-L3157, L3249-L3260, L3612-L3614); renovate-ce-ee/docs/graphql/packages.graphql:L1-L232; renovate-ce-ee/docs/configuration-options.md:L270-L273, L392-L393; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-delete.html, https://www.postgresql.org/docs/18/sql-createtable.html (accessed 2026-11-28); prototype:docs/components/queue-and-persistence.md; renovate/lib/workers/repository/index.ts:L204-L210; Section 5.9, Section 5.16, Section 6.7, Section 6.10, Section 8.4, Section 8.5, Section 10.4 of this specification.
+Sources: ADR-003, ADR-004, ADR-008, ADR-012, ADR-013, ADR-015, ADR-016, ADR-021, ADR-025, ADR-026, ADR-029, ADR-031, ADR-032, ADR-034, ADR-037, ADR-038; P2 §3.2, §4.7, §8.2; P1 §3.4; P3 §3.2; r1 EE-095, EE-096, U-07, U-09, U-14, U-21 to U-24, U-28, U-51; r2 §8.3; OA (openapi-enterprise.yaml:L2344-L2390, L2512-L2831, L2976-L3157, L3249-L3260, L3612-L3614); renovate-ce-ee/docs/graphql/packages.graphql:L1-L232; renovate-ce-ee/docs/configuration-options.md:L270-L273, L392-L393; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-delete.html, https://www.postgresql.org/docs/18/sql-createtable.html (accessed 2026-11-28); prototype:docs/components/queue-and-persistence.md; renovate/lib/workers/repository/index.ts:L204-L210; Section 5.9, Section 5.16, Section 6.7, Section 6.10, Section 8.4, Section 8.5, Section 10.4 of this specification.
 
 ## 3.3 Queue SQL
 

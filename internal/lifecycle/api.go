@@ -204,7 +204,9 @@ type LogSource interface {
 }
 
 // ChunkResume gives the seq of the next stdout chunk and the time of the
-// last stored line of an attempt after a leader change (Spec 5.11.1).
+// last stored line of an attempt after a leader change (Spec 5.11.1). The
+// seq counts across all attempts of the job (Spec 7.4: an event id names
+// one line of the job, also after a retry); the time is of the attempt.
 type ChunkResume func(ctx context.Context, jobID uuid.UUID, attempt int) (nextSeq int, last time.Time, err error)
 
 // PoolResume is the ChunkResume of a database pool (logstore.Resume).

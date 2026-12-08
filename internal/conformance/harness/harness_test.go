@@ -327,3 +327,29 @@ func (f *fatalRecorder) Fatalf(format string, args ...any) {
 	f.msg = fmt.Sprintf(format, args...)
 	panic(f.msg)
 }
+
+// Spec 7.4 (M4 Q-41): the rules of the events of a live log stream.
+func TestCheckEvents(t *testing.T) {
+	const end = "event: end\ndata: {\"jobId\":\"fd6e1e01-9b8c-4cf2-826e-7cd91e33c2eb\",\"status\":\"success\"}\n\n"
+	for _, tc := range []struct {
+		name, body string
+		problems   int
+	}{
+		{"empty", "", 0},
+		{"example", "id: 17:4\nevent: log\ndata: {\"level\":30}\n\n" + end, 0},
+		{"keep-alive and split data", ": keep-alive\n\nid: 0:0\nevent: log\ndata: {\"a\":\ndata: 1}\n\n", 0},
+		{"bad id", "id: 17\nevent: log\ndata: {}\n\n", 1},
+		{"ids not in order", "id: 1:2\nevent: log\ndata: {}\n\nid: 1:2\nevent: log\ndata: {}\n\n", 1},
+		{"data not an object", "id: 0:0\nevent: log\ndata: 42\n\n", 1},
+		{"retry field", "retry: 10\nid: 0:0\nevent: log\ndata: {}\n\n", 1},
+		{"event after end", end + "id: 0:0\nevent: log\ndata: {}\n\n", 1},
+		{"end with id", "id: 0:0\n" + end, 1},
+		{"end without status", "event: end\ndata: {\"jobId\":\"fd6e1e01-9b8c-4cf2-826e-7cd91e33c2eb\"}\n\n", 1},
+		{"other event", "event: other\ndata: {}\n\n", 1},
+		{"cut", "id: 0:0\nevent: log\ndata: {}\n", 1},
+	} {
+		if got := CheckEvents(tc.body); len(got) != tc.problems {
+			t.Errorf("%s: problems %v, want %d", tc.name, got, tc.problems)
+		}
+	}
+}

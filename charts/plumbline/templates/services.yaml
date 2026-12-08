@@ -14,7 +14,7 @@ spec:
   selector:
     {{- include "plumbline.selectorLabels" (list $ "webhook") | nindent 4 }}
   ports:
-    {{- if not (($.Values.config).server).httpDisabled }}
+    {{- if not (include "plumbline.httpDisabled" (list $ "webhook")) }}
     - {name: http, port: 8080, targetPort: http, protocol: TCP}
     {{- end }}
     {{- if include "plumbline.httpsOn" (list $ "webhook") }}
@@ -36,7 +36,7 @@ spec:
   selector:
     {{- include "plumbline.selectorLabels" (list $ "api") | nindent 4 }}
   ports:
-    {{- if not (($.Values.config).server).httpDisabled }}
+    {{- if not (include "plumbline.httpDisabled" (list $ "api")) }}
     - {name: http, port: 8080, targetPort: http, protocol: TCP}
     {{- end }}
     {{- if include "plumbline.httpsOn" (list $ "api") }}

@@ -13,6 +13,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/coderpunch/plumbline/internal/apierr"
 	"github.com/coderpunch/plumbline/internal/metrics"
 )
 
@@ -83,9 +84,12 @@ func Instrument(listener string, m *metrics.Common, log *slog.Logger, requestLog
 			m.HTTPRequestDuration.WithLabelValues(listener, rt, method).Observe(d.Seconds())
 		}
 		// A RouteSkip handler writes its own request line (Spec 10.6 rule 3:
-		// one line for each request).
+		// one line for each request). The line has the request ID of the
+		// response (Spec 7.2 "Headers": "The log line of the request has
+		// the same value"), as the restapi line has.
 		if requestLog && log != nil && rt != RouteSkip {
-			log.Debug("http request", "method", metrics.MethodLabel(r.Method), "route", rt, "status", code,
+			log.Debug("http request", "request_id", sw.Header().Get(apierr.HeaderRequestID),
+				"method", metrics.MethodLabel(r.Method), "route", rt, "status", code,
 				"duration_ms", d.Milliseconds(), "caller", listener)
 		}
 	})

@@ -610,7 +610,7 @@ The kubelet adds `{SVCNAME}_SERVICE_HOST`, `{SVCNAME}_SERVICE_PORT` and more var
 | `PLUMBLINE_CONFIG_FILE` | `/etc/plumbline/config.yaml` | all | Path of the YAML file |
 | `PLUMBLINE_DISPATCH_ENABLED` | `true` | controller | `false` stops new dispatch. Active jobs continue. The owner uses it for restore and incident steps ([Section 10.8](10-operations.md), [Section 11.3](11-security.md)). |
 | `PLUMBLINE_SERVER_HTTPS_CONFIG` | not set | webhook, api | JSON `ServerHttpsConfig`. It wins over `server.httpsConfigFile`. The `key` value must be a `file://` value (Section 11.8). |
-| `PLUMBLINE_CLIENT_HTTPS_CONFIG` | not set | all | JSON `ClientHttpsOptions`. It wins over `server.clientHttpsConfigFile` (Section 11.8). |
+| `PLUMBLINE_CLIENT_HTTPS_CONFIG` | not set | all | JSON `ClientHttpsOptions`. It wins over `server.clientHttpsConfigFile` (Section 11.8). The `key` value must be a `file://` value (ADR-038). |
 | `PLUMBLINE_DEV_MODE` | `false` | all | `true` allows `http://` URLs, `webhook.skipSignatureVerification` and a `PGSSLMODE` without verification. The process logs one warning each minute. The chart must not set it. |
 | `PLUMBLINE_LOG_LEVEL` | `info` | all | `debug`, `info`, `warn` or `error`. Component logs only ([Section 10.6](10-operations.md)). |
 | `PLUMBLINE_LOG_FORMAT` | `json` | all | `json` or `text` (Renovate spec Section 10.4 R10) |
@@ -644,7 +644,7 @@ The TLS files `server.jobApiCertFile`, `server.jobApiKeyFile`, `depot.http.tlsCe
 
 Make a key for `ui.sessionKeyFile` or `ui.encryptionKeyFile` with `openssl rand -hex 32`. A new session key ends all UI sessions ([Section 8.5](08-auth-rbac-ui.md)). The encryption key file can hold the new key in line 1 and the old key in line 2 for a change without a sign-out (Section 8.5, ADR-034).
 
-Sources: ADR-011; ADR-012; ADR-013; ADR-016; ADR-020; ADR-024; ADR-025; ADR-027; ADR-034; ADR-037; OD-4; Q14; design.md Part B, C.5; P2 Appendix B.1; r1 EE-012, EE-092, EE-178; Renovate spec Section 10.4; https://kubernetes.io/docs/concepts/services-networking/service/ (accessed 2026-11-28); prototype:charts/renovate-orchestrator/values.yaml:L386-L393; Section 3.7; Section 5.2; Section 5.3; Section 13.1.
+Sources: ADR-011; ADR-012; ADR-013; ADR-016; ADR-020; ADR-024; ADR-025; ADR-027; ADR-034; ADR-037, ADR-038; OD-4; Q14; design.md Part B, C.5; P2 Appendix B.1; r1 EE-012, EE-092, EE-178; Renovate spec Section 10.4; https://kubernetes.io/docs/concepts/services-networking/service/ (accessed 2026-11-28); prototype:charts/renovate-orchestrator/values.yaml:L386-L393; Section 3.7; Section 5.2; Section 5.3; Section 13.1.
 
 ## 9.4 Map of the Mend variables to Plumbline names
 
@@ -1115,10 +1115,10 @@ Sources: design.md Part C.5, F; owner-decisions.md (OD-4, Q5 to Q17); ADR-016; A
 | CHK-08 | Each `pools[].image` matches the digest pattern. Each `pools[].env` name is on the allowlist and is not a refused `RENOVATE_X_*` name (Section 9.2). |
 | CHK-09 | Each `renovateConfig` and each `preset` passes the checks of Section 9.5 |
 | CHK-10 | An exec pool does not have `depot.kv: rw`. Its `queues` list has only queues of the `queues` section, not `main` and not `all` (TM-23). |
-| CHK-11 | `ui.signInModes`: `gateway` alone; the keys of each mode set; `ui.publicUrl` with `https://`. With a mode, `ui.sessionKeyFile` has one line and `ui.encryptionKeyFile` has one or two lines, each of 64 hexadecimal characters. |
-| CHK-12 | `ui.csp.*` values without `*`, `'unsafe-inline'` or `'unsafe-eval'` (Section 8.7) |
+| CHK-11 | `ui.signInModes`: `gateway` alone; the keys of each mode set; `ui.publicUrl` with `https://`. With a mode, `ui.sessionKeyFile` has one line and `ui.encryptionKeyFile` has one or two lines, each of 64 hexadecimal characters. `ui.publicUrl` is an origin: no path other than `/`, no query and no fragment. With `gateway`, `ui.gateway.signOutPath` is a path that starts with one `/`, or an `https://` URL (`http://` only with `PLUMBLINE_DEV_MODE`). With `gateway`, `ui.gateway.idTokenHeader` is not `Authorization` (compared without regard to case): UI paths ignore the Authorization header (Section 8.1), and in that header Envoy sends `Bearer <token>`, not the raw token (Section 8.5). (Design decision, ADR-038.) |
+| CHK-12 | `ui.csp.*` values without `*`, `'unsafe-inline'` or `'unsafe-eval'` (Section 8.7). Each `ui.csp` value is a list of CSP sources separated by single spaces: printable ASCII characters without `;` or `,`. `ui.csp.formAction` without `'none'` while `ui.signInModes` is not empty. `ui.cliDocsUrlTemplate` starts with `https://` and contains `{version}`. (Design decision, ADR-038.) |
 | CHK-13 | `rbac.oidcGroups` values are `admin`, `operator` or `viewer`. The `rbac.cacheTtl` values are below the maximum. |
-| CHK-14 | `server.httpDisabled: true` needs an HTTPS configuration in the `webhook` and `api` roles: `server.httpsConfigFile` or `PLUMBLINE_SERVER_HTTPS_CONFIG` (Section 9.3). The other roles do not run the check. `plumbline config check` cannot see the environment of the roles. Without `server.httpsConfigFile`, it gives a warning. (Design decision.) |
+| CHK-14 | `server.httpDisabled: true` needs an HTTPS configuration in the `webhook` and `api` roles: `server.httpsConfigFile` or `PLUMBLINE_SERVER_HTTPS_CONFIG` (Section 9.3). The probes then use the port `https` by the Pod IP, with no SNI name and no client certificate (Section 10.1.4). So the configuration needs `baseConfig`, and `baseConfig` must not set both `requestCert` and `rejectUnauthorized`; an `SNIConfig` entry can require a client certificate. The other roles do not run the check. `plumbline config check` cannot see the environment of the roles. Without `server.httpsConfigFile`, it gives a warning. (Design decision.) |
 | CHK-15 | `events.sinks` with `kafka` needs `metadata.broker.list` or its alias `bootstrap.servers`. Each key of the two Kafka maps is in the table of Section 9.2. With `http`, it needs `events.http.url` and the key file. |
 | CHK-16 | `depot.mergeConfidence.enabled: true` needs the key file in the `depot-http` role |
 | CHK-17 | `PGSSLMODE` is `verify-full` or `verify-ca`. The environment has no `PGPASSWORD`. |
@@ -1168,7 +1168,7 @@ type Problem struct {
 func Load(path string, getenv func(string) string, role Role) (*Config, []Problem)
 ```
 
-Sources: ADR-002; ADR-008; ADR-016; ADR-021; ADR-027; ADR-036; ADR-037; TM-23; r1 §4, EE-243; P1 §3.2; prototype:internal/config/config.go:L221-L235, L394-L424; https://raw.githubusercontent.com/go-yaml/yaml/v3.0.1/README.md (accessed 2026-11-28); Section 4.4; Section 7.9; Section 4.11, Section 13.4.7.
+Sources: ADR-002; ADR-008; ADR-016; ADR-021; ADR-027; ADR-036; ADR-037, ADR-038; TM-23; r1 §4, EE-243; P1 §3.2; prototype:internal/config/config.go:L221-L235, L394-L424; https://raw.githubusercontent.com/go-yaml/yaml/v3.0.1/README.md (accessed 2026-11-28); Section 4.4; Section 7.9; Section 4.11, Section 13.4.7.
 
 ## 9.9 Product defaults for undocumented EE defaults (U-45)
 

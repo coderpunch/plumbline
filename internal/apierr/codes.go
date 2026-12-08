@@ -44,7 +44,10 @@ const (
 	CodeLogExpired            Code = "log-expired"
 	CodeLatestNeedsRepository Code = "latest-needs-repository"
 	CodeJobFinished           Code = "job-finished"
-	CodeInternal              Code = "internal"
+	// CodeTooManyStreams: the replica serves the maximum number of live
+	// log streams (Spec 7.2, Spec 7.4, ADR-038; M4 Q-51).
+	CodeTooManyStreams Code = "too-many-streams"
+	CodeInternal       Code = "internal"
 )
 
 // codeStatus is the status column of the table of Spec 7.2. The status of
@@ -85,6 +88,7 @@ var codeStatus = map[Code]int{
 	CodeLogExpired:            http.StatusNotFound,
 	CodeLatestNeedsRepository: http.StatusBadRequest,
 	CodeJobFinished:           http.StatusConflict,
+	CodeTooManyStreams:        http.StatusServiceUnavailable,
 	CodeInternal:              http.StatusInternalServerError,
 }
 
@@ -97,7 +101,7 @@ var Codes = []Code{
 	CodeRepoCacheNotFound, CodeDomainNotFound, CodeDepotDisabled, CodeAttemptNotActive, CodeJobCancelled,
 	CodeUploadInProgress, CodeContentSHA256Mismatch, CodeUploadTooLarge, CodeUnsupportedEncoding,
 	CodeAPIKeyNotFound, CodeDepotPartial, CodeJobNotFound, CodeLogNotFound, CodeLogExpired,
-	CodeLatestNeedsRepository, CodeJobFinished, CodeInternal,
+	CodeLatestNeedsRepository, CodeJobFinished, CodeTooManyStreams, CodeInternal,
 }
 
 // Valid reports whether c is a code of Spec 7.2.

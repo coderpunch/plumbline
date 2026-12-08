@@ -27,7 +27,7 @@ func TestCodeStatus(t *testing.T) {
 		CodeUploadInProgress: 409, CodeContentSHA256Mismatch: 422, CodeUploadTooLarge: 413,
 		CodeUnsupportedEncoding: 415, CodeAPIKeyNotFound: 404, CodeDepotPartial: 502,
 		CodeJobNotFound: 404, CodeLogNotFound: 404, CodeLogExpired: 404,
-		CodeLatestNeedsRepository: 400, CodeJobFinished: 409, CodeInternal: 500,
+		CodeLatestNeedsRepository: 400, CodeJobFinished: 409, CodeTooManyStreams: 503, CodeInternal: 500,
 	}
 	if len(want) != len(Codes) {
 		t.Fatalf("table has %d codes, Codes has %d", len(want), len(Codes))

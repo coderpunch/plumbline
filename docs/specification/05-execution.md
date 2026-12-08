@@ -2066,6 +2066,7 @@ Sources: ADR-005, ADR-008, ADR-020, ADR-022, ADR-025, ADR-026; U-14, U-15, U-17;
 - Before it stores a chunk, it replaces the exact bytes of the secrets that it knows with `**redacted**`. These are the job token, the preset token, the Valkey password, the job API token and the tenant secrets of the job. The tenant secrets are each host-rule `token`, `password` and `httpsPrivateKey`, and each value of `renovateSecretsFile` and `jobEnvFile`. This is a byte replace, not a parse (ADR-013, ADR-023). The controller replaces each run of overlapping secret values with one `**redacted**`; the order of the list does not matter.
 - It stores each chunk as opaque zstd bytes in PostgreSQL within approximately 1 s ([Section 3.5](03-data-model.md)). The chunks feed the live view of the UI, the EE raw event stream ([Section 7.9](07-api-reporting-events.md)) and the fallback log.
 - After a leader change, the new leader follows the log again with `sinceTime`. It drops the lines whose timestamp is not later than the last stored line.
+- The chunk `seq` starts at 0 and counts across the attempts of a job. The first chunk of a retry, and the first chunk after a leader change, take the next value after the largest stored `seq` of the job. Thus the event `id` of the live log stream names one line of the job ([Section 7.4](07-api-reporting-events.md)). (Design decision, ADR-038.)
 
 Limit: the kubelet rotates container logs at 10 Mi, and a follower of a rotated file loses lines (r3 §5.12). Thus debug lines never go to stdout. Test T10 measures the stdout size at `info`.
 
@@ -2086,7 +2087,7 @@ Limit: the kubelet rotates container logs at 10 Mi, and a follower of a rotated 
 - Logs contain repository data and need access control (Renovate spec Section 5.14). The API returns a log only with `repo:read` or a System API secret or key ([Section 8.4](08-auth-rbac-ui.md)).
 - In Loki, the job ID and the repository are JSON fields, not labels (ADR-023).
 
-Sources: ADR-013, ADR-023, ADR-026; EE-097, EE-100; U-27; r3 §5.12; P1 §5.10; P2 §5.12; P3 §5.10; Renovate spec Sections 5.10, 5.14, 10.4; renovate/lib/logger/index.ts:L22-L25; renovate/lib/logger/bunyan.ts:L56.
+Sources: ADR-038; ADR-013, ADR-023, ADR-026; EE-097, EE-100; U-27; r3 §5.12; P1 §5.10; P2 §5.12; P3 §5.10; Renovate spec Sections 5.10, 5.14, 10.4; renovate/lib/logger/index.ts:L22-L25; renovate/lib/logger/bunyan.ts:L56.
 
 ## 5.12 Placement, concurrency and quotas
 

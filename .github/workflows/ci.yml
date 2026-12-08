@@ -45,6 +45,11 @@ env:
   # The pinned versitygw image of the s3 log store tests: equal to
   # s3test.Image (Section 13.1.2, ADR-037; internal/logstore/s3test checks it).
   PLUMBLINE_TEST_S3_IMAGE: docker.io/versity/versitygw:v1.11.0@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
+  # Node.js of the job ui (the TypeScript compiler of the Web UI) and of the
+  # browser tests KT-05 and ST-06 in the job kind: an exact release, at least
+  # two weeks old (v22.23.5 of 2026-11-11; Section 11.10.2, M4 Q-11/Q-12;
+  # test/kind/config_test.go checks it).
+  NODE_VERSION: "22.23.5"
   # A digest-pinned test tag for the renders; the value is not pulled.
   TEST_IMAGE_TAG: 0.1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 
@@ -165,6 +170,39 @@ jobs:
           set -euo pipefail
           python3 -I tools/coverage_test.py
           python3 -I tools/coverage.py
+
+  # The TypeScript modules of the Web UI (Section 8.6, ADR-038): the compiled
+  # files of internal/ui/static/js are in the tree, because the binary embeds
+  # them and the image has no Node stage. This job compiles web/ui/src with
+  # the exact typescript of web/ui/package-lock.json and fails when the output
+  # differs from the files in the tree, or when it adds a file there.
+  # --ignore-scripts: no package runs an install script (Section 11.10.3).
+  ui:
+    name: Web UI TypeScript build matches internal/ui/static/js
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: npm ci
+        run: npm ci --ignore-scripts --prefix web/ui
+      - name: Compile the TypeScript modules
+        run: npm run --prefix web/ui build
+      - name: The compiled files equal internal/ui/static/js
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- internal/ui/static/js
+          untracked="$(git ls-files --others --exclude-standard -- internal/ui/static/js)"
+          if [ -n "$untracked" ]; then
+            echo "the build adds files that are not in the tree:"
+            echo "$untracked"
+            exit 1
+          fi
 
   charts:
     name: helm lint and helm template
@@ -411,14 +449,14 @@ jobs:
           path: ${{ runner.temp }}/third_party_licenses
           if-no-files-found: error
 
-  # The kind tests of Section 13.2: KT-01 to KT-04, KT-06, KT-07, ST-07, ST-16, SP-16 and the in-repo part of SP-17 on
+  # The kind tests of Section 13.2: KT-01 to KT-07, ST-06, ST-07, ST-16, SP-16 and the in-repo part of SP-17 on
   # one kind cluster with one control-plane node and three worker nodes for
   # jobs (Section 13.1.2; test/kind/README.md). Kata is not available in kind:
   # test/kind/deploy/infra.yaml makes the RuntimeClass kata-ci with the
   # handler runc, a test-only substitute. From M2 the cluster also runs
   # depot-kv (the pinned Valkey image) and depot-http (KT-06).
   kind:
-    name: kind tests (KT-01 to KT-04, KT-06, KT-07, ST-07, ST-16, SP-16, SP-17)
+    name: kind tests (KT-01 to KT-04, KT-05, KT-06, KT-07, ST-06, ST-07, ST-16, SP-16, SP-17)
     # The runner rule of Section 12.8.4, as each job of this file. Section
     # 13.1.2 expects kind to start on the ARC Kata runners (dockerd); SP-18
     # checks it. If SP-18 fails, this job gets runs-on: ubuntu-24.04 and the
@@ -435,6 +473,19 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
+      # The browser tests KT-05 and ST-06 (M4): Node.js, the exact playwright
+      # of test/kind/browser/package-lock.json without install scripts, and
+      # the Chromium revision that this Playwright version pins.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Install Playwright and Chromium for KT-05 and ST-06
+        working-directory: test/kind/browser
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npx --no-install playwright install --with-deps chromium
       - name: Install helm, kind and kubectl
         run: |
           set -euo pipefail
@@ -474,6 +525,28 @@ jobs:
           kubectl --context "$ctx" -n plumbline logs -l app.kubernetes.io/name=depot-http --tail=200 --prefix || true
           kubectl --context "$ctx" -n plumbline logs -l app.kubernetes.io/name=depot-kv --tail=200 --prefix || true
           kubectl --context "$ctx" -n kt-infra logs deployment/fakes --tail=200 || true
+      - name: Web UI logs on failure (KT-05, ST-06)
+        if: failure()
+        run: |
+          ctx=kind-plumbline-kt
+          # The UI requests of plumbline-api (sign-in, pages, live log) and
+          # the previous container after a restart.
+          kubectl --context "$ctx" -n plumbline logs -l app.kubernetes.io/name=plumbline-api --tail=2000 --prefix || true
+          kubectl --context "$ctx" -n plumbline logs -l app.kubernetes.io/name=plumbline-api --previous --tail=400 --prefix || true
+          # The release plumbline-gw of the mode gateway (KT-05 gateway
+          # steps, ST-06 csp-gateway; M4 Q-93): its sessions, token checks
+          # and discovery.
+          kubectl --context "$ctx" -n plumbline-gw logs -l app.kubernetes.io/name=plumbline-api --tail=2000 --prefix || true
+          kubectl --context "$ctx" -n plumbline-gw logs -l app.kubernetes.io/name=plumbline-api --previous --tail=400 --prefix || true
+          # The fakes: fake OIDC provider, fake GitHub OAuth, fake gateway.
+          kubectl --context "$ctx" -n kt-infra logs deployment/fakes --tail=2000 --prefix || true
+          kubectl --context "$ctx" -n kt-infra get pods,svc -o wide || true
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: failure()
+        with:
+          name: kind-browser
+          path: ${{ env.KT_WORK }}/browser
+          if-no-files-found: ignore
       - name: Delete the cluster
         if: always()
         run: test/kind/teardown.sh
@@ -481,7 +554,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [go, spec, charts, images, licenses, kind]
+    needs: [go, spec, ui, charts, images, licenses, kind]
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:

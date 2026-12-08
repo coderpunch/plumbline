@@ -18,9 +18,23 @@ api:
     limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 256Mi}
   secretMounts:
     pgpass: plumbline-pgpass-api
+    # server-secret and, from M4, the session key and the encryption key of
+    # the UI (Spec 8.5, Spec 10.9.4).
     apiSecrets: plumbline-api-secrets
     jobApiTls: plumbline-job-api-tls
     depotHttpAdmin: plumbline-depot-http-admin
+    # M4 (KT-05, ST-06): the client secrets of the test OIDC provider and of
+    # the GitHub OAuth web flow, and the certificate of the HTTPS listener
+    # (Spec 11.8.4: tls.crt and tls.key at /etc/plumbline/tls/https/).
+    oidcClientSecret: plumbline-ui-oidc
+    githubOauth: plumbline-ui-github
+    httpsTls: plumbline-api-https-tls
+  env:
+    # M4: the HTTPS listener on 8443 next to 8080 (Spec 11.8.1, EE-206,
+    # EE-210; M4 Q-34), and the test CA for the test OIDC provider and the
+    # OAuth web flow (Spec 11.8.3, EE-208).
+    PLUMBLINE_SERVER_HTTPS_CONFIG: '{"baseConfig":{"cert":"file:///etc/plumbline/tls/https/tls.crt","key":"file:///etc/plumbline/tls/https/tls.key"}}'
+    PLUMBLINE_CLIENT_HTTPS_CONFIG: '{"ca":"file:///etc/plumbline/ca/ca.crt"}'
 # M2 (KT-06): depot-kv and depot-http with the chart objects of Spec 12.4.2.
 # setup.sh adds depotKv.image.tag (the pinned Valkey image of
 # images/test/dt01_tls.sh, with the digest that the node stores) and makes

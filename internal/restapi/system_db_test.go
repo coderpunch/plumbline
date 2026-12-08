@@ -161,6 +161,8 @@ func TestBodyLimitAllRoutes(t *testing.T) {
 		{opCreateAPIKey, "POST", "/plumbline/v1/api-keys", true},
 		{opRevokeAPIKey, "DELETE", "/plumbline/v1/api-keys/0123456789abcdef", true},
 		{opListAudit, "GET", "/plumbline/v1/audit", true},
+		// The M4 route (Spec 7.4 streamJobLog).
+		{opStreamJobLog, "GET", "/plumbline/v1/jobs/" + run.ID.String() + "/log/stream", true},
 	}
 	covered := map[string]bool{}
 	for _, tc := range cases {
@@ -880,6 +882,12 @@ func TestGetStatusEmpty(t *testing.T) {
 // seamAuth is an Authenticator of the M3 seam: one principal for any
 // credential.
 type seamAuth struct{ p *auth.Principal }
+
+// AuthenticateUI implements auth.Authenticator (Spec 8.1): the REST tests
+// send no UI request.
+func (seamAuth) AuthenticateUI(context.Context, *http.Request) (*auth.Principal, *auth.Session, error) {
+	return nil, nil, auth.ErrUnauthenticated
+}
 
 func (s seamAuth) AuthenticateAPI(_ context.Context, r *http.Request) (*auth.Principal, error) {
 	if r.Header.Get("Authorization") == "" {

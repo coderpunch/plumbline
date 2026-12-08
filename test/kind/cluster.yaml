@@ -1,5 +1,5 @@
-# kind cluster of the kind tests (Spec 13.2: KT-01 to KT-04, KT-07, ST-07,
-# SP-16). Spec 13.1.2: one control-plane node and three worker nodes for jobs.
+# kind cluster of the kind tests (Spec 13.2: KT-01 to KT-07, ST-06, ST-07,
+# ST-16, SP-16, SP-17). Spec 13.1.2: one control-plane node and three worker nodes for jobs.
 #
 # - The three workers have the label h3xinfra.io/kata-ci=true of a Kata node
 #   (Spec 5.12.1, Spec 5.12.2): the RuntimeClass kata-ci selects them, and
@@ -18,11 +18,19 @@ name: plumbline-kt
 nodes:
   - role: control-plane
     # NodePorts of test/kind/deploy/infra.yaml, on the loopback address of the
-    # host only: PostgreSQL, the API port 8080 and the fake GitHub records.
+    # host only: PostgreSQL, the API port 8080, the fake GitHub records and,
+    # from M4, the Web UI services.
     extraPortMappings:
       - {containerPort: 30432, hostPort: 35432, listenAddress: 127.0.0.1, protocol: TCP}
       - {containerPort: 30080, hostPort: 38080, listenAddress: 127.0.0.1, protocol: TCP}
       - {containerPort: 30443, hostPort: 38443, listenAddress: 127.0.0.1, protocol: TCP}
+      # M4 (KT-05, ST-06): the test OIDC provider, the GitHub OAuth web flow,
+      # the fake gateway and the HTTPS listener of plumbline-api. The host
+      # port is the port of the Service in the cluster (deploy/infra.yaml).
+      - {containerPort: 30444, hostPort: 38444, listenAddress: 127.0.0.1, protocol: TCP}
+      - {containerPort: 30445, hostPort: 38445, listenAddress: 127.0.0.1, protocol: TCP}
+      - {containerPort: 30446, hostPort: 38446, listenAddress: 127.0.0.1, protocol: TCP}
+      - {containerPort: 30843, hostPort: 38843, listenAddress: 127.0.0.1, protocol: TCP}
   - role: worker
     labels: {h3xinfra.io/kata-ci: "true"}
   - role: worker

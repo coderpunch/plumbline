@@ -7,6 +7,12 @@
 //     Dockerfile of Section 5.3.1 in the specification (DT-01 compares it);
 //   - Renovate never automerges the job image digest; a canary pool gets a new
 //     digest first (Section 10.7).
+// It also holds the npm rules of the two package files (Section 11.10.2,
+// ADR-038): web/ui (typescript, which compiles the modules of the Web UI) and
+// test/kind/browser (playwright of KT-05 and ST-06). The versions stay exact,
+// the lockfiles are updated with them, and nothing is automerged: a new
+// typescript can change the output in internal/ui/static/js (CI job ui), and
+// a new playwright needs its own browser revision.
 // The release workflow takes the image tag from the FROM line
 // (.github/scripts/job-bases.sh); test/kind/setup.sh takes the stub tag from
 // the label. images/test/renovate_config_test.sh tests this file.
@@ -58,6 +64,19 @@
       pinDigests: true,
       prBodyNotes: [
         'Spec 5.3.6: never automerge. Before the merge, in this pull request: run `go run ./tools/renovate-schema` (Section 9.5), record the CT-07 contract with `internal/conformance/cli/testdata/record.sh`, and give the new digest to the canary pool first (Section 10.7).',
+      ],
+    },
+    {
+      // Exact npm pins of the Web UI toolchain and the browser tests
+      // (Section 11.10.2): rangeStrategy pin keeps "7.0.2", never "^7.0.2".
+      description: 'npm packages of web/ui and test/kind/browser: exact pins, no automerge (Spec 11.10.2)',
+      matchManagers: ['npm'],
+      matchFileNames: ['web/ui/package.json', 'test/kind/browser/package.json'],
+      rangeStrategy: 'pin',
+      automerge: false,
+      minimumReleaseAge: '14 days',
+      prBodyNotes: [
+        'web/ui: run `npm ci --ignore-scripts --prefix web/ui && npm run --prefix web/ui build` and commit internal/ui/static/js (CI job ui). test/kind/browser: the kind job installs the Chromium revision of the new playwright.',
       ],
     },
     {

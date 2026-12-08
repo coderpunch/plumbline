@@ -96,7 +96,7 @@ func RunWith(ctx context.Context, d rolebase.Deps, o Options) error {
 		if uo.TLS, err = server.ClientTLS(cfg.Process.ClientHTTPS); err != nil {
 			return fmt.Errorf("the client HTTPS options: %w", err)
 		}
-	} else if uo.Wrap, err = server.ReloadingTransport(cfg.Process.ClientHTTPS); err != nil {
+	} else if uo.Wrap, err = server.ReloadingTransport(cfg.Process.ClientHTTPS, d.Log); err != nil {
 		return fmt.Errorf("the client HTTPS options: %w", err)
 	}
 	up := httpcache.NewUpstream(uo)

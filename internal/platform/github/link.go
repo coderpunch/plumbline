@@ -46,11 +46,43 @@ func NewLinkBuilder(endpoint string) (LinkBuilder, error) {
 	return LinkBuilder{base: (&url.URL{Scheme: u.Scheme, Host: host, Path: "/"}).String()}, nil
 }
 
+// NewWebLinkBuilder returns the link builder of the Web UI from
+// platform.webUrl (Spec 4.1.2: "From M4, platform.LinkBuilder also gives
+// the links of the Web UI from platform.webUrl"; Spec 9 `platform`: an explicit
+// webUrl wins over the one derived from the endpoint). webURL must be an
+// absolute http(s) URL.
+//
+// Design choice: the path of webURL stays (a web interface under a path),
+// with one trailing "/"; the query and the fragment are dropped.
+func NewWebLinkBuilder(webURL string) (LinkBuilder, error) {
+	u, err := url.Parse(webURL)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return LinkBuilder{}, fmt.Errorf("github: webUrl %q is not an http(s) URL", webURL)
+	}
+	u.RawQuery, u.Fragment, u.RawFragment = "", "", ""
+	u.Path = strings.TrimSuffix(u.Path, "/") + "/"
+	u.RawPath = ""
+	return LinkBuilder{base: u.String()}, nil
+}
+
 // PullRequestLink implements platform.LinkBuilder.
 func (b LinkBuilder) PullRequestLink(repoFullName string, number int) string {
+	return b.RepoLink(repoFullName) + "/pull/" + strconv.Itoa(number)
+}
+
+// OrgLink implements platform.LinkBuilder: <web URL>/<org> (M4 Q-64).
+func (b LinkBuilder) OrgLink(org string) string { return b.base + url.PathEscape(org) }
+
+// RepoLink implements platform.LinkBuilder: <web URL>/<org>/<repo>, each
+// segment escaped (M4 Q-64).
+func (b LinkBuilder) RepoLink(repoFullName string) string {
 	segs := strings.Split(repoFullName, "/")
 	for i, s := range segs {
 		segs[i] = url.PathEscape(s)
 	}
-	return b.base + strings.Join(segs, "/") + "/pull/" + strconv.Itoa(number)
+	return b.base + strings.Join(segs, "/")
 }
+
+// AvatarURL implements platform.LinkBuilder: <web URL>/<login>.png, the
+// avatar of a user or an organization on GitHub (Spec 8.6, M4 Q-64).
+func (b LinkBuilder) AvatarURL(login string) string { return b.base + url.PathEscape(login) + ".png" }

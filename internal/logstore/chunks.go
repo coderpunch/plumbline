@@ -202,18 +202,76 @@ func Redact(b []byte, secrets [][]byte) []byte {
 // span is the place b[start:end] of a secret value in a line.
 type span struct{ start, end int }
 
-// Resume returns the seq of the next chunk and the time of the last stored
-// line of an attempt, for the writer of a new leader (Spec 5.11.1). An
-// attempt without chunks gives 0 and the zero time.
+// Resume returns the seq of the next chunk of the job and the time of the
+// last stored line of the attempt, for the writer of a new leader or of a
+// retry (Spec 5.11.1). The seq counts across the attempts of the job: the
+// next value after the largest stored seq of the job, 0 without chunks
+// (Spec 3.2.9, Spec 7.4). The time is that of the attempt itself, the
+// zero time when the attempt has no chunk, because the sinceTime drop
+// applies to the log of its own Pod.
 func Resume(ctx context.Context, db DB, jobID uuid.UUID, attempt int) (nextSeq int, last time.Time, err error) {
 	var t *time.Time
 	err = db.QueryRow(ctx, `
-SELECT coalesce(max(seq) + 1, 0), max(last_time)
-  FROM plumbline.job_log_chunk WHERE job_id = $1 AND attempt = $2`, jobID, attempt).Scan(&nextSeq, &t)
+SELECT coalesce(max(seq) + 1, 0), max(last_time) FILTER (WHERE attempt = $2)
+  FROM plumbline.job_log_chunk WHERE job_id = $1`, jobID, attempt).Scan(&nextSeq, &t)
 	if t != nil {
 		last = *t
 	}
 	return nextSeq, last, err
+}
+
+// Querier reads rows: a *pgxpool.Pool, a pgx.Tx or the DB of the live log.
+type Querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// StoredChunk is one job_log_chunk row with its lines: whole lines, each
+// with its line feed (Spec 5.11.1).
+type StoredChunk struct {
+	Seq     int64
+	Attempt int
+	Lines   []byte
+}
+
+// ChunksAfter returns at most limit chunks of the job with a seq larger
+// than afterSeq (-1: from the first chunk), of all attempts, in seq order
+// (Spec 3.2.9, Spec 7.4: the seq counts across the attempts). It is the
+// read of the live log stream.
+//
+// Design choice: the rows of one seq are ordered by attempt, so the read
+// is the same each time also for the chunks of a job that a release before
+// M4 numbered from 0 at each attempt.
+func ChunksAfter(ctx context.Context, db Querier, jobID uuid.UUID, afterSeq int64, limit int) ([]StoredChunk, error) {
+	rows, err := db.Query(ctx, `
+SELECT seq, attempt, data FROM plumbline.job_log_chunk
+ WHERE job_id = $1 AND seq > $2
+ ORDER BY seq, attempt LIMIT $3`, jobID, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var (
+		out  []StoredChunk
+		dec  *zstd.Decoder
+		data []byte
+	)
+	for rows.Next() {
+		var c StoredChunk
+		if err := rows.Scan(&c.Seq, &c.Attempt, &data); err != nil {
+			return nil, err
+		}
+		if dec == nil {
+			if dec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxDecoderMemory)); err != nil {
+				return nil, err
+			}
+			defer dec.Close()
+		}
+		if c.Lines, err = dec.DecodeAll(data, nil); err != nil {
+			return nil, fmt.Errorf("logstore: chunk does not decode: %w", err)
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 // HasChunks reports whether an attempt has stdout chunks.

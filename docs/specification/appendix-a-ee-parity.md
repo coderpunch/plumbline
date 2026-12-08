@@ -259,8 +259,8 @@ The table has one row for each EE feature of r1 §1.
 | EE-183 | Organization list | A | covered | `plumbline-api` | Section 8.6 | M4 | FR-UI-007 | — |
 | EE-184 | Repository list | A | covered | `plumbline-api` | Section 8.6 | M4 | FR-UI-007 | — |
 | EE-185 | Job history | A | covered | `plumbline-api` | Section 8.6 | M4 | FR-UI-007 | — |
-| EE-186 | Run job action | A | covered | `plumbline-api` | Section 8.6 | M4 | FR-UI-007, FR-UI-008 | Reason `web-ui` |
-| EE-187 | Job log viewer | A | covered | `plumbline-api` | Section 8.6 | M4 | FR-UI-007, FR-UI-009 | Plus live view |
+| EE-186 | Run job action | A | covered | `plumbline-api` | Section 8.6 | M4 | FR-UI-007, FR-UI-008 | Reason `web-ui`. `ui.enableRunJob` controls only `Run job` (ADR-038). |
+| EE-187 | Job log viewer | A | covered | `plumbline-api` | Section 8.6 | M4 | FR-UI-007, FR-UI-009 | Plus live view, with the live log stream of the extension API (contract 1.3.0, ADR-038) |
 | EE-188 | Dependency Dashboard tab | A | covered | `plumbline-api` | Section 8.6 | M4 | FR-UI-007, FR-UI-008 | `checkedBranches` |
 | EE-189 | Dark and light mode | A | covered | `plumbline-api` | Section 8.6 | M4 | FR-UI-010 | — |
 | EE-190 | CLI documentation | A | partial | `plumbline-api` | Section 8.6 | M4 | FR-UI-011 | Link to the CLI documentation of the pinned version. Plumbline does not embed it. |
@@ -308,7 +308,7 @@ The table has one row for each EE feature of r1 §1.
 | EE-232 | CLI options that the Server sets | A | covered | `plumbline-controller` | Section 5.4 | M1 | FR-JOBCFG-001 | Fixed keys of `config.json` |
 | EE-233 | Repository cache | A | covered | `plumbline-api` (job API), `plumbline-pg` (`depot-state`) | [Section 6.2](06-depot.md) | M2 | FR-DEPOT-004 | Always on; brokered `local` type |
 | EE-234 | Shared package cache (Redis) | A | covered | `depot-kv`, `plumbline-controller` (ACL users) | Section 6.2 | M2 | FR-DEPOT-001 | Extended into the depot |
-| EE-235 | TLS verification switches | A | not covered | — | Section 11.8 | — | FR-JOBCFG-008 | Plumbline refuses these switches (r1 §4). A CA bundle covers internal hosts. |
+| EE-235 | TLS verification switches | A | not covered | — | Section 11.8 | — | FR-JOBCFG-008 | Plumbline refuses these switches (r1 §4), and also the known switches of the package managers and the five run-time CA names (Section 11.8.3, ADR-038). A CA bundle covers internal hosts. |
 | EE-236 | Global-only options | A | covered | `plumbline-controller` | Section 5.4 | M1 | FR-JOBCFG-003 | Global configuration for each pool and organization. |
 | EE-237 | Encrypted secrets key | A | covered | `plumbline-job` | [Section 11.3](11-security.md) | M1 | FR-JOBCFG-006 | `privateKey` in `config.json` |
 | EE-238 | Images | A | partial | chart, Terraform | [Section 10.9](10-operations.md) | M1 | FR-OPS-020 | Own attested images. Limit: the job image is linux/amd64 only (Section 10.9, ADR-033). |
@@ -329,7 +329,7 @@ The table has one row for each EE feature of r1 §1.
 | EE-253 | Purchase and price | C | not applicable | — | Section A.4 | — | — | Not applicable. |
 | EE-254 | Retired Mend product names | C | not applicable | — | Section A.4 | — | — | Plumbline never reads `RENOVATE_TOKEN` or `RENOVATE_PLATFORM` from its own environment. |
 
-Sources: r1 §1; design.md Part D.2; OD-4; [Section 1.3](01-requirements.md); ADR-037.
+Sources: r1 §1; design.md Part D.2; OD-4; [Section 1.3](01-requirements.md); ADR-037, ADR-038.
 
 ## A.3 Rules for the undocumented EE behaviors
 

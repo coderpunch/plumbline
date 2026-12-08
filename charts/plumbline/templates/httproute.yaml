@@ -7,7 +7,7 @@ only (EE-177). The HMAC check of the role is the control (EE-038). */ -}}
 plumbline-webhook, which config.server.httpDisabled removes (Spec 10.1.4).
 The Gateway speaks plain HTTP to a backend without a BackendTLSPolicy, so
 the port https is no backend for the route. */ -}}
-{{- if ((.Values.config).server).httpDisabled }}{{ fail "webhookRoute.enabled needs the plain HTTP port of plumbline-webhook, but config.server.httpDisabled is true: the Gateway sends plain HTTP to the backend (Spec 10.1.4, Spec 10.9.4)" }}{{ end }}
+{{- if include "plumbline.httpDisabled" (list $ "webhook") }}{{ fail "webhookRoute.enabled needs the plain HTTP port of plumbline-webhook, but config.server.httpDisabled is true: the Gateway sends plain HTTP to the backend (Spec 10.1.4, Spec 10.9.4)" }}{{ end }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -26,4 +26,40 @@ spec:
           method: POST
       backendRefs:
         - {name: {{ include "plumbline.fullname" (list $ "webhook") }}, port: 8080}
+{{- end }}
+{{- /* Spec 10.9.4 (ADR-038): the HTTPRoute plumbline-ui of a deployment with
+the modes oidc or github: PathPrefix /ui and PathPrefix /oauth/ to the port
+http of the Service plumbline-api, with the request timeout and the backend
+timeout of 300 s (Spec 8.6: the live log stream). The mode gateway needs the
+SecurityPolicy of the deployment (Spec 12.5), and the route needs the port
+http, which server.httpDisabled removes. coderpunch keeps it off: layer
+35-plumbline owns the UI route (ADR-020). */ -}}
+{{- if .Values.uiRoute.enabled }}
+{{- if not .Values.uiRoute.parentRefs }}{{ fail "uiRoute.parentRefs is required with uiRoute.enabled (Spec 10.9.4)" }}{{ end }}
+{{- if not .Values.uiRoute.hostnames }}{{ fail "uiRoute.hostnames is required with uiRoute.enabled (Spec 10.9.4)" }}{{ end }}
+{{- if not .Values.api.enabled }}{{ fail "uiRoute.enabled needs api.enabled: the UI is part of plumbline-api (Spec 10.9.4, ADR-014)" }}{{ end }}
+{{- if has "gateway" (((.Values.config).ui).signInModes | default list) }}{{ fail "uiRoute.enabled with the mode gateway in config.ui.signInModes: that mode needs the SecurityPolicy of the deployment, so the route belongs to the deployment (Spec 10.9.4, Spec 12.5)" }}{{ end }}
+{{- if include "plumbline.httpDisabled" (list $ "api") }}{{ fail "uiRoute.enabled needs the plain HTTP port of plumbline-api, but config.server.httpDisabled is true: the Gateway sends plain HTTP to the backend (Spec 10.1.4, Spec 10.9.4)" }}{{ end }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "plumbline.prefix" $ }}-ui
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plumbline.labels" (list $ "api") | nindent 4 }}
+spec:
+  parentRefs:
+    {{- toYaml .Values.uiRoute.parentRefs | nindent 4 }}
+  hostnames:
+    {{- toYaml .Values.uiRoute.hostnames | nindent 4 }}
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /ui}
+        - path: {type: PathPrefix, value: /oauth/}
+      backendRefs:
+        - {name: {{ include "plumbline.fullname" (list $ "api") }}, port: 8080}
+      timeouts:
+        request: 300s
+        backendRequest: 300s
 {{- end }}

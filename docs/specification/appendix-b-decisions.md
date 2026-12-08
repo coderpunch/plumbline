@@ -1,6 +1,6 @@
 # Appendix B. Decision records
 
-This appendix gives the full text of each architecture decision record (ADR) of Plumbline. It also gives the decision log, the four owner decisions of 2026-11-28, the defaults for the other open questions, the review resolutions ADR-025 to ADR-034, the M1 implementation decisions (ADR-035), the M2 implementation decisions (ADR-036) and the M3 implementation decisions (ADR-037). [Section 2.6](02-architecture.md) gives a summary of each decision.
+This appendix gives the full text of each architecture decision record (ADR) of Plumbline. It also gives the decision log, the four owner decisions of 2026-11-28, the defaults for the other open questions, the review resolutions ADR-025 to ADR-034, the M1 implementation decisions (ADR-035), the M2 implementation decisions (ADR-036), the M3 implementation decisions (ADR-037) and the M4 implementation decisions (ADR-038). [Section 2.6](02-architecture.md) gives a summary of each decision.
 
 Each record has five parts: Status, Context, Decision, Alternatives and Consequences. "Design decision" marks a choice of the design. "(Inference.)" marks a conclusion that no source states. "Initial" marks a start value to tune. "Not measured" marks a number that no source gives.
 
@@ -45,12 +45,13 @@ Each record has five parts: Status, Context, Decision, Alternatives and Conseque
 | ADR-035 | M1 implementation decisions | Accepted | 2026-11-29 | — | [Section 5.3](05-execution.md), [Section 10.5](10-operations.md), [Section 13.1](13-testing-milestones.md) |
 | ADR-036 | M2 implementation decisions | Accepted | 2026-12-04 | — | [Section 6.3](06-depot.md), [Section 6.6](06-depot.md), [Section 6.7](06-depot.md), [Section 7.4](07-api-reporting-events.md), [Section 9.8](09-configuration.md) |
 | ADR-037 | M3 implementation decisions | Accepted | 2026-12-05 | — | [Section 3.2](03-data-model.md), [Section 3.5](03-data-model.md), [Section 7.2](07-api-reporting-events.md), [Section 7.3](07-api-reporting-events.md), [Section 7.4](07-api-reporting-events.md), [Section 7.6](07-api-reporting-events.md), [Section 7.11](07-api-reporting-events.md), [Section 8.1](08-auth-rbac-ui.md), [Section 8.3](08-auth-rbac-ui.md), [Section 8.4](08-auth-rbac-ui.md), [Section 9.8](09-configuration.md), [Section 10.2](10-operations.md), [Section 11.5](11-security.md) |
+| ADR-038 | M4 implementation decisions | Accepted | 2026-12-08 | — | [Section 7.4](07-api-reporting-events.md), [Section 8.1](08-auth-rbac-ui.md), [Section 8.3](08-auth-rbac-ui.md), [Section 8.5](08-auth-rbac-ui.md), [Section 8.6](08-auth-rbac-ui.md), [Section 8.7](08-auth-rbac-ui.md), [Section 10.9](10-operations.md), [Section 11.8](11-security.md), [Section 12.4](12-h3xinfra-deployment.md) |
 
 ADR-025 to ADR-034 record the resolutions of the specification review of 2026-11-28. Their status "Accepted (review default)" means that the owner did not confirm them yet. The owner can change each of them. On 2026-11-29, the owner asked for the long-term option in each decision. Six decisions changed: the CA of the job image and the update strategy (ADR-027), the job credential on GitLab and Bitbucket Data Center (ADR-032), and the workflow rule, the UI role and the RBAC failure status (ADR-034).
 
 A change of a decision gets a new record, or a status change in this table with the date and the reason. The status "Superseded by ADR-nnn" then replaces "Accepted".
 
-Sources: ADR-036, ADR-037; design.md Part A, Part E, Part F; owner-decisions.md; OD-1 to OD-4; review.
+Sources: ADR-036, ADR-037, ADR-038; design.md Part A, Part E, Part F; owner-decisions.md; OD-1 to OD-4; review.
 
 ## B.2 Owner decisions of 2026-11-28
 
@@ -410,11 +411,11 @@ Sources: P1 §1.2 K5, §2.2; P2 §2.1, §2.3; P3 §2.1; r3 §5.9, §6; J §3.2; 
   - No CDN, no compile step in the browser, a strict CSP.
   - Dark and light mode in the local storage of the browser (EE-189).
   - The UI calls the API in the same process with the user identity, never with an admin secret (EE-179).
-  - A role flag can run the UI as its own Deployment (EE-178).
+  - A role flag can run the UI as its own Deployment (EE-178). ADR-034 supersedes this point: version 1 has no separate UI role, and the role `api` always serves the UI ([Section 8.6](08-auth-rbac-ui.md); ADR-038).
 - **Alternatives.** The mogenius React front end (P3).
 - **Consequences.** One build chain. The UI is part of the attested server image.
 
-Sources: P1 §7.7; P2 §7.10; P3 §7.7; r4 §2.9, §6.1.
+Sources: P1 §7.7; P2 §7.10; P3 §7.7; r4 §2.9, §6.1; ADR-034; ADR-038.
 
 ## B.18 ADR-015 Events
 
@@ -1004,3 +1005,45 @@ Sources: M2 plan of 2026-12-04 (owner records); ADR-008, ADR-009, ADR-027, ADR-0
 - **Consequences.** CT-04 tests all 30 operations of M3. Each refusal of the API has a defined code. The reports stay correct when a report comes late, and a dry run makes no pull request rows. The `s3` store works with each S3-compatible service that supports the path style or the virtual-host style. Each part of the memory of the ingest has a bound: the decoded entries stay in the budget, and the conversion, the debug log, the decode of the repository cache and its pull requests of each task worker have limits of their own. With the initial values, the sum of these bounds and of the upload budget is about 1088 MiB, below the soft memory limit of the initial memory limit of the `plumbline-api` container (1536 MiB). Thus a hostile report, debug log or repository cache cannot fill the memory of a `plumbline-api` replica with the initial values. With higher limits, the operator must raise the memory limit of the container above the new sum (Section 10.2).
 
 Sources: M3 plan of 2026-12-05 (owner records and critic items C-1 to C-17); ADR-002, ADR-012, ADR-035, ADR-036; Section 2.7, Section 3.2, Section 3.5, Section 7.2, Section 7.3, Section 7.4, Section 7.6, Section 7.11, Section 8.1, Section 8.3, Section 8.4, Section 9.8, Section 10.2, Section 10.7, Section 11.5, Section 13.4.
+
+## B.41 ADR-038 M4 implementation decisions
+
+- **Status.** Accepted, 2026-12-08.
+- **Context.** The plan of milestone M4 found gaps in the specification of the Web UI, the sign-in modes, the sessions, the UI security, the live log stream and the TLS options. The main points were these:
+  - The UI paths had no defined path for the sign-out, the account link, the actions and the session handle, and no answer for a page request without a session in the modes `oidc` and `github`.
+  - Section 8.1 gave one order of the checks for the REST paths, but the UI has no API switch and has the CSRF and origin checks.
+  - The audit catalogue had no `cause` values, no limit for failed sign-ins and no `cause` key for the actions that Plumbline itself takes on a refused or undecryptable GitHub token.
+  - The session rules had no rule for a GitHub account link (a change of the privilege), for a change of `rbac.oidcGroups`, for a mode that is no longer configured, and for the content of the auth cookie.
+  - The live log stream had no rule for a retry of a job: the chunk `seq` started again at each attempt, so two lines could have one event `id`. It also had no rule for `Last-Event-ID` errors, a finished or pending job, a load limit and the drain.
+  - The TLS options had no rule for arrays, the case of the keys, the `SNIConfig` names, a certificate that does not load, the labels of the certificate expiry metric and the client key in the environment variable.
+  - The chart had no value for the certificate of the HTTPS listener and for a UI route of a generic deployment.
+- **Decision.**
+  - The UI ignores the API switches ([Section 7.1](07-api-reporting-events.md)). The UI pages have the write deadline of 30 s, and the UI log download and stream move it at each write. A UI form above the body limit gets the `400` page.
+  - The sign-in paths are `GET /oauth/<mode>/start`, `GET /oauth/<mode>/callback`, `GET /oauth/github/link`, `POST /ui/sign-out` and `POST /ui/account/unlink`. The actions are `POST` paths under `/ui` with Post/Redirect/Get; the session handle is the base64url form of `id_hash` ([Section 8.5](08-auth-rbac-ui.md), [Section 8.6](08-auth-rbac-ui.md)).
+  - A page request without a session gets `303` to the sign-in page in the modes `oidc` and `github`. The UI has its own order of the checks, with the CSRF check before the route lookup ([Section 8.1](08-auth-rbac-ui.md), [Section 8.7](08-auth-rbac-ui.md)). The static files need no session. With the UI off, `/ui` and `/oauth` get the plain `404` of the REST layer. Only a `GET` or `HEAD` request for `/ui` gets `308` to `/ui/`; another method goes through the origin, session and CSRF checks.
+  - In the mode `gateway`, a discovery or JWKS failure is a fault: the `503` page, never `401`, no `invalid` count and no audit row. Plumbline runs the OIDC discovery at the first need, with a backoff, and fetches the JWKS for an unknown key ID at most one time each 10 s. The mode `oidc` takes the algorithms of the discovery document and has no clock skew. The mode `gateway` checks `exp` and `nbf` itself with `ui.gateway.clockSkew`, and logs `alg` and `kid` at a new session ([Section 8.5](08-auth-rbac-ui.md)).
+  - The audit catalogue has the `cause` values of [Section 8.3](08-auth-rbac-ui.md), a `cause` key for `session.sign-out` and `account.unlink`, and a limit of one `denied` `session.sign-in` row each minute for each target and cause, with the lock form of `api-key.check-failed`. A gateway request without a valid token writes no row.
+  - A GitHub account link makes a new session ID. Plumbline maps the stored groups at each request. A session of a mode that is no longer configured is not valid. A new sign-in deletes the session of the incoming cookie. The groups claim is a string or an array of strings, with exact matches. A link adds only the GitHub map; the mode `github` applies the allowlist with an identity check younger than the `rbac` lifetime ([Section 8.4](08-auth-rbac-ui.md), [Section 8.5](08-auth-rbac-ui.md)). The check of a session needs no answer of GitHub, and sign-out and Unlink never need GitHub.
+  - The key lines are hexadecimal and decode to 32 bytes. The stored GitHub token is a versioned JSON value whose encryption is bound to `id_hash`. The auth cookie holds the purpose, the session of a link and an expiry time that the server checks. The session cookie has the expiry of the row. The cookies keep `__Host-` and `Secure` also in the development mode ([Section 8.7](08-auth-rbac-ui.md)).
+  - The return path has the strict form of [Section 8.7](08-auth-rbac-ui.md), checked at the start and at the callback.
+  - The GitHub OAuth endpoints on github.com come from `platform.webUrl`. `plumbline_github_requests_total` counts the code exchange with the endpoint `/login/oauth/access_token` ([Section 10.4](10-operations.md)).
+  - The screens have the rules of [Section 8.6](08-auth-rbac-ui.md): English and UTC, the state filter of the Organizations screen, `ui.pageSize` for each table with pages, avatars through `platform.LinkBuilder`, the CLI version from `pool_state`, the image digest from `pools[].image`, the license notices, the log level selector, the download headers, `ui.enableRunJob` only for `Run job`, and the bounds of `Create/Rebase`. The status counts of the Organizations screen need `org:read` or `org:write`.
+  - The contract file of the extension API has the version 1.3.0 with 15 operations; the stream has the ID `streamJobLog` and the scheme `githubRoleBasedAccessControl`. The chunk `seq` counts across the attempts of a job. The stream has the rules of [Section 7.4](07-api-reporting-events.md) for `Last-Event-ID`, a pending or finished job, the 4-minute close of both endpoints, the cap of 50 streams for each replica with the code `too-many-streams`, and the drain ([Section 3.2](03-data-model.md), [Section 5.11](05-execution.md), [Section 7.2](07-api-reporting-events.md), [Section 10.1](10-operations.md), [Section 10.2](10-operations.md)).
+  - The start checks CHK-11 and CHK-12 check the origin form of `ui.publicUrl`, the form of `ui.gateway.signOutPath`, `'none'` in `ui.csp.formAction` and the template of the CLI documentation link. The refused job environment names include the known TLS switches of the package managers and the five run-time CA names. The check compares the TLS switch names without regard to case, and reads `-` as `_` for the npm and Yarn names ([Section 9.8](09-configuration.md), [Section 11.8](11-security.md)).
+  - The TLS file rules of [Section 11.8](11-security.md): `ca` as a string or an array, a refusal of other arrays and of keys with another case, exact `SNIConfig` names, a warning for `rejectUnauthorized` without `requestCert`, a stop of the start for a certificate that does not load and the last good certificate on a failed reload. "Each role" of FR-OPS-013 and FR-OPS-014 means each role with a plain listener. The client key in `PLUMBLINE_CLIENT_HTTPS_CONFIG` is a `file://` value. The expiry metric has the endpoints `https`, `https-<n>` and `client`.
+  - The chart has `api.secretMounts.httpsTls` and `webhook.secretMounts.httpsTls`, the values `uiRoute.*`, `api.egressHosts` entries with a port, and `PLUMBLINE_HTTP_SERVER_DISABLED` in `<component>.env` with `config.existingConfigMap` ([Section 10.9](10-operations.md)). The network policy of `plumbline-api` allows the entries of `api.egressHosts` with each log store, with one `toFQDNs` rule for each port. An OIDC issuer outside the cluster belongs in the list ([Section 12.4](12-h3xinfra-deployment.md)).
+  - The SecurityPolicy of the UI route has `refreshToken: true`. The apply order starts with the Keycloak client. The optional certificate of the HTTPS listener of `plumbline-api` is in [Section 12.2](12-h3xinfra-deployment.md).
+  - The modules of M4 are `go-oidc` v3.21.0, `go-jose` v4.1.9 and `golang.org/x/oauth2` v0.37.0. The UI uses `tsc` without a bundler, and the compiled JavaScript is in the repository. KT-05 uses Playwright 1.63.0 ([Section 2.7](02-architecture.md), [Section 11.10](11-security.md)).
+  - Plumbline stores no e-mail address of a UI user ([Section 11.9](11-security.md)). ADR-034 supersedes the UI role flag of ADR-014.
+- **Alternatives.**
+  - A separate `UIAuthenticator` interface: rejected (critic item C-5), because the Go block of [Section 8.1](08-auth-rbac-ui.md) already has `AuthenticateUI` in `Authenticator`.
+  - A `401` page for each request without a session in the modes `oidc` and `github`: rejected, because a user then must find the sign-in page alone.
+  - A required client certificate for `requestCert` alone: rejected (critic item C-4), because [Section 11.8](11-security.md) makes it optional.
+  - An event for each line that is not JSON in the live log stream: rejected (critic item C-7), because Section 7.4 sends one event for each JSON line.
+  - An event `id` with the attempt number: rejected, because it changes the normative `id` form. A count of `seq` across the attempts keeps it.
+  - No limit of the JWKS fetches: rejected, because any caller on port 8080 could then make Plumbline fetch the JWKS for each request.
+  - A new migration for the token expiry and the user ID of a link: rejected, because the versioned JSON value in `platform_token_enc` needs no DDL.
+  - A Node.js stage in the image build: rejected, because `go build` and the image build then need Node.js.
+- **Consequences.** The Web UI has a defined answer for each request and each refusal. A GitHub account link cannot keep an old cookie valid. The audit log shows each failed sign-in with its cause, and a caller cannot fill it with false callbacks. The live log stream gives each line of a job one `id`, also after a retry, and its load on the database stays bounded. The TLS files stop the start with a clear error instead of an unclear handshake failure.
+
+Sources: M4 plan of 2026-12-08 (decisions Q-1 to Q-96 and critic items C-1 to C-22); decisions of the main session of 2026-12-08; ADR-012, ADR-014, ADR-018, ADR-020, ADR-023, ADR-031, ADR-034, ADR-037; Section 3.2, Section 5.11, Section 7.1, Section 7.2, Section 7.4, Section 8.1, Section 8.3, Section 8.4, Section 8.5, Section 8.6, Section 8.7, Section 9.8, Section 10.1, Section 10.4, Section 10.9, Section 11.8, Section 11.9, Section 12.1, Section 12.4, Section 12.5.

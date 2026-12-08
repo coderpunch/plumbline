@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{.CSRFToken}}">
+<title>{{block "title" .}}{{.Title}}{{end}} · Plumbline</title>
+<link rel="icon" type="image/svg+xml" href="{{asset "icon.svg"}}">
+<link rel="stylesheet" href="{{asset "app.css"}}">
+<script src="{{asset "theme-init.js"}}"></script>
+{{block "head" .}}{{end}}
+</head>
+<body>
+<header class="site">
+<a class="brand" href="/ui/" data-testid="brand"><img src="{{asset "icon.svg"}}" alt="">Plumbline</a>
+{{if .Nav}}<nav class="main" aria-label="Main" data-testid="nav">
+<ul>
+{{range .Nav}}<li><a href="{{.Path}}" data-testid="nav-{{.ID}}"{{if .Active}} aria-current="page"{{end}}>{{.Label}}</a></li>
+{{end}}</ul>
+</nav>{{end}}
+<div class="tools">
+<span id="theme" data-testid="theme" hidden><label for="theme-select">Theme</label>
+<select id="theme-select" data-testid="theme-toggle">
+<option value="system">System</option>
+<option value="light">Light</option>
+<option value="dark">Dark</option>
+</select></span>
+{{with .Session}}{{with $.UserAvatar}}{{with .URL}}<img class="avatar" src="{{.}}" alt="" data-testid="user-avatar">{{else}}<span class="initials" data-testid="user-initials">{{.Initials}}</span>{{end}}{{end}}
+<span class="muted" data-testid="session-user">{{if .DisplayName}}{{.DisplayName}}{{else}}{{.Subject}}{{end}}</span>
+<form class="inline" method="post" action="/ui/sign-out" data-testid="sign-out-form">
+<input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
+<button type="submit" class="secondary" data-testid="sign-out">Sign out</button>
+</form>{{end}}
+</div>
+</header>
+<main id="main">
+{{with .Flash}}<p class="flash" role="status" data-testid="flash">{{.}}</p>{{end}}
+{{block "main" .}}<h1>{{.Title}}</h1>{{end}}
+</main>
+<footer class="site" data-testid="footer">Plumbline {{.Version}}{{block "footer" .}}{{end}}</footer>
+<script type="module" src="{{asset "theme.js"}}"></script>
+{{block "scripts" .}}{{end}}
+</body>
+</html>

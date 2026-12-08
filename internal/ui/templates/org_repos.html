@@ -1,0 +1,27 @@
+{{define "main"}}<h1>{{with .Data.Avatar.URL}}<img class="avatar" src="{{.}}" alt="" data-testid="avatar">{{else}}<span class="initials" data-testid="initials">{{.Data.Avatar.Initials}}</span>{{end}} {{.Data.Org}}</h1>
+<p class="pager" data-testid="org-links">{{with .Data.OrgLink}}<a href="{{.}}" rel="noreferrer" data-testid="platform-link">Open on the platform</a>{{end}}
+{{if .Data.OrgWrite}}<a href="{{.Data.Path}}/-/report" data-testid="org-report-link">Organization report</a>
+<a href="{{.Data.Path}}/-/libyears" data-testid="org-libyears-link">LibYears</a>{{end}}</p>
+<p class="pager" data-testid="repo-status-filter">Status:
+{{range .Data.Statuses}}<a href="{{.Href}}" data-testid="repo-status-{{.Label}}"{{if .Active}} aria-current="true"{{end}}>{{.Label}}</a>
+{{end}}</p>
+<form method="get" action="{{.Data.Path}}" data-testid="repo-name-filter">
+{{with .Data.Status}}<input type="hidden" name="status" value="{{.}}">{{end}}
+<label for="repo-q">Name</label> <input id="repo-q" name="q" value="{{.Data.Query}}" maxlength="255" data-testid="repo-name">
+<button type="submit" class="secondary">Filter</button>
+</form>
+<table data-testid="repos-table">
+<thead><tr><th>Repository</th><th>Installed</th><th>Status</th><th>Queue</th><th>Last job</th><th>Platform</th></tr></thead>
+<tbody>
+{{range .Data.Rows}}<tr data-testid="repo-row">
+<td><a href="{{.Path}}" data-testid="repo-link">{{.Name}}</a>{{if .Removed}} <span class="badge">removed</span>{{end}}</td>
+<td>{{with utc .InstalledAt}}<time datetime="{{.}}">{{.}}</time>{{end}}</td>
+<td><span class="status-{{.Status}}">{{.Status}}</span></td>
+<td>{{.Queue}}</td>
+<td>{{with .LastJob}}<a href="{{.Path}}" data-testid="last-job">{{.Status}}</a> <time datetime="{{utc .At}}">{{utc .At}}</time>{{else}}—{{end}}</td>
+<td>{{with .Link}}<a href="{{.}}" rel="noreferrer" data-testid="platform-link">Open</a>{{end}}</td>
+</tr>
+{{else}}<tr><td colspan="6" class="muted" data-testid="empty">No repository.</td></tr>
+{{end}}</tbody>
+</table>
+<p class="pager" data-testid="pager">{{with .Data.Pager.First}}<a href="{{.}}" data-testid="page-first">First</a>{{end}}{{with .Data.Pager.Next}}<a href="{{.}}" data-testid="page-next">Next</a>{{end}}</p>{{end}}

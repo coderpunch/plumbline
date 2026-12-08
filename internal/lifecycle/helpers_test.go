@@ -284,18 +284,20 @@ func (q *fakeQueue) StoreChunk(ctx context.Context, f queue.Fence, c queue.Chunk
 }
 
 // resume is the ChunkResume of the stored chunks (logstore.Resume): the seq
-// after the highest stored seq and the last time of that row.
+// after the highest stored seq of the job (all attempts, Spec 5.11.1) and
+// the last time of the newest row of the attempt.
 func (q *fakeQueue) resume(_ context.Context, id uuid.UUID, attempt int) (int, time.Time, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	next, last := 0, time.Time{}
+	next, last, top := 0, time.Time{}, -1
 	for _, s := range q.chunks {
-		if s.c.JobID != id || s.c.Attempt != attempt {
+		if s.c.JobID != id {
 			continue
 		}
 		for _, r := range s.c.Rows {
-			if r.Seq >= next {
-				next, last = r.Seq+1, r.LastTime
+			next = max(next, r.Seq+1)
+			if s.c.Attempt == attempt && r.Seq > top {
+				top, last = r.Seq, r.LastTime
 			}
 		}
 	}
@@ -833,3 +835,21 @@ func matchLabels(m *dto.Metric, want map[string]string) bool {
 }
 
 var errBoom = errors.New("boom")
+
+// histogramCount is the sample count of all series of the histogram name.
+func (h *harness) histogramCount(name string) uint64 {
+	h.t.Helper()
+	mfs, err := h.reg.Gather()
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var n uint64
+	for _, mf := range mfs {
+		if mf.GetName() == name {
+			for _, m := range mf.Metric {
+				n += m.GetHistogram().GetSampleCount()
+			}
+		}
+	}
+	return n
+}

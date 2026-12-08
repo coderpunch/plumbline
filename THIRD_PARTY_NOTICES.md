@@ -64,7 +64,7 @@ The directory `third_party/mend/` holds unchanged copies of these files
 | `events.md` | `docs/events.md` |
 | `LICENSE` | `LICENSE` |
 
-The contract file `api/plumbline-v1.yaml` (version 1.2.0) holds copies of
+The contract file `api/plumbline-v1.yaml` (version 1.3.0) holds copies of
 two schemas of `openapi-enterprise.yaml`: `PostRunRepositoryInfo` and
 `PostRunPullRequestSummary`. Each copy carries the member `x-source`, which
 names the file and the schema (M3 Q-51; MIT license above).
@@ -146,3 +146,12 @@ The new indirect modules of `minio-go` (`klauspost/crc32`, `klauspost/cpuid/v2`,
 `minio/crc64nvme`, `minio/md5-simd`, `rs/xid`, `tinylib/msgp`, `philhofer/fwd`,
 `zeebo/xxh3`, `dustin/go-humanize`, `golang.org/x/crypto`, `gopkg.in/ini.v1`)
 are in the same report.
+
+Modules that milestone M4 adds (Section 8.5, ADR-002; M4 Q-7, Q-8). The CI
+job above keeps their license texts:
+
+| Module | Version | License | Used by |
+| --- | --- | --- | --- |
+| `github.com/coreos/go-oidc/v3` | v3.21.0 | Apache-2.0 | `internal/uiauth` (OIDC discovery and ID token checks of the sign-in modes `oidc` and `gateway`) |
+| `github.com/go-jose/go-jose/v4` | v4.1.9 | Apache-2.0 | `internal/uiauth` (the JWKS key set of the gateway mode; also a module of `go-oidc`) |
+| `golang.org/x/oauth2` | v0.37.0 | BSD-3-Clause | `internal/uiauth` (code exchange and PKCE of the sign-in modes `oidc` and `github`) |

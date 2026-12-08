@@ -178,16 +178,30 @@ func (h *Handler) getRepoJobs(c *call) error {
 	if err != nil {
 		return err
 	}
+	out, err := h.repoJobs(c, orgRepo, q.Get("cursor"), q.Has("cursor"), limit)
+	if err != nil {
+		return err
+	}
+	h.writeJSON(c, http.StatusOK, out)
+	return nil
+}
+
+// repoJobs reads one page of getRepoJobs after the authorization: the core
+// of the REST operation and of the Jobs screen of the UI (Spec 8.6; M4
+// Q-1, Q-62). hasCursor tells whether the request has a cursor (an empty
+// cursor is refused, Spec 7.2). c.next gets the cursor of the next page.
+func (h *Handler) repoJobs(c *call, orgRepo, cursor string, hasCursor bool, limit int) ([]JobReport, error) {
+	const op = "getRepoJobs"
 	var k1, k2 any
-	if q.Has("cursor") {
-		k, err := DecodeCursor(q.Get("cursor"), op, "", 2)
+	if hasCursor {
+		k, err := DecodeCursor(cursor, op, "", 2)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		at, err1 := parseCursorTime(k[0])
 		id, err2 := uuid.Parse(k[1])
 		if err1 != nil || err2 != nil {
-			return apierr.New(apierr.CodeInvalidCursor, MessageInvalidCursor)
+			return nil, apierr.New(apierr.CodeInvalidCursor, MessageInvalidCursor)
 		}
 		k1, k2 = at, id
 	}
@@ -197,7 +211,7 @@ func (h *Handler) getRepoJobs(c *call) error {
 		out   []JobReport
 		added []time.Time
 	)
-	err = h.readTx(ctx, func(tx pgx.Tx) error {
+	err := h.readTx(ctx, func(tx pgx.Tx) error {
 		var err error
 		if r, err = lookupRepoRow(ctx, tx, orgRepo); err != nil || r == nil {
 			return err
@@ -206,22 +220,22 @@ func (h *Handler) getRepoJobs(c *call) error {
 		return err
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if r == nil {
-		return notFoundOr(c, errRepoNotFound())
+		return nil, notFoundOr(c, errRepoNotFound())
 	}
 	if len(out) > limit {
-		SetNextPage(c.w.Header(), c.r, EncodeCursor(op, "", []string{
-			formatCursorTime(added[limit-1]), out[limit-1].JobID,
-		}))
+		c.next = EncodeCursor(op, "", []string{formatCursorTime(added[limit-1]), out[limit-1].JobID})
+		if c.w != nil {
+			SetNextPage(c.w.Header(), c.r, c.next)
+		}
 		out = out[:limit]
 	}
 	if out == nil {
 		out = []JobReport{}
 	}
-	h.writeJSON(c, http.StatusOK, out)
-	return nil
+	return out, nil
 }
 
 // readRepoJobs reads up to n JobReport rows after the keyset (k1, k2) and

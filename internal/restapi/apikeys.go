@@ -75,19 +75,29 @@ func apiKeyTarget(id string) string {
 // the newest createdAt first, without a cursor. A read writes no audit row
 // (Spec 8.3).
 func (h *Handler) listAPIKeys(c *call) error {
+	out, err := h.apiKeys(c)
+	if err != nil {
+		return err
+	}
+	h.writeJSON(c, http.StatusOK, out)
+	return nil
+}
+
+// apiKeys is the core of listApiKeys and of the API keys screen of the UI
+// (M4 Q-1).
+func (h *Handler) apiKeys(c *call) ([]APIKey, error) {
 	if h.keys == nil {
-		return errNoKeyStore
+		return nil, errNoKeyStore
 	}
 	recs, err := h.keys.List(c.ctx())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	out := make([]APIKey, 0, len(recs))
 	for _, r := range recs {
 		out = append(out, apiKeyOf(r))
 	}
-	h.writeJSON(c, http.StatusOK, out)
-	return nil
+	return out, nil
 }
 
 // createKeyBody is the request ApiKeyCreateRequest of Spec 7.4. The schema
@@ -190,17 +200,29 @@ func (h *Handler) createAPIKey(c *call) error {
 	if err != nil {
 		return err
 	}
-	k, err := parseCreateKey(body, h.cfg.API.Keys)
+	out, err := h.createKey(c, body)
 	if err != nil {
 		return err
 	}
+	h.writeJSON(c, http.StatusCreated, out)
+	return nil
+}
+
+// createKey runs createApiKey for the request body: the core of the REST
+// operation and of the key create of the UI (M4 Q-1). The result holds the
+// secret; the caller shows it one time.
+func (h *Handler) createKey(c *call, body []byte) (*APIKeyCreated, error) {
+	k, err := parseCreateKey(body, h.cfg.API.Keys)
+	if err != nil {
+		return nil, err
+	}
 	if h.keys == nil {
-		return errNoKeyStore
+		return nil, errNoKeyStore
 	}
 	expiresAt := h.now().Add(k.lifetime)
 	c.details = map[string]any{"name": k.name, "scopes": k.scopes, "expiresAt": FormatTime(expiresAt)}
 	if !apikey.Covers(c.p, k.grants, k.system) {
-		return errForbidden{}
+		return nil, errForbidden{}
 	}
 	ctx := c.ctx()
 	var rec apikey.Record
@@ -215,10 +237,9 @@ func (h *Handler) createAPIKey(c *call) error {
 	})
 	if err != nil {
 		c.target = "" // the key was not stored
-		return err
+		return nil, err
 	}
-	h.writeJSON(c, http.StatusCreated, APIKeyCreated{APIKey: apiKeyOf(rec), Secret: key.Full})
-	return nil
+	return &APIKeyCreated{APIKey: apiKeyOf(rec), Secret: key.Full}, nil
 }
 
 // revokeAPIKey is DELETE /plumbline/v1/api-keys/{id} (Spec 7.4, Spec 8.3):
@@ -231,28 +252,41 @@ func (h *Handler) revokeAPIKey(c *call) error {
 	if err != nil {
 		return errAPIKeyNotFound()
 	}
+	if _, err := h.revokeKey(c, id); err != nil {
+		return err
+	}
+	c.w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// revokeKey runs revokeApiKey for the decoded id and returns the revoked
+// key: the core of the REST operation and of the key revoke of the UI (M4
+// Q-1).
+func (h *Handler) revokeKey(c *call, id string) (*APIKey, error) {
 	c.target = apiKeyTarget(id)
 	if h.keys == nil {
-		return errNoKeyStore
+		return nil, errNoKeyStore
 	}
 	if c.target == "" {
-		return errAPIKeyNotFound()
+		return nil, errAPIKeyNotFound()
 	}
 	ctx := c.ctx()
-	err = h.inTx(ctx, func(tx pgx.Tx) error {
-		if _, _, err := h.keys.Revoke(ctx, tx, id); err != nil {
+	var rec apikey.Record
+	err := h.inTx(ctx, func(tx pgx.Tx) error {
+		var err error
+		if rec, _, err = h.keys.Revoke(ctx, tx, id); err != nil {
 			return err
 		}
 		return h.audit(ctx, tx, c, auditOK, nil)
 	})
 	if errors.Is(err, apikey.ErrNotFound) {
-		return errAPIKeyNotFound()
+		return nil, errAPIKeyNotFound()
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	c.w.WriteHeader(http.StatusNoContent)
-	return nil
+	k := apiKeyOf(rec)
+	return &k, nil
 }
 
 func errAPIKeyNotFound() *apierr.Error {

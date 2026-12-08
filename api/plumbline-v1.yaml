@@ -21,11 +21,12 @@ info:
     change state write one audit row each; the stats read writes none.
     Version 1.2.0 of milestone M3 adds getPostRunRepositoryInfo, listPools,
     listApiKeys, createApiKey, revokeApiKey and listAuditLog (14
-    operations). The live log stream comes in M4.
+    operations). Version 1.3.0 of milestone M4 adds streamJobLog, the live
+    log stream (15 operations).
 
     A platform token (githubRoleBasedAccessControl) can call only the
-    scoped operations (getJobDetail, cancelJob, getPostRunRepositoryInfo),
-    and only with rbac.enabled true (Spec 8.4). The identity lookup of a
+    scoped operations (getJobDetail, cancelJob, streamJobLog,
+    getPostRunRepositoryInfo), and only with rbac.enabled true (Spec 8.4). The identity lookup of a
     platform token comes first, in the authentication step of each
     operation with authentication: if the platform does not answer it, the
     operation answers 503 with plumblineCode rbac-unavailable and
@@ -51,7 +52,7 @@ info:
     LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
     OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
     WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-  version: 1.2.0
+  version: 1.3.0
 servers:
   - url: /
 security:
@@ -176,6 +177,84 @@ paths:
           $ref: '#/components/responses/InternalServerError'
         '503':
           $ref: '#/components/responses/RBACUnavailable'
+  /plumbline/v1/jobs/{jobId}/log/stream:
+    get:
+      operationId: streamJobLog
+      summary: The live log of a job as server-sent events
+      security:
+        - serverApiSecret: []
+        - plumblineApiKey: []
+        - githubRoleBasedAccessControl: []
+      description: |
+        The stdout chunks of the job as text/event-stream (Spec 7.4). The
+        server reads new chunks each 1 s and sends one event log for each
+        JSON line (a JSON object, the form of each CLI log line), with the
+        id <chunk seq>:<line number in the chunk>. The chunk seq counts
+        across the attempts of the job; the line number starts at 0 and
+        counts each line of the chunk, also a line that is not JSON and thus
+        has no event. A carriage return inside a JSON line splits its data
+        into several data fields; the client joins them with a line feed,
+        which is the same JSON. A client that connects again sends
+        Last-Event-ID; the stream continues after that line, and an id after
+        the stored chunks waits for these lines. Without it, the stream
+        starts at the first line. A comment ": keep-alive" goes out each
+        15 s. When the job ends, the server reads the chunks one more time,
+        sends the event end with the jobId and the EE status of the job, and
+        closes the stream; a job that ended before the connection gets the
+        stored lines after the position, then end. A pending job gets
+        keep-alive comments until its first chunk.
+
+        The server closes each stream 4 minutes after its start, also while
+        lines arrive, and at the start of the drain of the replica. The close
+        sends no event (no end); the client then connects again with
+        Last-Event-ID. A stream that starts in the
+        drain gets 200 and ends at once. The stream sends no retry field.
+        HEAD gets 200 with the headers of the stream and no body, and reads
+        no chunk.
+
+        The checks before the stream: a jobId that is not a UUID gets 400
+        invalid-parameter; a job that does not exist gets 404 job-not-found;
+        the caller needs repo:read or org:write on the repository of the job
+        (else 403); a Last-Event-ID of another form gets 400
+        invalid-parameter. A stream above the cap of the replica (50 streams
+        of /plumbline/v1 and /ui together) gets 503 with plumblineCode
+        too-many-streams and Retry-After: 10 before the stream starts.
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+        - $ref: '#/components/parameters/LastEventID'
+      responses:
+        '200':
+          description: The stream
+          headers:
+            Plumbline-Version:
+              $ref: '#/components/headers/PlumblineVersion'
+            Plumbline-Request-Id:
+              $ref: '#/components/headers/PlumblineRequestId'
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              examples:
+                stream:
+                  value: |
+                    id: 17:4
+                    event: log
+                    data: {"level":30,"msg":"Repository started","repository":"coderpunch/h3xinfra","logContext":"fd6e1e01-9b8c-4cf2-826e-7cd91e33c2eb","time":"2026-11-28T10:12:05.002Z"}
+
+                    event: end
+                    data: {"jobId":"fd6e1e01-9b8c-4cf2-826e-7cd91e33c2eb","status":"success"}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/StreamUnavailable'
   /plumbline/v1/depot/stats:
     get:
       operationId: getDepotStats
@@ -685,6 +764,16 @@ components:
       required: true
       schema:
         $ref: '#/components/schemas/JobId'
+    LastEventID:
+      name: Last-Event-ID
+      in: header
+      required: false
+      description: |
+        The id of the last event that the client got, <chunk seq>:<line
+        number>. Another form gets 400 invalid-parameter.
+      schema:
+        type: string
+        pattern: '^[0-9]+:[0-9]+$'
     OrgRepo:
       name: orgRepo
       in: path
@@ -789,6 +878,20 @@ components:
         The platform did not answer the identity or the permission lookup
         of a platform token (rbac-unavailable). The header Retry-After has
         the seconds to wait.
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    StreamUnavailable:
+      description: |
+        The platform did not answer the identity or the permission lookup
+        of a platform token (rbac-unavailable), or the replica serves the
+        maximum number of live log streams (too-many-streams). The header
+        Retry-After has the seconds to wait.
       headers:
         Retry-After:
           schema:

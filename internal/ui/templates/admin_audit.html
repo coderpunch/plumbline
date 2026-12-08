@@ -1,0 +1,23 @@
+{{define "main"}}<h1>Audit</h1>
+<form method="get" action="/ui/admin/audit" data-testid="audit-filter">
+<label for="audit-actor">Actor</label> <input id="audit-actor" name="actor" value="{{.Data.Actor}}" maxlength="512">
+<label for="audit-action">Action</label> <input id="audit-action" name="action" value="{{.Data.Action}}" maxlength="128">
+<label for="audit-from">From (RFC 3339)</label> <input id="audit-from" name="from" value="{{.Data.From}}" maxlength="64">
+<label for="audit-to">To</label> <input id="audit-to" name="to" value="{{.Data.To}}" maxlength="64">
+<button type="submit" class="secondary">Filter</button>
+</form>
+<table data-testid="audit-table">
+<thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Result</th><th>Details</th></tr></thead>
+<tbody>
+{{range .Data.Rows}}<tr data-testid="audit-row">
+<td><time datetime="{{utc .At}}">{{utc .At}}</time></td>
+<td><code>{{.Actor}}</code> <span class="muted">{{.ActorKind}}</span></td>
+<td>{{.Action}}</td>
+<td>{{with .Target}}<code>{{.}}</code>{{else}}—{{end}}</td>
+<td class="status-{{.Result}}">{{.Result}}</td>
+<td><code data-testid="audit-details">{{.Details}}</code></td>
+</tr>
+{{else}}<tr><td colspan="6" class="muted" data-testid="empty">No audit row.</td></tr>
+{{end}}</tbody>
+</table>
+<p class="pager" data-testid="pager">{{with .Data.Pager.First}}<a href="{{.}}" data-testid="page-first">First</a>{{end}}{{with .Data.Pager.Next}}<a href="{{.}}" data-testid="page-next">Next</a>{{end}}</p>{{end}}

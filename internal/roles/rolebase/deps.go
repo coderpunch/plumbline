@@ -122,7 +122,7 @@ func (d *Deps) Defaults() error {
 		d.Addr = func(_ string, port int) string { return ":" + strconv.Itoa(port) }
 	}
 	if d.HTTPClient == nil {
-		c, err := server.HTTPClient(d.Config.Process.ClientHTTPS)
+		c, err := server.HTTPClient(d.Config.Process.ClientHTTPS, d.Log)
 		if err != nil {
 			return err
 		}

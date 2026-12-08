@@ -24,6 +24,38 @@ Only the api Deployment mounts it (Spec 3.5.2, FR-RPT-016). */}}
 {{- if and (eq (toString ($logStore.type | default "postgres")) "s3") (not $vals.secretMounts.s3) }}
 {{- fail "config.logStore.type s3 needs api.secretMounts.s3: the Secret with the keys access-key-id and secret-access-key (Spec 10.9.4)" }}
 {{- end }}
+{{- /* Spec 10.9.4 (ADR-038): with an inline configuration and a
+sign-in mode, the render fails without the Secret mount of a UI file that
+stays at its default path (Spec 9.2), under the conditions of CHK-03 for
+the api role (internal/config/checks.go): api.secretMounts.apiSecrets when
+ui.sessionKeyFile or ui.encryptionKeyFile stays at its default path (each
+file on its own), oidcClientSecret for the mode oidc, githubOauth for the
+mode github and for ui.github.clientId with any mode (the account link,
+Spec 8.5, EE-180). An extraSecretMounts entry at the default directory
+counts as the mount. With config.existingConfigMap the chart cannot see the
+modes; the role refuses the start (CHK-03, CHK-11). */}}
+{{- $ui := ((.Values.config).ui) | default dict }}
+{{- $modes := $ui.signInModes | default list }}
+{{- if and $modes (not (.Values.config).existingConfigMap) }}
+{{- $extraDirs := list }}
+{{- range $vals.extraSecretMounts }}{{ $extraDirs = append $extraDirs (trimSuffix "/" .mountPath) }}{{ end }}
+{{- $uiDir := "/etc/plumbline/secrets/ui" }}
+{{- $sessionDefault := eq ($ui.sessionKeyFile | default (printf "%s/session-key" $uiDir)) (printf "%s/session-key" $uiDir) }}
+{{- $encDefault := eq ($ui.encryptionKeyFile | default (printf "%s/encryption-key" $uiDir)) (printf "%s/encryption-key" $uiDir) }}
+{{- if and (or $sessionDefault $encDefault) (not $vals.secretMounts.apiSecrets) (not (has $uiDir $extraDirs)) }}
+{{- fail "config.ui.signInModes needs api.secretMounts.apiSecrets: the Secret with the keys session-key and encryption-key at /etc/plumbline/secrets/ui/ (Spec 9.2, Spec 10.9.4)" }}
+{{- end }}
+{{- if and (has "oidc" $modes) (eq (($ui.oidc).clientSecretFile | default "/etc/plumbline/secrets/oidc/client-secret") "/etc/plumbline/secrets/oidc/client-secret") (not $vals.secretMounts.oidcClientSecret) (not (has "/etc/plumbline/secrets/oidc" $extraDirs)) }}
+{{- fail "the mode oidc in config.ui.signInModes needs api.secretMounts.oidcClientSecret: the Secret with the key client-secret (Spec 9.2, Spec 10.9.4)" }}
+{{- end }}
+{{- $ghLink := ($ui.github).clientId }}
+{{- if and (or (has "github" $modes) $ghLink) (eq (($ui.github).clientSecretFile | default "/etc/plumbline/secrets/github-oauth/client-secret") "/etc/plumbline/secrets/github-oauth/client-secret") (not $vals.secretMounts.githubOauth) (not (has "/etc/plumbline/secrets/github-oauth" $extraDirs)) }}
+{{- if has "github" $modes }}
+{{- fail "the mode github in config.ui.signInModes needs api.secretMounts.githubOauth: the Secret with the key client-secret (Spec 9.2, Spec 10.9.4)" }}
+{{- end }}
+{{- fail "config.ui.github.clientId (the GitHub account link) needs api.secretMounts.githubOauth: the Secret with the key client-secret (Spec 8.5, Spec 9.2, Spec 10.9.4)" }}
+{{- end }}
+{{- end }}
 {{- /* With config.existingConfigMap the chart cannot read logStore: a given
 api.logStoreClaim mounts at the default directory, and the operator keeps the
 replica rule of Spec 3.5. The api role checks at start that the directory of

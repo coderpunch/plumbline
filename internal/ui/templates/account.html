@@ -1,0 +1,25 @@
+{{define "main"}}<h1>Account</h1>
+{{if .Data.NoAccess}}<p class="error-box" data-testid="no-role">Your account has no role and no GitHub access. An administrator can map one of your groups to a role.</p>{{end}}
+<p data-testid="account-avatar">{{with .Data.Avatar.URL}}<img class="avatar" src="{{.}}" alt="">{{else}}<span class="initials">{{.Data.Avatar.Initials}}</span>{{end}}</p>
+<dl class="fields" data-testid="account">
+<dt>Subject</dt><dd data-testid="account-subject">{{.Data.Subject}}</dd>
+<dt>Name</dt><dd data-testid="account-name">{{.Data.DisplayName}}</dd>
+<dt>Sign-in mode</dt><dd data-testid="account-mode">{{.Data.Mode}}</dd>
+<dt>Role</dt><dd data-testid="account-role">{{with .Data.Role}}{{.}}{{else}}none{{end}}</dd>
+<dt>Groups</dt><dd data-testid="account-groups">{{range $i, $g := .Data.Groups}}{{if $i}}, {{end}}{{$g}}{{else}}none{{end}}</dd>
+<dt>Session ends</dt><dd><time datetime="{{utc .Data.ExpiresAt}}">{{utc .Data.ExpiresAt}}</time></dd>
+</dl>
+<h2>GitHub account</h2>
+{{if .Data.GitHubMode}}<p data-testid="github-user">Signed in with GitHub as {{.Data.PlatformLogin}}.</p>
+{{else if .Data.Linked}}<p data-testid="github-linked">Linked to the GitHub account {{.Data.PlatformLogin}}.</p>
+<form method="post" action="/ui/account/unlink" data-testid="unlink-form">
+<input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+<button type="submit" class="secondary" data-testid="unlink">Unlink GitHub account</button>
+</form>
+{{else if .Data.LinkURL}}<p><a class="button" href="{{.Data.LinkURL}}" data-testid="link-github">Link GitHub account</a></p>
+{{else}}<p class="muted" data-testid="github-not-linked">No GitHub account is linked.</p>{{end}}
+<h2>Sign out</h2>
+<form method="post" action="/ui/sign-out" data-testid="account-sign-out-form">
+<input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+<button type="submit" data-testid="account-sign-out">Sign out</button>
+</form>{{end}}
