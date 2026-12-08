@@ -80,6 +80,20 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
+      # go test runs the packages in parallel, and each database test makes
+      # its own database and pools. The default limit of 100 connections is
+      # too low for that (SQLSTATE 53300), so the job raises it.
+      - name: Raise the connection limit of the PostgreSQL service
+        run: |
+          set -euo pipefail
+          id="${{ job.services.postgres.id }}"
+          docker exec "$id" psql -U postgres -c "ALTER SYSTEM SET max_connections = 400"
+          docker restart "$id"
+          for _ in $(seq 1 60); do
+            if docker exec "$id" pg_isready -U postgres >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          test "$(docker exec "$id" psql -U postgres -Atc 'SHOW max_connections')" = 400
       - name: Install helm (the chart tests of charts/ need it)
         run: |
           set -euo pipefail

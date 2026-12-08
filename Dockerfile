@@ -39,7 +39,8 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
 
 # --- test stage: `docker build --target test .` (prototype:Dockerfile:L23-L25) ---
 # gofmt, go vet and go test -race. The tests read the specification, the Mend
-# files, the job wrapper and the charts, so the stage copies them too. The
+# files, the job wrapper, the charts and the CI workflow (the pinned test
+# images of Section 13.1.2), so the stage copies them too. The
 # database tests and the chart tests skip here (no database, no helm, no CI
 # variable); the CI workflow runs them.
 FROM build AS test
@@ -49,6 +50,8 @@ COPY third_party ./third_party
 COPY images ./images
 # The file schema of Spec 9.8, checked against the Go types by charts/schema_test.go.
 COPY config.schema.json ./
+# internal/logstore/s3test reads the S3 test image pin of the CI workflow.
+COPY .github/workflows/ci.yml ./.github/workflows/ci.yml
 RUN test -z "$(gofmt -l api cmd internal charts)" \
     && go vet ./... \
     && CGO_ENABLED=1 go test -race ./...
