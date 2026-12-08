@@ -13,6 +13,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/audit"
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/restapi"
 	"github.com/coderpunch/plumbline/internal/restapi/auth"
 	fakeoidc "github.com/coderpunch/plumbline/internal/testfake/oidc"
 	"github.com/coderpunch/plumbline/internal/uiauth"
@@ -97,7 +98,13 @@ func (e *env) authorize(t *testing.T, u *url.URL) url.Values {
 }
 
 func (e *env) callback(q url.Values, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	return e.callbackCtx(q, func(ctx context.Context) context.Context { return ctx }, cookies...)
+}
+
+// callbackCtx is callback with the request context of wrap.
+func (e *env) callbackCtx(q url.Values, wrap func(context.Context) context.Context, cookies ...*http.Cookie) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodGet, CallbackPath+"?"+q.Encode(), nil)
+	r = r.WithContext(wrap(r.Context()))
 	for _, c := range cookies {
 		if c != nil {
 			r.AddCookie(&http.Cookie{Name: c.Name, Value: c.Value})
@@ -430,5 +437,71 @@ func TestCallbackTokenEndpointHangs(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the callback waits for a token endpoint that does not answer")
+	}
+}
+
+// Spec 7.1 (a page has the write deadline of 30 s for the full response),
+// Spec 8.1 and Spec 8.5 (an issuer that does not answer is a fault: the 503
+// page, no audit row, no count), Spec 8.4 "Caches" (the lookup budget of a
+// request ends 25 s after its start, 5 s before the write deadline) and M4
+// round 5 (M4R5-SI-1, M4R5-SEC-1): every issuer call of the callback, also
+// the discovery and the key fetch of the ID token check, ends at the
+// earlier of the callback budget and the end of the lookup budget of the
+// request. A session check of the Middleware that used most of the budget
+// (a slow GET /user for a linked token) then still leaves the page inside
+// the write deadline.
+func TestCallbackRequestBudget(t *testing.T) {
+	const left = 400 * time.Millisecond // of the request budget at the callback
+	budget := func(ctx context.Context) context.Context {
+		return restapi.WithLookupBudget(ctx, time.Now().Add(-restapi.AuthDeadline+left))
+	}
+	none := func(ctx context.Context) context.Context { return ctx }
+	for _, tc := range []struct {
+		name        string
+		hang        string // the issuer path that does not answer
+		otherCopy   bool   // the callback runs on a replica without the discovery
+		wrap        func(context.Context) context.Context
+		callTimeout time.Duration
+	}{
+		{"JWKS hangs, the budget ends", fakeoidc.EndpointJWKS, false, budget, 0},
+		{"token endpoint hangs, the budget ends", fakeoidc.EndpointToken, false, budget, 0},
+		{"discovery hangs on another replica, the budget ends", fakeoidc.EndpointDiscovery, true, budget, 0},
+		{"JWKS hangs, the callback budget ends", fakeoidc.EndpointJWKS, false, none, left},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, fakeoidc.Config{})
+			u, ac := e.start(t, "/ui/")
+			q := e.authorize(t, u)
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			hc := *e.p.Client()
+			hc.Transport = hangTransport{base: e.p.Client().Transport, suffix: tc.hang, release: release}
+			m := New(Options{Config: e.m.o.Config, ClientSecret: e.m.o.ClientSecret, Store: e.store, Keys: e.keys,
+				HTTPClient: &hc, Now: func() time.Time { return e.now }, CallTimeout: tc.callTimeout})
+			if !tc.otherCopy {
+				// This replica ran the start: its discovery works.
+				if _, err := m.disc.Metadata(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.m = m
+			done := make(chan *httptest.ResponseRecorder, 1)
+			began := time.Now()
+			go func() { done <- e.callbackCtx(q, tc.wrap, ac) }()
+			select {
+			case rec := <-done:
+				if rec.Code != http.StatusServiceUnavailable || cookieOf(rec, uiauth.CookieSession) != nil {
+					t.Fatalf("status %d", rec.Code)
+				}
+				if len(e.store.Audit) != 0 || e.result != "" {
+					t.Fatalf("audit %+v, count result %q", e.store.Audit, e.result)
+				}
+				if took := time.Since(began); took > left+2*time.Second {
+					t.Fatalf("the callback took %v", took)
+				}
+			case <-time.After(left + 4*time.Second):
+				t.Fatal("the callback waits for the issuer after the end of its budget")
+			}
+		})
 	}
 }

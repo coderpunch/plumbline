@@ -8,6 +8,7 @@ package oidcmode
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/apierr"
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/restapi"
 	"github.com/coderpunch/plumbline/internal/restapi/auth"
 	"github.com/coderpunch/plumbline/internal/uiauth"
 	"github.com/coderpunch/plumbline/internal/uiauth/oidcdisc"
@@ -61,7 +63,7 @@ type Options struct {
 	ErrorPage ErrorPage
 	Log       *slog.Logger     // nil: slog.Default()
 	Now       func() time.Time // nil: time.Now
-	// CallTimeout bounds the code exchange of a callback; 0:
+	// CallTimeout bounds the issuer calls of a callback; 0:
 	// uiauth.CallbackTimeout. Tests shorten it.
 	CallTimeout time.Duration
 }
@@ -166,10 +168,20 @@ func (m *OIDC) Start(w http.ResponseWriter, r *http.Request) {
 func (m *OIDC) Callback(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	now := m.o.Now()
-	// Spec 7.1, Spec 8.7: the code exchange ends within the callback
-	// budget from the start of the callback, so that the denied row and
-	// the error page come before the write deadline of the page.
-	callCtx, cancel := context.WithTimeout(ctx, m.callTimeout)
+	// Spec 7.1, Spec 8.7: the calls to the issuer (the discovery, the code
+	// exchange and a key fetch of the ID token check) end within the
+	// callback budget from the start of the callback, and at the latest at
+	// the end of the lookup budget of the request (25 s after its start),
+	// so that the row and the page come before the write deadline of 30 s
+	// also after a slow session check of the Middleware.
+	//
+	// Design choice (M4 round 5, M4R5-SI-1): the issuer calls are no
+	// platform lookups of Spec 8.4, but they share the end of that budget
+	// (restapi.LookupContext), which keeps 5 s for the database writes
+	// and the page.
+	lctx, cancelBudget := restapi.LookupContext(ctx)
+	defer cancelBudget()
+	callCtx, cancel := context.WithTimeout(lctx, m.callTimeout)
 	defer cancel()
 	uiauth.ClearAuthCookie(w)
 	raw, ok := uiauth.AuthCookie(r)
@@ -191,12 +203,19 @@ func (m *OIDC) Callback(w http.ResponseWriter, r *http.Request) {
 		m.deny(w, r, CauseIdPError, "")
 		return
 	}
-	meta, err := m.disc.Metadata(ctx)
+	meta, err := m.disc.Metadata(callCtx)
 	if err != nil {
 		m.fault(w, r, err)
 		return
 	}
 	tok, err := m.oauth(meta).Exchange(m.clientContext(callCtx), q.Get("code"), oauth2.VerifierOption(st.Verifier))
+	if err != nil && restapi.BudgetEnded(ctx, lctx) {
+		// The request spent its budget before the issuer answered (a slow
+		// session check came first): a fault, not a refusal of the issuer
+		// (Spec 8.1), so no denied row and no count.
+		m.fault(w, r, fmt.Errorf("the code exchange: %s", exchangeError(err)))
+		return
+	}
 	if err != nil {
 		m.o.Log.Info("the OIDC code exchange failed", "error", exchangeError(err))
 		m.deny(w, r, CauseExchange, "")
@@ -209,7 +228,7 @@ func (m *OIDC) Callback(w http.ResponseWriter, r *http.Request) {
 	}
 	// Spec 8.5 step 4: the algorithms of the discovery document, else
 	// RS256; no clock skew in the mode oidc.
-	idt, err := m.disc.Verify(ctx, rawID, gooidc.Config{ClientID: m.cfg.ClientID, SupportedSigningAlgs: meta.Algs, SkipExpiryCheck: true})
+	idt, err := m.disc.Verify(callCtx, rawID, gooidc.Config{ClientID: m.cfg.ClientID, SupportedSigningAlgs: meta.Algs, SkipExpiryCheck: true})
 	if err != nil {
 		if oidcdisc.IsFault(err) {
 			m.fault(w, r, err)

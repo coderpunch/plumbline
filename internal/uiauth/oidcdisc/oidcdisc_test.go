@@ -266,3 +266,80 @@ func TestClientHTTPS(t *testing.T) {
 		t.Fatalf("with the client of the options: %v", err)
 	}
 }
+
+// gateTransport holds each request whose path is path until release is
+// closed (an issuer that answers late), then sends it to base.
+type gateTransport struct {
+	base    http.RoundTripper
+	path    string
+	release chan struct{}
+}
+
+func (g gateTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == g.path {
+		select {
+		case <-g.release:
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+	}
+	return g.base.RoundTrip(r)
+}
+
+func gatedDisc(t *testing.T, p *fakeoidc.Provider, path string) (*Discovery, func()) {
+	t.Helper()
+	release := make(chan struct{})
+	var once sync.Once
+	open := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(open)
+	hc := *p.Client()
+	hc.Transport = gateTransport{base: p.Client().Transport, path: path, release: release}
+	return New(Options{Issuer: p.Issuer(), HTTPClient: &hc}), open
+}
+
+// Spec 7.1 (a page has the write deadline of 30 s for the full response),
+// Spec 8.1 (an issuer that Plumbline cannot reach is a fault: the 503
+// page) and M4 round 5 (M4R5-SI-1, M4R5-SEC-1): a caller stops waiting
+// for the discovery or the key fetch at the deadline of its own context
+// and gets a *FaultError in time. The shared call keeps its own bound
+// (fetchTimeout) and is not a failure of the issuer: its result serves the
+// next caller, without a new call and without a backoff.
+func TestCallerDeadline(t *testing.T) {
+	p := fakeoidc.Start(t, fakeoidc.Config{})
+	raw, _ := p.Mint(fakeoidc.Claims{"sub": "s"}, fakeoidc.MintOptions{})
+	for _, path := range []string{fakeoidc.EndpointDiscovery, fakeoidc.EndpointJWKS} {
+		t.Run(path, func(t *testing.T) {
+			d, open := gatedDisc(t, p, path)
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			began := time.Now()
+			_, err := d.Verify(ctx, raw, cfg)
+			if !IsFault(err) {
+				t.Fatalf("a caller whose deadline ended: %v", err)
+			}
+			if took := time.Since(began); took > 2*time.Second {
+				t.Fatalf("the caller waited %v after its deadline", took)
+			}
+			before := count(p, path)
+			open()
+			// The detached call ends and its result is kept: the next caller
+			// verifies without a backoff and without a second call.
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				_, err = d.Verify(context.Background(), raw, cfg)
+				if err == nil || time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if err != nil {
+				t.Fatalf("after the issuer answered: %v", err)
+			}
+			// The held call reaches the issuer only at the release: one
+			// call, none after it.
+			if n := count(p, path); n != before+1 {
+				t.Fatalf("calls of %s: %d after the release, %d before", path, n, before)
+			}
+		})
+	}
+}

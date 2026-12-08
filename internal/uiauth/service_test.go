@@ -565,6 +565,72 @@ func TestTokenRefused(t *testing.T) {
 	}
 }
 
+// Spec 8.5 mode github ("If GitHub answers 401 for the stored token at an
+// RBAC call, Plumbline deletes the github session, writes session.sign-out
+// with cause: token-refused (Section 8.3) and redirects to the sign-in
+// page"), Spec 8.5 Sign-out (303 to /ui/sign-in) and M4 round 5
+// (M4R5-SI-2): when the session check of the Middleware finds the refusal,
+// an unsafe request (sign-out, an action) gets the same 303 to the sign-in
+// page as a page request, with the default return path (Spec 8.7), not the
+// 403 page of a request without a session. It counts invalid (Spec 8.1)
+// and never reaches the handler. A GET that is no page request keeps 401.
+// A stored token that no key line decrypts ends the session the same way
+// (Spec 8.5).
+func TestTokenRefusedUnsafe(t *testing.T) {
+	want := "/ui/sign-in?return=" + url.QueryEscape(uiauth.DefaultReturn)
+	for _, tc := range []struct {
+		name, method, target string
+		hdr                  map[string]string
+		decrypt              bool // the token does not decrypt (else GitHub refuses it)
+		code                 int
+		cause                string
+	}{
+		{"sign-out", "POST", "/ui/sign-out", nil, false, 303, "token-refused"},
+		{"run job", "POST", "/ui/repos/acme%2Fx/-/jobs/run", nil, false, 303, "token-refused"},
+		{"delete with header", "DELETE", "/ui/admin/keys/k1", map[string]string{"X-CSRF-Token": "x"}, false, 303, "token-refused"},
+		{"sign-out, token does not decrypt", "POST", "/ui/sign-out", nil, true, 303, "token-decrypt"},
+		{"non-page GET", "GET", "/ui/orgs/acme", nil, false, 401, "token-refused"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts []envOpt
+			if tc.decrypt {
+				opts = append(opts, func(e *env, o *uiauth.Options) { o.Store = undecryptable{e.store} })
+			}
+			e := newEnv(t, []string{"oidc", "github"}, opts...)
+			revoked := octo
+			revoked.Revoked = true
+			e.gh.SetUser(revoked)
+			gc := e.session("github", "github:11", nil, &uiauth.PlatformTokenData{Token: octo.Token, UserID: octo.ID, Login: octo.Login})
+			body := ""
+			if tc.method == "POST" {
+				body = "_csrf=x"
+			}
+			rec, sn := e.do(req(tc.method, tc.target, gc, tc.hdr, body))
+			if rec.Code != tc.code || sn.called {
+				t.Fatalf("%d %v, handler called %v", rec.Code, rec.Header(), sn.called)
+			}
+			if tc.code == 303 && rec.Header().Get("Location") != want {
+				t.Fatalf("Location %q", rec.Header().Get("Location"))
+			}
+			if !strings.Contains(rec.Header().Get("Set-Cookie"), "Max-Age=0") {
+				t.Fatalf("the session cookie stays: %v", rec.Header())
+			}
+			var outs []audit.Row
+			for _, row := range e.store.Audit {
+				if row.Action == audit.ActionSessionSignOut {
+					outs = append(outs, row)
+				}
+			}
+			if len(outs) != 1 || outs[0].Details["cause"] != tc.cause {
+				t.Fatalf("sign-out rows %+v", outs)
+			}
+			if counter(t, e.reg, "invalid") != 1 || counter(t, e.reg, "ok") != 0 {
+				t.Fatalf("invalid %v ok %v", counter(t, e.reg, "invalid"), counter(t, e.reg, "ok"))
+			}
+		})
+	}
+}
+
 // Spec 8.5 mode gateway (ST-05 at the unit level for the session part;
 // M4 critic C-11, Q-30): no or an invalid token gives the 401 page, the
 // metric invalid and no audit row and no cookie; a fault of the issuer

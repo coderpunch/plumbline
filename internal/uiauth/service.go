@@ -51,15 +51,21 @@ const (
 const IssuerRetryAfter = 30 * time.Second
 
 // CallbackTimeout bounds the calls of a callback of the modes oidc and
-// github to the identity provider that have no bound of their own: the
-// code exchange and, in the mode github, GET /user. It counts from the
-// start of the callback.
+// github to the identity provider: in the mode oidc the discovery, the
+// code exchange and a key fetch of the ID token check together, in the
+// mode github the code exchange and GET /user together. It counts from
+// the start of the callback.
 //
-// Design choice (M4 review round 4): 10 s, the bound of one discovery or
-// JWKS call of oidcdisc. A token endpoint that accepts the connection and
-// does not answer then ends in the denied row and the error page with its
-// error ID (Spec 8.7) well inside the 30 s write deadline of a page (Spec
-// 7.1), also with one JWKS fetch after the exchange.
+// Design choice (M4 review rounds 4 and 5): 10 s, the bound of one
+// discovery or JWKS call of oidcdisc. The Middleware runs the session
+// check before a callback, and its identity lookup of a linked token can
+// take up to rbac.CallTimeout (10 s) first. So the mode oidc also ends its
+// issuer calls at the end of the lookup budget of the request
+// (restapi.LookupContext, 25 s after its start), and a caller stops
+// waiting for a shared discovery or JWKS call at that end. The denied row
+// or the 503 page with its error ID (Spec 8.7) then comes before the 30 s
+// write deadline of a page (Spec 7.1). The mode github needs no more: the
+// session check and its callback calls end within 20 s.
 const CallbackTimeout = 10 * time.Second
 
 // maxBody is the body limit of a UI request (Spec 7.1, Spec 8.7: 1 MiB;
@@ -290,6 +296,9 @@ func (s *Service) serveCallback(next http.Handler, w http.ResponseWriter, r *htt
 // so the UI uses Middleware.
 func (s *Service) AuthenticateUI(ctx context.Context, r *http.Request) (*auth.Principal, *auth.Session, error) {
 	a, err := s.authenticate(nil, r.WithContext(ctx))
+	if errors.Is(err, errSessionEnded) {
+		return nil, nil, auth.ErrUnauthenticated
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -299,9 +308,16 @@ func (s *Service) AuthenticateUI(ctx context.Context, r *http.Request) (*auth.Pr
 	return a.p, a.s, nil
 }
 
+// errSessionEnded is the result of the session check when Plumbline
+// ended a valid session itself: GitHub refused the stored token of a
+// github session, or no key line decrypts it (Spec 8.5). The session row
+// and the cookie are gone, and the sign-out row is written.
+var errSessionEnded = errors.New("uiauth: Plumbline ended the session")
+
 // authenticate checks the credential of r (Spec 8.5). A nil result
-// without an error is no valid credential. w gets the cookie changes; it
-// is nil for AuthenticateUI.
+// without an error is no valid credential; errSessionEnded is a session
+// that the check ended. w gets the cookie changes; it is nil for
+// AuthenticateUI.
 func (s *Service) authenticate(w http.ResponseWriter, r *http.Request) (*reqAuth, error) {
 	if s.gatewayMode() {
 		return s.authGateway(w, r)
@@ -415,11 +431,11 @@ func (s *Service) authGateway(w http.ResponseWriter, r *http.Request) (*reqAuth,
 // The stored token is checked first: a value that no key line decrypts is
 // removed (cause token-decrypt), a token that GitHub refused (the refused
 // token cache of the rbac package, Spec 8.4) is removed (cause
-// token-refused). A github session then ends; a link ends and the request
-// continues with the role grants (Spec 8.5). A token whose expiry passed
-// is not used (the link ends at the expiry of the user token, Spec 8.5):
-// the Session of the request then shows no link, so the Account page
-// offers the link again.
+// token-refused). A github session then ends (errSessionEnded); a link
+// ends and the request continues with the role grants (Spec 8.5). A token
+// whose expiry passed is not used (the link ends at the expiry of the
+// user token, Spec 8.5): the Session of the request then shows no link,
+// so the Account page offers the link again.
 //
 // Design choice: an expired link token stays in the row without an audit
 // row until unlink, a new link or the end of the session; Spec 8.3 lists
@@ -479,7 +495,7 @@ func (s *Service) principal(w http.ResponseWriter, r *http.Request, cookie strin
 			}
 			if ended {
 				clearCookie(w)
-				return nil, nil
+				return nil, errSessionEnded
 			}
 		}
 	}
@@ -644,7 +660,9 @@ func (s *Service) fault(w http.ResponseWriter, r *http.Request, err error) {
 //     github, the sign-in paths: mode gateway answers the 401 page; the
 //     modes oidc and github answer 303 to the sign-in page for a GET or
 //     HEAD that accepts text/html, 401 for another GET or HEAD, and 403 for
-//     an unsafe method;
+//     an unsafe method without a session; an unsafe method whose session
+//     the check ended (the stored GitHub token refused, Spec 8.5) gets 303
+//     to the sign-in page;
 //  6. the CSRF token of X-CSRF-Token or of the form field _csrf (body up
 //     to 1 MiB, else the 400 page) on each unsafe method: 403.
 //
@@ -675,7 +693,8 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 		// the request is the credential that counts.
 		callback := optional && !unsafe && slices.Contains(callbackPaths, r.URL.Path)
 		a, err := s.authenticate(w, r)
-		if err != nil {
+		ended := errors.Is(err, errSessionEnded)
+		if err != nil && !ended {
 			s.fault(w, r, err)
 			return
 		}
@@ -690,6 +709,18 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 				// for each method; the Gateway signs the user in again.
 				s.count("invalid")
 				s.o.ErrorPage(w, r, http.StatusUnauthorized)
+			case unsafe && ended:
+				// Spec 8.5 mode github: GitHub refused the stored token, so
+				// Plumbline ended the session and redirects to the sign-in
+				// page, as TokenRefused does for a refusal at a service
+				// call; also a sign-out ends there (Spec 8.5 Sign-out).
+				// The return path is the default one (Spec 8.7). M4 round 5
+				// M4R5-SI-2.
+				//
+				// Design choice: a token that no key line decrypts ends
+				// the session the same way (Spec 8.5 names no answer).
+				s.count("invalid")
+				http.Redirect(w, r, s.signInURL(r), http.StatusSeeOther)
 			case unsafe:
 				s.count("invalid")
 				s.o.ErrorPage(w, r, http.StatusForbidden)
@@ -900,7 +931,8 @@ func Handle(s *auth.Session) string { return base64.RawURLEncoding.EncodeToStrin
 // session.delete row; a handle without a row gives ErrNoSession (the 404
 // page) and a failed row with the target NULL; else the row goes with an
 // ok row (Spec 8.3, ADR-038). An authorizer that did not decide (GitHub did
-// not answer) writes no row (Spec 8.3).
+// not answer, or the lookup budget of the request ended, Spec 8.4) writes
+// no row (Spec 8.3).
 func (s *Service) DeleteSession(ctx context.Context, p *auth.Principal, handle string) error {
 	id, err := base64.RawURLEncoding.Strict().DecodeString(handle)
 	if err != nil {
@@ -908,11 +940,18 @@ func (s *Service) DeleteSession(ctx context.Context, p *auth.Principal, handle s
 	}
 	allowed := p != nil && p.System
 	if allowed && s.o.Authorizer != nil {
-		err := s.o.Authorizer.Check(ctx, p, auth.Requirement{System: true})
+		// Spec 8.4 "Caches": the System check (GET /user for a mode-github
+		// principal) shares the lookup budget of the request; a lookup that
+		// the budget ends is no decision (M4 round 5 M4R5-UI-1).
+		lctx, cancel := restapi.LookupContext(ctx)
+		defer cancel()
+		err := s.o.Authorizer.Check(lctx, p, auth.Requirement{System: true})
 		var ue *auth.UnavailableError
 		switch {
 		case errors.As(err, &ue), errors.Is(err, auth.ErrUnauthenticated):
 			return err
+		case err != nil && !errors.Is(err, auth.ErrForbidden) && restapi.BudgetEnded(ctx, lctx):
+			return &auth.UnavailableError{RetryAfter: auth.DefaultRetryAfter}
 		case err != nil:
 			allowed = false
 		}

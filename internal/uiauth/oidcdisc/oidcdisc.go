@@ -166,10 +166,64 @@ func (d *Discovery) Cached() (*Metadata, bool) {
 	return d.meta, d.meta != nil
 }
 
+// errStopped is the cause of a FaultError when the caller stopped waiting
+// for a call to the issuer at the end of its own context.
+var errStopped = errors.New("the caller stopped waiting for the issuer")
+
+// await runs fn on ctx without its cancellation and deadline, and waits
+// for its result until ctx ends. A caller whose context ends gets the
+// error errStopped at once; fn goes on with its own bound (fetchTimeout)
+// and keeps its result for the next caller.
+//
+// Design choice (M4 round 5, M4R5-SI-1): the deadline of a UI request
+// (Spec 7.1: the full response within 30 s) bounds the wait of its
+// caller, not the shared call. A call that one short deadline ended would
+// count as a failure of the issuer: the backoff, and in the refetch
+// interval a fault for every other caller, though the issuer answers.
+func await[T any](ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
+	if ctx.Done() == nil {
+		return fn(ctx)
+	}
+	type result struct {
+		v   T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		v, err := fn(context.WithoutCancel(ctx))
+		ch <- result{v, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.v, r.err
+	case <-ctx.Done():
+		select {
+		case r := <-ch:
+			return r.v, r.err
+		default:
+		}
+		var zero T
+		return zero, fmt.Errorf("%w: %w", errStopped, context.Cause(ctx))
+	}
+}
+
 // Metadata returns the discovery result. It runs the discovery at the
 // first need; after a failure it answers a *FaultError without a call
-// until the backoff ends.
+// until the backoff ends. A caller whose ctx ends before the discovery
+// answers gets a *FaultError at once (await).
 func (d *Discovery) Metadata(ctx context.Context) (*Metadata, error) {
+	if m, ok := d.Cached(); ok {
+		return m, nil
+	}
+	m, err := await(ctx, d.metadata)
+	if err != nil && !IsFault(err) {
+		return nil, &FaultError{Issuer: d.o.Issuer, Err: err}
+	}
+	return m, err
+}
+
+// metadata is Metadata without the wait bound of the caller.
+func (d *Discovery) metadata(ctx context.Context) (*Metadata, error) {
 	if m, ok := d.Cached(); ok {
 		return m, nil
 	}
@@ -203,9 +257,10 @@ func (d *Discovery) Metadata(ctx context.Context) (*Metadata, error) {
 }
 
 // clientContext is ctx with the HTTP client of the options and the fetch
-// timeout. The cancellation of the caller does not apply: other callers
-// wait for the same call, and a client that went away must not count as a
-// failure of the issuer.
+// timeout. The cancellation and the deadline of the caller do not apply:
+// other callers wait for the same call, and a client that went away must
+// not count as a failure of the issuer. The caller waits only until its
+// own context ends (await).
 func (d *Discovery) clientContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
 	return gooidc.ClientContext(ctx, d.o.HTTPClient), cancel
@@ -335,7 +390,7 @@ func (k *keySet) VerifySignature(ctx context.Context, raw string) ([]byte, error
 		return nil, errors.New("oidcdisc: the token needs exactly one signature")
 	}
 	kid := jws.Signatures[0].Header.KeyID
-	keys, err := k.current(ctx)
+	keys, err := await(ctx, k.current)
 	if err != nil {
 		return nil, k.fault(ctx, err)
 	}
@@ -346,14 +401,14 @@ func (k *keySet) VerifySignature(ctx context.Context, raw string) ([]byte, error
 		// The key is known and the signature is wrong: no fetch.
 		return nil, errNoKey
 	}
-	keys, fetched, err := k.refetch(ctx)
+	re, err := await(ctx, k.refetch)
 	if err != nil {
 		return nil, k.fault(ctx, err)
 	}
-	if !fetched {
+	if !re.fetched {
 		return nil, errNoKey
 	}
-	if p, ok := verifyWith(jws, keys, kid); ok {
+	if p, ok := verifyWith(jws, re.keys, kid); ok {
 		return p, nil
 	}
 	return nil, errNoKey
@@ -437,11 +492,17 @@ func (k *keySet) current(ctx context.Context) ([]jose.JSONWebKey, error) {
 	return keys, nil
 }
 
+// refetched is the result of refetch.
+type refetched struct {
+	keys    []jose.JSONWebKey
+	fetched bool
+}
+
 // refetch fetches the key set again unless a fetch ran within the
 // interval. fetched is false when the interval forbids the fetch; err is
 // then the error of the last fetch (Spec 8.1). Callers that wait for a
 // running fetch use its result.
-func (k *keySet) refetch(ctx context.Context) (keys []jose.JSONWebKey, fetched bool, err error) {
+func (k *keySet) refetch(ctx context.Context) (refetched, error) {
 	k.mu.Lock()
 	gen := k.gen
 	k.mu.Unlock()
@@ -450,23 +511,23 @@ func (k *keySet) refetch(ctx context.Context) (keys []jose.JSONWebKey, fetched b
 	k.mu.Lock()
 	if k.gen != gen {
 		// Another caller fetched while this one waited.
-		keys, err = k.keys, k.lastErr
+		keys, err := k.keys, k.lastErr
 		k.mu.Unlock()
-		return keys, err == nil, err
+		return refetched{keys, err == nil}, err
 	}
 	if !k.triedAt.IsZero() && k.d.o.Now().Sub(k.triedAt) < RefetchInterval {
 		// Spec 8.1: when the last fetch failed, the key set that Plumbline
 		// cannot get stays a fault in the interval, not an invalid token.
-		keys, err = k.keys, k.lastErr
+		keys, err := k.keys, k.lastErr
 		k.mu.Unlock()
-		return keys, false, err
+		return refetched{keys, false}, err
 	}
 	k.mu.Unlock()
-	keys, err = k.fetch(ctx)
+	keys, err := k.fetch(ctx)
 	if err != nil {
-		return nil, false, err
+		return refetched{}, err
 	}
-	return keys, true, nil
+	return refetched{keys, true}, nil
 }
 
 // fetch fetches the key set; it needs k.fetchMu. A failed fetch keeps the
