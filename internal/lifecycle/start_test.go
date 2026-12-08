@@ -707,6 +707,9 @@ func TestLeaseMarginAfterConflictWait(t *testing.T) {
 // container end finalizes the job and revokes its job token at once.
 func TestStartPodChangeBeforeTrack(t *testing.T) {
 	h := newHarness(t, nil)
+	// The claim comes after the first adoption: a claimed row without a Pod
+	// that is not inside Start is a row of an old leader (Spec 5.10.6).
+	h.run()
 	cl := h.claim("app", 1)
 	h.q.setResult(cl.JobID, &queue.JobResultRow{JobID: cl.JobID, Attempt: 1, CLIStatus: "activated", CLIResult: "done", ReportPresent: true})
 	podsGVR := corev1.SchemeGroupVersion.WithResource("pods")
@@ -727,7 +730,6 @@ func TestStartPodChangeBeforeTrack(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	h.run()
 	if res := h.start(cl); res != dispatch.StartOK {
 		t.Fatalf("Start = %v", res)
 	}

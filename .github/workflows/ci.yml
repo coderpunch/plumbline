@@ -513,6 +513,12 @@ jobs:
         run: go vet -tags kind ./test/kind/...
       - name: Run the kind tests
         run: go test -tags kind -count=1 -timeout 60m -v ./test/kind/
+      - name: Run the live log browser test of the job page
+        # TestLiveLogBrowser (internal/ui) with the Playwright and Chromium
+        # of the step above; "required" makes a missing browser a failure.
+        env:
+          PLUMBLINE_BROWSER_TESTS: required
+        run: NODE_PATH="$GITHUB_WORKSPACE/test/kind/browser/node_modules" go test -count=1 -run '^TestLiveLogBrowser$' -v ./internal/ui/
       - name: Cluster state and logs on failure
         if: failure()
         run: |

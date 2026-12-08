@@ -153,5 +153,5 @@ job above keeps their license texts:
 | Module | Version | License | Used by |
 | --- | --- | --- | --- |
 | `github.com/coreos/go-oidc/v3` | v3.21.0 | Apache-2.0 | `internal/uiauth` (OIDC discovery and ID token checks of the sign-in modes `oidc` and `gateway`) |
-| `github.com/go-jose/go-jose/v4` | v4.1.9 | Apache-2.0 | `internal/uiauth` (the JWKS key set of the gateway mode; also a module of `go-oidc`) |
+| `github.com/go-jose/go-jose/v4` | v4.1.9 | Apache-2.0 (the subpackage `json`: BSD-3-Clause) | `internal/uiauth` (the JWKS key set of the gateway mode; also a module of `go-oidc`) |
 | `golang.org/x/oauth2` | v0.37.0 | BSD-3-Clause | `internal/uiauth` (code exchange and PKCE of the sign-in modes `oidc` and `github`) |

@@ -70,16 +70,22 @@ func (b browserLiveLog) Serve(w http.ResponseWriter, _ *http.Request, _ uuid.UUI
 // cap): in Chromium, livelog.js replaces the stored lines with the stream
 // once it is open and shows the final status at the event end; when the
 // stream cannot start, the stored lines stay and the page says that the
-// live log is not available, with the reload link. It needs node and the
-// pre-installed Playwright (the browser suites of KT-05 run the full UI on
-// kind); without them it is skipped.
+// live log is not available, with the reload link. It needs node and
+// Playwright with its Chromium (the browser suites of KT-05 run the full UI
+// on kind). Without them it is skipped, unless PLUMBLINE_BROWSER_TESTS is
+// "required": the job kind of the CI workflow sets it, with NODE_PATH at
+// the Playwright of test/kind/browser, so there a missing browser fails.
 func TestLiveLogBrowser(t *testing.T) {
+	skip := t.Skipf
+	if os.Getenv("PLUMBLINE_BROWSER_TESTS") == "required" {
+		skip = t.Fatalf
+	}
 	node, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("node is not in PATH")
+		skip("node is not in PATH")
 	}
 	if out, err := exec.Command(node, "-e", "require.resolve('playwright')").CombinedOutput(); err != nil {
-		t.Skipf("playwright is not installed for node: %s", strings.TrimSpace(string(out)))
+		skip("playwright is not installed for node: %s", strings.TrimSpace(string(out)))
 	}
 	script, err := filepath.Abs(filepath.Join("testdata", "livelog_browser.cjs"))
 	if err != nil {
@@ -103,6 +109,9 @@ func TestLiveLogBrowser(t *testing.T) {
 			var ee *exec.ExitError
 			switch {
 			case errors.As(err, &ee) && ee.ExitCode() == 3:
+				if os.Getenv("PLUMBLINE_BROWSER_TESTS") == "required" {
+					t.Fatalf("the browser did not start: %s", out)
+				}
 				t.Skipf("the browser did not start: %s", out)
 			case err != nil:
 				t.Fatalf("%s: %v\n%s", mode, err, out)

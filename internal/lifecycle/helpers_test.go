@@ -658,7 +658,10 @@ func (h *harness) run() {
 	go func() { h.runErr <- h.c.Run(ctx, h.f) }()
 	h.t.Cleanup(h.stop)
 	h.eventually("the term starts", func() bool { return h.c.currentTerm() != nil })
-	time.Sleep(50 * time.Millisecond) // the informers list
+	// The first adoption of the term ends a claimed row without a Pod that
+	// is not inside Start (Spec 5.10.6). It runs after the informers sync,
+	// so a test that starts a job waits for it.
+	h.waitAdopted()
 }
 
 func (h *harness) stop() {
