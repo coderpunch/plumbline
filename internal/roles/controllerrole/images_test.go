@@ -130,6 +130,22 @@ func TestRegistryImages(t *testing.T) {
 		t.Errorf("refusals are kept for retry: %v", ri.failed)
 	}
 
+	// Spec 5.3.2 step 6, Spec 3.2.14: the result of each pool for its
+	// pool_state row; the CLI version label of a usable image.
+	if res, ok := ri.ImageResult("default"); !ok || res != (dispatch.ImageResult{
+		Image: cfg.Pools[0].Image, RenovateVersion: "45.3.2", State: dispatch.ImageUsable}) {
+		t.Errorf("ImageResult(default) = %+v, %v", res, ok)
+	}
+	if res, ok := ri.ImageResult("protocol"); !ok || res.State != dispatch.ImageRefused || res.Image != cfg.Pools[2].Image {
+		t.Errorf("ImageResult(protocol) = %+v, %v", res, ok)
+	}
+	if res, ok := ri.ImageResult("missing"); !ok || res.State != dispatch.ImageRefused || res.RenovateVersion != "" {
+		t.Errorf("ImageResult(missing) = %+v, %v", res, ok)
+	}
+	if _, ok := ri.ImageResult("unknown"); ok {
+		t.Error("an unknown pool has a result")
+	}
+
 	// Step 5: the result of a digest is kept; no new read.
 	reg.mu.Lock()
 	before := reg.reads
@@ -152,6 +168,9 @@ func TestRegistryImages(t *testing.T) {
 	ri2.checkAll(context.Background(), false)
 	if ri2.Supported("p") || !ri2.failed["p"] {
 		t.Fatal("a failed read gave a result")
+	}
+	if _, ok := ri2.ImageResult("p"); ok {
+		t.Error("a failed read gave an image result")
 	}
 	reg.mu.Lock()
 	reg.fail = false

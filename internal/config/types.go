@@ -12,7 +12,8 @@ import (
 //	env:"NAME"         the environment name (Spec 9.2, Spec 9.3); absent for "—"
 //	enum:"a|b"         the allowed values; for a list, each item
 //	pattern:"re"       a regular expression that the value must match
-//	min:"v" max:"v"    a range for an int, a number or a duration
+//	min:"v" max:"v"    a range for an int, a number or a duration; for a
+//	                   quantity, a range of its Bytes value
 //	rangecheck:"CHK-n" the schema files carry min and max, but the check
 //	                   CHK-n reports a value out of range (one problem line)
 //	optional:"true"    the zero value means "not set" and skips the checks
@@ -440,10 +441,15 @@ type ForwardProxy struct {
 	Enabled bool `yaml:"enabled"`
 }
 
-// DepotState is `depot.state` (Spec 9.2, Spec 6.2).
+// DepotState is `depot.state` (Spec 9.2, Spec 6.2). MaxBytes is the cap of
+// PUT /job/v1/repo-cache that the API and the job both apply (Spec 7.5,
+// Spec 5.3: PLUMBLINE_CACHE_MAX_BYTES).
+//
+// Design choice: M2 review round 5; a cap of 0 bytes stops the load (min
+// 1), so neither side of the cap replaces the configured value.
 type DepotState struct {
 	Enabled        bool          `yaml:"enabled" env:"PLUMBLINE_DEPOT_STATE_ENABLED"`
-	MaxBytes       Quantity      `yaml:"maxBytes" env:"PLUMBLINE_DEPOT_STATE_MAX_BYTES"`
+	MaxBytes       Quantity      `yaml:"maxBytes" env:"PLUMBLINE_DEPOT_STATE_MAX_BYTES" min:"1"`
 	RestoreTimeout time.Duration `yaml:"restoreTimeout" env:"PLUMBLINE_DEPOT_STATE_RESTORE_TIMEOUT" min:"1ms"`
 	UploadAttempts int           `yaml:"uploadAttempts" env:"PLUMBLINE_DEPOT_STATE_UPLOAD_ATTEMPTS" min:"1"`
 }
@@ -522,10 +528,12 @@ type SizeClass struct {
 	NodeMaxMemoryMiB int      `yaml:"nodeMaxMemoryMiB" min:"1"`
 }
 
-// Uploads is `limits.uploads` (Spec 9.2, Spec 7.5).
+// Uploads is `limits.uploads` (Spec 9.2, Spec 7.5): the caps that the API
+// and the job both apply. As for depot.state.maxBytes, a cap of 0 bytes
+// stops the load (Design choice: M2 review round 5).
 type Uploads struct {
-	LogMaxBytes    Quantity `yaml:"logMaxBytes"`
-	ReportMaxBytes Quantity `yaml:"reportMaxBytes"`
+	LogMaxBytes    Quantity `yaml:"logMaxBytes" min:"1"`
+	ReportMaxBytes Quantity `yaml:"reportMaxBytes" min:"1"`
 }
 
 // DiskUsage is `limits.diskUsage` (Spec 9.2, EE-068).

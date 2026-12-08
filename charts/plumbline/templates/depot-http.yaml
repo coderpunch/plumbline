@@ -4,7 +4,10 @@ depot-http-headless (depot.http.replicaService, ADR-027). The headless
 Service publishes the addresses of replicas that are not ready, so the
 health check of the controller and the purge of plumbline-api reach each
 replica (Spec 6.6, Spec 10.1.4). It has no port metrics, so the
-ServiceMonitor makes no second target (Spec 10.5.2). */ -}}
+ServiceMonitor makes no second target (Spec 10.5.2). The cache volume
+mounts at depot.http.cacheDir (Spec 9.2); the render checks of the inline
+configuration are in plumbline.depotHttpChecks; the Pod grace follows
+server.shutdownGrace as for the api role (Spec 6.6, ADR-036). */ -}}
 {{- if .Values.depotHttp.enabled }}
 {{- $comp := "depotHttp" }}
 {{- $vals := .Values.depotHttp }}
@@ -62,6 +65,9 @@ spec:
     spec:
       serviceAccountName: {{ include "plumbline.fullname" (list $ $comp) }}
       automountServiceAccountToken: false
+      {{- /* Spec 6.6 (ADR-036): the drain of the api role, so the grace of
+      the api role (Spec 10.9.4). */}}
+      terminationGracePeriodSeconds: {{ include "plumbline.terminationGrace" (list $ $comp) }}
       {{- include "plumbline.podCommon" (list $ $comp) | nindent 6 }}
       {{- include "plumbline.spread" (list $ $comp) | nindent 6 }}
       {{- include "plumbline.podSecurityContext" . | nindent 6 }}
@@ -82,7 +88,7 @@ spec:
           volumeMounts:
             {{- include "plumbline.commonMounts" . | nindent 12 }}
             - name: cache
-              mountPath: /var/cache/depot-http
+              mountPath: {{ include "plumbline.depotHttpCacheDir" . }}
             {{- with (include "plumbline.secretMounts" (list $ $comp) | trim) }}{{ . | nindent 12 }}{{ end }}
       volumes:
         {{- include "plumbline.commonVolumes" (list $ $comp) | nindent 8 }}

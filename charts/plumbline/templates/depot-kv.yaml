@@ -12,6 +12,10 @@ with an aclfile. */ -}}
 {{- end }}
 {{- if not $vals.aclSecret }}{{ fail "depotKv.aclSecret is required with depotKv.enabled (Spec 10.9.4)" }}{{ end }}
 {{- if not $vals.tlsSecret }}{{ fail "depotKv.tlsSecret is required with depotKv.enabled (Spec 10.9.4)" }}{{ end }}
+{{- /* Spec 10.9.4 caConfigMap: each rendered component needs a value. Valkey
+reads its CA from depotKv.tlsSecret (/tls/ca.crt, Spec 6.2), so the
+ConfigMap is not mounted. */}}
+{{- $_ := include "plumbline.caConfigMap" (list $ $comp) }}
 {{- $conf := printf `port 0
 tls-port 6379
 tls-cert-file /tls/tls.crt
@@ -117,6 +121,7 @@ spec:
             - {name: tls, mountPath: /tls, readOnly: true}
             - {name: run, mountPath: /run/depot-kv}
             - {name: data, mountPath: /data}
+            {{- with (include "plumbline.secretMounts" (list $ $comp) | trim) }}{{ . | nindent 12 }}{{ end }}
       volumes:
         - name: conf
           configMap:
@@ -144,4 +149,5 @@ spec:
         - name: data
           emptyDir:
             sizeLimit: 16Mi
+        {{- with (include "plumbline.secretVolumes" (list $ $comp) | trim) }}{{ . | nindent 8 }}{{ end }}
 {{- end }}

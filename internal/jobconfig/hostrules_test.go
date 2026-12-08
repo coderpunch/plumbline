@@ -53,8 +53,11 @@ func TestStaticHostRulesUsernameLessBecomesToken(t *testing.T) {
 }
 
 // TestGovernanceRules checks the formula of Spec 6.7 and the initial values
-// of its table: 16 for 1 or 2 active jobs of the installation, 1 for
-// rubygems.org and crates.io with the cluster cap 6.
+// of its table (FR-GOV-001, FR-GOV-002, UT-06): 16 for 1 or 2 active jobs
+// of the installation, max(1, min(16, floor(50 / n))) above, 1 for
+// rubygems.org and crates.io with the cluster cap 6 (the egress divisor is
+// limits.clusterMaxJobs, M2 Q-49). The values for plumbline_host_rule_value
+// equal the values of config.json.
 func TestGovernanceRules(t *testing.T) {
 	for _, tt := range []struct{ budget, n, ceiling, want int }{
 		{50, 1, 16, 16}, {50, 2, 16, 16}, {50, 6, 16, 8}, {50, 9, 16, 5}, {50, 100, 16, 1},
@@ -64,7 +67,7 @@ func TestGovernanceRules(t *testing.T) {
 			t.Errorf("perJob(%d, %d, %d) = %d, want %d", tt.budget, tt.n, tt.ceiling, got, tt.want)
 		}
 	}
-	got := governanceRules(config.DefaultHostBudgets(), 2, 6)
+	got, values := governanceRules(config.DefaultHostBudgets(), 2, 6, false)
 	want := []map[string]any{
 		{"matchHost": "api.github.com", "concurrentRequestLimit": 16},
 		{"matchHost": "rubygems.org", "maxRequestsPerSecond": 1},
@@ -73,7 +76,49 @@ func TestGovernanceRules(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("governanceRules = %v, want %v", got, want)
 	}
-	if got := governanceRules(config.DefaultHostBudgets(), 6, 6)[0]["concurrentRequestLimit"]; got != 8 {
-		t.Errorf("concurrentRequestLimit with 6 jobs of the installation = %v, want 8", got)
+	wantValues := []HostRuleValue{
+		{Host: "api.github.com", Option: "concurrentRequestLimit", Value: 16},
+		{Host: "rubygems.org", Option: "maxRequestsPerSecond", Value: 1},
+		{Host: "https://crates.io/api/", Option: "maxRequestsPerSecond", Value: 1},
+	}
+	if !reflect.DeepEqual(values, wantValues) {
+		t.Errorf("host-rule values = %+v, want %+v", values, wantValues)
+	}
+	for _, tt := range []struct{ jobs, want int }{{6, 8}, {9, 5}, {10, 5}, {50, 1}, {51, 1}} {
+		if r, _ := governanceRules(config.DefaultHostBudgets(), tt.jobs, 6, false); r[0]["concurrentRequestLimit"] != tt.want {
+			t.Errorf("concurrentRequestLimit with %d jobs of the installation = %v, want %d (FR-GOV-001)", tt.jobs, r[0]["concurrentRequestLimit"], tt.want)
+		}
+	}
+}
+
+// TestFractionalRate checks FR-GOV-002 and Spec 6.7 (M2 Q-48): until the
+// fractional test SP-19 passes, the release constant is false and each
+// maxRequestsPerSecond value is an integer of at least 1; with the constant
+// the value is budget / N without a floor (crates.io: 1 / 6, an interval
+// of 6000 ms). concurrentRequestLimit stays an integer.
+func TestFractionalRate(t *testing.T) {
+	if config.FractionalRequestsPerSecond {
+		t.Fatal("the release constant is on, but no SP-19 pass is recorded for the pinned CLI (Spec 13.2 SP-19)")
+	}
+	for _, tt := range []struct {
+		budget float64
+		n      int
+		want   float64
+	}{{1, 6, 1.0 / 6}, {8, 6, 8.0 / 6}, {1, 0, 1}, {0.5, 2, 0.25}} {
+		if got := perJobRate(tt.budget, tt.n); got != tt.want {
+			t.Errorf("perJobRate(%v, %d) = %v, want %v", tt.budget, tt.n, got, tt.want)
+		}
+	}
+	got, values := governanceRules(config.DefaultHostBudgets(), 2, 6, true)
+	want := []map[string]any{
+		{"matchHost": "api.github.com", "concurrentRequestLimit": 16},
+		{"matchHost": "rubygems.org", "maxRequestsPerSecond": 8.0 / 6},
+		{"matchHost": "https://crates.io/api/", "maxRequestsPerSecond": 1.0 / 6},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("governanceRules with fractional values = %v, want %v", got, want)
+	}
+	if values[2].Value != 1.0/6 {
+		t.Errorf("crates.io host-rule value %v, want 1/6", values[2].Value)
 	}
 }

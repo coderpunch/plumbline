@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/report/aggregate"
 )
 
 // finalizeSQL is the finalize of Spec 3.3.7, verbatim.
@@ -44,6 +45,9 @@ const (
 	finalizeOrderSQL  = `UPDATE plumbline.job SET order_at = now() WHERE repo_id = $1 AND state = 'pending'`
 	finalizeTokenSQL  = `UPDATE plumbline.job_token SET revoked_at = now() WHERE job_id = $1 AND revoked_at IS NULL`
 	finalizeCancelSQL = `DELETE FROM plumbline.job_cancel WHERE job_id = $1`
+	// finalizeOrgSQL is the organization of the repository ($1 repo_id)
+	// for the aggregate recompute (Spec 7.6 "LibYears", Spec 3.3.7).
+	finalizeOrgSQL = `SELECT org_id FROM plumbline.repo WHERE id = $1`
 )
 
 // Finalize implements Queue: one fenced transaction (Spec 3.3.7). It returns
@@ -138,8 +142,21 @@ func finalize(ctx context.Context, tx pgx.Tx, r Final) error {
 	if _, err := tx.Exec(ctx, finalizeTokenSQL, r.JobID); err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, finalizeCancelSQL, r.JobID)
-	return err
+	if _, err := tx.Exec(ctx, finalizeCancelSQL, r.JobID); err != nil {
+		return err
+	}
+	// Spec 7.6 "LibYears", Spec 3.3.7: the ingest runs step 7 before the
+	// finalize writes repo.status, so the finalize runs the aggregate query
+	// of the organization of the job in its transaction, after the update
+	// of repo.status. The status counts then follow each job end (U-49).
+	// It runs last: the org_aggregate row is the last lock of the
+	// transaction, as in the ingest, which locks the repo row in step 6
+	// and the org_aggregate row in step 7.
+	var orgID int64
+	if err := tx.QueryRow(ctx, finalizeOrgSQL, repoID).Scan(&orgID); err != nil {
+		return err
+	}
+	return aggregate.RecomputeOrg(ctx, tx, orgID)
 }
 
 // retryASQL is case A of Spec 3.3.8, verbatim: $1 id, $2 delay in seconds,

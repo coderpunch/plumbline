@@ -64,6 +64,11 @@ The directory `third_party/mend/` holds unchanged copies of these files
 | `events.md` | `docs/events.md` |
 | `LICENSE` | `LICENSE` |
 
+The contract file `api/plumbline-v1.yaml` (version 1.2.0) holds copies of
+two schemas of `openapi-enterprise.yaml`: `PostRunRepositoryInfo` and
+`PostRunPullRequestSummary`. Each copy carries the member `x-source`, which
+names the file and the schema (M3 Q-51; MIT license above).
+
 Generated code that derives from these files: the generators of Section 2.7
 and the conformance tests of Section 7.11 read only these copies. Each
 generated file keeps a source notice that names the file of
@@ -93,12 +98,14 @@ https://github.com/renovatebot/renovate/blob/45.3.2/license, and `"license"`
 of its `package.json`).
 
 The server never imports or links Renovate code (Section 11.10.3). It embeds
-one file of generated Renovate data, used as data (ADR-018, Section 9.5):
+three files of generated Renovate data, used as data (ADR-018, Section 9.5,
+Section 6.10):
 
 | Plumbline path | Content | Made from |
 | --- | --- | --- |
 | `internal/config/renovate/global-schema-extract.json` | A minimal derived extract of `renovate-global-schema.json`: for each top-level option its JSON types, its enum and the root flag of `force`. No descriptions, defaults or nested definitions. The structure check of Section 9.5 reads it. | `/usr/local/renovate/renovate-global-schema.json` of the image above, which Renovate generates (`renovate/tools/generate-schema.ts`). The generator `tools/renovate-schema` makes the extract; the CI job `images` makes it again from the pinned image and fails on a difference. The member `notice` of the file names its source and license. |
 | `internal/config/renovate/cli-names-extract.json` | Two name lists of the CLI: the datasource names (the keys of the datasource map) and the `RENOVATE_X_*` names that the env parser converts to configuration options. The datasource label of Section 10.4.1 and the refused names of Section 9.2 read it. | `/usr/local/renovate/dist/modules/datasource/api.js` and `/usr/local/renovate/dist/workers/global/config/parse/env.js` of the image above (`renovate/lib/modules/datasource/api.ts`, `renovate/lib/workers/global/config/parse/env.ts`). The same generator and CI job make it. The member `notice` of the file names its source and license. |
+| `internal/depot/kvadmin/namespaces-extract.json` | The two namespace lists of the package cache of the CLI: `packageCacheNamespaces` and `cacheTtlOverrideNamespaces`. The key count `plumbline depot kv-keys` of Section 6.10 step 9 reads it. | `/usr/local/renovate/dist/util/cache/package/namespaces.js` of the image above (`renovate/lib/util/cache/package/namespaces.ts`). The same generator and CI job make it. The member `notice` of the file names its source and license. |
 
 The test fixtures of `internal/conformance/cli/testdata/45.3.2/` (CT-07) also
 come from that image: `options.json` (the name, type, allowed values and
@@ -126,3 +133,16 @@ The license texts of the modules in `go.mod` come from a tool in CI: the job
 `go-licenses save` (github.com/google/go-licenses/v2 v2.0.1) over
 `./cmd/...` and `./internal/...`, and keeps the texts as the workflow
 artifact `third-party-licenses`. A release attaches that artifact.
+
+Modules that milestone M3 adds (Section 3.5.6, Section 7.6; M3 Q-58, Q-72).
+The CI job above keeps their license texts:
+
+| Module | Version | License | Used by |
+| --- | --- | --- | --- |
+| `github.com/minio/minio-go/v7` | v7.4.1 | Apache-2.0 | `internal/logstore` (the `s3` log store of the api role) |
+| `github.com/andybalholm/brotli` | v1.3.0 | MIT | `internal/ingest` (the Brotli payload of the repository cache) |
+
+The new indirect modules of `minio-go` (`klauspost/crc32`, `klauspost/cpuid/v2`,
+`minio/crc64nvme`, `minio/md5-simd`, `rs/xid`, `tinylib/msgp`, `philhofer/fwd`,
+`zeebo/xxh3`, `dustin/go-humanize`, `golang.org/x/crypto`, `gopkg.in/ini.v1`)
+are in the same report.

@@ -3,9 +3,11 @@ package restapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -44,7 +46,7 @@ func (h *Handler) requestAppSync(c *call) error {
 	if err != nil {
 		return err
 	}
-	apierr.WriteJSON(c.w, http.StatusOK, MessageResponse{Message: MessageSyncEnqueued})
+	h.writeJSON(c, http.StatusOK, MessageResponse{Message: MessageSyncEnqueued})
 	return nil
 }
 
@@ -76,6 +78,9 @@ const (
 	MessageJobInserted       = "Job added to queue and is pending."
 	MessageJobUpdated        = "Existing job updated and is pending."
 	MessageJobUnchanged      = "Job already pending."
+	// MessageBranchesNotArray is the 400 invalid-body of a checkedBranches
+	// value null (Spec 7.2: OA gives the field type array without null).
+	MessageBranchesNotArray = "checkedBranches must be an array"
 )
 
 // enqueueRepoJob is POST /system/v1/jobs/add (EE-116, Spec 7.3.2).
@@ -97,22 +102,26 @@ func (h *Handler) enqueueRepoJob(c *call) error {
 	// Spec 7.3.2 rules 1 and 2: a name that no row can have (Spec 3.2.4),
 	// for example one segment, is a repository that is not in the
 	// database, so it gets the 404 of rule 2 from the lookup, not a 400.
-	return h.enqueue(c, *req.Repository, req.CheckedBranches)
+	return h.enqueue(c, *req.Repository, req.CheckedBranches, nullBranches(body), nil)
 }
+
+// enqueueRepoJobScopes are the scopes of enqueueRepoJobPublic (Spec 7.3.1
+// row 19, Spec 8.4): repo:write or org:write on the repository.
+var enqueueRepoJobScopes = []auth.Scope{auth.ScopeRepoWrite, auth.ScopeOrgWrite}
 
 // enqueueRepoJobPublic is POST /api/v1/repos/{orgRepo}/-/jobs/run (EE-131,
 // Spec 7.3.4). The body is optional: empty, {} or EnqueueJobOptions. It
-// needs repo:write or org:write on the repository; in M1 only the server
-// secret meets it (Spec 7.3.1 row 19). An operation that needs only RBAC
-// scopes writes no audit row (Spec 8.3).
+// needs repo:write or org:write on the repository (Spec 8.4): the static
+// grants of the principal or the platform RBAC of the Authorizer; a lookup
+// that the platform does not answer gives rbac-unavailable (authorize). An
+// operation that needs only RBAC scopes writes no audit row (Spec 8.3).
 func (h *Handler) enqueueRepoJobPublic(c *call) error {
 	orgRepo, _, err := SplitOrgRepo(c.params[0], repoPrefix)
 	if err != nil {
 		return err
 	}
 	org, repo := splitOrgRepoName(orgRepo)
-	if err := h.authorize(c, auth.Requirement{AnyOf: []auth.Scope{auth.ScopeRepoWrite, auth.ScopeOrgWrite},
-		Org: org, Repo: repo}); err != nil {
+	if err := h.authorize(c, auth.Requirement{AnyOf: enqueueRepoJobScopes, Org: org, Repo: repo}); err != nil {
 		return err
 	}
 	body, err := readBody(c.r)
@@ -120,12 +129,38 @@ func (h *Handler) enqueueRepoJobPublic(c *call) error {
 		return err
 	}
 	var opts EnqueueJobOptions
+	null := false
 	if len(bytes.TrimSpace(body)) > 0 {
 		if err := apierr.DecodeStrictBytes(body, &opts); err != nil {
 			return err
 		}
+		null = nullBranches(body)
 	}
-	return h.enqueue(c, orgRepo, opts.CheckedBranches)
+	return h.enqueue(c, orgRepo, opts.CheckedBranches, null, enqueueRepoJobScopes)
+}
+
+// holdsEveryName reports whether p holds one scope of anyOf on every name:
+// a static grant on * (the server API secret has org:write@*). Spec 8.4
+// "List filters": only such a caller gets 404 for a name that has no row; a
+// static grant for one name, or a scope from the platform, gives 403, so
+// the answer does not show whether a private repository exists.
+func holdsEveryName(p *auth.Principal, anyOf []auth.Scope) bool {
+	w := &auth.Principal{}
+	for _, g := range p.Grants {
+		if g.Org == auth.Any && (g.Repo == "" || g.Repo == auth.Any) {
+			w.Grants = append(w.Grants, g)
+		}
+	}
+	for _, s := range anyOf {
+		repo := auth.Any
+		if s == auth.ScopeOrgRead || s == auth.ScopeOrgWrite {
+			repo = ""
+		}
+		if auth.Holds(w, s, auth.Any, repo) {
+			return true
+		}
+	}
+	return false
 }
 
 // splitOrgRepoName returns the organization (all segments but the last)
@@ -160,7 +195,8 @@ func errBodyTooLarge() error {
 
 // repoLookupSQL finds a repository by its full name, case-insensitively
 // (Spec 7.2 rule 6). An installed row wins over a removed one.
-const repoLookupSQL = `SELECT r.id, r.full_name, (r.removed_at IS NOT NULL OR o.removed_at IS NOT NULL), o.suspended
+const repoLookupSQL = `SELECT r.id, r.full_name, (r.removed_at IS NOT NULL OR o.removed_at IS NOT NULL), o.suspended,
+       NOT r.enabled
   FROM plumbline.repo r
   JOIN plumbline.org o ON o.id = r.org_id
  WHERE r.full_name_lower = lower($1)
@@ -173,12 +209,40 @@ type repoRef struct {
 	FullName  string
 	Removed   bool
 	Suspended bool
+	// Disabled is enabled = false (Spec 3.2.4): an enqueue refuses it (Spec
+	// 4.7.2, Spec 7.3.2 rule 2).
+	Disabled bool
+}
+
+// storableRepoRe is the CHECK of repo.full_name (migration 0001, Spec
+// 3.2.4): segments of [A-Za-z0-9._-], at least two, none of them "." or
+// "..".
+var storableRepoRe = regexp.MustCompile(`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$`)
+
+// storableRepoName reports whether a repo row can have the name. The audit
+// target of a 404 repo-not-installed uses the spelling of the request only
+// for such a name; any other name gives the target NULL (Spec 8.3).
+func storableRepoName(name string) bool {
+	if !storableRepoRe.MatchString(name) {
+		return false
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // lookupRepo returns the repository, or nil if no row has the name.
 func lookupRepo(ctx context.Context, q pgx.Tx, name string) (*repoRef, error) {
+	if !isText(name) {
+		// A name from the body or the query that no row can have: no row
+		// (Spec 7.3.2 rule 2, Spec 7.3.4; M3 round 3 RPT-02).
+		return nil, nil
+	}
 	var r repoRef
-	err := q.QueryRow(ctx, repoLookupSQL, name).Scan(&r.ID, &r.FullName, &r.Removed, &r.Suspended)
+	err := q.QueryRow(ctx, repoLookupSQL, name).Scan(&r.ID, &r.FullName, &r.Removed, &r.Suspended, &r.Disabled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -188,13 +252,6 @@ func lookupRepo(ctx context.Context, q pgx.Tx, name string) (*repoRef, error) {
 	return &r, nil
 }
 
-// enqueue runs the rules 2 to 4 of enqueueRepoJob (Spec 7.3.2) for the
-// repository name: 404 repo-not-installed for an unknown or removed
-// repository, 404 installation-suspended for a suspended installation,
-// else the enqueue upsert of Spec 3.3.2 with reason api-request, the
-// priority of Spec 4.6 (130, ADR-021) and not_before now(). The answer
-// always names the pending entry. The audit row job.enqueue of the System
-// operation commits with the upsert (Spec 8.3).
 // The bounds of checkedBranches (Spec 7.3.2 rule 1, Spec 7.3.4, Spec
 // 11.5.5 TM-22). They are the bounds of the stored list (Spec 3.3.2) and of
 // config.json of the job (Spec 5.4.1), so they live in internal/model.
@@ -202,6 +259,23 @@ const (
 	MaxCheckedBranches = model.MaxCheckedBranches
 	MaxBranchBytes     = model.MaxBranchBytes
 )
+
+// nullBranches reports a checkedBranches value null in a body that
+// apierr.DecodeStrictBytes accepted. encoding/json reads null as an absent
+// list, but OA AddJobRequest and EnqueueJobOptions give the field type
+// array without null, so null fails the schema (Spec 7.2 invalid-body).
+//
+// Design choice: the check is local to the two enqueue operations, as in
+// decodeQueueBody; apierr.DecodeStrictBytes keeps null for the fields of
+// other bodies (M3 review M3R2-API-01).
+func nullBranches(body []byte) bool {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return false
+	}
+	v, ok := raw["checkedBranches"]
+	return ok && bytes.Equal(bytes.TrimSpace(v), []byte("null"))
+}
 
 // checkBranches refuses a checkedBranches list outside the bounds with 400
 // invalid-body, before the enqueue (Spec 7.3.2 rule 1): PostgreSQL text
@@ -224,22 +298,52 @@ func checkBranches(branches []string) error {
 	return nil
 }
 
-func (h *Handler) enqueue(c *call, name string, branches []string) error {
-	if err := checkBranches(branches); err != nil {
+// enqueue runs the rules 2 to 4 of enqueueRepoJob (Spec 7.3.2) for the
+// repository name: 404 repo-not-installed for an unknown or removed
+// repository, a state other than installed or enabled = false (Spec
+// 4.7.2), 404 installation-suspended for a suspended installation, else the
+// enqueue upsert of Spec 3.3.2 with reason api-request, the priority of
+// Spec 4.6 (130, ADR-021) and not_before now(). The answer always names the
+// pending entry. The audit row job.enqueue of the System operation commits
+// with the upsert (Spec 8.3).
+//
+// anyOf are the scopes of a scoped operation (row 19), nil for the System
+// operation: a caller of the scoped operation that does not hold them on
+// every name gets 403 for a name without a row, not 404 (Spec 8.4 "List
+// filters"). null is a checkedBranches value null (nullBranches): 400
+// invalid-body, as a bad list.
+func (h *Handler) enqueue(c *call, name string, branches []string, null bool, anyOf []auth.Scope) error {
+	ctx := c.ctx()
+	err := checkBranches(branches)
+	if null {
+		err = apierr.New(apierr.CodeInvalidBody, MessageBranchesNotArray)
+	}
+	if err != nil {
+		// Spec 8.3: the target is set before the error check, so the failed
+		// row of the System operation names the repository; Spec 7.3.2: the
+		// 400 comes before the lookup of rule 2, also for an unknown name.
+		if c.rt != nil && c.rt.audit != "" {
+			c.target = repoTarget(h.storedRepoName(ctx, name), name)
+		}
 		return err
 	}
-	ctx := c.ctx()
 	var res queue.EnqueueResult
-	err := h.inTx(ctx, func(tx pgx.Tx) error {
+	err = h.inTx(ctx, func(tx pgx.Tx) error {
 		ref, err := lookupRepo(ctx, tx, name)
 		if err != nil {
 			return err
 		}
 		if ref == nil {
+			if anyOf != nil && !holdsEveryName(c.p, anyOf) {
+				return errForbidden{}
+			}
+			if storableRepoName(name) {
+				c.target = "repo:" + name
+			}
 			return apierr.New(apierr.CodeRepoNotInstalled, MessageRepoNotInstalled)
 		}
 		c.target = "repo:" + ref.FullName
-		if ref.Removed {
+		if ref.Removed || ref.Disabled {
 			return apierr.New(apierr.CodeRepoNotInstalled, MessageRepoNotInstalled)
 		}
 		if ref.Suspended {
@@ -270,7 +374,7 @@ func (h *Handler) enqueue(c *call, name string, branches []string) error {
 	case queue.ChangeUpdated:
 		msg = MessageJobUpdated
 	}
-	apierr.WriteJSON(c.w, status, EnqueueJobResponse{
+	h.writeJSON(c, status, EnqueueJobResponse{
 		Message: msg, JobID: res.JobID.String(), Status: model.JobPending.ActiveJobStatus(), Change: res.Change,
 	})
 	return nil
@@ -387,7 +491,7 @@ func (h *Handler) getTaskQueue(c *call) error {
 		}))
 		out = out[:queuePageSize]
 	}
-	apierr.WriteJSON(c.w, http.StatusOK, out)
+	h.writeJSON(c, http.StatusOK, out)
 	return nil
 }
 
@@ -506,7 +610,7 @@ func (h *Handler) getJobQueue(c *call) error {
 			out.Pending = append(out.Pending, k.job)
 		}
 	}
-	apierr.WriteJSON(c.w, http.StatusOK, out)
+	h.writeJSON(c, http.StatusOK, out)
 	return nil
 }
 

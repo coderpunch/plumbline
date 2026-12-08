@@ -72,6 +72,7 @@ func TestGrantsAndRowLevelSecurity(t *testing.T) {
 			{"update", `UPDATE webhook_inbox SET attempts = 1`, denied, -1},
 			{"delete", `DELETE FROM webhook_inbox`, denied, -1},
 			{"read job", `SELECT id FROM job`, denied, -1},
+			{"read pool_state", `SELECT pool FROM pool_state`, denied, -1},
 			{"ddl", `CREATE TABLE plumbline.x (id int)`, denied, -1},
 		},
 		dbtest.RoleController: {
@@ -92,6 +93,11 @@ func TestGrantsAndRowLevelSecurity(t *testing.T) {
 			{"read repo cache data", `SELECT data FROM repo_cache`, denied, -1},
 			{"renew own lease", `UPDATE leader_lease SET holder = 'c-1' WHERE name = 'controller'`, allowed, 1},
 			{"events lease is invisible to the update", `UPDATE leader_lease SET holder = 'c-1' WHERE name = 'events'`, allowed, 0},
+			// Migration 0002 (Design choice: M3 Q-83, Q-57): the leader writes pool_state.
+			{"upsert pool_state", `INSERT INTO pool_state (pool, config_checksum, image) VALUES ('default', 'c1', 'img:1')
+				ON CONFLICT (pool) DO UPDATE SET image_state = 'usable', updated_at = now()`, allowed, 1},
+			{"delete pool_state", `DELETE FROM pool_state WHERE pool = 'gone'`, allowed, 0},
+			{"claim writes dry_run", `UPDATE job_attempt SET dry_run = true WHERE false`, allowed, 0},
 			{"ddl", `CREATE TABLE plumbline.x (id int)`, denied, -1},
 		},
 		dbtest.RoleAPI: {
@@ -117,6 +123,11 @@ func TestGrantsAndRowLevelSecurity(t *testing.T) {
 			{"inbox retention delete", `DELETE FROM webhook_inbox WHERE received_at < now() - interval '7 days'`, allowed, 0},
 			{"update scheduler fire", `UPDATE scheduler_fire SET task_id = 't-1'`, denied, -1},
 			{"change job history", `UPDATE job_history SET attempts = 2`, denied, -1},
+			// Migration 0002 (Design choice: M3 Q-83, Q-57): the api only reads.
+			{"read pool_state", `SELECT pool, config_checksum, renovate_version, image_state FROM pool_state`, allowed, -1},
+			{"write pool_state", `INSERT INTO pool_state (pool, config_checksum, image) VALUES ('x', 'c', 'i')`, denied, -1},
+			{"read job_attempt.dry_run", `SELECT dry_run FROM job_attempt`, allowed, -1},
+			{"write job_attempt.dry_run", `UPDATE job_attempt SET dry_run = true`, denied, -1},
 			{"ddl", `CREATE TABLE plumbline.x (id int)`, denied, -1},
 		},
 	}

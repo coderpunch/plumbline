@@ -61,12 +61,19 @@ type Process struct {
 	wg   sync.WaitGroup
 	stop context.CancelFunc
 	bg   context.Context
+	// ready is the readiness check of a role without a database
+	// (SetReadyCheck).
+	ready atomic.Pointer[func(ctx context.Context) (int, string)]
 }
 
 // Start makes the metrics of all roles (Spec 10.4.2) and the probes of the
 // role with its requiredSchema (Spec 3.7.3). It logs the SHA-256 of the
 // configuration file and the paths of the secret files that the role read
 // (Spec 10.6 rule 4), and starts the dev mode warning (Spec 9.3).
+//
+// A role without a database (depot-http, Spec 9.1) gets no platform
+// factory, and its /readyz is the check of SetReadyCheck (Spec 7.10); the
+// common metrics leave out the database series (Spec 10.4.2).
 func Start(d *Deps, role config.Role, requiredSchema int) (*Process, error) {
 	if err := d.Defaults(); err != nil {
 		return nil, err
@@ -77,7 +84,7 @@ func Start(d *Deps, role config.Role, requiredSchema int) (*Process, error) {
 	if err != nil {
 		return nil, err
 	}
-	if d.Platform == nil {
+	if d.Platform == nil && role.HasDatabase() {
 		f, err := NewPlatform(d.Config, d.Version, d.HTTPClient, d.Log, common.GitHubRequests)
 		if err != nil {
 			return nil, err
@@ -86,9 +93,11 @@ func Start(d *Deps, role config.Role, requiredSchema int) (*Process, error) {
 	}
 	db := &LazyDB{}
 	health := webhook.NewHealth(db, requiredSchema, d.Log)
-	p := &Process{
-		Deps: d, Role: role, Common: common, DB: db, Health: health,
-		Probes: server.NewProbes(health), Group: server.NewGroup(d.Log),
+	p := &Process{Deps: d, Role: role, Common: common, DB: db, Health: health, Group: server.NewGroup(d.Log)}
+	if role.HasDatabase() {
+		p.Probes = server.NewProbes(health)
+	} else {
+		p.Probes = server.NewProbesFunc(p.readyCheck)
 	}
 	p.Group.WithProbes(p.Probes)
 	p.bg, p.stop = context.WithCancel(context.Background())
@@ -115,6 +124,19 @@ func devModeWarnings(ctx context.Context, p *Process) {
 			warn()
 		}
 	}
+}
+
+// SetReadyCheck sets the readiness check of a role without a database
+// (Spec 7.10). Before it, /readyz answers 503 "not ready".
+func (p *Process) SetReadyCheck(check func(ctx context.Context) (int, string)) {
+	p.ready.Store(&check)
+}
+
+func (p *Process) readyCheck(ctx context.Context) (int, string) {
+	if c := p.ready.Load(); c != nil {
+		return (*c)(ctx)
+	}
+	return http.StatusServiceUnavailable, webhook.BodyNotReady
 }
 
 // Go runs fn in the background until Close; ctx ends at Close.

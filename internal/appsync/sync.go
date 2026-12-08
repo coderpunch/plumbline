@@ -509,6 +509,16 @@ func (r *syncRun) upsertOrg(in platform.Installation, tenant string, cur *orgRow
 			}
 			isNew = true // a reinstall: the installation is new to Plumbline
 		}
+		// Spec 6.3 rule I9, Spec 4.2.2: a move to another tenant deletes the
+		// repository caches of the organization in this transaction. The
+		// lock of the repo rows orders the move with the repository cache
+		// uploads (design choice M2 Q-43, orgRepoLockSQL).
+		if _, err := tx.Exec(r.ctx, orgRepoLockSQL, o.id, tenant); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(r.ctx, orgCacheTenantSQL, o.id, tenant); err != nil {
+			return err
+		}
 		_, err := tx.Exec(r.ctx, orgUpdateSQL, o.id, tenant, key, in.Ref.Account, in.Ref.ID, sel)
 		return err
 	})
@@ -881,15 +891,26 @@ func (r *syncRun) upsertRepo(tx pgx.Tx, o *orgRow, repo platform.Repository, rea
 		id                int64
 		inserted, oldArch bool
 		oldState, oldName string
+		oldOrg            int64
 	)
 	err := tx.QueryRow(r.ctx, repoUpsertSQL, o.id, strconv.FormatInt(repo.PlatformID, 10), repo.FullName, name,
 		dr == "", drArg, repo.Fork, repo.Archived, repo.Private, branch,
-	).Scan(&id, &inserted, &oldState, &oldName, &oldArch)
+	).Scan(&id, &inserted, &oldState, &oldName, &oldArch, &oldOrg)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // no change
 	}
 	if err != nil {
 		return fmt.Errorf("upsert of %s: %w", repo.FullName, err)
+	}
+	// Spec 6.3 rule I9, Spec 4.2.2: a transfer to an organization of another
+	// tenant deletes the repository cache in this transaction. The upsert
+	// holds the repo row until the commit, so an upload that reads the row
+	// FOR SHARE commits before this DELETE or reads the new tenant after the
+	// commit (design choice M2 Q-43).
+	if !inserted && oldOrg != o.id {
+		if _, err := tx.Exec(r.ctx, repoCacheTenantSQL, id, oldOrg, o.id); err != nil {
+			return fmt.Errorf("repository cache of %s: %w", repo.FullName, err)
+		}
 	}
 	// A repository is new if the database did not have it, or if it is new
 	// under its current name: re-added, renamed, transferred or unarchived

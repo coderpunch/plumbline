@@ -1,6 +1,6 @@
 # Appendix B. Decision records
 
-This appendix gives the full text of each architecture decision record (ADR) of Plumbline. It also gives the decision log, the four owner decisions of 2026-11-28, the defaults for the other open questions, the review resolutions ADR-025 to ADR-034 and the M1 implementation decisions (ADR-035). [Section 2.6](02-architecture.md) gives a summary of each decision.
+This appendix gives the full text of each architecture decision record (ADR) of Plumbline. It also gives the decision log, the four owner decisions of 2026-11-28, the defaults for the other open questions, the review resolutions ADR-025 to ADR-034, the M1 implementation decisions (ADR-035), the M2 implementation decisions (ADR-036) and the M3 implementation decisions (ADR-037). [Section 2.6](02-architecture.md) gives a summary of each decision.
 
 Each record has five parts: Status, Context, Decision, Alternatives and Consequences. "Design decision" marks a choice of the design. "(Inference.)" marks a conclusion that no source states. "Initial" marks a start value to tune. "Not measured" marks a number that no source gives.
 
@@ -43,12 +43,14 @@ Each record has five parts: Status, Context, Decision, Alternatives and Conseque
 | ADR-033 | Parity corrections | Accepted (review default) | 2026-11-28 | — | [Appendix A](appendix-a-ee-parity.md), [Section 9.9](09-configuration.md) |
 | ADR-034 | Security and access corrections | Accepted (review default; long-term option of 2026-11-29) | 2026-11-29 | — | [Section 11.5](11-security.md), [Section 8.4](08-auth-rbac-ui.md) |
 | ADR-035 | M1 implementation decisions | Accepted | 2026-11-29 | — | [Section 5.3](05-execution.md), [Section 10.5](10-operations.md), [Section 13.1](13-testing-milestones.md) |
+| ADR-036 | M2 implementation decisions | Accepted | 2026-12-04 | — | [Section 6.3](06-depot.md), [Section 6.6](06-depot.md), [Section 6.7](06-depot.md), [Section 7.4](07-api-reporting-events.md), [Section 9.8](09-configuration.md) |
+| ADR-037 | M3 implementation decisions | Accepted | 2026-12-05 | — | [Section 3.2](03-data-model.md), [Section 3.5](03-data-model.md), [Section 7.2](07-api-reporting-events.md), [Section 7.3](07-api-reporting-events.md), [Section 7.4](07-api-reporting-events.md), [Section 7.6](07-api-reporting-events.md), [Section 7.11](07-api-reporting-events.md), [Section 8.1](08-auth-rbac-ui.md), [Section 8.3](08-auth-rbac-ui.md), [Section 8.4](08-auth-rbac-ui.md), [Section 9.8](09-configuration.md), [Section 10.2](10-operations.md), [Section 11.5](11-security.md) |
 
 ADR-025 to ADR-034 record the resolutions of the specification review of 2026-11-28. Their status "Accepted (review default)" means that the owner did not confirm them yet. The owner can change each of them. On 2026-11-29, the owner asked for the long-term option in each decision. Six decisions changed: the CA of the job image and the update strategy (ADR-027), the job credential on GitLab and Bitbucket Data Center (ADR-032), and the workflow rule, the UI role and the RBAC failure status (ADR-034).
 
 A change of a decision gets a new record, or a status change in this table with the date and the reason. The status "Superseded by ADR-nnn" then replaces "Accepted".
 
-Sources: design.md Part A, Part E, Part F; owner-decisions.md; OD-1 to OD-4; review.
+Sources: ADR-036, ADR-037; design.md Part A, Part E, Part F; owner-decisions.md; OD-1 to OD-4; review.
 
 ## B.2 Owner decisions of 2026-11-28
 
@@ -127,7 +129,7 @@ Sources: OD-1; r4 §3.1, §5, §6, §6.1, §6.2; P3 §1.2, §2.3, §11.2; J §3.
   - `client-go`: informers for Pods and Secrets in `plumbline-jobs`, and for Nodes (read only). No controller-runtime, because there are no CRDs.
   - `pgx/v5`.
   - `net/http` with a small router that splits `orgRepo` at `/-/` (EE-108).
-  - `oapi-codegen` for the types and a strict server from the MIT OpenAPI 3.1 file. Its README states the 3.1 support (P3 §7.1).
+  - Hand-written Go types for the REST operations. The conformance tests CT-04 and CT-05 and an OpenAPI 3.1 validator check them against the MIT OpenAPI 3.1 file and the Plumbline contract file. Draft 0.2 named `oapi-codegen` for the types and a strict server. ADR-037 changes this item: the 3.1 support of `oapi-codegen` is partial, and a strict server does not fit the router rules of EE-108.
   - `gqlgen`, schema-first from the MIT SDL files.
   - `franz-go` (Kafka without cgo).
   - `valkey-go` (ACL administration).
@@ -141,7 +143,7 @@ Sources: OD-1; r4 §3.1, §5, §6, §6.1, §6.2; P3 §1.2, §2.3, §11.2; J §3.
 - **Alternatives.** TypeScript: shared types, but the server then depends on AGPL internals (r4 §7). controller-runtime: only necessary with CRDs (P1, P3).
 - **Consequences.** Static binaries for amd64 and arm64. The controller can run on the Raspberry Pi nodes. EE-029 is partial until a parser with the croner extensions exists.
 
-Sources: r4 §7; P2 §2.1; P3 §4.2, §7.1, §7.4; P1 §1.3; prototype:go.mod:L1-L13.
+Sources: r4 §7; P2 §2.1; P3 §4.2, §7.1, §7.4; P1 §1.3; prototype:go.mod:L1-L13; ADR-037.
 
 ## B.6 ADR-003 State stores
 
@@ -299,7 +301,7 @@ Sources: r3 §4.6, §5.5, §5.6; Renovate spec Section 5.3; Renovate spec Sectio
     - It fails closed: dispatch pauses when it is down.
     - It also carries the Merge Confidence pass-through under `/mc/`, the only route with an upstream credential (ADR-024).
   - **Governance (controller).**
-    - Computed host rules for each job. `concurrentRequestLimit` for `api.github.com` = min(16, floor(B / active jobs of the installation)), with B initial 50. B is half of the documented 100 concurrent requests (P2 §6.5).
+    - Computed host rules for each job. `concurrentRequestLimit` for `api.github.com` = max(1, min(16, floor(B / active jobs of the installation))), with B initial 50. B is half of the documented 100 concurrent requests (P2 §6.5).
     - `maxRequestsPerSecond` initial 8 for `rubygems.org` (documented 10) and 1 for `crates.io` (r2 §4).
     - A dispatch hold while the `core` or `graphql` remainder of `GET /rate_limit` is at or below 10 %. This is the EE default threshold, but EE only warns (EE-013). The snapshot refreshes after each job.
     - Start spread, webhook debounce and a start rate for each tenant (Q16 default).
@@ -926,3 +928,79 @@ Sources: review (Section 8.4, Section 8.5, Section 8.6, Section 11.3, Section 11
 - **Consequences.** A stub image cannot go to `ghcr.io` by mistake. A private job image needs a later version. The owner gets an alert for each job input that a wrapper refuses.
 
 Sources: M1 integration of 2026-11-29 (owner records); ADR-007, ADR-022, ADR-025; Section 5.3.2, Section 5.9.3, Section 10.4, Section 10.5, Section 13.1.2.
+
+## B.39 ADR-036 M2 implementation decisions
+
+- **Status.** Accepted, 2026-12-04.
+- **Context.** The plan of milestone M2 found gaps in the specification of `depot-kv`, `depot-http`, the depot operations of the extension API and the rate governance. The main points were these:
+  - The job ACL user has the same name for each attempt. `#<hash>` only adds a password, so an old password stayed valid.
+  - The failure row of step 4 of Section 5.1.5 stopped a job when one `ACL SETUSER` failed, but `depot-kv` down lets a job run without L1.
+  - Section 6.7 gave the cold-L1 rule for each trust domain, but the gate and the claim filter work for each tenant.
+  - `depot-http` had no error code for several refusals, no readiness rule for port 9090 and no drain rule.
+  - The admin client of the extension API had no timeout, no error value for a bad answer and no TLS rule.
+  - Section 6.7 had a periodic refresh of the snapshots from M1 and no rule for the refresh at dispatch.
+  - The configuration had no start check for `depot.kv.jobCommands`, the `depot.http` allowlist, `rateLimits.hostBudgets` and the queues of dry-run pools.
+- **Decision.**
+  - `ACL SETUSER` has `resetpass` before `#<hash>` ([Section 6.3](06-depot.md)). The read-only user gets `depot.kv.jobCommands` without `set` and `del`, and the pattern `%R~`.
+  - A failed `ACL SETUSER` at dispatch fails open: the job runs without `RENOVATE_REDIS_URL` ([Section 5.1](05-execution.md)). A failed `ACL DELUSER` gets no own retry; the ACL reconcile deletes the user. The reconcile also creates a missing user of a `starting` or `running` job again.
+  - The controller keeps the cold state for each trust domain. A tenant is cold while one of its domains is cold. The gate applies only to pools with `depot-kv`. Only the job that started after the cold mark makes a domain warm ([Section 6.7](06-depot.md)).
+  - `depot-http` has the error codes of [Section 6.6](06-depot.md), one readiness check for ports 8443 and 9090, the drain of the api role, and the timeouts of the upstream client. It ignores the proxy variables. Until M5, each `/mc/` path gets `404`.
+  - The admin client calls the replicas in parallel with a timeout of 10 s, trusts only the internal CA, and gives `invalid-answer` for a bad body ([Section 7.4](07-api-reporting-events.md)). The code `depot-disabled` answers an operation whose depot part is off. A roll back and a delete lock the `repo` row.
+  - The snapshots refresh at dispatch, after each job end and each 5 min during a hold. There is no other periodic refresh. `holdEnabled: false` turns off both holds ([Section 6.7](06-depot.md)).
+  - The start checks CHK-22 to CHK-25 and two load warnings are in [Section 9.8](09-configuration.md).
+  - The egress divisor is the setting `limits.clusterMaxJobs`. A release constant turns on the fractional `maxRequestsPerSecond` after SP-19.
+- **Alternatives.**
+  - `reset` in each `ACL SETUSER`: not selected. It has the same effect on the passwords, and `resetkeys` and `resetchannels` already reset the other parts. `resetpass` is the smaller change.
+  - An infrastructure failure for a failed `ACL SETUSER`: rejected, because a job without L1 still gives a correct result.
+  - A cold state for each tenant only: rejected, because one restart of a credential set then holds all repositories of the tenant.
+  - A pool gate for `depot-http`: rejected, because FR-DEPOT-012 stops all dispatch while `depot-http` is down.
+  - A configuration key for the fractional rate: rejected, because the behavior belongs to the pinned CLI.
+- **Consequences.** A retry never leaves an old Valkey password valid. A `depot-kv` problem slows jobs but does not fail them. The owner gets clear refusals from `depot-http` and from the extension API. The configuration check finds a wrong depot or budget value before the start.
+
+Sources: M2 plan of 2026-12-04 (owner records); ADR-008, ADR-009, ADR-027, ADR-030; FR-DEPOT-012; Section 5.1.5, Section 6.3, Section 6.6, Section 6.7, Section 7.4, Section 9.8.
+
+## B.40 ADR-037 M3 implementation decisions
+
+- **Status.** Accepted, 2026-12-05.
+- **Context.** The plan of milestone M3 found gaps in the specification of the EE-compatible API, the worker queue API, the reporting and ingest, the RBAC, the API keys, the `s3` log store and the migration of M3. The main points were these:
+  - The scope of the CT-04 conformance part of M3 was not clear.
+  - Section 2.7 named a code generator for the REST types, but the contract file of the EE API has types that the generator cannot read.
+  - Several error rows, audit rows and list rules of Section 7.2, Section 7.3, Section 8.3 and Section 8.4 had no defined result for a missing object, a no-op call or a removed repository.
+  - The report operations had no rule for the source of the counts, for unknown status values and for a bad LibYears value.
+  - The extension API had no exact operation IDs, no `isStale` rule and no table for the pool state.
+  - The ingest had no rule for a stale or dry-run report and no limits for the values that it stores.
+  - The `s3` log store had no rules for the region, the path style, the credentials and a second upload of the same attempt.
+- **Decision.**
+  - CT-04 at M3 covers 30 operations, including the worker queue API, the RBAC and the API keys ([Section 13.4](13-testing-milestones.md)). The list of M3 deliverables is a list of deliverables, not a list of exclusions.
+  - The REST types are hand-written Go types with a small builder. The CT-04 data set comes from SQL fixtures and from the reconcile of the declared objects ([Section 7.11](07-api-reporting-events.md)). The package operations stay unrouted until M5 ([Section 2.7](02-architecture.md), [Section 7.11](07-api-reporting-events.md)).
+  - An RBAC lookup failure gives `rbac-unavailable`: `503` in `strict` mode and `500` with the EE body in `ee` mode. The extension API always gives `503` ([Section 7.2](07-api-reporting-events.md)). Platform tokens get `403` on each System row of `/plumbline/v1`, and on the scoped rows when `rbac.enabled` is `false` ([Section 8.4](08-auth-rbac-ui.md)).
+  - Each successful call of the worker queue API writes one audit row, also for a no-op. A missing queue gives `404`. The delete order stays: locked, assigned, in use, declared. The `main` queue always has the description `""` ([Section 7.3.3](07-api-reporting-events.md)).
+  - The purge task writes the audit row of `jobs.purge` in its transaction, with the executor `api` ([Section 7.3.2](07-api-reporting-events.md), [Section 8.3](08-auth-rbac-ui.md)).
+  - Reads serve removed repositories. A duplicate lower-case name resolves to the row with `removed_at IS NULL` first, then to the newest ID ([Section 7.2](07-api-reporting-events.md)).
+  - `getOrgStats` reads the counts from `org_aggregate` and gives zeros without a row. Unknown status values decode to the zero value. A LibYears value is stored without change when it is valid, else as `NULL` ([Section 7.3.5](07-api-reporting-events.md), [Section 7.6](07-api-reporting-events.md)).
+  - The extension API has the operation IDs, the post-run fields, the `isStale` rules and the pool fields of [Section 7.4](07-api-reporting-events.md). `isStale` is `false` for a repository that no scheduler selects. `configChecksum` is never `null`. `logLocation` is the full address. The contract file has version 1.2.0 and holds only the served operations.
+  - An API key has a name of 1 to 100 Unicode code points and a lifetime with no lower limit. A duplicate scope is removed ([Section 8.3](08-auth-rbac-ui.md)).
+  - The ingest does not let a late report replace the repository data of a newer job: it writes only step 4 ([Section 7.6](07-api-reporting-events.md)). For a dry run it writes no pull request rows and does not clear `repo.vulnerable_at`. It writes `job_result`, the problems, the LibYears, the dashboard and the aggregate ([Section 7.6](07-api-reporting-events.md)). It applies the value checks and limits of Section 7.6. The rollup repair works for each organization in a fenced transaction.
+  - The ingest stores no value with a duplicate key or U+0000, and the writers of an organization aggregate take an advisory lock of the organization first ([Section 7.6](07-api-reporting-events.md)).
+  - A fault of an authentication check gives `500` `internal`, not `401` ([Section 8.1](08-auth-rbac-ui.md)).
+  - The `s3` store has the rules of [Section 3.5.2](03-data-model.md). An answer with a status of 500 or more counts as an S3 outage at start. A region whose client host differs from the host of the rules stops the start. A second upload of the same attempt replaces the log. The start check CHK-26 refuses the default credentials `minioadmin` ([Section 9.8](09-configuration.md)).
+  - Migration 0002 adds `job_attempt.dry_run`, the index `job_history_repo_added` and the table `pool_state` ([Section 3.2.14](03-data-model.md)).
+  - Two load warnings report `events.sinks` and `api.betaPackagesEnabled` before M5 ([Section 9.8](09-configuration.md)).
+  - A task payload that a release writes also decodes in the release before. Thus the purge payload holds only `requestedBy`, and the purge task finds the `actor_kind` from the form of the actor ([Section 8.3](08-auth-rbac-ui.md), [Section 10.7](10-operations.md)).
+  - A cache lifetime of `0s` in `rbac.cacheTtl` turns that cache off. `getOrgRepos` gives `403` to a caller without a scope on the organization, also when the organization has a row ([Section 8.4](08-auth-rbac-ui.md)).
+  - A path segment, a cursor value, `q` and a repository name must be UTF-8 text without U+0000 ([Section 7.2](07-api-reporting-events.md), [Section 7.3.5](07-api-reporting-events.md)).
+  - The ingest reads the repository cache as a stream and uses at most 10000 pull requests of the cache ([Section 7.6](07-api-reporting-events.md)).
+  - The ingest reads the report as a stream and keeps only the entry of the job repository. The decoded values of the entry use at most 4 times the report limit of memory (64 MiB, initial). The decoded entries of one `plumbline-api` replica use at most 2 times this limit at one time (128 MiB, initial), from a budget that is separate from the upload budget of the job API. The ingest converts at most 100000 list elements of the entry for the dashboard and the pull requests, and it stops the JSON text of the dashboard, of `problems` and of `libYearsWithStatus` at 4 MiB each. From the debug log, it keeps at most 4 MiB of artifact errors, 1000 entries of `Datasource cache statistics` and 100 warnings. It compacts the pull requests of the repository cache after each 4 MiB of new titles and branch names. Each Plumbline role process (`plumbline serve`) sets the soft memory limit of the Go runtime to 90 % of the memory limit of its container. The initial memory limit of the `plumbline-api` container is 1536 MiB, above the sum of the memory budgets and of the memory outside them ([Section 7.5](07-api-reporting-events.md), [Section 7.6](07-api-reporting-events.md), [Section 10.2](10-operations.md), [Section 11.5](11-security.md)).
+- **Alternatives.**
+  - The code generator `oapi-codegen`: rejected, because it cannot read the EE contract file without changes.
+  - Live counts for `getOrgStats`: rejected, because a count over all repositories of a large organization is slow, and `org_aggregate` already holds the counts.
+  - An own SigV4 client for `s3`: rejected, because `minio-go` is a tested client with a small set of dependencies.
+  - A new delete order of the worker queue API: rejected (critic item C-17), because clients can see the order of the error codes.
+  - A lower limit of 1 min for the key lifetime: rejected (critic item C-4), because the EE API has no such limit.
+  - A limit on the number of decoded values of a report: rejected, because the memory of a value depends on its type. The decoder counts the memory of the values that it keeps.
+  - The upload budget of the job API for the report decode: rejected, because the ingest would then wait for the uploads, and the uploads for the ingest.
+  - A cost for each converted list element in the decode limit: rejected, because the cost depends on the member, and a valid report at the report limit would then be above the limit.
+  - A refusal of a report that is not valid UTF-8 at the upload: rejected, because the limits of the JSON texts also bound the stored values of a report with valid UTF-8, and the job API then needs no new refusal.
+- **Consequences.** CT-04 tests all 30 operations of M3. Each refusal of the API has a defined code. The reports stay correct when a report comes late, and a dry run makes no pull request rows. The `s3` store works with each S3-compatible service that supports the path style or the virtual-host style. Each part of the memory of the ingest has a bound: the decoded entries stay in the budget, and the conversion, the debug log, the decode of the repository cache and its pull requests of each task worker have limits of their own. With the initial values, the sum of these bounds and of the upload budget is about 1088 MiB, below the soft memory limit of the initial memory limit of the `plumbline-api` container (1536 MiB). Thus a hostile report, debug log or repository cache cannot fill the memory of a `plumbline-api` replica with the initial values. With higher limits, the operator must raise the memory limit of the container above the new sum (Section 10.2).
+
+Sources: M3 plan of 2026-12-05 (owner records and critic items C-1 to C-17); ADR-002, ADR-012, ADR-035, ADR-036; Section 2.7, Section 3.2, Section 3.5, Section 7.2, Section 7.3, Section 7.4, Section 7.6, Section 7.11, Section 8.1, Section 8.3, Section 8.4, Section 9.8, Section 10.2, Section 10.7, Section 11.5, Section 13.4.

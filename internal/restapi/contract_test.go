@@ -42,6 +42,12 @@ func TestSplitOrgRepo(t *testing.T) {
 		{pre + "a/-", "", nil, apierr.CodeInvalidOrgRepo},
 		{pre + "a/b/", "", nil, apierr.CodeInvalidOrgRepo},
 		{pre + "a/%zz/-/jobs", "", nil, apierr.CodeInvalidOrgRepo},
+		// Spec 7.2 rule 5 and Spec 7.2 "Errors" (M3 round 3 RPT-02,
+		// SEC-02): a segment that is not UTF-8 text, or that has U+0000,
+		// is not a name; 400, not a database error.
+		{pre + "coderpunch/a%00b", "", nil, apierr.CodeInvalidOrgRepo},
+		{pre + "coderpunch/a%FF/-/jobs", "", nil, apierr.CodeInvalidOrgRepo},
+		{pre + "a%00/b/-/libyears", "", nil, apierr.CodeInvalidOrgRepo},
 		{"/api/v1/orgs/a/b", "", nil, apierr.CodeInvalidOrgRepo},
 	}
 	for _, tc := range tests {
@@ -93,6 +99,10 @@ func TestCursor(t *testing.T) {
 		{"unknown key", extra, "getJobQueue", ""},
 		{"too long", strings.Repeat("A", 1025), "getJobQueue", ""},
 		{"padding", c + "==", "getJobQueue", ""},
+		// M3 round 3 RPT-02, SEC-02: a keyset value with U+0000 (the
+		// cursor is not signed) gets 400 invalid-cursor, not a database
+		// error.
+		{"NUL in k", EncodeCursor("getJobQueue", "", []string{"1", "a\x00", "3", "4"}), "getJobQueue", ""},
 	}
 	for _, tc := range bad {
 		_, err := DecodeCursor(tc.cur, tc.op, tc.filter, 4)
@@ -145,7 +155,8 @@ func noDBHandler(t *testing.T, cfg *config.Config) http.Handler {
 
 // UT-10, Spec 7.2 "Headers": Plumbline-Version and Plumbline-Request-Id on
 // every response, Cache-Control no-store on /api/, /system/ and
-// /plumbline/, and Renovate-EE-Version only in ee mode.
+// /plumbline/, and Renovate-EE-Version only in ee mode on /api/ and
+// /system/.
 func TestHeaders(t *testing.T) {
 	uuidRe := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	for _, mode := range []string{"strict", "ee"} {
@@ -160,7 +171,7 @@ func TestHeaders(t *testing.T) {
 			{"GET", "/api/v1/nothing", http.StatusNotFound, true, true},
 			{"GET", "/plumbline/v1/openapi.yaml", http.StatusOK, true, false},
 			{"GET", "/plumbline/v1/jobs/x", http.StatusUnauthorized, true, false},
-			{"GET", "/metrics", http.StatusOK, false, true},
+			{"GET", "/metrics", http.StatusOK, false, false}, // Spec 7.2: only /api/ and /system/
 			{"DELETE", "/system/v1/sync", http.StatusMethodNotAllowed, true, true},
 		} {
 			w := do(h, tc.method, tc.path, "", "")

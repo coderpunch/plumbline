@@ -144,7 +144,18 @@ type jobState struct {
 	mu      sync.Mutex
 	tokens  []platform.JobToken // the job token first, then the preset token
 	secrets [][]byte            // the redact lines (Spec 5.11.1)
-	state   model.JobState      // the row state as this controller knows it
+	// kvUser: the attempt has or can have the Valkey user plb-job-<jobId>;
+	// endCredentials deletes it once (Spec 6.3).
+	kvUser bool
+	// kvDomain is the trust domain of the job that step 4 sent to
+	// KVUsers.Create (also when the create failed) or, while depot-kv is
+	// down, to KVUsers.Started, for KVUsers.JobEnded at the end of the Pod
+	// (Spec 6.7 cold-L1 rule).
+	kvDomain string
+	// measured: Governance.BeforePod ran for the attempt; an end without a
+	// Pod calls Governance.DropBefore once (dropBefore).
+	measured bool
+	state    model.JobState // the row state as this controller knows it
 	// pendingStarting is the write starting that failed in launch; the
 	// supervisor writes it again (Spec 3.3.6).
 	pendingStarting *queue.Starting

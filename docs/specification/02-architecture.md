@@ -666,10 +666,12 @@ Sources: design.md Part C.1, Part C.2; ADR-009, ADR-010, ADR-012, ADR-013, ADR-0
 | ADR-033 | Parity corrections | Review default | [Section 9.9](09-configuration.md), [Appendix A](appendix-a-ee-parity.md) |
 | ADR-034 | Security and access corrections: a workflow change needs a review of the owner through a ruleset and `CODEOWNERS`; no separate UI role in version 1; an RBAC lookup failure gives `503` in `strict` mode and `500` in `ee` mode | Owner: long-term option | [Section 11.5](11-security.md), [Section 8.4](08-auth-rbac-ui.md), [Section 8.6](08-auth-rbac-ui.md) |
 | ADR-035 | M1 implementation decisions: the stub job image has the tag of the CLI version and the label `plumbline.h3x.cat/stub="true"`, and no workflow pushes it; exit code 80 has a counter and an alert; version 1 reads job images without registry credentials | — | [Section 5.3](05-execution.md), [Section 10.5](10-operations.md), [Section 13.1](13-testing-milestones.md) |
+| ADR-036 | M2 implementation decisions: `resetpass` in the job ACL user, a failed `ACL SETUSER` fails open, the cold-L1 state for each trust domain, the `depot-http` error codes and readiness, the admin client rules, the refresh points of `GET /rate_limit`, the start checks CHK-22 to CHK-25 | — | [Section 6.3](06-depot.md), [Section 6.6](06-depot.md), [Section 6.7](06-depot.md), [Section 7.4](07-api-reporting-events.md), [Section 9.8](09-configuration.md) |
+| ADR-037 | M3 implementation decisions: CT-04 covers 30 operations, hand-written REST types, the RBAC failure codes, the audit and `404` rules of the worker queue API, counts from `org_aggregate`, the operation IDs and `isStale` rules of the extension API, the ingest guards and limits, the report memory limits, the `s3` store rules, migration 0002, the start check CHK-26 | — | [Section 3.2](03-data-model.md), [Section 3.5](03-data-model.md), [Section 7.2](07-api-reporting-events.md), [Section 7.3](07-api-reporting-events.md), [Section 7.4](07-api-reporting-events.md), [Section 7.6](07-api-reporting-events.md), [Section 7.11](07-api-reporting-events.md), [Section 8.1](08-auth-rbac-ui.md), [Section 8.3](08-auth-rbac-ui.md), [Section 8.4](08-auth-rbac-ui.md), [Section 9.8](09-configuration.md), [Section 10.2](10-operations.md), [Section 11.5](11-security.md) |
 
 ADR-025 to ADR-034 record the defaults of the specification review of 2026-11-28. The owner can change each of them. For ADR-027, ADR-032 and ADR-034, the owner chose the long-term option after the review.
 
-Sources: ADR-001 to ADR-035; OD-1 to OD-4; design.md Part A, Part F; owner-decisions.md.
+Sources: ADR-001 to ADR-037; OD-1 to OD-4; design.md Part A, Part F; owner-decisions.md.
 
 ## 2.7 Technology stack
 
@@ -682,7 +684,7 @@ All libraries are pinned in `go.mod`. Renovate pull requests in the Plumbline re
 | PostgreSQL driver | `github.com/jackc/pgx/v5` (the prototype pins `v5.10.0`) | Pool settings of the prototype | prototype:go.mod:L5; prototype:internal/store/store.go:L86-L110 |
 | Kubernetes client | `client-go` informers for Pods and Secrets in `plumbline-jobs`, and for Nodes | No controller-runtime, because there are no CRDs | ADR-002 |
 | HTTP server | `net/http` with method patterns; a small router splits `orgRepo` at `/-/` | EE-108 | ADR-002 |
-| REST types | `oapi-codegen` types and a strict server from the MIT OpenAPI 3.1 file | The generator reads the copy in `third_party/mend/` (Section 2.8.7). Conformance test in M3. | ADR-002, ADR-011, ADR-028 |
+| REST types | Hand-written Go types and the router of the HTTP server row. No code generator. | The conformance tests CT-04 and CT-05 and the OpenAPI 3.1 validator of the repository check each answer against the copy in `third_party/mend/` (Section 2.8.7) and against `api/plumbline-v1.yaml`. Conformance test in M3. | ADR-002, ADR-011, ADR-028, ADR-037 |
 | GraphQL | `gqlgen`, schema-first from the MIT SDL files | The copies in `third_party/mend/`. Depth and cost limits. | ADR-002, ADR-028 |
 | Kafka | `franz-go` | Optional sink; no cgo | ADR-015 |
 | Valkey client | `valkey-go` | ACL administration only | ADR-009 |
@@ -690,6 +692,8 @@ All libraries are pinned in `go.mod`. Renovate pull requests in the Plumbline re
 | OIDC | `go-oidc` | UI sign-in and gateway mode | ADR-012 |
 | Metrics | `prometheus/client_golang` | Names `plumbline_*` | ADR-019 |
 | Compression | `klauspost/compress` (zstd) | Log chunks | ADR-023 |
+| Brotli decoder | `github.com/andybalholm/brotli` v1.3.0 (MIT, pure Go) | The repository cache payload in the ingest ([Section 7.6](07-api-reporting-events.md)); `plumbline-api` only | ADR-037 |
+| S3 client | `github.com/minio/minio-go/v7` v7.4.1 (Apache-2.0) | The log store `s3` ([Section 3.5](03-data-model.md)); static credentials from the two key files only, one `PutObject` for each log; `plumbline-api` only | ADR-037 |
 | Single flight | `golang.org/x/sync/singleflight` | `depot-http` mirror and Merge Confidence pass-through | ADR-009, ADR-024 |
 | App JWT | Standard library `crypto/rsa`, RS256 | No JWT library | prototype:internal/ghapp/ghapp.go:L77-L97 |
 | Outbound retry | `httpx.DoWithRetry`: retries `429`, `500`, `502`, `503`, `504` and network errors; honors `Retry-After` up to 60 s | Ported from the prototype with one change: the context deadline bounds the total wait ([Section 6.13](06-depot.md)) | prototype:internal/httpx/httpx.go:L14-L63 |
@@ -701,7 +705,7 @@ All libraries are pinned in `go.mod`. Renovate pull requests in the Plumbline re
 | VM runtime | Kata Containers 4.4.0 (runtime-rs and QEMU), RuntimeClass `kata-ci` | Only on `h3xsrv01` to `h3xsrv03` | ADR-006; ctx |
 | Build | CI on the ARC Kata runners; images attested | The image uses the output of a test stage: `gofmt`, `go vet`, `go test -race` | ADR-007; prototype:Dockerfile:L14-L25, L32-L34 |
 
-Sources: ADR-002, ADR-003, ADR-006, ADR-007, ADR-009, ADR-011, ADR-012, ADR-014, ADR-015, ADR-018, ADR-023, ADR-024, ADR-025, ADR-027, ADR-028; r4 §7; P2 §2.1; P3 §4.2, §7.1; ctx; prototype:go.mod:L1-L13.
+Sources: ADR-002, ADR-003, ADR-006, ADR-007, ADR-009, ADR-011, ADR-012, ADR-014, ADR-015, ADR-018, ADR-023, ADR-024, ADR-025, ADR-027, ADR-028, ADR-037; r4 §7; P2 §2.1; P3 §4.2, §7.1; ctx; prototype:go.mod:L1-L13.
 
 ## 2.8 Code sources and the prototype port map
 
@@ -739,7 +743,7 @@ The module path is `github.com/coderpunch/plumbline`. The layout is a design dec
 | `internal/webhook` | webhook | Intake handler and inbox insert | Webhook handler of prototype:internal/httpserver, changed |
 | `internal/jobapi` | api | Job API server | New |
 | `internal/ingest` | api | Report and upload ingest | New; mogenius log parser as the fallback (MIT) |
-| `internal/eeapi` | api | The 35 EE operations | New, generated from OA |
+| `internal/restapi` | api | The EE operations (30 at M3, 35 at M5) and the extension API | New, hand-written (ADR-037) |
 | `internal/pkgapi` | api | GraphQL Package API | New, generated from the SDL files |
 | `internal/ui` | api | Web UI pages | New |
 | `internal/events` | api | Outbox publisher and sinks | New |
@@ -998,4 +1002,4 @@ The directory `third_party/mend/` holds these files:
 
 The SQL of [Section 3.3](03-data-model.md) and [Section 3.4](03-data-model.md) is complete without the prototype. The mogenius parts of Section 2.8.5 come from the mogenius repository at commit `b8be46c` (MIT).
 
-Sources: OD-1; ADR-001, ADR-018, ADR-019, ADR-028, ADR-030; r4 §3.1, §6.1, §6.2; P3 §2.3; prototype:go.mod:L1-L13; prototype:internal/store/store.go; prototype:internal/pgqueue/pgqueue.go; prototype:internal/hook/hook.go; prototype:internal/ghapp/ghapp.go; prototype:internal/httpserver/httpserver.go; prototype:internal/config/config.go; prototype:internal/runner/runner.go; prototype:internal/acr/acr.go:L38-L41; prototype:internal/app/e2e_test.go; prototype:Dockerfile; prototype:charts/renovate-orchestrator/; mog:LICENSE:L1-L3; mog:src/internal/renovate/jobDefinitions.go:L356-L450; mog:src/webhook/; renovate-ce-ee/LICENSE:L1-L3; renovate-ce-ee/docs/graphql/.
+Sources: OD-1; ADR-001, ADR-018, ADR-019, ADR-028, ADR-030, ADR-037; r4 §3.1, §6.1, §6.2; P3 §2.3; prototype:go.mod:L1-L13; prototype:internal/store/store.go; prototype:internal/pgqueue/pgqueue.go; prototype:internal/hook/hook.go; prototype:internal/ghapp/ghapp.go; prototype:internal/httpserver/httpserver.go; prototype:internal/config/config.go; prototype:internal/runner/runner.go; prototype:internal/acr/acr.go:L38-L41; prototype:internal/app/e2e_test.go; prototype:Dockerfile; prototype:charts/renovate-orchestrator/; mog:LICENSE:L1-L3; mog:src/internal/renovate/jobDefinitions.go:L356-L450; mog:src/webhook/; renovate-ce-ee/LICENSE:L1-L3; renovate-ce-ee/docs/graphql/.

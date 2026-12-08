@@ -4,14 +4,16 @@ Real-cluster tests of Plumbline spec Section 13.2 on a kind cluster:
 
 | Test | File | What it checks |
 | --- | --- | --- |
-| KT-01 | `kt01_test.go` (and the adoption and check parts of `kt07_test.go`) | The stub job image with each exit code and log line of Section 5.9.3; the Pod, the Secret, the mint, the cancel and the token revoke; the retry; the deletion of the objects; the gate `quota` and the gate `config-check`; the configuration check job (`passed`, `failed`, `error` with retries); a check whose create the full ResourceQuota refuses (the row stays `pending` with `attempts` 0, new tries, then the run); the adoption of a check Pod with a `running` row at a leader change (same Pod, `passed`) and of one without a row; no new check after a restart with a `passed` row; the shape of a check Pod |
+| KT-01 | `kt01_test.go` (and the adoption and check parts of `kt07_test.go`) | The stub job image with each exit code and log line of Section 5.9.3; the Pod, the Secret, the mint, the cancel and the token revoke; the retry; the deletion of the objects; the gate `quota` and the gate `config-check`; the configuration check job (`passed`, `failed`, `error` with retries); a check whose create the full ResourceQuota refuses (the row stays `pending` with `attempts` 0, new tries, then the run); the adoption of a check Pod with a `running` row at a leader change (same Pod, `passed`) and of one without a row; no new check after a restart with a `passed` row; the shape of a check Pod; M2: `plumbline_job_info` of the leader and the cAdvisor series with `container=""` of the job Pod join on the Pod name to the job ID and the size class |
 | KT-02 | `kt02_test.go` (and the gate `quota` in `kt01_test.go`) | On three Kata nodes: the cluster cap min(`clusterMaxJobs`, ready Kata nodes x `perNodeMaxJobs`) and the per-node cap of the topology spread; the gate `config-check` of the other pools, and of the pool `slowcheck` while its check is `pending` and `running`, then its job after `passed` (`TestKT01ConfigCheckHoldGateAdopt` in `kt01_test.go`); the queue list; the start rate of a tenant; one node cordoned: 2 job Pods on each other node with `nodeTaintsPolicy: Honor`, and 1 each with 2 `Pending` for `Ignore`; a Pod that stays `Pending` until `maxPending` (`infra-failure`, revoke, retry); a full ResourceQuota: the answer `403` with `exceeded quota`, the release of the claim, the gate `quota` closed until the quota has room |
 | KT-03 | `kt03_test.go` | The real wrapper with the fake CLI: no DAD wait without a tentative address (the wait and its 10 s bound are cases of `images/job/test/wrapper_test.sh`, because a job Pod cannot make a tentative address), the cache restore and the upload rule of the cache, the disk report and its warning, the uploads over TLS with the internal CA, `RENOVATE_NODE_OPTIONS` as `NODE_OPTIONS`, the five CA names, `**redacted**` in the uploaded debug log and in a report that held the token and the tenant secret, `SIGTERM` |
 | KT-04 | `kt04_test.go` | Live stdout capture: the latency from the print to the stored chunk (target 1 s) and the redaction of the tenant secret |
+| KT-06 | `kt06_test.go` | The `depot-http` StatefulSet scaled to 0: the gate `depot-http` closes and holds a job of the pool `default`, which starts when the replicas are back; a delete of the `depot-kv` Pod (read-only root file system, exec liveness check without a restart): the running job of the pool `depot` keeps its Pod and ends with `success`, its Valkey user is created again (`op="recreate"`), and the cold-L1 rule lets one job of the domain `kt-depot` run until it ends |
 | KT-07 | `kt07_test.go` | Delete the leader Pod, restart both controllers, restart PostgreSQL while three stub jobs run; each job keeps its row and its Pod |
 | SP-16 | `sp16_test.go` | A declared assignment for a repository that the installation does not have; the test adds the repository and requests an App Sync; the first job runs from the declared queue in its pool |
+| SP-17 (in-repo part) | `sp17_test.go` | The job of the pool `dryrun` and the Secret of the configuration check of that pool have `dryRun: full` in `config.json` (the test deletes the check rows of the pool and restarts the controllers, so the check runs again) |
 | ST-07 | `st07_test.go` | The admission policy of the chart `plumbline-job-namespace`: the exact job Pod and the exact validate Pod pass; one Pod for each refused rule is refused (server-side dry run) |
-| ST-16 | `st16_test.go` | A stub job prints its token and its job API token: the stored chunks and the uploaded debug log show `**redacted**` in place of each value (the report half is in KT-03; M1 has no Valkey password of a job) |
+| ST-16 | `st16_test.go` | A stub job prints its token and its job API token and writes both into its report: the stored chunks, the uploaded debug log and the uploaded report show `**redacted**` in place of each value (the tenant secret in the report is in KT-03); M2: the job of the pool `depot` also prints the password of its Valkey user (`RENOVATE_REDIS_URL`) and writes it into its report, and the key `redact` holds it |
 
 ## Run
 
@@ -21,7 +23,7 @@ The job `kind` of the CI workflow `.github/workflows/ci.yml` pins and checks eac
 ```sh
 export KT_WORK=/tmp/plumbline-kind        # keys, passwords and archives
 test/kind/setup.sh                         # cluster, images, infrastructure, charts
-go test -tags kind -count=1 -timeout 45m -v ./test/kind/
+go test -tags kind -count=1 -timeout 60m -v ./test/kind/
 test/kind/teardown.sh                      # delete the cluster and $KT_WORK
 ```
 
@@ -53,20 +55,35 @@ final stage also runs `gofmt`, `go vet` and the unit tests.
   control-plane node. The charts use the digest that the nodes store, and
   `setup.sh` adds the reference `<repo>@<digest>` in the nodes, so no Pod
   pulls.
+- M2: the pinned Valkey image of `depot-kv` (the `VALKEY_IMAGE` line of
+  `images/test/dt01_tls.sh`, also used by `internal/depot/kvtest`), loaded
+  into the control-plane node; the chart uses the digest that the node
+  stores, as for the server image.
 - `deploy/infra.yaml`: the namespaces, the RuntimeClass `kata-ci`, PostgreSQL
   with TLS (`plumbline-pg-rw.plumbline-system.svc`, the chart default host),
   the fake services and NodePorts for the tests.
 - A test CA (`$KT_WORK/pki`), the server certificates of PostgreSQL, the job
-  API and the fakes, the App key, the four role passwords in pgpass files, the
-  server API secret and the tenant secret.
+  API, the fakes, `depot-kv` and `depot-http` (the Service names and the Pod
+  name of each replica under `depot-http-headless`), the App key, the four
+  role passwords in pgpass files, the server API secret and the tenant
+  secret. M2: the ACL file of `depot-kv` (`user default off` and the admin
+  line of Spec 6.2 with the SHA-256 of the admin password), the admin
+  password for the controller and the admin token of `depot-http` for the
+  api role and `depot-http` (Spec 10.9.4, Spec 12.4.4).
 - A CoreDNS rewrite: `ghcr.io` resolves to the fake registry inside the
   cluster, for the image check of the controller (Spec 5.3.2). The node
   itself does not use it.
 - The charts: `plumbline-job-namespace` (`deploy/jobns-values.yaml`), the
   release `plumbline` with the controller in `plumbline-system`
   (`deploy/controller-values.yaml`), and the release `plumbline` with the api
-  role in `plumbline` (`deploy/apps-values.yaml`). Both use the configuration
-  `deploy/config.yaml.tmpl`.
+  role, `depot-kv` and `depot-http` (2 replicas, a 1Gi volume of the default
+  storage class each) in `plumbline` (`deploy/apps-values.yaml`). Both use
+  the configuration `deploy/config.yaml.tmpl`. It has no global depot
+  switch (Spec 12.10), so the `depot-http` gate holds all dispatch while no
+  replica is ready (FR-DEPOT-012). The M1 pools keep `depot.kv: off` and
+  `depot.http: false`; the pool `depot` (queue `kt-depot`, tenant and
+  organization `kt-depot`) has all three depot parts, and the pool `dryrun`
+  (queue `kt-dry`) has `dryRun: full`.
 
 ## Test-only substitutes
 
@@ -113,6 +130,11 @@ pools whose configuration check fails or ends with an error), `kt/check-slow`
 stub key `validateSleepSeconds`, then passes). `kt/rate-*`,
 `kt/pending` and `kt/quota` have no rule: the stub exits 0 at once.
 `kt/late-sp16` (SP-16) is assigned to the queue `kt-late` of the pool `late`.
+`kt/dryrun` (20 s) is assigned to the queue `kt-dry` of the pool `dryrun`. The
+organization `kt-depot` (installation 102, tenant `kt-depot`, queue
+`kt-depot` of the pool `depot`) has `kt-depot/kv-0` (exit 0),
+`kt-depot/kv-sleep-1` to `-3` (60 s, for the cold-L1 rule of KT-06) and
+`kt-depot/st16` (the M2 part of ST-16: it also prints its Valkey password).
 
 SP-16 needs the first App Sync that finds `kt/late-sp16`. A second run of
 the suite on the same cluster fails it with a message: run `teardown.sh` and

@@ -236,7 +236,7 @@ Renovate limits requests only inside one process. N jobs give N times the load o
 
 | ID | Requirement | Trace | Owner | Verification |
 | --- | --- | --- | --- | --- |
-| FR-GOV-001 | For each job, the controller must set `concurrentRequestLimit` for `api.github.com` to min(16, floor(B / active jobs of the installation)), with B initial 50. | ADR-009, r2 §4 | [Section 6.7](06-depot.md) | Section 13 (unit) |
+| FR-GOV-001 | For each job, the controller must set `concurrentRequestLimit` for `api.github.com` to max(1, min(16, floor(B / active jobs of the installation))), with B initial 50. | ADR-009, r2 §4 | [Section 6.7](06-depot.md) | Section 13 (unit) |
 | FR-GOV-002 | The controller must divide a fleet budget of `maxRequestsPerSecond` into values for each job ([Section 6.7](06-depot.md)). It writes integer values until the fractional test SP-19 of Section 13.2 passes. Then it writes `budget / N` without a floor. The budgets apply to hosts with a limit for each IP address: initial 8 for `rubygems.org`, 1 for the crates.io API scope `https://crates.io/api/`. | ADR-009, r2 §4 | Section 6.7 | Section 13 (unit) |
 | FR-GOV-003 | At dispatch, the controller must read `GET /rate_limit` if the snapshot of the organization is older than the stale-after setting (default 10 min). | EE-013, U-51 | Section 6.7 | Section 13 (integration) |
 | FR-GOV-004 | The controller must hold dispatch for an installation while `core` or `graphql` has 10 % or less of its limit left; a switch gives EE behavior. | EE-013, ADR-009 | Section 6.7 | Section 13 (integration) |

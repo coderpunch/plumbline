@@ -122,7 +122,7 @@ The table has one row for each EE feature of r1 §1.
 | EE-046 | Job record | A | covered | `plumbline-pg`, `plumbline-api` | Section 4.7 | M1 | FR-QUEUE-004 | `lastAlive`, `attempts` defined (U-14) |
 | EE-047 | `checkedBranches` on enqueue | A | covered | `plumbline-controller`, `plumbline-job` | Section 4.7 | M1 | FR-QUEUE-005, FR-UI-008 | Merged; passed to `config.json` |
 | EE-048 | Task queue | A | covered | `plumbline-pg`, `plumbline-controller` | [Section 4.10](04-discovery-scheduling.md) | M1 | FR-QUEUE-006 | String IDs everywhere |
-| EE-049 | Purge failed jobs | A | covered | `plumbline-controller` | Section 4.7 | M3 | FR-QUEUE-007 | Scope U-17 |
+| EE-049 | Purge failed jobs | A | covered | `plumbline-api` (task `purge`, executor `api`) | Section 4.7 | M3 | FR-QUEUE-007 | Scope U-17; executor corrected by ADR-037 |
 | EE-050 | Worker queue definitions | A | covered | `plumbline-pg`, `plumbline-api` | [Section 4.8](04-discovery-scheduling.md) | M3 | FR-QUEUE-008 | Same rules |
 | EE-051 | Queue routing precedence | A | covered | `plumbline-controller` | Section 4.8 | M1 | FR-QUEUE-010 | Resolved at dequeue |
 | EE-052 | Organization assignment rules | A | covered | `plumbline-api` | Section 4.8 | M3 | FR-QUEUE-011 | Same codes |
@@ -329,7 +329,7 @@ The table has one row for each EE feature of r1 §1.
 | EE-253 | Purchase and price | C | not applicable | — | Section A.4 | — | — | Not applicable. |
 | EE-254 | Retired Mend product names | C | not applicable | — | Section A.4 | — | — | Plumbline never reads `RENOVATE_TOKEN` or `RENOVATE_PLATFORM` from its own environment. |
 
-Sources: r1 §1; design.md Part D.2; OD-4; [Section 1.3](01-requirements.md).
+Sources: r1 §1; design.md Part D.2; OD-4; [Section 1.3](01-requirements.md); ADR-037.
 
 ## A.3 Rules for the undocumented EE behaviors
 

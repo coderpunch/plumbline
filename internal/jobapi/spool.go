@@ -6,6 +6,8 @@ import (
 	"io"
 
 	"github.com/klauspost/compress/zstd"
+
+	"github.com/coderpunch/plumbline/internal/logstore"
 )
 
 // spool is an upload body that was read before the write of the upload
@@ -18,12 +20,16 @@ import (
 // initial limits.uploads.logMaxBytes of 128 MiB. A JSON Lines debug log
 // compresses well; one that does not is still bounded: the spool holds at
 // most about max bytes (zstd stores an incompressible block as it is), and
-// the upload reserves logMaxBytes of the upload memory budget for it
-// (reserveMemory).
+// the upload reserves logMaxBytes of the upload memory budget for the read
+// (reserveMemory); the write keeps only memBytes plus spoolReadMemory.
 type spool struct {
 	data      chunks
+	size      int64 // the raw bytes kept, at most max
 	truncated bool
 }
+
+// memBytes is the memory that the spool holds: its chunks.
+func (s *spool) memBytes() int64 { return int64(len(s.data.c)) * spoolChunk }
 
 // spoolWindow bounds the memory of the encoder and the decoder of a spool.
 const spoolWindow = 1 << 20
@@ -71,7 +77,8 @@ func spoolBody(r io.Reader, max int64) (*spool, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := io.Copy(enc, io.LimitReader(r, max)); err != nil {
+	n, err := io.Copy(enc, io.LimitReader(r, max))
+	if err != nil {
 		_ = enc.Close()
 		return nil, err
 	}
@@ -84,15 +91,50 @@ func spoolBody(r io.Reader, max int64) (*spool, error) {
 	if err := enc.Close(); err != nil {
 		return nil, err
 	}
-	return &spool{data: buf, truncated: m > 0}, nil
+	return &spool{data: buf, size: n, truncated: m > 0}, nil
 }
 
-// reader returns the spooled bytes.
+// reader returns the spooled bytes. The reader also implements
+// logstore.Rewinder: the s3 store reads the body two times (Spec 3.5.4),
+// and each Rewind decodes the spool again from its first byte, without a
+// second copy in memory. Close closes every decoder of the reader.
 func (s *spool) reader() (io.ReadCloser, error) {
-	dec, err := zstd.NewReader(s.data.reader(), zstd.WithDecoderConcurrency(1),
+	r := &spoolReader{sp: s}
+	first, err := r.Rewind()
+	if err != nil {
+		return nil, err
+	}
+	r.cur = first
+	return r, nil
+}
+
+// spoolReader is the reader of a spool (see spool.reader).
+type spoolReader struct {
+	sp   *spool
+	cur  io.Reader
+	decs []*zstd.Decoder
+}
+
+var _ logstore.Rewinder = (*spoolReader)(nil)
+
+func (r *spoolReader) Read(p []byte) (int, error) { return r.cur.Read(p) }
+
+// Rewind implements logstore.Rewinder.
+func (r *spoolReader) Rewind() (io.Reader, error) {
+	dec, err := zstd.NewReader(r.sp.data.reader(), zstd.WithDecoderConcurrency(1),
 		zstd.WithDecoderMaxWindow(spoolWindow))
 	if err != nil {
 		return nil, err
 	}
-	return dec.IOReadCloser(), nil
+	r.decs = append(r.decs, dec)
+	return dec, nil
+}
+
+// Close implements io.Closer.
+func (r *spoolReader) Close() error {
+	for _, d := range r.decs {
+		d.Close()
+	}
+	r.decs = nil
+	return nil
 }

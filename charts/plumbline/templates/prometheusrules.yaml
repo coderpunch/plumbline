@@ -2,8 +2,13 @@
 plumbline.rules (the alerts of Spec 10.5), plumbline-depot (Spec 6.10) and
 plumbline-job-resources (Spec 10.4.9), and the PrometheusRule
 plumbline-ee-metric-names (ADR-011). The rule text is in files/rules/, a
-verbatim copy of the specification; charts/chart_test.go compares them. */ -}}
+verbatim copy of the specification; charts/chart_test.go compares them.
+Spec 10.5.2 (ADR-036): the chart writes the namespace of depot-http into the
+expression of PlumblineDepotHttpDown; the file shows the h3xinfra value
+namespace="plumbline". */ -}}
 {{- if .Values.prometheusRules.enabled }}
+{{- $depotNs := include "plumbline.depotHttpNamespace" . }}
+{{- $alerts := .Files.Get "files/rules/plumbline.rules.yaml" | replace `namespace="plumbline", job="depot-http"` (printf `namespace=%q, job="depot-http"` $depotNs) }}
 {{- $ns := default .Release.Namespace .Values.prometheusRules.namespace }}
 {{- /* prometheusRules.labels replace a common label of the same name (the
 h3xinfra values set app.kubernetes.io/part-of: kube-prometheus-stack, Spec
@@ -19,7 +24,7 @@ metadata:
 spec:
   groups:
     {{- if .Values.prometheusRules.depotAlerts }}
-    {{- .Files.Get "files/rules/plumbline.rules.yaml" | nindent 4 }}
+    {{- $alerts | nindent 4 }}
     {{- .Files.Get "files/rules/plumbline-depot.yaml" | nindent 4 }}
     {{- else }}
     {{- /* Without the depot: the group plumbline.rules without the alerts

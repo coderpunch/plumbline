@@ -132,12 +132,13 @@ Writers and readers: C = `plumbline_controller`, A = `plumbline_api`, W = `plumb
 | `scheduler_fire` | One row for each cron fire | C | C, A | None | 7 days; newest row of each scheduler kept | Yes |
 | `rate_limit_snapshot` | Last GitHub rate-limit snapshot of each organization | C | C, A | `OrgRateLimitSnapshot` | With the organization | Yes |
 | `pool_check` | Results of the configuration check of each pool ([Section 5.16](05-execution.md)) | C | C, A | None | Newest 10 rows of each pool | Yes |
+| `pool_state` | Current checksum, image and image state of each pool (migration 0002, Section 3.2.14) | C | C, A | `Pools` of the extension API | Row deleted when the pool leaves the configuration | Yes |
 | `job_log_chunk` | stdout of jobs, zstd chunks | C; A (`raw_pending`) | A | Feeds the log API | 2 days or log TTL | Excluded |
 | `job_artifact` | Metadata of debug logs and reports | A; C (delete of deleted rows) | A | `JobReport.logLocation`, `LogsNotFound` | Data: log TTL. Row: history TTL. | Yes |
 | `job_artifact_part` | Data of `postgres` artifacts, 1 MiB parts | A | A | Feeds the log API | Log TTL | Excluded |
 | `repo_cache` | depot-state: repository cache files, two generations | A; C (delete) | A | None | Two generations; 30 days after removal | Excluded |
 | `repo_report` | Last report data of each repository | A | A | `RenovateDashboard`, `LibYearsWithContext`, `PostRunRepositoryInfo` | With the repository | Yes |
-| `org_aggregate` | Totals of each organization | A; C (`rollup-repair`) | A | `OrgReport`, `RenovateRepositoryStatuses` | With the organization | Yes |
+| `org_aggregate` | Totals of each organization | A (ingest); C (finalize, `rollup-repair`) | A | `OrgReport`, `RenovateRepositoryStatuses` | With the organization | Yes |
 | `pull_request` | Pull requests of the bot | A | A | `PullRequestStats` | With the repository | Yes |
 | `package_usage` | Package index: dependency occurrences | A; C (delete at removal) | A | GraphQL `Usage` | Replaced at each indexed job | Yes |
 | `package_update_target` | Package index: update targets | A | A | GraphQL `UpdateTarget`, `UpdateState` | With the usage | Yes |
@@ -181,7 +182,7 @@ CREATE TABLE IF NOT EXISTS plumbline.schema_migrations (
 );
 ```
 
-The blocks of Section 3.2.4 to Section 3.2.12, after this one, are the migration file `0001_init.sql` in this order.
+The blocks of Section 3.2.4 to Section 3.2.12, after this one, are the migration file `0001_init.sql` in this order. Section 3.2.14 gives the migration file `0002_m3.sql` of M3.
 
 ```sql
 SET search_path TO plumbline;
@@ -985,7 +986,39 @@ EE documents seven tables and names other stored state without its location (EE-
 | Package index | `package_usage`, `package_update_target` |
 | Job logs (outside the database in EE) | `job_log_chunk`, `job_artifact`, `job_artifact_part` (Section 3.5) |
 
-Sources: ADR-003, ADR-004, ADR-008, ADR-012, ADR-013, ADR-015, ADR-016, ADR-021, ADR-025, ADR-026, ADR-029, ADR-031, ADR-032, ADR-034; P2 §3.2, §4.7, §8.2; P1 §3.4; P3 §3.2; r1 EE-095, EE-096, U-07, U-09, U-14, U-21 to U-24, U-28, U-51; r2 §8.3; OA (openapi-enterprise.yaml:L2344-L2390, L2512-L2831, L2976-L3157, L3249-L3260, L3612-L3614); renovate-ce-ee/docs/graphql/packages.graphql:L1-L232; renovate-ce-ee/docs/configuration-options.md:L270-L273, L392-L393; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-delete.html, https://www.postgresql.org/docs/18/sql-createtable.html (accessed 2026-11-28); prototype:docs/components/queue-and-persistence.md; renovate/lib/workers/repository/index.ts:L204-L210; Section 5.9, Section 5.16, Section 6.7, Section 6.10, Section 8.4, Section 8.5, Section 10.4 of this specification.
+### 3.2.14 Migration 0002 (M3)
+
+M3 adds the file `0002_m3.sql`. It is an expand step of Section 3.7.4: it adds objects only, and the binaries of schema 1 keep their work. Thus its header has `min-binary-schema 1`. The controller of M3 has the schema version 2 and needs it. The `requiredSchema` of `plumbline-api` stays 1 (Section 3.7.3). Thus an API code path that reads an object of the file checks the schema version and has a fallback: `GET /plumbline/v1/pools` answers without `pool_state` ([Section 7.4](07-api-reporting-events.md)), `getRepoJobs` works without the index, and the ingest handles `dry_run` only on schema 2 or newer. (Design decision, ADR-037.)
+
+```sql
+-- plumbline:min-binary-schema 1
+-- plumbline:transaction on
+
+ALTER TABLE plumbline.job_attempt ADD COLUMN dry_run boolean NOT NULL DEFAULT false;
+
+CREATE INDEX job_history_repo_added ON plumbline.job_history (repo_id, added_at DESC, id DESC);
+
+CREATE TABLE plumbline.pool_state (
+    pool             text        PRIMARY KEY,
+    config_checksum  text        NOT NULL,
+    image            text        NOT NULL,
+    renovate_version text,
+    image_state      text        NOT NULL DEFAULT 'pending'
+                     CHECK (image_state IN ('pending', 'usable', 'image-refused')),
+    updated_at       timestamptz NOT NULL DEFAULT now()
+);
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON plumbline.pool_state TO plumbline_controller;
+GRANT SELECT ON plumbline.pool_state TO plumbline_api;
+```
+
+- `job_attempt.dry_run` is the value of `pools[].dryRun` of the pool of the claim. The claim writes it (Section 3.3.5). The ingest of a dry-run attempt skips the pull request step ([Section 7.6](07-api-reporting-events.md)). The claim of a binary of schema 1 does not write it, so the default `false` applies.
+- `job_history_repo_added` serves the keyset (`added_at`, `id`), newest first, of `getRepoJobs` ([Section 7.2](07-api-reporting-events.md)). The table `job` needs no new index, because it has few rows.
+- The controller leader writes `pool_state` at each computation of the pool checksum ([Section 5.16](05-execution.md)) and at each image check ([Section 5.3.2](05-execution.md)), in a fenced transaction. It deletes the row of a pool that the configuration no longer has. `image_state` is `usable` or `image-refused` after the image check, and `pending` before it. `renovate_version` is the CLI version label of the image, or `NULL` before the image check.
+- A pool whose checksum the controller cannot compute gets `config_checksum` `''`; a row that the image check writes before the first checksum also has `''`. The API then answers `configCheck.state` `pending` and `configChecksum` `""`.
+- The file is forward-only. Its SHA-256 is in `schema_migrations.checksum` (Section 3.7.1). The owner reviews it before the release (IN-16).
+
+Sources: ADR-003, ADR-004, ADR-008, ADR-012, ADR-013, ADR-015, ADR-016, ADR-021, ADR-025, ADR-026, ADR-029, ADR-031, ADR-032, ADR-034, ADR-037; P2 §3.2, §4.7, §8.2; P1 §3.4; P3 §3.2; r1 EE-095, EE-096, U-07, U-09, U-14, U-21 to U-24, U-28, U-51; r2 §8.3; OA (openapi-enterprise.yaml:L2344-L2390, L2512-L2831, L2976-L3157, L3249-L3260, L3612-L3614); renovate-ce-ee/docs/graphql/packages.graphql:L1-L232; renovate-ce-ee/docs/configuration-options.md:L270-L273, L392-L393; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-delete.html, https://www.postgresql.org/docs/18/sql-createtable.html (accessed 2026-11-28); prototype:docs/components/queue-and-persistence.md; renovate/lib/workers/repository/index.ts:L204-L210; Section 5.9, Section 5.16, Section 6.7, Section 6.10, Section 8.4, Section 8.5, Section 10.4 of this specification.
 
 ## 3.3 Queue SQL
 
@@ -1163,8 +1196,8 @@ RETURNING j.id, j.repo_id, c.org_id, c.tenant_id, j.reason, j.priority, j.attemp
 
 -- The names with "$" and a word are the values that the statement before returned.
 INSERT INTO plumbline.job_attempt
-       (job_id, attempt, repo_id, claimed_at, claimed_epoch, pool, queue_name, log_key)
-VALUES ($id, $attempts, $repo_id, now(), $1, $5, $queue_at_dequeue, $log_key);
+       (job_id, attempt, repo_id, claimed_at, claimed_epoch, pool, queue_name, log_key, dry_run)
+VALUES ($id, $attempts, $repo_id, now(), $1, $5, $queue_at_dequeue, $log_key, $dry_run);
 UPDATE plumbline.tenant SET last_dispatch_at = now() WHERE id = $tenant_id;
 UPDATE plumbline.org    SET last_dispatch_at = now() WHERE id = $org_id;
 COMMIT;
@@ -1178,6 +1211,7 @@ COMMIT;
 | `$4` | Queue names of the pool |
 | `$5` | Pool name |
 | `$6` | IDs of the organizations that the content-creation gate holds (`content-limit`, [Section 4.9](04-discovery-scheduling.md)); an empty array if none (ADR-026) |
+| `$dry_run` | `pools[].dryRun` of the pool `$5` at the claim. The column comes from migration 0002 (Section 3.2.14, ADR-037). |
 
 The dispatcher chooses the size class after the claim, from the pool and the `repositoryRules` of the claimed repository. The next step writes it (Section 3.3.6).
 
@@ -1263,6 +1297,7 @@ UPDATE plumbline.repo
 UPDATE plumbline.job SET order_at = now() WHERE repo_id = $repo_id AND state = 'pending';
 UPDATE plumbline.job_token SET revoked_at = now() WHERE job_id = $1 AND revoked_at IS NULL;
 DELETE FROM plumbline.job_cancel WHERE job_id = $1;
+-- The recompute of org_aggregate for the organization of $repo_id (Section 7.6).
 -- If a sink is configured: INSERT INTO plumbline.event_outbox (...) VALUES (... 'job.finished' ...);
 COMMIT;
 ```
@@ -1270,6 +1305,7 @@ COMMIT;
 - `$2` to `$9` come from the status map of [Section 5.9](05-execution.md). Its input is the Pod status and the scalar columns of `job_result`. `$10` is `NULL` in version 1. `$11` is `job_result.disk_used_bytes` (Section 3.2.6).
 - `$6` is `NULL` for an outcome that does not change the repository status, for example `cancelled`.
 - `$12` is the list of the outcome flags of [Section 5.9](05-execution.md), or an empty array (ADR-026). `$13` is `NULL`, except in case B of a retry (Section 3.3.8).
+- The finalize runs the recompute query of `org_aggregate` of [Section 7.6](07-api-reporting-events.md) for the organization of the repository, after the update of `repo.status`. The ingest computes the aggregate before the finalize writes the status. Thus the status counts would else lag one job (U-49). (Design decision, ADR-037.)
 - The update of `order_at` puts the follow-up entry behind the other entries of the same priority. The prototype does the same with its `enqueued_at` (`prototype:internal/store/store.go:L248-L277`). Plumbline uses a separate column, so EE `addedAt` stays the real time of the enqueue.
 - A failed finalize retries 5 times with a back-off that starts at 1 s and doubles. The adoption step of Section 3.4.6 repairs a row if all attempts fail (`prototype:internal/pgqueue/pgqueue.go:L233-L258`).
 - After the commit, the dispatcher wakes up in the same process. The follow-up entry can now start.
@@ -1615,7 +1651,7 @@ COMMIT;
 - A `claimed` row has no values yet in the columns that the step "Secret and Pod created" writes (Section 3.3.6). Thus, the statement resets only the columns of the claim.
 - If a follow-up entry exists, the `UPDATE` changes no row, or it fails with a unique violation of `job_one_pending`. The controller then rolls back and runs case B of Section 3.3.8 with the outcome `infra-failure`. The follow-up entry takes over, and its `attempts` value is 0. This is the only release that writes a history row. (Design decision.)
 
-Sources: ADR-004, ADR-008, ADR-013, ADR-015, ADR-021, ADR-022, ADR-026, ADR-029, OD-1; P2 §3.3, §4.6, §4.8, §4.9; P1 §4.3, §4.5; P3 §4.4; r1 EE-044 to EE-049, EE-055, U-14, U-15, U-17, U-23, U-24; J §3.4; prototype:internal/store/store.go:L1-L360; prototype:internal/pgqueue/pgqueue.go:L1-L331; prototype:internal/store/store_test.go:L61-L404; prototype:docs/components/queue-and-persistence.md; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-notify.html (accessed 2026-11-28).
+Sources: ADR-004, ADR-008, ADR-013, ADR-015, ADR-021, ADR-022, ADR-026, ADR-029, ADR-037, OD-1; P2 §3.3, §4.6, §4.8, §4.9; P1 §4.3, §4.5; P3 §4.4; r1 EE-044 to EE-049, EE-055, U-14, U-15, U-17, U-23, U-24; J §3.4; prototype:internal/store/store.go:L1-L360; prototype:internal/pgqueue/pgqueue.go:L1-L331; prototype:internal/store/store_test.go:L61-L404; prototype:docs/components/queue-and-persistence.md; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-notify.html (accessed 2026-11-28).
 
 ## 3.4 Leader lease and fire records SQL
 
@@ -1784,8 +1820,18 @@ The setting `logStore.type` (environment `PLUMBLINE_LOG_STORE`) selects the stor
 | `filesystem` | `PLUMBLINE_LOG_HISTORY_DIR` (default `/var/lib/plumbline/logs`) | Plain text file at the key of Section 3.5.3, under the directory | EE-098: partial |
 
 - The variable names follow the rule "`MEND_RNV_<SUFFIX>` becomes `PLUMBLINE_<SUFFIX>`" (ADR-016). [Section 9.3](09-configuration.md) gives the full list.
-- EE-098 is partial, because `plumbline-api` has two replicas (ADR-020). The `filesystem` type thus needs one replica or a ReadWriteMany volume. Plumbline refuses to start with this type and more than one replica, unless `logStore.sharedVolume: true` states a ReadWriteMany volume. (Design decision.) With the type `filesystem`, `plumbline-api` checks at start that it can write a file in `logStore.filesystem.dir`. Else the start stops with a clear error.
+- EE-098 is partial, because `plumbline-api` has two replicas (ADR-020). The `filesystem` type thus needs one replica or a ReadWriteMany volume. The binary cannot see the replica count. Thus the chart enforces the one-writer rule: its render fails for this type with more than one replica, unless `logStore.sharedVolume: true` states a ReadWriteMany volume ([Section 10.9](10-operations.md)). (Design decision, ADR-037.) With the type `filesystem`, `plumbline-api` checks at start that it can write a file in `logStore.filesystem.dir`. Else the start stops with a clear error. Two writers on one directory stay safe, because each write goes to a temporary name first (Section 3.5.4).
 - The type applies to new uploads. A change of the type does not move old logs. `job_artifact.store` records the store of each log. The read path uses that store, while its settings stay.
+- Only `plumbline-api` holds a store and the S3 keys. It builds the `s3` store and reads the two key files whenever `logStore.s3.url` is set: for the type `s3` they are necessary, for the other types they are optional. Thus the API can still read and delete the old `s3` logs after a change of the type. `Open` and `Delete` find the object from the full address in `job_artifact.location`: its bucket and its prefix, with the same credentials. Thus the task `log-expire` also deletes the logs in an old bucket. (Design decision, ADR-037.)
+
+These rules apply to the type `s3` (design decision, ADR-037):
+
+- `logStore.s3.region` is necessary when `logStore.s3.endpoint` is empty. With an endpoint and without a region, the store signs with `us-east-1`. The store never asks S3 for the location of the bucket. Without an endpoint, the store sends its requests to `s3.<region>.amazonaws.com`. If the S3 client would send the requests of the region to another host (a China or ISO region, or a region that the client does not know), or the requests of an Amazon endpoint to a host other than that endpoint, the start stops with an error that names `logStore.s3.endpoint`. The operator then sets the endpoint of the region. (Design decision, ADR-037.) A request has one try; the wrapper retries a failed upload.
+- The store uses the path style when `logStore.s3.forcePathStyle` is `true` or when the bucket name has a dot.
+- Each segment of the prefix of `logStore.s3.url` matches `^[A-Za-z0-9._-]+$` and is not `.` or `..`. No segment is empty. A final `/` is removed. CHK-26 checks these rules and refuses the example key `minioadmin` ([Section 9.8](09-configuration.md)).
+- The store uses only the two key files as static credentials. It never reads the AWS environment chain or an instance metadata service.
+- At start, `plumbline-api` puts and deletes the object `<prefix>/.plumbline-probe`. Thus it tests the rights that the store uses. A refused right or a missing bucket stops the start with an error that names the bucket and never the keys. A network error, or an S3 answer with an HTTP status of 500 or more (for example `503 SlowDown`, or a `502` of a load balancer), is an S3 outage. If it stays after 3 tries in 30 s, it gives a warning, and the start continues, because an S3 outage must not stop the EE API. Any other answer stops the start. [Section 7.10](07-api-reporting-events.md) has no readiness check of the log store.
+- An S3 error in a log line or an answer has only the S3 error code. It never has the message, the body or the keys of the request.
 
 ### 3.5.3 Key layout (EE-097, U-26, U-27)
 
@@ -1825,7 +1871,7 @@ Rules for each store:
 | Store | Rule |
 | --- | --- |
 | `postgres` | Insert the parts and the final row state in one transaction. A failed upload leaves no parts. |
-| `s3` | One `PutObject` for each log. The object becomes visible only after a complete upload. If the final database transaction fails, the object stays, and the cleanup of `writing` rows deletes it (Section 3.6.3). |
+| `s3` | One `PutObject` for each log, with `Content-Length` and `Content-Type: text/plain; charset=utf-8`, without a multipart upload. The store reads the upload body two times: pass 1 computes the length, the cut at the cap and the SHA-256, and pass 2 sends the object. The spool of the job API gives the second pass. (Design decision, ADR-037.) The object becomes visible only after a complete upload. If the final database transaction fails, the object stays, and the cleanup of `writing` rows deletes it (Section 3.6.3). |
 | `filesystem` | Write to `<key>.tmp-<random>`. Call `fsync`. Then rename the file to the key. Directories get mode `0750`, files `0640`. |
 
 ### 3.5.5 Read rules and expired logs
@@ -1863,7 +1909,7 @@ type Store interface {
 }
 ```
 
-Sources: ADR-003, ADR-016, ADR-020, ADR-023; P2 §5.12; P1 §3.1; P3 §3.2; r1 EE-097 to EE-100, U-26, U-27; r3 §5.12, T10; Renovate spec Section 5.10, Section 6.14, Section 7.7; renovate-ce-ee/docs/configuration-options.md:L356-L395; OA (openapi-enterprise.yaml:L2846-L2885); renovate/lib/logger/index.ts:L22-L25; renovate/lib/logger/bunyan.ts:L56-L61.
+Sources: ADR-003, ADR-016, ADR-020, ADR-023, ADR-037; P2 §5.12; P1 §3.1; P3 §3.2; r1 EE-097 to EE-100, U-26, U-27; r3 §5.12, T10; Renovate spec Section 5.10, Section 6.14, Section 7.7; renovate-ce-ee/docs/configuration-options.md:L356-L395; OA (openapi-enterprise.yaml:L2846-L2885); renovate/lib/logger/index.ts:L22-L25; renovate/lib/logger/bunyan.ts:L56-L61.
 
 ## 3.6 Retention and cleanup
 
@@ -1970,9 +2016,10 @@ WITH gone AS (
 SELECT count(*) FILTER (WHERE pending_sinks <> '{}') AS lost FROM gone;
 
 -- Removed repositories: history first, then caches, then the repository rows.
+-- repo_cache: $1 = retention.removedRepoCacheDays (initial 30).
 DELETE FROM plumbline.repo_cache
  WHERE repo_id IN (SELECT id FROM plumbline.repo
-                    WHERE state = 'removed' AND removed_at < now() - interval '30 days');
+                    WHERE state = 'removed' AND removed_at < now() - make_interval(days => $1));
 DELETE FROM plumbline.repo r
  WHERE r.state = 'removed' AND r.removed_at < now() - make_interval(days => $1)
    AND NOT EXISTS (SELECT 1 FROM plumbline.job_history h WHERE h.repo_id = r.id)
@@ -2027,11 +2074,11 @@ The task deletes each object through the `job_artifact` row. Thus, it needs no l
 | `history-cleanup` | `PLUMBLINE_DATABASE_HISTORY_CLEANUP_CRON` | Controller (leader) | Task `retention` (I-07): all controller rows of Section 3.6.2, in the order of Section 3.6.3. Then it adds the `api` task `session-expire`, which deletes the expired sessions and the old API key rows. |
 | None | Each hour (initial) | Inbox worker of `plumbline-api` | The inbox delete of Section 3.6.3. It has no task row, as the `inbox-map` work ([Section 4.10](04-discovery-scheduling.md)). |
 | `log-cleanup` | `PLUMBLINE_LOG_HISTORY_CLEANUP_CRON` | Controller records the fire; `plumbline-api` runs the work | Task `log-expire` (executor `api`) |
-| `rollup-repair` | `20 * * * *` (U-49) | Controller (leader) | Task `rollup-repair` (I-07). One SQL statement recomputes `org_aggregate` from `repo`, `repo_report` and `pull_request` ([Section 7.6](07-api-reporting-events.md)). The controller process does not decode the JSON. |
+| `rollup-repair` | `20 * * * *` (U-49) | Controller (leader) | Task `rollup-repair` (I-07). One SQL statement for each organization recomputes `org_aggregate` from `repo`, `repo_report` and `pull_request` ([Section 7.6](07-api-reporting-events.md)). Each organization has its own fenced transaction. The task covers each `org` row, also a removed organization until the retention deletes its row (ADR-037). The controller process does not decode the JSON. |
 
 The leader runs all schedulers (U-19). The cleanup never uses `TRUNCATE` and never deletes a `pending` or active job row.
 
-Sources: ADR-005, ADR-009, ADR-013, ADR-015, ADR-016, ADR-023, ADR-025; P2 §3.5; P1 §3.5; P3 §3.4; r1 EE-102, EE-103, U-19, U-26, U-27, U-30, U-35, U-49; Renovate spec Section 6.4, Section 6.14, Section 7.7; renovate-ce-ee/docs/configuration-options.md:L385-L395; prototype:internal/store/store.go:L341-L360.
+Sources: ADR-005, ADR-009, ADR-013, ADR-015, ADR-016, ADR-023, ADR-025, ADR-037; P2 §3.5; P1 §3.5; P3 §3.4; r1 EE-102, EE-103, U-19, U-26, U-27, U-30, U-35, U-49; Renovate spec Section 6.4, Section 6.14, Section 7.7; renovate-ce-ee/docs/configuration-options.md:L385-L395; prototype:internal/store/store.go:L341-L360.
 
 ## 3.7 Migrations, versions and upgrade order
 
@@ -2224,7 +2271,7 @@ These rules follow the owner preference "data safety first" (context.md):
    - The SHA-256 of the body matches the value that the wrapper sent.
    - The token belongs to the active attempt of the repository.
 
-   Then one transaction inserts generation N+1 and deletes the generations older than N:
+   Then one transaction inserts generation N+1 and keeps only the newest two rows:
 
    ```sql
    WITH next AS (
@@ -2235,18 +2282,22 @@ These rules follow the owner preference "data safety first" (context.md):
    SELECT $1::bigint, g, $2::bytea, $3::bigint, $4::bigint, $5::bytea, $6::uuid FROM next;
    DELETE FROM plumbline.repo_cache
     WHERE repo_id = $1
-      AND generation < (SELECT max(generation) - 1 FROM plumbline.repo_cache WHERE repo_id = $1);
+      AND generation NOT IN (SELECT generation FROM plumbline.repo_cache
+                              WHERE repo_id = $1
+                              ORDER BY generation DESC LIMIT 2);
    ```
+
+   A roll back and a delete of the extension API ([Section 7.4](07-api-reporting-events.md)) first lock the `repo` row with `SELECT ... FOR UPDATE`. The insert of an upload takes a `FOR KEY SHARE` lock on the same row through the foreign key. Thus a roll back or a delete and an upload of the same repository run one after the other. The upload rule "keep the newest two rows" stays correct after a roll back that removed the newest generation. (Design decision, ADR-036.)
 
 2. Only the active job of a repository can write its cache. The job token names one job, one attempt and one repository. Rule 2 of Section 3.3.1 allows one active job for each repository.
 3. No migration deletes user data (Section 3.7.4). There is no "recreate the database" path, also not for a schema change.
 4. Retention deletes in small batches and never touches `pending` or active job rows (Section 3.6.4).
 5. A failed upload of a debug log keeps the stdout chunks for the full log TTL (Section 3.6.2).
-6. The S3 and filesystem stores never overwrite a key. The key contains the job ID and the claim time of the attempt.
+6. The keys of two jobs or of two attempts are different, because the key contains the job ID and the claim time of the attempt. Thus the S3 and filesystem stores never overwrite the log of another job or another attempt. A second debug-log upload of the same attempt replaces the first one. (Design decision, ADR-037.)
 7. Each table that holds secrets keeps only hashes or encrypted values: `job_token`, `api_key`, `ui_session`. The GitHub installation token is never in PostgreSQL (ADR-008).
 8. One Plumbline instance uses one database (Section 3.1.1).
 
-Sources: ADR-003, ADR-008, ADR-020, ADR-025; P1 §10.5; P2 §3.7; r2 §6.e, §7.6, §8.3; r1 U-07; Section 10.8; context.md (owner preferences); terraform/layers/30-postgres-backup/README.md:L49-L50, L74-L78; terraform/layers/30-postgres-backup/backup.json:L8; terraform/layers/30-postgres-backup/files/backup.py:L321-L322, L367-L368, L372; https://www.postgresql.org/docs/18/app-pgdump.html (accessed 2026-11-28).
+Sources: ADR-003, ADR-008, ADR-020, ADR-025, ADR-036, ADR-037; P1 §10.5; P2 §3.7; r2 §6.e, §7.6, §8.3; r1 U-07; Section 10.8; context.md (owner preferences); terraform/layers/30-postgres-backup/README.md:L49-L50, L74-L78; terraform/layers/30-postgres-backup/backup.json:L8; terraform/layers/30-postgres-backup/files/backup.py:L321-L322, L367-L368, L372; https://www.postgresql.org/docs/18/app-pgdump.html (accessed 2026-11-28).
 
 ## 3.9 Size: not measured; the measurement method
 

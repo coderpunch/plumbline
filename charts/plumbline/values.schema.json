@@ -15,6 +15,15 @@
           "description": "ConfigMap with ca.crt for this component; empty: caConfigMap",
           "type": "string"
         },
+        "egressHosts": {
+          "default": [],
+          "description": "Host names of an extra egress rule of the plumbline-api network policy (toFQDNs on the port of the endpoint, default 443): the S3 host of the log store s3 (Spec 10.9.4)",
+          "items": {
+            "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$",
+            "type": "string"
+          },
+          "type": "array"
+        },
         "enabled": {
           "default": true,
           "type": "boolean"
@@ -91,7 +100,7 @@
             "limits": {
               "cpu": "1",
               "ephemeral-storage": "512Mi",
-              "memory": "1Gi"
+              "memory": "1536Mi"
             },
             "requests": {
               "cpu": "100m",
@@ -704,11 +713,14 @@
                 "maxBytes": {
                   "anyOf": [
                     {
+                      "not": {
+                        "pattern": "^(0+(\\.0+)?|\\.0+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$"
+                      },
                       "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
                       "type": "string"
                     },
                     {
-                      "minimum": 0,
+                      "exclusiveMinimum": 0,
                       "type": "number"
                     }
                   ]
@@ -1054,11 +1066,14 @@
                 "logMaxBytes": {
                   "anyOf": [
                     {
+                      "not": {
+                        "pattern": "^(0+(\\.0+)?|\\.0+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$"
+                      },
                       "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
                       "type": "string"
                     },
                     {
-                      "minimum": 0,
+                      "exclusiveMinimum": 0,
                       "type": "number"
                     }
                   ]
@@ -1066,11 +1081,14 @@
                 "reportMaxBytes": {
                   "anyOf": [
                     {
+                      "not": {
+                        "pattern": "^(0+(\\.0+)?|\\.0+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$"
+                      },
                       "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|Ki|Mi|Gi|Ti|Pi|Ei)?$",
                       "type": "string"
                     },
                     {
-                      "minimum": 0,
+                      "exclusiveMinimum": 0,
                       "type": "number"
                     }
                   ]
@@ -2599,6 +2617,12 @@
             }
           },
           "type": "object"
+        },
+        "terminationGracePeriodSeconds": {
+          "default": 0,
+          "description": "terminationGracePeriodSeconds of the Pods; 0 derives it from config.server.shutdownGrace (ceil + 10 s, at least 30), as for the api role (Spec 6.6). Set it with config.existingConfigMap (Spec 9.2)",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "type": "object"
@@ -2624,6 +2648,29 @@
         "enabled": {
           "default": true,
           "type": "boolean"
+        },
+        "extraSecretMounts": {
+          "default": [],
+          "description": "Entries {secret, mountPath} for files that the secretMounts table does not name",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "mountPath": {
+                "pattern": "^/",
+                "type": "string"
+              },
+              "secret": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "secret",
+              "mountPath"
+            ],
+            "type": "object"
+          },
+          "type": "array"
         },
         "image": {
           "additionalProperties": false,

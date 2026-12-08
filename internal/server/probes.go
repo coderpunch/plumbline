@@ -22,7 +22,10 @@ import (
 //
 // Liveness never touches the database: a CNPG failover then restarts no Pod.
 type Probes struct {
-	health   *webhook.Health
+	health *webhook.Health
+	// check replaces health in a role without a database (depot-http,
+	// Spec 7.10): NewProbesFunc.
+	check    func(ctx context.Context) (int, string)
 	stopping atomic.Bool
 
 	mu    sync.RWMutex
@@ -32,7 +35,15 @@ type Probes struct {
 // NewProbes returns the probes over h.
 func NewProbes(h *webhook.Health) *Probes { return &Probes{health: h} }
 
-// Health returns the health checks of the probes.
+// NewProbesFunc returns the probes of a role without a database: check
+// gives the status and the body of /readyz while the role does not stop
+// and no gate fails. depot-http uses it (Spec 7.10: the store is writable,
+// the index is loaded, the certificate is loaded).
+func NewProbesFunc(check func(ctx context.Context) (int, string)) *Probes {
+	return &Probes{check: check}
+}
+
+// Health returns the health checks of the probes; nil for NewProbesFunc.
 func (p *Probes) Health() *webhook.Health { return p.health }
 
 // AddGate adds a readiness condition: /readyz answers "not ready" while
@@ -125,6 +136,9 @@ func (p *Probes) Check(ctx context.Context) (int, string) {
 		if g() != nil {
 			return http.StatusServiceUnavailable, webhook.BodyNotReady
 		}
+	}
+	if p.health == nil {
+		return p.check(ctx)
 	}
 	return p.health.Check(ctx)
 }

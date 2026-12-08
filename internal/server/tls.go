@@ -441,16 +441,32 @@ const ClientTimeout = 30 * time.Second
 // no per-handshake hook for the roots of a client, so the client then uses a
 // transport that it builds again with the new roots.
 func HTTPClient(c *config.ClientHTTPSConfig) (*http.Client, error) {
+	wrap, err := ReloadingTransport(c)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Client{Transport: wrap(http.DefaultTransport.(*http.Transport).Clone()), Timeout: ClientTimeout}, nil
+}
+
+// ReloadingTransport reads the client HTTPS options c once (an error stops
+// the start) and returns a function that sets the TLS of ClientTLS(c) on a
+// base transport and returns its round tripper. With a ca file value the
+// round tripper builds a new transport from base with the new roots when the
+// file changes (Spec 11.8.5 rule 3); the other fields of base (dialer, proxy,
+// timeouts) stay. Without a ca file value it is base itself. HTTPClient uses
+// it, and depot-http for its own upstream transport (Spec 6.6).
+func ReloadingTransport(c *config.ClientHTTPSConfig) (func(base *http.Transport) http.RoundTripper, error) {
 	tc, ca, err := clientTLS(c)
 	if err != nil {
 		return nil, err
 	}
-	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.TLSClientConfig = tc
-	if ca == nil || ca.v.file == "" {
-		return &http.Client{Transport: t, Timeout: ClientTimeout}, nil
-	}
-	return &http.Client{Transport: &reloadTransport{ca: ca, cur: t, roots: tc.RootCAs}, Timeout: ClientTimeout}, nil
+	return func(base *http.Transport) http.RoundTripper {
+		base.TLSClientConfig = tc
+		if ca == nil || ca.v.file == "" {
+			return base
+		}
+		return &reloadTransport{ca: ca, cur: base, roots: tc.RootCAs}
+	}, nil
 }
 
 // reloadTransport is the transport of a client whose ca is a file: it

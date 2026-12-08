@@ -74,9 +74,9 @@ func TaskEntry(name model.SchedulerName, action model.TaskAction, value string, 
 // Entries returns the schedulers of milestone M1 from the configuration:
 // the four job schedulers (Spec 4.4.1), the rule values (Spec 4.4.7), App
 // Sync (sync.cron, Spec 4.2.1), history-cleanup and log-cleanup (Spec
-// 3.6.4). rollup-repair (M3, schedulers.libyearsRepair) and remediate-scan
-// (M5) have no task handler in M1; the wiring adds them with TaskEntry
-// when their milestone comes.
+// 3.6.4). rollup-repair (M3, RollupRepairEntry) and remediate-scan (M5)
+// need their task handler; the wiring adds their entry together with the
+// handler.
 func Entries(cfg *config.Config) ([]Entry, error) {
 	loc := Location(cfg)
 	var out []Entry
@@ -127,6 +127,15 @@ func Entries(cfg *config.Config) ([]Entry, error) {
 		seen[e.Name] = true
 	}
 	return out, nil
+}
+
+// RollupRepairEntry is the scheduler rollup-repair of milestone M3 (Spec
+// 3.4.4, Spec 4.10.2, Spec 7.6 "LibYears"): its fire inserts the task
+// rollup-repair of the controller with the value of
+// schedulers.libyearsRepair. The controller wiring adds it to Entries
+// together with the handler of the task (M3 plan Section 2.8).
+func RollupRepairEntry(cfg *config.Config) (Entry, error) {
+	return TaskEntry(model.SchedulerRollupRepair, model.TaskRollupRepair, string(cfg.Schedulers.LibyearsRepair), Location(cfg))
 }
 
 // Location is the zone of timeZone (Spec 4.4.4); UTC if not set.

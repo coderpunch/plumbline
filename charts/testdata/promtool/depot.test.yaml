@@ -1,0 +1,175 @@
+# promtool unit tests of the depot rules of the chart plumbline (Spec 13.1,
+# ADR-036): the group plumbline-depot (Spec 6.10) and the alerts
+# PlumblineDepot* of the group plumbline.rules (Spec 10.5). The rule file is
+# the rendered PrometheusRule plumbline (charts/promtool_test.go writes it).
+# DT-08 in h3xinfra-private stays the test of record.
+rule_files:
+  - plumbline.rules.yml
+evaluation_interval: 1m
+tests:
+  # Recording rules of Spec 6.10. Each pair of counters grows at fixed
+  # rates, so each ratio is exact.
+  - interval: 1m
+    input_series:
+      - series: 'plumbline_depot_http_requests_total{pod="depot-http-0", host="nodejs.org", result="hit"}'
+        values: '0+4x90'
+      - series: 'plumbline_depot_http_requests_total{pod="depot-http-0", host="nodejs.org", result="revalidated"}'
+        values: '0+1x90'
+      - series: 'plumbline_depot_http_requests_total{pod="depot-http-1", host="nodejs.org", result="miss"}'
+        values: '0+3x90'
+      - series: 'plumbline_depot_http_requests_total{pod="depot-http-1", host="nodejs.org", result="error"}'
+        values: '0+2x90'
+      # bypass and refused are not in the denominator.
+      - series: 'plumbline_depot_http_requests_total{pod="depot-http-1", host="nodejs.org", result="bypass"}'
+        values: '0+50x90'
+      - series: 'plumbline_depot_http_requests_total{pod="depot-http-1", host="nodejs.org", result="refused"}'
+        values: '0+50x90'
+      - series: 'plumbline_depot_kv_keyspace_hits_total{pod="plumbline-controller-0"}'
+        values: '0+3x90'
+      - series: 'plumbline_depot_kv_keyspace_misses_total{pod="plumbline-controller-0"}'
+        values: '0+1x90'
+      - series: 'plumbline_job_datasource_cache_total{registry_host="registry.npmjs.org", action="hit"}'
+        values: '0+1x90'
+      - series: 'plumbline_job_datasource_cache_total{registry_host="registry.npmjs.org", action="miss"}'
+        values: '0+3x90'
+      - series: 'plumbline_job_datasource_cache_total{registry_host="registry.npmjs.org", action="set"}'
+        values: '0+9x90'
+      # The 304 share of api.github.com (Spec 6.10, Spec 10.9.5, ADR-036).
+      - series: 'plumbline_job_http_revalidated_total{host="api.github.com"}'
+        values: '0+3x90'
+      - series: 'plumbline_job_upstream_requests_total{host="api.github.com"}'
+        values: '0+10x90'
+      - series: 'plumbline_job_http_revalidated_total{host="github.com"}'
+        values: '0+10x90'
+      - series: 'plumbline_job_upstream_requests_total{host="github.com"}'
+        values: '0+10x90'
+    promql_expr_test:
+      - expr: plumbline:depot_http_hit_ratio:rate1h
+        eval_time: 80m
+        exp_samples:
+          - labels: 'plumbline:depot_http_hit_ratio:rate1h{host="nodejs.org"}'
+            value: 0.5
+      - expr: plumbline:depot_kv_hit_ratio:rate1h
+        eval_time: 80m
+        exp_samples:
+          - labels: 'plumbline:depot_kv_hit_ratio:rate1h{pod="plumbline-controller-0"}'
+            value: 0.75
+      - expr: plumbline:job_datasource_cache_hit_ratio:rate1h
+        eval_time: 80m
+        exp_samples:
+          - labels: 'plumbline:job_datasource_cache_hit_ratio:rate1h{registry_host="registry.npmjs.org"}'
+            value: 0.25
+      - expr: plumbline:job_github_revalidated_ratio:rate1h
+        eval_time: 80m
+        exp_samples:
+          - labels: 'plumbline:job_github_revalidated_ratio:rate1h'
+            value: 0.3
+
+  # PlumblineDepotHttpDown: no depot-http target of the namespace is up for
+  # 5 min. One replica up is enough. A target of another namespace does not
+  # count (the namespace from the template, Spec 10.5.2).
+  - interval: 1m
+    input_series:
+      - series: 'up{namespace="plumbline", job="depot-http", instance="10.0.0.1:9090"}'
+        values: '1x10 0x30'
+      - series: 'up{namespace="plumbline", job="depot-http", instance="10.0.0.2:9090"}'
+        values: '1x20 0x20'
+      - series: 'up{namespace="other", job="depot-http", instance="10.0.1.1:9090"}'
+        values: '1x40'
+    alert_rule_test:
+      - alertname: PlumblineDepotHttpDown
+        eval_time: 18m
+        exp_alerts: []
+      # Both down from 21m: pending until 26m.
+      - alertname: PlumblineDepotHttpDown
+        eval_time: 24m
+        exp_alerts: []
+      - alertname: PlumblineDepotHttpDown
+        eval_time: 27m
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: No depot-http replica is up
+              description: 'Dispatch stops (fail closed). Runbook: Section 10.10.9.'
+
+  # PlumblineDepotHttpDown also fires when the targets are gone.
+  - interval: 1m
+    input_series:
+      - series: 'up{namespace="plumbline", job="plumbline-api", instance="10.0.0.3:9090"}'
+        values: '1x20'
+    alert_rule_test:
+      - alertname: PlumblineDepotHttpDown
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: No depot-http replica is up
+              description: 'Dispatch stops (fail closed). Runbook: Section 10.10.9.'
+
+  # PlumblineDepotUpstreamErrors: more than 10 % errors for one host, with
+  # 20 requests or more in 15 min, for 15 min.
+  - interval: 1m
+    input_series:
+      # nodejs.org: 50 % errors, 150 requests in 15 min.
+      - series: 'plumbline_depot_http_requests_total{pod="depot-http-0", host="nodejs.org", result="error"}'
+        values: '0+5x60'
+      - series: 'plumbline_depot_http_requests_total{pod="depot-http-0", host="nodejs.org", result="hit"}'
+        values: '0+5x60'
+      # containerbase.github.io: all errors, but 15 requests in 15 min.
+      - series: 'plumbline_depot_http_requests_total{pod="depot-http-0", host="containerbase.github.io", result="error"}'
+        values: '0+1x60'
+      # github.com: 5 % errors.
+      - series: 'plumbline_depot_http_requests_total{pod="depot-http-1", host="github.com", result="error"}'
+        values: '0+1x60'
+      - series: 'plumbline_depot_http_requests_total{pod="depot-http-1", host="github.com", result="miss"}'
+        values: '0+19x60'
+      # Refused requests are no upstream errors and not in the ratio.
+      - series: 'plumbline_depot_http_requests_total{pod="depot-http-1", host="github.com", result="refused"}'
+        values: '0+100x60'
+    alert_rule_test:
+      # True from the second sample: pending for 15 min.
+      - alertname: PlumblineDepotUpstreamErrors
+        eval_time: 12m
+        exp_alerts: []
+      - alertname: PlumblineDepotUpstreamErrors
+        eval_time: 40m
+        exp_alerts:
+          - exp_labels: {severity: warning, host: nodejs.org}
+            exp_annotations:
+              summary: depot-http gets errors from nodejs.org
+              description: 'Tool installs or OSV downloads from this host can fail. Runbook: Section 10.10.9.'
+
+  # PlumblineDepotKvDown: the controller cannot read INFO for 5 min.
+  - interval: 1m
+    input_series:
+      - series: 'plumbline_depot_kv_up{pod="plumbline-controller-0"}'
+        values: '1x5 0x20'
+    alert_rule_test:
+      - alertname: PlumblineDepotKvDown
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: PlumblineDepotKvDown
+        eval_time: 12m
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: Plumbline cannot reach depot-kv
+              description: 'Jobs run without the shared package cache (fail open). Runbook: Section 10.10.10.'
+
+  # PlumblineDepotKvEvictions: the 1 h rate of evicted_keys stays above 0
+  # for 1 h. A Valkey restart (counter reset) is a reset, not an eviction.
+  - interval: 1m
+    input_series:
+      - series: 'plumbline_depot_kv_evicted_keys_total{pod="plumbline-controller-0"}'
+        values: '0x60 0+10x150'
+    alert_rule_test:
+      - alertname: PlumblineDepotKvEvictions
+        eval_time: 60m
+        exp_alerts: []
+      - alertname: PlumblineDepotKvEvictions
+        eval_time: 150m
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: depot-kv deletes keys to free memory
+              description: 'The L1 hit ratio goes down. Runbook: Section 10.10.10.'

@@ -7,8 +7,16 @@
 // preconditions and the owner procedures of the checks that are not Go
 // tests.
 //
-// Automated: ET-01, ET-04, ET-05, ET-11 (the result check), ST-03, ST-08,
-// ST-10, DT-03 and MT-10 (the measurement). Owner procedures: ET-02, ET-03,
-// ET-06, the change steps of ET-11 and the invalid-configuration step of
-// ET-01.
+// Automated (M1): ET-01, ET-04, ET-05, ET-11 (the result check), ST-03,
+// ST-08, ST-10, DT-03 and MT-10 (the measurement). Owner procedures (M1):
+// ET-02, ET-03, ET-06, the change steps of ET-11 and the
+// invalid-configuration step of ET-01.
+//
+// Automated (M2, Spec 13.4.4): SP-17, T9, T11, D1, D2, SP-09, ET-07, ET-19,
+// MT-01, MT-03, MT-08, MT-09, MT-12, MT-13, SP-06 and SP-21. Owner
+// procedures (M2): ET-12, ET-15 and MT-02.
+//
+// Automated (M3, Spec 13.4.5): ET-08, ET-09 and SP-13. Owner procedures
+// (M3): the judgment and the CLI-update step of ET-08, and the SP-13 record
+// for an organization without an internal repository.
 package cluster

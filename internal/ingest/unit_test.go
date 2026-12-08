@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -48,8 +50,8 @@ func TestDecodeLimits(t *testing.T) {
 	}
 }
 
-// TestRedact checks the patterns of the artifact error redaction of Spec
-// 7.6 (EE-079).
+// TestRedact is UT-13 (the pattern redaction of artifact errors): the
+// patterns of the artifact error redaction of Spec 7.6 (EE-079).
 func TestRedact(t *testing.T) {
 	cases := map[string]string{
 		"fetch https://user:secret@registry.example.com/x": "fetch https://**redacted**@registry.example.com/x",
@@ -174,6 +176,30 @@ func TestArtifactErrorCutUserinfo(t *testing.T) {
 	}
 	if got := f.artifactErrors["b"][0].Stderr; got != "see https://example.com" {
 		t.Errorf("short stderr %q", got)
+	}
+}
+
+// TestArtifactErrorNUL checks Spec 7.6 "Artifact errors (EE-079)" and
+// "Ingest steps" (ST-14): PostgreSQL refuses U+0000 in jsonb, so a NUL in
+// fileName or stderr becomes U+FFFD in the redacted value, and a line whose
+// branch holds a NUL is dropped with a warning; the write of
+// job_result.artifact_errors cannot fail on it.
+func TestArtifactErrorNUL(t *testing.T) {
+	f, err := scanLog(strings.NewReader(`{"msg":"artifactErrors","branch":"b","artifactErrors":[{"fileName":"f\u0000","stderr":"a\u0000b"}]}
+{"msg":"artifactErrors","branch":"b\u0000","artifactErrors":[{"fileName":"g","stderr":"c"}]}
+`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errs := f.artifactErrors["b"]
+	if len(errs) != 1 || errs[0].FileName != "f\uFFFD" || errs[0].Stderr != "a\uFFFDb" {
+		t.Errorf("artifact errors %+v", errs)
+	}
+	if len(f.errorBranches) != 1 || len(f.artifactErrors) != 1 {
+		t.Errorf("branches %q", f.errorBranches)
+	}
+	if !slices.ContainsFunc(f.warnings, func(w string) bool { return strings.Contains(w, "branch") }) {
+		t.Errorf("no warning for the branch with U+0000: %v", f.warnings)
 	}
 }
 
@@ -319,5 +345,304 @@ func TestLabelAllowlist(t *testing.T) {
 		if strings.Join(got[name], "; ") != strings.Join(w, "; ") {
 			t.Errorf("%s:\n got %v\nwant %v", name, got[name], w)
 		}
+	}
+}
+
+// retained runs fn and gives the growth of the live heap after fn and a
+// garbage collection: the memory of what fn returns and keeps.
+func retained(fn func() any) int64 {
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	v := fn()
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(v)
+	return int64(after.HeapAlloc) - int64(before.HeapAlloc)
+}
+
+// logScanLive bounds the live memory of the scan of a debug log (Spec 7.6
+// step 2, Spec 10.2.3): the values of one decoded line (at most
+// DecodeMaxMemory), the buffer of the line (a capacity of at most
+// maxLineBytes, appendLine), and the kept facts (MaxArtifactErrorBytes and
+// the other limits).
+const logScanLive = DecodeMaxMemory + maxLineBytes + MaxArtifactErrorBytes
+
+// logScanPeak bounds the peak growth of the heap that heapUse measures for
+// the scan of a debug log: logScanLive and the garbage that the test GC
+// leaves. heapUse reads HeapAlloc, which also counts garbage. With
+// heapUseGOGC, the heap grows by 20 % of the live heap before a GC cycle
+// starts, and under CPU load the concurrent mark of the cycle ends later,
+// so the heap grows more (F1: with -race and 12 busy loops on 4 CPUs, a
+// peak of up to 103 MiB for about 72 MiB of live values). The test allows
+// 2 times heapUseGOGC as the measurement allowance.
+const logScanPeak = logScanLive + logScanLive*2*heapUseGOGC/100
+
+// scanPeak scans log with heapUse and gives the peak growth of the live
+// heap.
+func scanPeak(t *testing.T, log string) int64 {
+	t.Helper()
+	var err error
+	peak, _ := heapUse(func() { _, err = scanLog(strings.NewReader(log), false) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return peak
+}
+
+// TestScanLogFactLimits checks the limits of the facts that the ingest
+// keeps from all lines of a hostile debug log (Spec 7.6 step 2, ST-14): each
+// line decodes in its own memory limit, and the kept artifact errors
+// (MaxArtifactErrorBytes), datasource entries (maxDatasourceCounts) and
+// warnings (maxLogWarnings) have limits of their own. Before the limits, 6
+// lines of 1000000 empty artifact errors (a log of 17 MiB) kept 175 to 198
+// MiB after the scan. The test measures the memory that the facts keep and
+// the peak of the heap during the scan (logScanPeak).
+func TestScanLogFactLimits(t *testing.T) {
+	var b strings.Builder
+	empties := strings.Repeat("{},", 1_000_000-1) + "{}"
+	for i := range 6 {
+		fmt.Fprintf(&b, `{"msg":"artifactErrors","branch":"b%d","artifactErrors":[%s]}`+"\n", i, empties)
+	}
+	log := b.String()
+	if peak := scanPeak(t, log); peak > logScanPeak {
+		t.Errorf("the scan of a log of %d MiB grows the heap by %d MiB, above %d MiB", len(log)>>20, peak>>20, logScanPeak>>20)
+	} else {
+		t.Logf("peak heap growth %d MiB", peak>>20)
+	}
+	var f *logFacts
+	kept := retained(func() any {
+		var err error
+		f, err = scanLog(strings.NewReader(log), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	})
+	runtime.KeepAlive(log)
+	t.Logf("a log of %d MiB keeps %d MiB", len(log)>>20, kept>>20)
+	if kept > 16<<20 {
+		t.Errorf("the facts of a log of %d MiB keep %d MiB", len(log)>>20, kept>>20)
+	}
+	if f.errorBytes > MaxArtifactErrorBytes || f.errorBytes < MaxArtifactErrorBytes-64 {
+		t.Errorf("artifact errors count %d bytes", f.errorBytes)
+	}
+	if !slices.ContainsFunc(f.warnings, func(w string) bool { return strings.Contains(w, "more than 4 MiB of artifact errors") }) {
+		t.Errorf("no warning for the limit of the artifact errors: %v", f.warnings)
+	}
+	m := make(map[string][]artifactError, len(f.errorBranches))
+	for _, br := range f.errorBranches {
+		m[br] = f.artifactErrors[br]
+	}
+	if text, _ := json.Marshal(m); len(text) > MaxArtifactErrorBytes {
+		t.Errorf("artifact_errors has %d bytes as JSON", len(text))
+	}
+
+	// A later line of a branch replaces its items, and their bytes.
+	f, err := scanLog(strings.NewReader(`{"msg":"artifactErrors","branch":"b","artifactErrors":[{"stderr":"one"},{"stderr":"two"}]}
+{"msg":"artifactErrors","branch":"b","artifactErrors":[{"stderr":"three"}]}
+`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := artifactErrorBytes("b") + artifactErrorBytes(artifactError{Stderr: "three"}); f.errorBytes != want ||
+		len(f.artifactErrors["b"]) != 1 {
+		t.Errorf("artifact errors %+v count %d bytes, want %d", f.artifactErrors["b"], f.errorBytes, want)
+	}
+
+	// The redaction makes a text of U+0000 3 times longer (U+FFFD); the
+	// facts keep a copy of the cut text only, so they keep about the bytes
+	// that they count (MEM-ARTIFACT-REDACT-BACKING). Before, each cut text
+	// kept the whole longer text: 11.82 MiB for 3.94 MiB counted.
+	b.Reset()
+	nuls := `{"stderr":"` + strings.Repeat(`\u0000`, 64<<10) + `"}`
+	for i := range 40 {
+		fmt.Fprintf(&b, `{"msg":"artifactErrors","branch":"n%d","artifactErrors":[%s,%s,%s,%s]}`+"\n", i, nuls, nuls, nuls, nuls)
+	}
+	log = b.String()
+	kept = retained(func() any {
+		var err error
+		f, err = scanLog(strings.NewReader(log), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	})
+	runtime.KeepAlive(log)
+	t.Logf("artifact errors of U+0000 count %d KiB and keep %d KiB", f.errorBytes>>10, kept>>10)
+	if f.errorBytes < MaxArtifactErrorBytes-(256<<10) || f.errorBytes > MaxArtifactErrorBytes {
+		t.Errorf("artifact errors of U+0000 count %d bytes", f.errorBytes)
+	}
+	if bound := int64(MaxArtifactErrorBytes + 1<<20); kept > bound {
+		t.Errorf("artifact errors of U+0000 count %d KiB and keep %d KiB, above %d KiB", f.errorBytes>>10, kept>>10, bound>>10)
+	}
+}
+
+// TestScanLogFinishedLimit checks what the facts keep of the line
+// "Repository finished" (Spec 7.6 step 2, MEM-FINISHED-RETAINED): only a
+// string or a number of at most 20 bytes for each field. The facts are live
+// to the end of the ingest; before, they kept the decoded values of the
+// line: 43.8 MiB for a status of 1040000 strings and a durationMs of 4 Mi
+// digits. Another value still fails its check, with a warning and NULL.
+func TestScanLogFinishedLimit(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"msg":"Repository finished","result":{"a":[`)
+	for i := range 10_000 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `"r%d"`, i)
+	}
+	b.WriteString(`]},"status":[`)
+	for i := range 1_040_000 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `"x%d"`, i)
+	}
+	b.WriteString(`],"durationMs":1` + strings.Repeat("0", 4<<20) + "}\n")
+	log := b.String()
+	if peak := scanPeak(t, log); peak > logScanPeak {
+		t.Errorf("the scan of a line of %d MiB grows the heap by %d MiB, above %d MiB", len(log)>>20, peak>>20, logScanPeak>>20)
+	} else {
+		t.Logf("peak heap growth %d MiB", peak>>20)
+	}
+	var f *logFacts
+	kept := retained(func() any {
+		var err error
+		f, err = scanLog(strings.NewReader(log), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	})
+	runtime.KeepAlive(log)
+	t.Logf("a line of %d MiB keeps %d KiB", len(log)>>20, kept>>10)
+	if kept > 1<<20 {
+		t.Errorf("the facts of a line of %d MiB keep %d KiB", len(log)>>20, kept>>10)
+	}
+	if f.finished == nil || f.finished.status != (invalidValue{}) || f.finished.result != (invalidValue{}) ||
+		f.finished.durationMs != (invalidValue{}) {
+		if f.finished == nil {
+			t.Fatalf("no finished line, warnings %v", f.warnings)
+		}
+		t.Fatalf("finished %T %T %T", f.finished.status, f.finished.result, f.finished.durationMs)
+	}
+	var logs strings.Builder
+	g := New(Options{Log: slog.New(slog.NewTextHandler(&logs, nil))})
+	res := g.check(Input{}, f, g.o.Log)
+	if res.cliStatus != nil || res.cliResult != nil || res.durationMS != nil {
+		t.Errorf("status %v, result %v, duration %v", res.cliStatus, res.cliResult, res.durationMS)
+	}
+	for _, w := range []string{"the CLI status fails its check", "the result of Repository finished fails its check",
+		"durationMs fails its check"} {
+		if !strings.Contains(logs.String(), w) {
+			t.Errorf("no warning %q: %s", w, logs.String())
+		}
+	}
+
+	// Strings and short numbers stay as they are, null is absent.
+	f, err := scanLog(strings.NewReader(`{"msg":"Repository finished","status":null,"result":"done","durationMs":-9223372036854775808}`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.finished.status != nil || f.finished.result != "done" || f.finished.durationMs != json.Number("-9223372036854775808") {
+		t.Errorf("finished %+v", f.finished)
+	}
+}
+
+// TestScanLogDatasourceLimit checks the entries of Datasource cache
+// statistics (Spec 7.6 step 2, ST-14): the counts of one datasource,
+// registry host and action add up over the lines, and the entries stop at
+// maxDatasourceCounts with a warning. Before the limit, each line added an
+// entry for each registry: 8 lines of 200000 registries kept 389 MiB. The
+// test measures the memory that the facts keep and the peak of the heap
+// during the scan (logScanPeak).
+func TestScanLogDatasourceLimit(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"msg":"Datasource cache statistics","npm":{"https://registry.npmjs.org/":{"hit":2,"miss":1}}}` + "\n")
+	b.WriteString(`{"msg":"Datasource cache statistics","npm":{"https://registry.npmjs.org/a":{"hit":3}}}` + "\n")
+	for range 4 {
+		b.WriteString(`{"msg":"Datasource cache statistics","npm":{`)
+		for i := range 50000 {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `"https://r%d.example.com/%s":{"hit":1,"miss":1,"set":1,"skip":1}`, i, strings.Repeat("p", 200))
+		}
+		b.WriteString("}}\n")
+	}
+	log := b.String()
+	if peak := scanPeak(t, log); peak > logScanPeak {
+		t.Errorf("the scan of a log of %d MiB grows the heap by %d MiB, above %d MiB", len(log)>>20, peak>>20, logScanPeak>>20)
+	} else {
+		t.Logf("peak heap growth %d MiB", peak>>20)
+	}
+	var f *logFacts
+	kept := retained(func() any {
+		var err error
+		f, err = scanLog(strings.NewReader(log), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	})
+	runtime.KeepAlive(log)
+	t.Logf("a log of %d MiB keeps %d KiB", len(log)>>20, kept>>10)
+	if kept > 4<<20 {
+		t.Errorf("the facts of a log of %d MiB keep %d MiB", len(log)>>20, kept>>20)
+	}
+	if len(f.datasource) != maxDatasourceCounts {
+		t.Errorf("%d datasource entries", len(f.datasource))
+	}
+	if f.datasource[0] != (dsCount{"npm", "registry.npmjs.org", "hit", 5}) ||
+		f.datasource[1] != (dsCount{"npm", "registry.npmjs.org", "miss", 1}) {
+		t.Errorf("datasource %+v", f.datasource[:2])
+	}
+	if !slices.ContainsFunc(f.warnings, func(w string) bool { return strings.Contains(w, "more than 1000 entries") }) {
+		t.Errorf("no warning for the limit of the datasource entries: %v", f.warnings)
+	}
+}
+
+// TestScanLogHTTPCacheLimit checks the hosts of HTTP cache statistics
+// (Spec 7.6 step 2, MEM-3): a line near the decode limit with 170000
+// origins keeps the first MaxHosts hosts, the counts of a host add up, and
+// the peak of the heap stays in logScanPeak. The scan adds counts only for
+// the first MaxHosts hosts; before, it made a sum and a copy of each host
+// of the line, about 14 MiB more than the decoded line at the peak.
+func TestScanLogHTTPCacheLimit(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"msg":"HTTP cache statistics"`)
+	for i := range 170_000 {
+		fmt.Fprintf(&b, `,"https://h%d.example.com":{"/a":{"hit":1}}`, i)
+	}
+	b.WriteString(`,"https://h0.example.com:8443":{"/b":{"hit":2}}}` + "\n")
+	log := b.String()
+	peak := scanPeak(t, log)
+	t.Logf("a line of %d MiB: peak heap growth %d MiB", len(log)>>20, peak>>20)
+	if peak > logScanPeak {
+		t.Errorf("the scan grows the heap by %d MiB, above %d MiB", peak>>20, logScanPeak>>20)
+	}
+	f, err := scanLog(strings.NewReader(log), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.revalidated) != MaxHosts || f.revalidated[0] != (hostCount{host: "h0.example.com", count: 3}) ||
+		f.revalidated[MaxHosts-1].host != fmt.Sprintf("h%d.example.com", MaxHosts-1) {
+		t.Errorf("%d hosts, first %+v, last %+v", len(f.revalidated), f.revalidated[0], f.revalidated[len(f.revalidated)-1])
+	}
+}
+
+// TestScanLogWarningLimit checks the bound of the warnings of the log scan
+// (Spec 7.6 step 2): maxLogWarnings warnings, then one that counts the
+// rest. Before the bound, each short line that does not decode kept a
+// warning.
+func TestScanLogWarningLimit(t *testing.T) {
+	f, err := scanLog(strings.NewReader(strings.Repeat("PR created\n", 5000)), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.warnings) != maxLogWarnings+1 || f.warnings[maxLogWarnings] != "4900 more warnings of the log are not shown" {
+		t.Errorf("%d warnings, the last %q", len(f.warnings), f.warnings[len(f.warnings)-1])
 	}
 }

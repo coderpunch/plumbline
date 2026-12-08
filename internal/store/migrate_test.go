@@ -200,10 +200,11 @@ func TestMigrateEmptyDatabaseAndRerun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Applied) != 1 || res.Applied[0] != 1 || res.DatabaseAhead {
-		t.Fatalf("first run = %+v, want Applied [1]", res)
+	// Schema 2 (M3): 0001 and the expand-only 0002, both min-binary-schema 1.
+	if len(res.Applied) != 2 || res.Applied[0] != 1 || res.Applied[1] != 2 || res.DatabaseAhead {
+		t.Fatalf("first run = %+v, want Applied [1 2]", res)
 	}
-	if res.State != (store.SchemaState{Version: 1, MinBinarySchema: 1}) {
+	if res.State != (store.SchemaState{Version: store.SchemaVersion, MinBinarySchema: 1}) {
 		t.Fatalf("state = %+v", res.State)
 	}
 
@@ -213,8 +214,9 @@ func TestMigrateEmptyDatabaseAndRerun(t *testing.T) {
 		FROM pg_tables WHERE schemaname = 'plumbline'`).Scan(&tables, &notOwned); err != nil {
 		t.Fatal(err)
 	}
-	if tables != 35 || notOwned != 0 {
-		t.Fatalf("tables = %d (want 35), not owned by plumbline_migrate = %d", tables, notOwned)
+	// 35 tables of 0001 (34 and schema_migrations) and pool_state of 0002.
+	if tables != 36 || notOwned != 0 {
+		t.Fatalf("tables = %d (want 36), not owned by plumbline_migrate = %d", tables, notOwned)
 	}
 	var schemaOwner string
 	if err := admin.QueryRow(ctx, `SELECT nspowner::regrole::text FROM pg_namespace WHERE nspname = 'plumbline'`).Scan(&schemaOwner); err != nil {
@@ -238,6 +240,10 @@ func TestMigrateEmptyDatabaseAndRerun(t *testing.T) {
 	if name != "init" || string(checksum) != string(migs[0].Checksum[:]) || minBinary != 1 || appliedBy != "v-test" {
 		t.Fatalf("schema_migrations row = %q %x %d %q", name, checksum, minBinary, appliedBy)
 	}
+	var lastAppliedAt time.Time
+	if err := admin.QueryRow(ctx, `SELECT max(applied_at) FROM plumbline.schema_migrations`).Scan(&lastAppliedAt); err != nil {
+		t.Fatal(err)
+	}
 	assertNoAdvisoryLock(t, admin)
 
 	res, err = store.Migrate(ctx, migURL, "v-test-2")
@@ -247,13 +253,21 @@ func TestMigrateEmptyDatabaseAndRerun(t *testing.T) {
 	if len(res.Applied) != 0 {
 		t.Fatalf("second run applied %v, want nothing", res.Applied)
 	}
+	// The second run writes no row and changes no applied_at value.
 	var count int
-	var appliedAt2 time.Time
-	if err := admin.QueryRow(ctx, `SELECT count(*), max(applied_at) FROM plumbline.schema_migrations`).Scan(&count, &appliedAt2); err != nil {
+	var lastAppliedAt2 time.Time
+	if err := admin.QueryRow(ctx, `SELECT count(*), max(applied_at) FROM plumbline.schema_migrations`).Scan(&count, &lastAppliedAt2); err != nil {
 		t.Fatal(err)
 	}
-	if count != 1 || !appliedAt2.Equal(appliedAt) {
-		t.Fatalf("after the second run: %d rows, applied_at %v (was %v)", count, appliedAt2, appliedAt)
+	if count != 2 || !lastAppliedAt2.Equal(lastAppliedAt) {
+		t.Fatalf("after the second run: %d rows, max applied_at %v (was %v)", count, lastAppliedAt2, lastAppliedAt)
+	}
+	var appliedAt2 time.Time
+	if err := admin.QueryRow(ctx, `SELECT applied_at FROM plumbline.schema_migrations WHERE version = 1`).Scan(&appliedAt2); err != nil {
+		t.Fatal(err)
+	}
+	if !appliedAt2.Equal(appliedAt) {
+		t.Fatalf("after the second run: applied_at of version 1 %v (was %v)", appliedAt2, appliedAt)
 	}
 	assertNoAdvisoryLock(t, admin)
 }
@@ -310,20 +324,21 @@ func TestMigrateDatabaseAhead(t *testing.T) {
 	migURL := dbtest.URLAs(t, db, dbtest.RoleMigrate)
 	admin := dbtest.Conn(t, db)
 
+	ahead := store.SchemaVersion + 1
 	if _, err := admin.Exec(ctx, `INSERT INTO plumbline.schema_migrations (version, name, checksum, min_binary_schema, applied_by)
-		VALUES (2, 'future', '\x01', 1, 'v-next')`); err != nil {
+		VALUES ($1, 'future', '\x01', 1, 'v-next')`, ahead); err != nil {
 		t.Fatal(err)
 	}
 	res, err := store.Migrate(ctx, migURL, "v-test")
 	if err != nil {
 		t.Fatalf("binary N-1 on a compatible schema N: %v", err)
 	}
-	if !res.DatabaseAhead || len(res.Applied) != 0 || res.State.Version != 2 {
+	if !res.DatabaseAhead || len(res.Applied) != 0 || res.State.Version != ahead {
 		t.Fatalf("result = %+v", res)
 	}
 
 	if _, err := admin.Exec(ctx, `INSERT INTO plumbline.schema_migrations (version, name, checksum, min_binary_schema, applied_by)
-		VALUES (3, 'contract', '\x02', 3, 'v-next-2')`); err != nil {
+		VALUES ($1, 'contract', '\x02', $1, 'v-next-2')`, ahead+1); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Migrate(ctx, migURL, "v-test"); !errors.Is(err, store.ErrSchemaTooNew) {
@@ -351,20 +366,23 @@ func TestMigrateLaterFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m2 := synthetic(2, "add_note", true, "CREATE TABLE plumbline.note (id int);\nALTER TABLE plumbline.note ADD COLUMN body text;\n")
-	m3 := synthetic(3, "note_index", false, "CREATE INDEX CONCURRENTLY note_id ON plumbline.note (id);\n")
-	bad := synthetic(4, "broken", true, "CREATE TABLE plumbline.half (id int);\nSELECT * FROM plumbline.missing;\n")
+	// The synthetic files follow the embedded ones (schema N).
+	n := store.SchemaVersion
+	base = base[:n:n]
+	m2 := synthetic(n+1, "add_note", true, "CREATE TABLE plumbline.note (id int);\nALTER TABLE plumbline.note ADD COLUMN body text;\n")
+	m3 := synthetic(n+2, "note_index", false, "CREATE INDEX CONCURRENTLY note_id ON plumbline.note (id);\n")
+	bad := synthetic(n+3, "broken", true, "CREATE TABLE plumbline.half (id int);\nSELECT * FROM plumbline.missing;\n")
 
 	conn := dbtest.Conn(t, migURL)
-	res, err := store.RunMigrations(ctx, conn, append(base[:1:1], m2, m3), "v-test", 3)
+	res, err := store.RunMigrations(ctx, conn, append(base, m2, m3), "v-test", n+2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Applied) != 2 || res.Applied[0] != 2 || res.Applied[1] != 3 {
-		t.Fatalf("applied = %v, want [2 3]", res.Applied)
+	if len(res.Applied) != 2 || res.Applied[0] != n+1 || res.Applied[1] != n+2 {
+		t.Fatalf("applied = %v, want [%d %d]", res.Applied, n+1, n+2)
 	}
 
-	if _, err := store.RunMigrations(ctx, conn, append(base[:1:1], m2, m3, bad), "v-test", 4); err == nil {
+	if _, err := store.RunMigrations(ctx, conn, append(base, m2, m3, bad), "v-test", n+3); err == nil {
 		t.Fatal("broken migration applied without an error")
 	}
 	var half bool
@@ -373,7 +391,7 @@ func TestMigrateLaterFiles(t *testing.T) {
 		(SELECT max(version) FROM plumbline.schema_migrations)`).Scan(&half, &maxVersion); err != nil {
 		t.Fatal(err)
 	}
-	if half || maxVersion != 3 {
+	if half || maxVersion != n+2 {
 		t.Fatalf("after a failing file: table half exists = %v, max version = %d", half, maxVersion)
 	}
 	assertNoAdvisoryLock(t, admin)
@@ -389,12 +407,14 @@ func TestMigrateMissingFileStops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m2 := synthetic(2, "two", true, "SELECT 2;\n")
-	m3 := synthetic(3, "three", true, "SELECT 3;\n")
-	if _, err := store.RunMigrations(ctx, conn, append(base[:1:1], m3), "v-test", 3); err != nil {
+	n := store.SchemaVersion
+	base = base[:n:n]
+	m2 := synthetic(n+1, "two", true, "SELECT 2;\n")
+	m3 := synthetic(n+2, "three", true, "SELECT 3;\n")
+	if _, err := store.RunMigrations(ctx, conn, append(base, m3), "v-test", n+2); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.RunMigrations(ctx, conn, append(base[:1:1], m2, m3), "v-test", 3); !errors.Is(err, store.ErrMissingMigration) {
+	if _, err := store.RunMigrations(ctx, conn, append(base, m2, m3), "v-test", n+2); !errors.Is(err, store.ErrMissingMigration) {
 		t.Fatalf("error = %v, want ErrMissingMigration", err)
 	}
 }
@@ -446,14 +466,14 @@ func TestMigrateConcurrentRunners(t *testing.T) {
 		}
 		applied += len(results[i].Applied)
 	}
-	if applied != 1 {
-		t.Fatalf("the runners applied %d files in total, want 1", applied)
+	if applied != store.SchemaVersion {
+		t.Fatalf("the runners applied %d files in total, want %d", applied, store.SchemaVersion)
 	}
 	var rows int
 	if err := holder.QueryRow(ctx, `SELECT count(*) FROM plumbline.schema_migrations`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
-	if rows != 1 {
+	if rows != store.SchemaVersion {
 		t.Fatalf("schema_migrations has %d rows", rows)
 	}
 }
@@ -488,4 +508,53 @@ func TestCheckSchema(t *testing.T) {
 			t.Fatalf("error = %v, want ErrSchemaBehind", err)
 		}
 	})
+}
+
+// Migration 0002 (Design choice: M3 Q-46, Q-57, Q-83; Spec 3.7.4): the file
+// is expand-only and keeps min-binary-schema 1, so the api and webhook of
+// schema 1 run on it. The objects exist with their defaults and CHECK.
+func TestMigration0002Objects(t *testing.T) {
+	migs, err := store.Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(migs) < 2 || migs[1].Name != "m3" || migs[1].MinBinarySchema != 1 || !migs[1].Transaction {
+		t.Fatalf("0002 = %+v", migs[1])
+	}
+	if store.RequiredSchemaController != 2 || store.RequiredSchemaAPI != 1 {
+		t.Fatalf("required schemas = %d / %d, want 2 / 1", store.RequiredSchemaController, store.RequiredSchemaAPI)
+	}
+	for _, bad := range []string{"DROP ", "RENAME ", "ALTER COLUMN", "DELETE FROM", "UPDATE plumbline"} {
+		if strings.Contains(sqlCommentRE.ReplaceAllString(migs[1].SQL, ""), bad) {
+			t.Errorf("0002 contains %q; it must be expand-only (Spec 3.7.4)", bad)
+		}
+	}
+
+	ctx := ctxT(t)
+	db := dbtest.New(t)
+	admin := dbtest.Conn(t, db)
+	var dryDefault, idx string
+	if err := admin.QueryRow(ctx, `SELECT column_default FROM information_schema.columns
+		WHERE table_schema = 'plumbline' AND table_name = 'job_attempt' AND column_name = 'dry_run' AND is_nullable = 'NO'`).Scan(&dryDefault); err != nil {
+		t.Fatalf("job_attempt.dry_run: %v", err)
+	}
+	if dryDefault != "false" {
+		t.Errorf("job_attempt.dry_run default = %q", dryDefault)
+	}
+	if err := admin.QueryRow(ctx, `SELECT indexdef FROM pg_indexes WHERE schemaname = 'plumbline' AND indexname = 'job_history_repo_added'`).Scan(&idx); err != nil {
+		t.Fatalf("index job_history_repo_added: %v", err)
+	}
+	if !strings.Contains(idx, "(repo_id, added_at DESC, id DESC)") {
+		t.Errorf("index = %s", idx)
+	}
+	if _, err := admin.Exec(ctx, `INSERT INTO plumbline.pool_state (pool, config_checksum, image) VALUES ('p', 'c', 'i')`); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	if err := admin.QueryRow(ctx, `SELECT image_state FROM plumbline.pool_state WHERE pool = 'p'`).Scan(&state); err != nil || state != "pending" {
+		t.Fatalf("image_state default = %q (%v)", state, err)
+	}
+	if _, err := admin.Exec(ctx, `UPDATE plumbline.pool_state SET image_state = 'broken'`); err == nil {
+		t.Error("image_state CHECK accepts 'broken'")
+	}
 }

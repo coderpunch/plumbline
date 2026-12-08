@@ -3,13 +3,12 @@ package gauges
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/coderpunch/plumbline/internal/leader"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/platform"
 )
@@ -51,12 +50,15 @@ func ReadTableBytes(ctx context.Context, q Querier) (map[string]float64, error) 
 // Controller sets the gauges of the controller leader. One value lives for
 // the process: metrics.Controller.LoseLease clears the vectors and Reset
 // clears the series of the last apply; the first apply of the next term sets
-// them again.
+// them again. It is safe for concurrent use: the governor of Spec 6.7
+// refreshes organizations from several goroutines (internal/governance).
 type Controller struct {
 	m      *metrics.Controller
 	tables series
-	rate   [3]series // remaining, limit, reset
-	hold   series
+
+	mu   sync.Mutex // guards rate and hold
+	rate [3]series  // remaining, limit, reset
+	hold series
 }
 
 // Reset forgets the series of the last apply. The controller role calls it
@@ -65,6 +67,8 @@ type Controller struct {
 // term (the other leader may have stored newer snapshots in between).
 func (c *Controller) Reset() {
 	c.tables.prev = nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.hold.prev = nil
 	for i := range c.rate {
 		c.rate[i].prev = nil
@@ -86,131 +90,101 @@ func (c *Controller) ApplyTableBytes(sizes map[string]float64) { c.tables.apply(
 // gauges (Spec 10.4.5: core, graphql).
 var RateResources = []string{"core", "graphql"}
 
-// RateOrg is one organization of the rate-limit refresh: an org row with an
-// installation that is enabled, not suspended and not removed.
-type RateOrg struct {
-	ID             int64
-	Name           string // the label org
-	InstallationID int64
-	HoldUntil      *time.Time // org.rate_hold_until
-}
-
-// rateOrgsSQL selects the organizations of the refresh.
-const rateOrgsSQL = `SELECT id, name, installation_id, rate_hold_until
-  FROM plumbline.org
- WHERE installation_id IS NOT NULL AND enabled AND NOT suspended AND removed_at IS NULL
- ORDER BY id`
-
-// snapshotSQL stores the snapshot of one organization (Spec 6.7: table
-// rate_limit_snapshot(org_id, snapshot jsonb, updated_at)).
-const snapshotSQL = `INSERT INTO plumbline.rate_limit_snapshot (org_id, installation_id, snapshot, updated_at)
-VALUES ($1, $2, $3, now())
-ON CONFLICT (org_id) DO UPDATE SET installation_id = EXCLUDED.installation_id,
-  snapshot = EXCLUDED.snapshot, updated_at = EXCLUDED.updated_at`
-
-// RateRefresh is the periodic GET /rate_limit snapshot of the controller
-// leader (Spec 6.7, EE-013, FR-GOV-003) for the gauges of Spec 10.4.5.
-//
-// Design choice: the hold of Spec 6.7 and the refresh at dispatch and after
-// each job end are milestone M2 (Spec 13.4.4). Version M1 refreshes each
-// organization each staleAfter (rateLimits.github.staleAfter), so the gauges
-// and the stored snapshot are never older than the stale-after setting.
-// plumbline_rate_hold_active shows org.rate_hold_until.
-type RateRefresh struct {
-	DB      Querier
-	Fencer  leader.Fencer
-	Limiter platform.RateLimiter
-	Gauges  *Controller
-	Now     func() time.Time
-}
-
-// Run refreshes all organizations once. A failed GET /rate_limit keeps the
-// last snapshot and its gauges (Spec 6.7: "the last snapshot stays"); the
-// other organizations go on. It returns leader.ErrNotLeader when the fence
-// fails, else the first error, after all organizations.
-func (r RateRefresh) Run(ctx context.Context, f leader.Fence) error {
-	var orgs []RateOrg
-	if err := scan(ctx, r.DB, rateOrgsSQL, func(rows pgx.Rows) error {
-		var o RateOrg
-		if err := rows.Scan(&o.ID, &o.Name, &o.InstallationID, &o.HoldUntil); err != nil {
-			return err
-		}
-		orgs = append(orgs, o)
-		return nil
-	}); err != nil {
-		return err
-	}
-	now := time.Now
-	if r.Now != nil {
-		now = r.Now
-	}
-	g := r.Gauges
+// SetRateSnapshot sets plumbline_github_rate_remaining, _limit and
+// _reset_timestamp_seconds{org,resource} of one organization from a new
+// snapshot (Spec 10.4.5: "Last GET /rate_limit value").
+func (c *Controller) SetRateSnapshot(org string, s platform.RateLimitSnapshot) {
 	values := [3]map[string]labeled{{}, {}, {}}
-	hold := map[string]labeled{}
-	var first error
-	for _, o := range orgs {
+	setSnapshot(values, org, s)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.rate {
+		c.rate[i].setOne(values[i])
+	}
+}
+
+// SetRateHold sets plumbline_rate_hold_active{org} (Spec 10.4.5: 1 while
+// the budget hold applies).
+func (c *Controller) SetRateHold(org string, active bool) {
+	v := 0.0
+	if active {
+		v = 1
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hold.setOne(map[string]labeled{org: {values: []string{org}, v: v}})
+}
+
+// ApplyRateHolds sets plumbline_rate_hold_active{org} for each organization
+// of active and deletes the series of the other organizations.
+func (c *Controller) ApplyRateHolds(active map[string]bool) {
+	values := make(map[string]labeled, len(active))
+	for org, on := range active {
 		v := 0.0
-		if o.HoldUntil != nil && o.HoldUntil.After(now()) {
+		if on {
 			v = 1
 		}
-		hold[o.Name] = labeled{values: []string{o.Name}, v: v}
-		s, err := r.Limiter.RateLimit(ctx, platform.InstallationRef{ID: o.InstallationID, Account: o.Name})
-		if err == nil {
-			err = r.store(ctx, f, o, s)
-		}
-		if err != nil {
-			if first == nil {
-				first = fmt.Errorf("rate limit of %s: %w", o.Name, err)
-			}
-			if ctx.Err() != nil || isNotLeader(err) {
-				return err
-			}
-			r.keepLast(ctx, values, o)
-			continue
-		}
-		setSnapshot(values, o.Name, s)
+		values[org] = labeled{values: []string{org}, v: v}
 	}
-	for i := range g.rate {
-		g.rate[i].apply(values[i])
-	}
-	g.hold.apply(hold)
-	return first
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hold.apply(values)
 }
 
-// storedSnapshotSQL reads the stored snapshot of one organization and its
-// installation.
-const storedSnapshotSQL = `SELECT snapshot FROM plumbline.rate_limit_snapshot
- WHERE org_id = $1 AND installation_id = $2`
+// rateOrgsSQL selects the organizations of the rate-limit gauges: an org
+// row with an installation that is enabled, not suspended and not removed,
+// with its hold and its stored snapshot of the same installation (Spec 6.7:
+// table rate_limit_snapshot(org_id, snapshot jsonb, updated_at)).
+const rateOrgsSQL = `SELECT o.name, o.rate_hold_until, s.snapshot
+  FROM plumbline.org o
+  LEFT JOIN plumbline.rate_limit_snapshot s ON s.org_id = o.id AND s.installation_id = o.installation_id
+ WHERE o.installation_id IS NOT NULL AND o.enabled AND NOT o.suspended AND o.removed_at IS NULL
+ ORDER BY o.id`
 
-// keepLast puts the last snapshot of the organization into values after a
-// failed refresh, so that the apply keeps it (Spec 6.7: "the last snapshot
-// stays"). The last snapshot is the stored row: each successful refresh of
-// any leader stores it before the gauges change, so it is never older than
-// the values of this process. When the row cannot be read, the values of
-// the last apply of this term stay; Controller.Reset clears them at each
-// term end. Without a stored row the organization has no series.
-func (r RateRefresh) keepLast(ctx context.Context, values [3]map[string]labeled, o RateOrg) {
-	var body []byte
-	err := scan(ctx, r.DB, storedSnapshotSQL, func(rows pgx.Rows) error { return rows.Scan(&body) }, o.ID, o.InstallationID)
-	var s platform.RateLimitSnapshot
-	if err == nil && body != nil {
-		err = json.Unmarshal(body, &s)
-	}
-	switch {
-	case err == nil && body == nil:
-		return
-	case err != nil:
-		g := r.Gauges
-		for i := range g.rate {
-			for k, l := range g.rate[i].prev {
-				if l.values[0] == o.Name {
-					values[i][k] = l
-				}
-			}
+// LoadRate sets the rate-limit gauges of all organizations from the
+// database: the stored snapshot of each organization (Spec 6.7: "the last
+// snapshot stays") and its hold (org.rate_hold_until after now). It makes
+// no GET /rate_limit call: Spec 6.7 has no periodic refresh (design choice
+// M2 Q-47); the governor of internal/governance refreshes. An organization
+// without a stored snapshot has no snapshot series; a removed organization
+// loses its series. Each stored row is written by a leader before it
+// changes its gauges, so the row is never older than the values of this
+// process.
+func (c *Controller) LoadRate(ctx context.Context, q Querier, now time.Time) error {
+	values := [3]map[string]labeled{{}, {}, {}}
+	hold := map[string]labeled{}
+	err := scan(ctx, q, rateOrgsSQL, func(rows pgx.Rows) error {
+		var name string
+		var until *time.Time
+		var body []byte
+		if err := rows.Scan(&name, &until, &body); err != nil {
+			return err
 		}
-		return
+		v := 0.0
+		if until != nil && until.After(now) {
+			v = 1
+		}
+		hold[name] = labeled{values: []string{name}, v: v}
+		if body == nil {
+			return nil
+		}
+		var s platform.RateLimitSnapshot
+		if err := json.Unmarshal(body, &s); err != nil {
+			return fmt.Errorf("stored rate-limit snapshot of %s: %w", name, err)
+		}
+		setSnapshot(values, name, s)
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	setSnapshot(values, o.Name, s)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.rate {
+		c.rate[i].apply(values[i])
+	}
+	c.hold.apply(hold)
+	return nil
 }
 
 // setSnapshot puts the gauge values of the resources core and graphql of s
@@ -227,17 +201,4 @@ func setSnapshot(values [3]map[string]labeled, org string, s platform.RateLimitS
 		values[1][k] = labeled{values: lv, v: float64(rr.Limit)}
 		values[2][k] = labeled{values: lv, v: float64(rr.Reset)}
 	}
-}
-
-func isNotLeader(err error) bool { return errors.Is(err, leader.ErrNotLeader) }
-
-func (r RateRefresh) store(ctx context.Context, f leader.Fence, o RateOrg, s platform.RateLimitSnapshot) error {
-	body, err := json.Marshal(s)
-	if err != nil {
-		return err
-	}
-	return r.Fencer.WithFence(ctx, f, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, snapshotSQL, o.ID, o.InstallationID, body)
-		return err
-	})
 }

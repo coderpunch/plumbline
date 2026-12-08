@@ -15,18 +15,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/metrics"
+	"github.com/coderpunch/plumbline/internal/platform"
+	"github.com/coderpunch/plumbline/internal/queue"
+	"github.com/coderpunch/plumbline/internal/store"
 	"github.com/coderpunch/plumbline/internal/tasks"
 )
 
@@ -40,11 +44,35 @@ type Input struct {
 	Attempt  int
 	RepoID   int64
 	FullName string
-	// Report is the entry repositories["<org>/<repo>"] of the report, or nil.
+	// Report is the entry repositories["<org>/<repo>"] of the report with
+	// the members of Spec 7.6 "Inputs" (reportFields), or nil.
 	Report Object
 	// Facts of the debug log; DebugLog is false when only stdout chunks or
 	// nothing was there.
 	DebugLog bool
+	// Cache is the decoded repository cache payload of the attempt (Spec
+	// 7.6 "Inputs"), or nil.
+	Cache *Cache
+	// DryRun is job_attempt.dry_run: the pool of the claim had dryRun full.
+	// The ingest of such an attempt skips step 5 of Spec 7.6 and the
+	// vulnerable_at clear (Spec 7.6 "Ingest steps", Spec 3.2.14).
+	DryRun bool
+	// LogBranchPrefix is config.branchPrefix of the debug line "Repository
+	// config" or "package.json>renovate config", if the log has one with a
+	// string value (Spec 7.6 "Branch prefix", rule 1); else "".
+	LogBranchPrefix string
+}
+
+// PackageIndexer writes step 8 of Spec 7.6, the package index (Spec 7.7).
+// It is milestone M5; nil until then.
+type PackageIndexer interface {
+	Index(ctx context.Context, tx pgx.Tx, in Input) error
+}
+
+// EventWriter writes step 9 of Spec 7.6, the typed events of the outbox
+// (Spec 7.9). It is milestone M5; nil until then.
+type EventWriter interface {
+	Write(ctx context.Context, tx pgx.Tx, typ string, data any) error
 }
 
 // Reporter writes steps 5 to 9 of Spec 7.6 in the transaction of step 4.
@@ -63,6 +91,13 @@ type Options struct {
 	Reporter       Reporter     // nil in M1
 	Metrics        *metrics.API // optional
 	Log            *slog.Logger
+	// ReportMemoryBytes is the memory of the decoded report entries that
+	// the Ingester holds at one time (reserveReport); 0 gives the memory
+	// limit of ReportBudgetEntries entries, and a value below the memory
+	// limit of one entry gives that limit, so that an entry at its limit
+	// always fits (Spec 7.6 step 2). The api role makes one Ingester for
+	// its task workers, so the bound holds for the process.
+	ReportMemoryBytes int64
 	// DepotHosts is depot.http.hosts, the depot-http allowlist. Its hosts,
 	// api.github.com and github.com are the host and registry_host label
 	// values (Spec 10.4.1). The ingest reads it also while depot.http.enabled
@@ -72,6 +107,16 @@ type Options struct {
 	// label values (Spec 10.4.1). A name that is not in the list counts as
 	// other; with no list, every datasource counts as other.
 	Datasources []string
+	// Config is the loaded configuration of the steps 5 to 7 (the
+	// repository rules, the limits of the report data); nil in M1.
+	Config *config.Config
+	// Links builds the pull request URLs of the platform (Design choice:
+	// M3 Q-61); nil in M1.
+	Links platform.LinkBuilder
+	// Packages and Events are the seams of steps 8 and 9 (M5); nil until
+	// then.
+	Packages PackageIndexer
+	Events   EventWriter
 }
 
 // Ingester runs the task ingest.
@@ -79,12 +124,22 @@ type Ingester struct {
 	o       Options
 	hosts   *labelCap
 	sources *labelCap
+
+	reportMem *semaphore.Weighted // the report memory budget (reserveReport)
+	// reportMemUsed and reportMemPeak are the reserved bytes now and at
+	// most (for the tests).
+	reportMemUsed, reportMemPeak atomic.Int64
 }
 
 // New returns the Ingester.
 func New(o Options) *Ingester {
 	if o.ReportMaxBytes <= 0 {
 		o.ReportMaxBytes = ReportMaxBytes
+	}
+	if entry := entryMemoryLimit(o.ReportMaxBytes); o.ReportMemoryBytes <= 0 {
+		o.ReportMemoryBytes = mulSat(entry, ReportBudgetEntries)
+	} else {
+		o.ReportMemoryBytes = max(o.ReportMemoryBytes, entry)
 	}
 	if o.Log == nil {
 		o.Log = slog.Default()
@@ -93,7 +148,8 @@ func New(o Options) *Ingester {
 	for _, h := range o.DepotHosts {
 		hosts = append(hosts, h.Host)
 	}
-	return &Ingester{o: o, hosts: newLabelCap(maxLabelValues, hosts), sources: newLabelCap(maxLabelValues, o.Datasources)}
+	return &Ingester{o: o, hosts: newLabelCap(maxLabelValues, hosts), sources: newLabelCap(maxLabelValues, o.Datasources),
+		reportMem: semaphore.NewWeighted(o.ReportMemoryBytes)}
 }
 
 // Handle implements tasks.Handler for the action ingest (Spec 4.10.2).
@@ -106,7 +162,10 @@ func (g *Ingester) Handle(ctx context.Context, r tasks.Run) error {
 	if err != nil {
 		return tasks.Permanent(fmt.Errorf("ingest: payload jobId %q is not a UUID", p.JobID))
 	}
-	return g.Run(ctx, id)
+	// Spec 4.10.3: the runner claims a task at most TaskMaxAttempts times
+	// (the api runner keeps the initial value); Attempts counts this claim.
+	final := r.Task != nil && r.Task.Attempts >= queue.TaskMaxAttempts
+	return g.run(ctx, id, final)
 }
 
 // The attempts of the job that have uploads.
@@ -119,8 +178,18 @@ SELECT u.attempt, u.repo_id, r.full_name
  ORDER BY u.attempt`
 
 // Run ingests each attempt of the job that has an upload. A rerun gives the
-// same rows (Spec 7.6).
+// same rows (Spec 7.6). It is not the last attempt of the task: an error of
+// the log store goes up, so that the task retries.
 func (g *Ingester) Run(ctx context.Context, jobID uuid.UUID) error {
+	return g.run(ctx, jobID, false)
+}
+
+// run ingests each attempt of the job. An attempt that fails does not stop
+// the others: the newest attempt writes steps 5 to 7 (Spec 7.6), and an
+// older attempt whose log cannot be read must not block it. The errors of
+// all attempts go up together, so the task retries. final is the last
+// attempt of the task (see loadLog).
+func (g *Ingester) run(ctx context.Context, jobID uuid.UUID, final bool) error {
 	rows, err := g.o.DB.Query(ctx, attemptsSQL, jobID)
 	if err != nil {
 		return err
@@ -143,12 +212,13 @@ func (g *Ingester) Run(ctx context.Context, jobID uuid.UUID) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	var errs []error
 	for _, a := range list {
-		if err := g.attempt(ctx, Input{JobID: jobID, Attempt: a.n, RepoID: a.repo, FullName: a.name}); err != nil {
-			return fmt.Errorf("ingest: job %s attempt %d: %w", jobID, a.n, err)
+		if err := g.attempt(ctx, Input{JobID: jobID, Attempt: a.n, RepoID: a.repo, FullName: a.name}, final); err != nil {
+			errs = append(errs, fmt.Errorf("ingest: job %s attempt %d: %w", jobID, a.n, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // result is the job_result row of Spec 7.6 "Job result (I-08)"; nil is NULL.
@@ -176,6 +246,28 @@ ON CONFLICT (job_id, attempt) DO UPDATE
        content_created = EXCLUDED.content_created,
        artifact_errors = EXCLUDED.artifact_errors`
 
+// repoLockSQL is the first statement of the transaction of step 4. It
+// serializes the gate of the ingests of one repository (Spec 7.6 "Ingest
+// steps": a late ingest does not replace the data of a newer job). Without
+// it, metaSQL of the Reporter (READ COMMITTED) does not see the job_result
+// row of a newer ingest that is not committed yet; the older ingest then
+// waits for the row locks of the newer one in step 6 and overwrites its
+// data after the commit. With it, the ingest that takes the lock second
+// reads the gate after the other one committed: the newer job writes, the
+// older one writes only step 4.
+//
+// Design choice: the row lock of the repository, FOR NO KEY UPDATE, as the
+// update of step 6 takes it. The lock order of the transaction is the repo
+// row, then the job_result row of the attempt (step 4), then the rows of
+// steps 5 and 6, then the advisory lock of the organization (step 7). The
+// repository cache upload of the job API locks the repo row (FOR SHARE,
+// checkTenant) before it sets job_result.repo_cache_stored (Spec 7.5), and
+// the finalize locks the repo row before the aggregate of step 7, so no
+// two of them wait for each other in a cycle. The lock does not block the
+// FOR KEY SHARE lock of a foreign key check, for example the insert of a
+// job of the repository.
+const repoLockSQL = `SELECT 1 FROM plumbline.repo WHERE id = $1 FOR NO KEY UPDATE`
+
 // The row of the attempt, locked for the transaction of step 4, and
 // whether an earlier ingest of the attempt read its debug log: only such an
 // ingest writes content_created (Spec 7.6 "Job result (I-08)"). The insert
@@ -191,24 +283,34 @@ SELECT content_created IS NOT NULL FROM plumbline.job_result
    FOR UPDATE`
 )
 
-func (g *Ingester) attempt(ctx context.Context, in Input) error {
+func (g *Ingester) attempt(ctx context.Context, in Input, final bool) error {
 	log := g.o.Log.With("job_id", in.JobID.String(), "attempt", in.Attempt)
 
 	// Steps 1 to 3: the report.
-	report, err := g.loadReport(ctx, in, log)
+	report, release, err := g.loadReport(ctx, in, log)
 	if err != nil {
 		return err
 	}
+	defer release()
 	in.Report = report
 
 	// Step 1: the debug log, else the stdout chunks.
-	facts, debugLog, err := g.loadLog(ctx, in)
+	facts, debugLog, err := g.loadLog(ctx, in, final, log)
 	if err != nil {
 		return err
 	}
 	in.DebugLog = debugLog
+	in.LogBranchPrefix = facts.branchPrefix
 	for _, w := range facts.warnings {
 		log.Warn("ingest: " + w)
+	}
+
+	// Step 1: the repository cache, and the dry-run flag of the claim.
+	if in.Cache, err = g.loadCache(ctx, in, log); err != nil {
+		return err
+	}
+	if in.DryRun, err = g.dryRun(ctx, in); err != nil {
+		return err
 	}
 
 	res := g.check(in, facts, log)
@@ -219,12 +321,21 @@ func (g *Ingester) attempt(ctx context.Context, in Input) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := tx.Exec(ctx, repoLockSQL, in.RepoID); err != nil {
+		return fmt.Errorf("locking the repository: %w", err)
+	}
 	if _, err := tx.Exec(ctx, resultRowSQL, in.JobID, in.Attempt, in.RepoID); err != nil {
 		return err
 	}
 	var counted bool
 	if err := tx.QueryRow(ctx, resultCountedSQL, in.JobID, in.Attempt).Scan(&counted); err != nil {
 		return err
+	}
+	if counted && facts.storeErr != nil {
+		// An earlier ingest read the debug log of the attempt and wrote its
+		// facts: keep them rather than replace them with the facts of the
+		// stdout chunks.
+		return facts.storeErr
 	}
 	if _, err := tx.Exec(ctx, resultSQL, in.JobID, in.Attempt, in.RepoID, res.cliStatus, res.cliResult,
 		res.durationMS, res.reportPresent, res.httpRequests, res.contentCreated, res.artifactErrors); err != nil {
@@ -244,10 +355,65 @@ func (g *Ingester) attempt(ctx context.Context, in Input) error {
 	return nil
 }
 
+// dryRunSQL reads job_attempt.dry_run of migration 0002 (Spec 3.2.14).
+const dryRunSQL = `SELECT dry_run FROM plumbline.job_attempt WHERE job_id = $1 AND attempt = $2`
+
+// dryRun returns job_attempt.dry_run of the attempt. RequiredSchemaAPI stays
+// 1 (Spec 3.7.3), so on a database of schema 1 the column does not exist and
+// no attempt is a dry run; an attempt without a row (the retention deleted
+// it) is not a dry run either.
+func (g *Ingester) dryRun(ctx context.Context, in Input) (bool, error) {
+	st, err := store.ReadSchemaState(ctx, g.o.DB)
+	if err != nil {
+		return false, err
+	}
+	if st.Version < 2 {
+		return false, nil
+	}
+	var dry bool
+	err = g.o.DB.QueryRow(ctx, dryRunSQL, in.JobID, in.Attempt).Scan(&dry)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return dry, err
+}
+
 // loadReport decodes the report and returns the entry of the job
 // repository (Spec 7.6 steps 1 to 3). A report that is absent or does not
 // decode gives nil and a warning.
-func (g *Ingester) loadReport(ctx context.Context, in Input, log *slog.Logger) (Object, error) {
+//
+// The decode reads the report as a stream and keeps only the entry
+// (decodeReport). Before the decode it reserves the memory limit of the
+// entry, ReportMemoryFactor times the report limit, from the report memory
+// budget of the Ingester; after it, the reservation shrinks to the memory
+// that the entry uses. release ends the reservation when the ingest of the
+// attempt no longer holds the entry.
+//
+// Design choice: a deferred release covers every way out of the decode
+// that does not hand the reservation to the caller, also a panic in the
+// decoder or in the log store client. tasks.safeHandle recovers the panic
+// and the process keeps running, so a lost reservation would stay taken
+// for good, and the budget would block each later ingest.
+func (g *Ingester) loadReport(ctx context.Context, in Input, log *slog.Logger) (Object, func(), error) {
+	res, err := g.reserveReport(ctx, entryMemoryLimit(g.o.ReportMaxBytes))
+	if err != nil {
+		return nil, nil, err
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			res.release()
+		}
+	}()
+	entry, err := g.decodeReport(ctx, in, res, log)
+	if err != nil || entry == nil {
+		return nil, func() {}, err
+	}
+	handedOff = true
+	return entry, res.release, nil
+}
+
+func (g *Ingester) decodeReport(ctx context.Context, in Input, res *reportReservation, log *slog.Logger) (Object, error) {
 	body, err := g.o.Logs.OpenArtifact(ctx, in.JobID, in.Attempt, logstore.KindReport)
 	if errors.Is(err, logstore.ErrNotFound) {
 		return nil, nil
@@ -256,68 +422,157 @@ func (g *Ingester) loadReport(ctx context.Context, in Input, log *slog.Logger) (
 		return nil, err
 	}
 	defer body.Close()
-	data, err := io.ReadAll(io.LimitReader(body, g.o.ReportMaxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > g.o.ReportMaxBytes {
+	d, err := decodeReport(body, g.o.ReportMaxBytes, res.n, in.FullName)
+	var readErr *reportReadError
+	switch {
+	case errors.As(err, &readErr):
+		return nil, readErr.err
+	case errors.Is(err, errReportTooLarge):
 		log.Warn("ingest: the report is above the limit; not used")
 		return nil, nil
-	}
-	v, err := Decode(data)
-	if err != nil {
+	case errors.Is(err, errMemoryLimit):
+		log.Warn("ingest: the report entry is above its memory limit; not used", "limit_bytes", res.n)
+		return nil, nil
+	case err != nil:
 		log.Warn("ingest: the report does not decode; not used", "error", err.Error())
 		return nil, nil
 	}
-	root, _ := v.(Object)
-	repos, ok := root.Object("repositories")
-	if !ok {
+	res.shrink(d.memory)
+	if !d.repositories {
 		log.Warn("ingest: the report has no object repositories")
 		return nil, nil
 	}
-	var entry Object
-	for _, m := range repos {
-		obj, isObj := m.Value.(Object)
-		switch {
-		case entry == nil && isObj && strings.EqualFold(m.Key, in.FullName):
-			entry = obj
-		default:
-			// Step 3: only the entry of the job repository counts.
-			log.Warn("ingest: the report has an entry of another repository; ignored")
-		}
+	for range d.others {
+		// Step 3: only the entry of the job repository counts.
+		log.Warn("ingest: the report has an entry of another repository; ignored")
 	}
-	if entry == nil {
+	if d.entry == nil {
 		log.Warn("ingest: the report has no entry of the job repository")
 	}
-	return entry, nil
+	return d.entry, nil
+}
+
+// reserveReport reserves n bytes of the report memory budget; a reservation
+// above the budget is cut to the budget. New makes the budget at least the
+// memory limit of one entry, so the cut never lowers that limit. It waits
+// while the budget is used, until ctx ends.
+//
+// Design choice: the reservation is the limit of the entry, taken in one
+// step before the decode, so two waiting ingests never hold parts of the
+// budget each (as reserveMemory of the job API).
+func (g *Ingester) reserveReport(ctx context.Context, n int64) (*reportReservation, error) {
+	n = min(max(n, 1), g.o.ReportMemoryBytes)
+	if err := g.reportMem.Acquire(ctx, n); err != nil {
+		return nil, err
+	}
+	r := &reportReservation{g: g}
+	r.add(n)
+	return r, nil
+}
+
+// reportReservation is a part of the report memory budget. One goroutine
+// uses it.
+type reportReservation struct {
+	g *Ingester
+	n int64
+}
+
+func (r *reportReservation) add(n int64) {
+	r.n += n
+	used := r.g.reportMemUsed.Add(n)
+	for {
+		peak := r.g.reportMemPeak.Load()
+		if used <= peak || r.g.reportMemPeak.CompareAndSwap(peak, used) {
+			return
+		}
+	}
+}
+
+// shrink returns the part of the reservation above n bytes to the budget.
+func (r *reportReservation) shrink(n int64) {
+	if n = max(n, 1); n < r.n {
+		over := r.n - n
+		r.add(-over)
+		r.g.reportMem.Release(over)
+	}
+}
+
+// release ends the reservation; a second call does nothing.
+func (r *reportReservation) release() {
+	if n := r.n; n > 0 {
+		r.add(-n)
+		r.g.reportMem.Release(n)
+	}
 }
 
 // loadLog scans the debug log of the attempt, else its stdout chunks for the
 // line Repository finished only (Spec 7.6 "Inputs").
-func (g *Ingester) loadLog(ctx context.Context, in Input) (*logFacts, bool, error) {
-	body, err := g.o.Logs.OpenArtifact(ctx, in.JobID, in.Attempt, logstore.KindDebugLog)
+//
+// A debug log that its store cannot serve (an s3 outage, a refused
+// GetObject, a read error after the start) fails the attempt, so that the
+// task tries again after the back-off of Spec 4.10.3. On the last attempt
+// of the task (final) it counts as an absent debug log: the stdout chunks
+// serve the log (Spec 10.1.2, row "The s3 log store is down"), so that step
+// 4 and steps 5 to 7 are still written.
+//
+// Design choice: the fallback only on the last attempt keeps the debug log
+// facts (content_created, the HTTP statistics) for a short outage, and does
+// not lose the report data of the job for a long one.
+func (g *Ingester) loadLog(ctx context.Context, in Input, final bool, log *slog.Logger) (*logFacts, bool, error) {
+	f, err := g.scanDebugLog(ctx, in)
+	var storeErr error
 	switch {
 	case err == nil:
-		defer body.Close()
-		f, err := scanLog(body, false)
-		return f, true, err
-	case !errors.Is(err, logstore.ErrNotFound):
+		return f, true, nil
+	case errors.Is(err, logstore.ErrNotFound):
+	case !final || ctx.Err() != nil:
 		return nil, false, err
+	default:
+		var se *logstore.S3Error
+		if errors.As(err, &se) {
+			// Spec 3.5.2: the code and the status only, never the message.
+			log.Warn("ingest: the debug log store cannot serve the log on the last attempt; the stdout chunks serve it",
+				"s3_code", se.Code, "http_status", se.Status, "network", se.Network)
+		} else {
+			log.Warn("ingest: the debug log store cannot serve the log on the last attempt; the stdout chunks serve it",
+				"error", err.Error())
+		}
+		storeErr = err
 	}
+	f, err = g.scanChunks(ctx, in)
+	if f != nil {
+		f.storeErr = storeErr
+	}
+	return f, false, err
+}
+
+// scanChunks scans the stdout chunks of the attempt for the line Repository
+// finished only; no chunks give empty facts.
+func (g *Ingester) scanChunks(ctx context.Context, in Input) (*logFacts, error) {
 	ok, err := logstore.HasChunks(ctx, g.o.DB, in.JobID, in.Attempt)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if !ok {
-		return &logFacts{artifactErrors: map[string][]artifactError{}}, false, nil
+		return newLogFacts(), nil
 	}
 	chunks, err := logstore.OpenChunks(ctx, g.o.DB, in.JobID, in.Attempt)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	defer chunks.Close()
-	f, err := scanLog(chunks, true)
-	return f, false, err
+	return scanLog(chunks, true)
+}
+
+// scanDebugLog scans the debug log of the attempt. It returns
+// logstore.ErrNotFound when the attempt has none.
+func (g *Ingester) scanDebugLog(ctx context.Context, in Input) (*logFacts, error) {
+	body, err := g.o.Logs.OpenArtifact(ctx, in.JobID, in.Attempt, logstore.KindDebugLog)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	return scanLog(body, false)
 }
 
 // cliStatuses are the values of cli_status (renovate/lib/workers/repository/result.ts:L20-L43).

@@ -85,6 +85,14 @@ func (b *builder) unsetGauge(name string) *prometheus.GaugeVec {
 	return v
 }
 
+// constDesc is the descriptor of a metric without labels whose value a
+// custom collector sends with prometheus.MustNewConstMetric (the raw Valkey
+// counters of Spec 10.4.5, M2 Q-7).
+func (b *builder) constDesc(name string, k kind) *prometheus.Desc {
+	d := b.get(name, k, false)
+	return prometheus.NewDesc(d.name, d.help, nil, nil)
+}
+
 func (b *builder) histogramVec(name string) *prometheus.HistogramVec {
 	d := b.get(name, kindHistogram, true)
 	v := prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: d.name, Help: d.help, Buckets: d.buckets}, d.labels)

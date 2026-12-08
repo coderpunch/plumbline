@@ -3,7 +3,8 @@
 # Sections 5.3.3, 5.3.4 and 5.16.5; KT-03 runs the same checks in kind). It
 # runs the real wrapper with a fake renovate CLI, a fake validator, a fake
 # curl and a temporary job directory, and checks the CA bundle, the exported
-# names, the DAD wait, the uploads, the mode validate and the exit codes.
+# names, the DAD wait, the uploads, the dry-run cache rule (Section 6.2), the
+# mode validate and the exit codes.
 #
 # It changes /usr/local/sbin, /plumbline and /tmp. Thus it runs only in the
 # disposable container of run.sh.
@@ -291,6 +292,42 @@ expect_rc 0
 check "the restored cache is at the local path" grep -qF "$cache" "$CACHE_FILE"
 uploaded repo-cache && fail "an unchanged cache went up"
 check "the wrapper logs the unchanged cache" grep -q 'repository cache did not change; no upload' "$WORK/stdout"
+
+# Dry run (Section 6.2, Section 12.9.3; SP-17 checks the CLI on h3xinfra): a job of a pool with
+# dryRun: full has the key in config.json. The CLI does not save the repository cache; it logs
+# "DRY-RUN: Would save repository cache." instead. The wrapper has no dry-run branch: step 5 of
+# Section 6.2 skips the upload because the file did not change, or because no file exists.
+dry_run_job() { # config.json of a dryRun: full job (Section 5.4.1) and the dry-run line of the CLI
+  echo '{"platform":"github","token":"ghs_testjobtoken0123456789","dryRun":"full"}' > "$JOB/config.json"
+  echo '{"level":20,"msg":"DRY-RUN: Would save repository cache."}' > "$WORK/log.extra"
+}
+
+reset "job mode: dry run with a restored repository cache sends no cache upload (Section 6.2)"
+dry_run_job
+cache='{"revision":13,"repository":"coderpunch/h3xinfra-apps","payload":"restored"}'
+echo "$cache" > "$WORK/cache.response"
+run_wrapper
+expect_rc 0
+check "the CLI reads the config.json of the job" renv "RENOVATE_CONFIG_FILE=/plumbline/job/config.json"
+check "config.json keeps dryRun full" grep -q '"dryRun":"full"' "$JOB/config.json"
+check "the restored cache is at the local path" grep -qF "$cache" "$CACHE_FILE"
+uploaded repo-cache && fail "a dry run uploaded the repository cache"
+check "the wrapper logs the unchanged cache" grep -q 'repository cache did not change; no upload' "$WORK/stdout"
+check "the log of the dry run goes up" grep -q 'DRY-RUN: Would save repository cache.' <<< "$(upload_text log)"
+check "the report goes up" uploaded report
+check "stats go up" uploaded stats
+[ "$(put_order)" = "/job/v1/repo-cache /job/v1/stats /job/v1/log /job/v1/report" ] || fail "call order: $(put_order)"
+
+reset "job mode: dry run without a stored repository cache sends no cache upload (Section 6.2)"
+dry_run_job
+run_wrapper
+expect_rc 0
+check "the cache GET was made" grep -q '^method=GET' <<< "$(call 0)"
+[ -e "$CACHE_FILE" ] && fail "a repository cache file exists after a dry run without a stored copy"
+uploaded repo-cache && fail "a dry run without a stored copy uploaded a repository cache"
+grep -q 'repository cache GET failed' "$WORK/stdout" && fail "a 404 of the cache GET is logged as a failure"
+check "the log of the dry run goes up" grep -q 'DRY-RUN: Would save repository cache.' <<< "$(upload_text log)"
+[ "$(put_order)" = "/job/v1/repo-cache /job/v1/stats /job/v1/log /job/v1/report" ] || fail "call order: $(put_order)"
 
 reset "job mode: the exit code of the CLI; no cache upload without Repository finished"
 printf 'FAKE_EXIT=3\nFAKE_FINISHED=0\nFAKE_CACHE=change\n' > "$WORK/behavior"

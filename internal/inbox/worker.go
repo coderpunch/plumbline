@@ -117,8 +117,12 @@ type Options struct {
 	// deleted and its error (Spec 3.6.3). The api role counts them in the
 	// retention metrics of Spec 10.4.4 (D-14). nil counts nothing.
 	CleanupDone func(deleted int64, err error)
-	Timing      Timing
-	Log         *slog.Logger
+	// Links builds pull_request.link for the pull request writes of the bot
+	// webhooks (Spec 7.6 "Pull requests", Spec 4.1.2); nil writes no pull
+	// request row (the M2 behaviour).
+	Links  platform.LinkBuilder
+	Timing Timing
+	Log    *slog.Logger
 }
 
 // Worker is one inbox-map worker.
@@ -382,6 +386,12 @@ func (w *Worker) mapRow(ctx context.Context, tx pgx.Tx, r row) (outcome, error) 
 		return out, err
 	}
 	cfg := w.o.Settings.Map
+
+	// Spec 7.6 "Pull requests": the bot pull request of the delivery, in
+	// the transaction of the row and before the enqueues.
+	if err := w.writePullRequest(ctx, tx, ev, repo, bot); err != nil {
+		return out, err
+	}
 
 	// Steps 2 and 4: Map checks the name and gives the actions; run each.
 	acts := w.o.Mapper.Map(ev, repo.view, bot, cfg)

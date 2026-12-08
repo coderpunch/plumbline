@@ -116,3 +116,56 @@ func TestReconcile(t *testing.T) {
 		t.Errorf("old fence: %v", err)
 	}
 }
+
+// TestReconcileAuditTargetStoredNames: Spec 9.6 step 5 with the Spec 8.3
+// catalogue (assignment.set, assignment.clear; ADR-036, ADR-037): "The
+// target `org:<org>` uses the stored organization name when the row exists"
+// and "The target `repo:<org>/<repo>` uses the stored `repo.full_name`". The
+// reconcile writes the stored mixed-case names, as the API does, and
+// prefers a row that is not removed; without a row it writes the key of the
+// file. queue_assignment.target stays in lower case.
+func TestReconcileAuditTargetStoredNames(t *testing.T) {
+	ctx := context.Background()
+	e := queuetest.New(t)
+	pool := e.Pool(dbtest.RoleController)
+	fencer := leader.PoolFencer{Pool: pool}
+	f := e.Lease(pool, leader.LeaseController)
+
+	org := e.Org("coderpunch", "CoderPunch")
+	e.Repo(org, "CoderPunch/H3xinfra-Apps")
+	// A newer removed row with the same lower-case name loses to the
+	// installed one.
+	gone := e.Org("coderpunch", "coderPUNCH")
+	e.Exec(`UPDATE plumbline.org SET removed_at = now() WHERE id = $1`, gone)
+
+	c := cfgWith([]config.Queue{{Name: "large", Description: "", Locked: false}},
+		map[string]string{"CoderPunch": "large", "Ghost": "large"},
+		map[string]string{"CoderPunch/H3xinfra-Apps": "large", "ghost/None": "large"})
+	if _, err := Reconcile(ctx, fencer, f, c, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.Int(`SELECT count(*) FROM plumbline.queue_assignment
+  WHERE declared AND target IN ('coderpunch', 'coderpunch/h3xinfra-apps', 'ghost', 'ghost/none')`); n != 4 {
+		t.Fatalf("%d lower-case assignments, want 4", n)
+	}
+	// e.Scan reads as the admin role: the controller cannot read audit_log.
+	targets := func(action string) string {
+		t.Helper()
+		var got string
+		e.Scan(`SELECT coalesce(string_agg(target, ' ' ORDER BY target), '') FROM plumbline.audit_log WHERE action = $1`,
+			[]any{action}, &got)
+		return got
+	}
+	const want = "org:CoderPunch org:ghost repo:CoderPunch/H3xinfra-Apps repo:ghost/none"
+	if got := targets("assignment.set"); got != want {
+		t.Fatalf("assignment.set targets %v, want %v", got, want)
+	}
+
+	// The assignments leave the file: assignment.clear has the same targets.
+	if _, err := Reconcile(ctx, fencer, f, cfgWith(nil, nil, nil), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := targets("assignment.clear"); got != want {
+		t.Fatalf("assignment.clear targets %v, want %v", got, want)
+	}
+}

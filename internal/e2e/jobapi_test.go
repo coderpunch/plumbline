@@ -60,7 +60,7 @@ func TestJobAPI(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, fleetOptions{
 		Limits: "jobTokenGrace: 2s\nuploads:\n  logMaxBytes: 4Ki\n  reportMaxBytes: 4Ki\n",
-		YAML:   "depot:\n  state:\n    maxBytes: 4Ki\n",
+		Depot:  m1Depot + "  state:\n    maxBytes: 4Ki\n",
 	})
 	_, api, hook := f.startAll()
 	f.waitPoolCheck()

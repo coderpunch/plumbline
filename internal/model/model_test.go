@@ -514,3 +514,32 @@ func TestPoolCheckGate(t *testing.T) {
 		}
 	}
 }
+
+// TestRepoStatusesForEE: the inverse of EEStatus for the status filter of
+// getOrgRepos (Spec 7.3.5; Design choice: M3 Q-41). Each internal value is
+// selected by exactly the EE value that EEStatus gives it.
+func TestRepoStatusesForEE(t *testing.T) {
+	ee := map[RepoStatus]bool{}
+	for _, s := range RepoStatuses {
+		ee[s.EEStatus()] = true
+	}
+	for e := range ee {
+		list, ok := RepoStatusesForEE(string(e))
+		if !ok {
+			t.Fatalf("%s: not an EE value", e)
+		}
+		for _, s := range RepoStatuses {
+			if got, want := contains(list, s), s.EEStatus() == e; got != want {
+				t.Errorf("filter %s selects %s = %v, want %v", e, s, got, want)
+			}
+		}
+	}
+	for _, bad := range []string{"new", "kernel-out-of-memory", "", "Activated"} {
+		if _, ok := RepoStatusesForEE(bad); ok {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	if l, _ := RepoStatusesForEE("unknown"); len(l) != 2 || l[0] != RepoStatusNew {
+		t.Errorf("unknown = %v", l)
+	}
+}

@@ -1,8 +1,9 @@
 // Package auth is the authentication and authorization seam of the REST
-// paths of plumbline-api (Spec 8.1, Spec 8.2). Milestone M1 has one scheme:
-// the server API secret (EE-167). The Plumbline API keys (Spec 8.3) and the
-// platform RBAC (Spec 8.4) come in M3; they plug into Authenticator and
-// Authorizer without a change of the handlers.
+// paths of plumbline-api (Spec 8.1, Spec 8.2): the principal, the scopes
+// and the grants, the server API secret (EE-167), the order of the checks of
+// Spec 8.2 (Chain) and the permission matrix of Spec 8.4. The Plumbline API
+// keys (package apikey, Spec 8.3) and the platform RBAC (package rbac,
+// Spec 8.4) plug into Authenticator and Authorizer.
 //
 // Design choice: Spec 8.1 names the package auth; it lives under
 // internal/restapi because only the REST handlers use it in M1.
@@ -15,7 +16,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/coderpunch/plumbline/internal/config"
 )
@@ -64,19 +67,79 @@ const (
 	KindUISession     = "ui-session"
 )
 
+// PlatformUser is the platform user that Plumbline resolved from a platform
+// token (Spec 8.1, Spec 8.4: GET /user).
+type PlatformUser struct {
+	ID    int64  // GitHub user id: the audit actor github:<id> (Spec 8.3)
+	Login string // the allowlist and the bypass list compare it (exact, case-sensitive)
+}
+
 // Principal is the caller of a request (Spec 8.1). The UI and the REST
 // handlers use the same type (ADR-014).
 //
-// Design choice: Spec 8.1 has no ActorKind; it is the audit_log.actor_kind
-// of the caller (Spec 8.3 "Audit catalogue"), set by the Authenticator that
-// knows the credential kind.
+// ActorKind is the audit_log.actor_kind of the caller (Spec 8.1, Spec 8.3
+// "Audit catalogue"), set by the Authenticator that knows the credential
+// kind.
 type Principal struct {
 	Kind      string  // KindServerSecret, ...
 	Subject   string  // audit name, never a secret
 	ActorKind string  // audit_log.actor_kind
 	System    bool    // System API and the admin operations of /plumbline/v1
 	Grants    []Grant // API key scopes, UI role, bypass list
+	// Platform is set when Plumbline resolved a platform user (Spec 8.1).
+	Platform *PlatformUser
+	// tokenSum is the SHA-256 of the platform token: the RBAC cache key
+	// (Spec 8.1, U-54).
+	tokenSum [32]byte
+	// token is the platform token of the caller for the RBAC calls of the
+	// request (Spec 8.1). Only PlatformToken returns it; it is never logged,
+	// printed or cached.
+	token string
 }
+
+// NewPlatformPrincipal returns the principal of a caller with a platform
+// token (Spec 8.2 step 7): Kind platform-token, the audit actor
+// github:<user id> with the actor kind github (Spec 8.3), the System flag of
+// the allowlist and the static grants of the bypass list. It keeps the token
+// and its SHA-256 for the RBAC calls (Spec 8.1).
+func NewPlatformPrincipal(u *PlatformUser, token string, system bool, grants []Grant) *Principal {
+	p := &Principal{
+		Kind:      KindPlatformToken,
+		ActorKind: ActorKindGitHub,
+		System:    system,
+		Grants:    grants,
+		Platform:  u,
+		tokenSum:  sha256.Sum256([]byte(token)),
+		token:     token,
+	}
+	if u != nil {
+		p.Subject = "github:" + strconv.FormatInt(u.ID, 10)
+	}
+	return p
+}
+
+// PlatformToken returns the platform token of p and its SHA-256 for the
+// RBAC calls of the rbac package (Spec 8.1: only the rbac package reads
+// it). ok is false for a principal without a platform token. The caller
+// never logs the token.
+func PlatformToken(p *Principal) (token string, sum [32]byte, ok bool) {
+	if p == nil || p.token == "" {
+		return "", [32]byte{}, false
+	}
+	return p.token, p.tokenSum, true
+}
+
+// String hides the token from a %v or %s of the principal (also of a
+// *Principal): it shows only the kind and the audit name. Spec 8.1: a log
+// line never holds a token.
+func (p Principal) String() string { return p.Kind + ":" + p.Subject }
+
+// GoString hides the token from a %#v of the principal.
+func (p Principal) GoString() string { return p.String() }
+
+// ActorKindGitHub is audit_log.actor_kind of a platform token caller
+// (Spec 3.2, Spec 8.3).
+const ActorKindGitHub = "github"
 
 // Requirement is what an operation needs (Spec 8.1).
 type Requirement struct {
@@ -93,6 +156,34 @@ var (
 	ErrForbidden       = errors.New("auth: the credential does not have the scope")
 )
 
+// DefaultRetryAfter is the Retry-After of rbac-unavailable when the
+// platform gave none (Spec 8.4: "else 60 (initial)").
+const DefaultRetryAfter = 60 * time.Second
+
+// UnavailableError is the error of an identity or permission lookup that the
+// platform did not answer: 429, 5xx, a rate-limit 403 or the timeout of 10 s
+// (Spec 8.4, ADR-034). restapi maps it to rbac-unavailable: 503 in strict
+// mode and on the extension API, 500 in ee mode, each with Retry-After
+// (Spec 7.2, Spec 8.1). No cache keeps it.
+type UnavailableError struct {
+	// RetryAfter is the Retry-After of the platform, or DefaultRetryAfter.
+	RetryAfter time.Duration
+}
+
+func (e *UnavailableError) Error() string {
+	return "auth: the platform did not answer the permission lookup"
+}
+
+// RetryAfterSeconds is the header value of e: whole seconds, at least 1;
+// DefaultRetryAfter for a zero value.
+func (e *UnavailableError) RetryAfterSeconds() int {
+	d := e.RetryAfter
+	if d <= 0 {
+		d = DefaultRetryAfter
+	}
+	return max(1, int((d+time.Second-1)/time.Second))
+}
+
 // Authenticator checks the credential of a REST request (Spec 8.1). It reads
 // only the Authorization header and ignores all cookies.
 //
@@ -103,8 +194,36 @@ type Authenticator interface {
 }
 
 // Authorizer decides whether a principal meets a requirement (Spec 8.1).
+//
+// Check returns nil, ErrForbidden or *UnavailableError (Spec 8.1); the
+// rbac Authorizer also returns ErrUnauthenticated when the platform refuses
+// the token at a refresh (Spec 8.4 "Caches", U-54: the request gets 401).
+// The filters keep the names on which the principal holds one scope of
+// anyOf, in the input order (U-34); a name without a scope is left out
+// (never a 403), and a lookup that the platform does not answer fails the
+// whole list with *UnavailableError (Spec 8.4 "List filters").
 type Authorizer interface {
-	Check(ctx context.Context, p *Principal, req Requirement) error // nil or ErrForbidden
+	Check(ctx context.Context, p *Principal, req Requirement) error
+	FilterOrgs(ctx context.Context, p *Principal, anyOf []Scope, orgs []string) ([]string, error)
+	FilterRepos(ctx context.Context, p *Principal, anyOf []Scope, org string, repos []string) ([]string, error)
+}
+
+// KeyChecker is the API key check of Spec 8.2 step 2 and Spec 8.3:
+// apikey.Store implements it. Every refusal is ErrUnauthenticated; a fault
+// (for example a database that is not reachable) is another error. The id
+// "" stands for a plb_ value of the wrong form, which the Chain passes
+// without its secret: it is refused and audited as an unknown id (Spec 8.3
+// "Audit catalogue").
+type KeyChecker interface {
+	CheckKey(ctx context.Context, id, secret string) (*Principal, error)
+}
+
+// PlatformResolver resolves the platform user of a token (Spec 8.2 step 6,
+// Spec 8.4 GET /user): ErrUnauthenticated when the platform refuses the
+// token, *UnavailableError when it does not answer. The rbac package
+// implements it.
+type PlatformResolver interface {
+	Resolve(ctx context.Context, token string) (*PlatformUser, error)
 }
 
 // CheckServerSecret applies the start checks of Spec 8.2 to one line of the
@@ -209,8 +328,57 @@ func (a APIAuthenticator) AuthenticateAPI(_ context.Context, r *http.Request) (*
 
 // StaticAuthorizer checks the System flag and the static grants of a
 // principal (Spec 8.4 "Scopes and the rule"). It resolves no platform RBAC;
-// that is the Authorizer of M3.
+// that is the Authorizer of the rbac package, which falls back to it.
 type StaticAuthorizer struct{}
+
+var _ Authorizer = StaticAuthorizer{}
+
+// FilterOrgs implements Authorizer over the static grants: the
+// organizations on which p holds one scope of anyOf (U-34).
+func (StaticAuthorizer) FilterOrgs(_ context.Context, p *Principal, anyOf []Scope, orgs []string) ([]string, error) {
+	out := []string{}
+	if p == nil {
+		return out, nil
+	}
+	for _, o := range orgs {
+		if holdsAny(p, anyOf, o, "") {
+			out = append(out, o)
+		}
+	}
+	return out, nil
+}
+
+// FilterRepos implements Authorizer over the static grants: the
+// repositories of org (names without the organization) on which p holds one
+// scope of anyOf (U-34). An organization scope of anyOf on org keeps every
+// repository.
+func (StaticAuthorizer) FilterRepos(_ context.Context, p *Principal, anyOf []Scope, org string, repos []string) ([]string, error) {
+	out := []string{}
+	if p == nil {
+		return out, nil
+	}
+	for _, r := range repos {
+		if holdsAny(p, anyOf, org, r) {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+// holdsAny reports whether p holds one scope of anyOf on org and repo
+// ("" for the organization).
+func holdsAny(p *Principal, anyOf []Scope, org, repo string) bool {
+	for _, s := range anyOf {
+		r := repo
+		if s == ScopeOrgRead || s == ScopeOrgWrite {
+			r = ""
+		}
+		if Holds(p, s, org, r) {
+			return true
+		}
+	}
+	return false
+}
 
 // Check implements Authorizer.
 func (StaticAuthorizer) Check(_ context.Context, p *Principal, req Requirement) error {
@@ -223,10 +391,8 @@ func (StaticAuthorizer) Check(_ context.Context, p *Principal, req Requirement) 
 		}
 		return ErrForbidden
 	}
-	for _, s := range req.AnyOf {
-		if Holds(p, s, req.Org, req.Repo) {
-			return nil
-		}
+	if holdsAny(p, req.AnyOf, req.Org, req.Repo) {
+		return nil
 	}
 	return ErrForbidden
 }

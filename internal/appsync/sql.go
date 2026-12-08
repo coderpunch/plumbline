@@ -40,6 +40,34 @@ RETURNING id`
    AND (tenant_id, platform_key, name, installation_id, repository_selection, removed_at IS NULL)
        IS DISTINCT FROM ($2, $3, $4, $5, $6, true)`
 
+	// orgRepoLockSQL locks the repo rows of the organization $1, in ID
+	// order, when the configuration moves the organization to another
+	// tenant $2. It runs before orgCacheTenantSQL, so that the locks hold
+	// from before the DELETE until the commit (Spec 6.3 rule I9, Spec 4.2.2).
+	//
+	// Design choice: M2 Q-43. The write transaction of a repository cache
+	// upload reads the repo row FOR SHARE before it reads the tenant (job
+	// API). FOR NO KEY UPDATE conflicts with that lock, so an upload either
+	// commits before the DELETE, which then deletes its row, or reads the
+	// new tenant after the commit and stores nothing. A transfer of one
+	// repository needs no such statement: the upsert (repoUpsertSQL) holds
+	// the repo row. The lock does not conflict with the FOR KEY SHARE of a
+	// foreign key (job inserts, uploads), and it comes before the UPDATE of
+	// the org row, as in the transfer: the claim locks no repo row.
+	orgRepoLockSQL = `SELECT r.id FROM plumbline.repo r
+ WHERE r.org_id = $1
+   AND EXISTS (SELECT 1 FROM plumbline.org o WHERE o.id = $1 AND o.tenant_id IS DISTINCT FROM $2)
+ ORDER BY r.id
+   FOR NO KEY UPDATE OF r`
+
+	// orgCacheTenantSQL deletes the repo_cache rows of the repositories of
+	// the organization $1 when the configuration moves the organization to
+	// another tenant $2, in the transaction of orgUpdateSQL (Spec 6.3 rule
+	// I9, Spec 4.2.2; design decision ADR-036).
+	orgCacheTenantSQL = `DELETE FROM plumbline.repo_cache c
+ USING plumbline.repo r, plumbline.org o
+ WHERE c.repo_id = r.id AND r.org_id = o.id AND o.id = $1 AND o.tenant_id IS DISTINCT FROM $2`
+
 	// orgRemoveSQL: step 3 and Spec 4.3.5 "Installation not in the list".
 	orgRemoveSQL = `UPDATE plumbline.org SET removed_at = now(), updated_at = now()
  WHERE id = $1 AND removed_at IS NULL`
@@ -68,7 +96,8 @@ RETURNING id`
 
 	// repoUpsertSQL is step 7: the upsert by the platform repository ID
 	// (repo.platform_key), so a rename or a transfer keeps the history, the
-	// queue assignment and the repository cache (Spec 4.2.2). The WHERE
+	// queue assignment and the repository cache (Spec 4.2.2); a transfer to
+	// another tenant deletes the repository cache (repoCacheTenantSQL). The WHERE
 	// clause skips a row without a change; RETURNING old gives the values
 	// before the change (PostgreSQL 18).
 	repoUpsertSQL = `INSERT INTO plumbline.repo AS r
@@ -89,7 +118,17 @@ ON CONFLICT (platform_key) DO UPDATE
        (EXCLUDED.org_id, EXCLUDED.full_name, EXCLUDED.enabled, EXCLUDED.disabled_reason, EXCLUDED.is_fork,
         EXCLUDED.archived, EXCLUDED.private, 'installed', coalesce(EXCLUDED.default_branch, r.default_branch))
 RETURNING r.id, old.id IS NULL AS inserted, coalesce(old.state, ''), coalesce(old.full_name, ''),
-          coalesce(old.archived, false)`
+          coalesce(old.archived, false), coalesce(old.org_id, 0)`
+
+	// repoCacheTenantSQL deletes the repo_cache rows of the repository $1
+	// after a transfer from the organization $2 to the organization $3 of
+	// another tenant, in the transaction of the upsert (Spec 6.3 rule I9,
+	// Spec 4.2.2; design decision ADR-036). A transfer inside one tenant
+	// keeps the repository cache.
+	repoCacheTenantSQL = `DELETE FROM plumbline.repo_cache
+ WHERE repo_id = $1
+   AND (SELECT tenant_id FROM plumbline.org WHERE id = $2)
+       IS DISTINCT FROM (SELECT tenant_id FROM plumbline.org WHERE id = $3)`
 
 	// repoRemoveSQL is step 8 and Spec 4.3.5 "Repository not in the list":
 	// state = removed, removed_at = now, enabled = false. $2 holds the

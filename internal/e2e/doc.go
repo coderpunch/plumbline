@@ -1,6 +1,8 @@
 // Package e2e holds the in-process end-to-end tests of the M1 run path
-// (Spec 13.2, Spec 13.4.3). The tests run the three roles of the one binary
-// (internal/roles) against a scratch PostgreSQL database, the fake GitHub
+// (Spec 13.2, Spec 13.4.3) and the assemblies of IT-13 and IT-14 of M2
+// (Spec 13.4.4): the depot tests add a real depot-kv (the pinned Valkey
+// image, internal/depot/kvtest) and two in-process depot-http replicas.
+// The tests run the roles of the one binary (internal/roles) against a scratch PostgreSQL database, the fake GitHub
 // API of internal/testfake/github and the client-go fake clientset. A small
 // kubelet simulator in the tests moves the job Pods through their phases,
 // serves the container log, and plays the job API calls of the wrapper of

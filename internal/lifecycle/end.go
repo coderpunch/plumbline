@@ -73,13 +73,14 @@ func (c *Controller) markFinishing(ctx context.Context, f queue.Fence, js *jobSt
 func (c *Controller) conclude(ctx context.Context, f queue.Fence, js *jobState, e ending) (Classification, error) {
 	defer c.untrack(js)
 	log := c.o.Log.With("job_id", js.job.ID, "repo", js.job.Repository, "attempt", js.job.Attempt)
-	// Step 12: revoke before the delete of the Pod and the Secret. Spec
-	// 5.5.3: "Revoke at the container end". The revoke comes before the
-	// database writes, so a write that fails (Spec 4.9.6: PostgreSQL down)
-	// does not keep the tokens of an ended attempt valid until a later
-	// adoption, which needs the database too. takeTokens makes a second
-	// revoke (after stopJob) a no-op.
-	c.revokeTokens(ctx, js)
+	// Step 12: revoke and delete the Valkey user before the delete of the
+	// Pod and the Secret. Spec 5.5.3: "Revoke at the container end". The
+	// revoke comes before the database writes, so a write that fails (Spec
+	// 4.9.6: PostgreSQL down) does not keep the tokens of an ended attempt
+	// valid until a later adoption, which needs the database too.
+	// takeTokens and takeKVUser make a second call (after stopJob) a no-op.
+	c.endCredentials(ctx, js)
+	c.podEnded(ctx, js)
 	if err := c.markFinishing(ctx, f, js, intPtr(e.pod.ExitCode), e.reason); err != nil {
 		// The Pod and the Secret stay; the adoption of the resync repairs
 		// the row (Spec 3.3.7, Spec 5.10.6).
@@ -158,6 +159,19 @@ func (c *Controller) conclude(ctx context.Context, f queue.Fence, js *jobState, 
 		}
 		return fin
 	}
+	if c.o.Governance != nil {
+		// Spec 6.7 "Secondary limits": the hold for rate-limit-exceeded is
+		// committed before the write that frees the slot of the job, so no
+		// dispatch pass can claim the next entry of the organization before
+		// the hold (Spec 3.3.7: a pass can run at any time). The CLI result
+		// comes from the newest job_result row read, also after an ingest
+		// timeout.
+		cli := ""
+		if row != nil {
+			cli = row.CLIResult
+		}
+		c.o.Governance.SecondaryHold(ctx, js.id, js.job.OrgID, cli)
+	}
 	finalized := true
 	if retry {
 		delay := time.Duration(0)
@@ -193,6 +207,11 @@ func (c *Controller) conclude(ctx context.Context, f queue.Fence, js *jobState, 
 		}
 	}
 	c.count(js, cl, infra, finalized)
+	if c.o.Governance != nil {
+		// Spec 6.7: the refresh of the snapshot after each job end. AfterJob
+		// does not wait (design choice: M2 Q-59).
+		c.o.Governance.AfterJob(js.id, js.job.OrgID, js.job.InstallationID)
+	}
 	if finalized && c.o.Scheduler != nil {
 		js.mu.Lock()
 		started := js.startedAt
@@ -206,6 +225,36 @@ func (c *Controller) conclude(ctx context.Context, f queue.Fence, js *jobState, 
 	}
 	c.wakeDispatcher()
 	return cl, nil
+}
+
+// podEnded runs the depot hooks of the end of a job Pod (Spec 6.7, Spec
+// 6.10 step 2) for an attempt that created a Pod or whose Pod the adoption
+// found:
+//
+//   - Governance.AfterPod: with rateLimits.github.measurePerJob, the
+//     snapshot just after the Pod end and the line "rate-limit delta".
+//   - KVUsers.JobEnded with the trust domain of the Valkey user: a cold
+//     domain becomes warm when its first job after the cold mark ends.
+//
+// Design choice: an attempt that ended before its Pod create (a mint or
+// build failure, a refused create, a cancel of a claimed row) ran no CLI.
+// It used no GitHub budget and filled no L1 entry, so it neither logs a
+// delta nor makes its domain warm; the next job of the domain does
+// (kvadmin.Monitor keeps each job of the cold domain).
+func (c *Controller) podEnded(ctx context.Context, js *jobState) {
+	js.mu.Lock()
+	hadPod := !js.createdAt.IsZero()
+	js.mu.Unlock()
+	domain := js.takeKVDomain()
+	if !hadPod {
+		return
+	}
+	if c.o.Governance != nil {
+		c.o.Governance.AfterPod(ctx, js.id, js.job.OrgID, js.job.InstallationID)
+	}
+	if c.o.KV != nil && domain != "" {
+		c.o.KV.JobEnded(js.id, domain)
+	}
 }
 
 func (c *Controller) writeFailed(log logger, what string, err error) error {
@@ -394,7 +443,7 @@ func (c *Controller) stopJob(ctx context.Context, f queue.Fence, js *jobState, w
 	log := c.o.Log.With("job_id", js.job.ID, "repo", js.job.Repository)
 	// Step 1 of Spec 5.10.1 and Spec 5.10.4: from now on, the job cannot
 	// write to GitHub.
-	c.revokeTokens(ctx, js)
+	c.endCredentials(ctx, js)
 	e := ending{reason: v.k8sReason(), message: v.message}
 	nodeLost := why == CancelNodeLost
 	switch why {

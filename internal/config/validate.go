@@ -18,8 +18,9 @@ import (
 )
 
 // validateTags applies the key rules of the struct tags (Spec 9.2): enum,
-// pattern, min, max; the checks of the types URL, Path, Cron, Scheduler and
-// OffOrCron. It walks the whole tree, the lists and maps too.
+// pattern, min, max (for a quantity, on its Bytes value); the checks of
+// the types URL, Path, Cron, Scheduler and OffOrCron. It walks the whole
+// tree, the lists and maps too.
 func validateTags(cfg *Config, devMode bool) []Problem {
 	w := &tagWalker{devMode: devMode}
 	w.walkStruct(reflect.ValueOf(cfg).Elem(), "")
@@ -83,6 +84,11 @@ func (w *tagWalker) walkValue(v reflect.Value, tag reflect.StructTag, p string) 
 		if err := OffOrCron(v.String()).check(); err != nil {
 			w.fail(p, "%v", err)
 		}
+		return
+	case quantityType:
+		// A range tag of a quantity bounds its Bytes value (the byte caps
+		// of Spec 7.5); the decoder checked the text.
+		w.checkRange(p, tag, float64(Quantity(v.String()).Bytes()), false)
 		return
 	case renovateConfigType, durationType:
 		if v.Type() == durationType {
@@ -340,9 +346,10 @@ func (l *loader) validateKeys() {
 	if c.LogStore.Type == "s3" && c.LogStore.S3.URL == "" {
 		l.add("logStore.s3.url", "is required with logStore.type: s3")
 	}
-	// Warnings (Spec 9.8).
+	// Warnings (Spec 9.8). Spec 6.7 "Switches": without the snapshots only
+	// the low hold has no data; the secondary hold stays.
 	if gh := c.RateLimits.GitHub; gh.HoldEnabled && !gh.MonitoringEnabled {
-		l.warn("rateLimits.github.holdEnabled", "true with monitoringEnabled: false; the hold has no data")
+		l.warn("rateLimits.github.holdEnabled", "true with monitoringEnabled: false; the low hold has no data, the secondary hold stays")
 	}
 	// Design choice (Spec 9.8, Spec 4.11, Spec 13.4.7): the OSV remediate
 	// scheduler comes in M5. Until then, remediate.enabled: true starts no
@@ -357,6 +364,22 @@ func (l *loader) validateKeys() {
 			l.warn(fmt.Sprintf("tenants[%d].remediate.enabled", i), remediateTenantBeforeM5)
 		}
 	}
+	l.warnRateBudgets()
+	// Spec 6.6: until M5, each /mc/ path of depot-http gets 404; the loader
+	// warns for depot.mergeConfidence.enabled: true (design choice: M2 Q-24).
+	if c.Depot.MergeConfidence.Enabled {
+		l.warn("depot.mergeConfidence.enabled", "true in a release before milestone M5: the Merge Confidence proxy comes in M5, and until then each /mc/ path of depot-http gets 404 (Spec 6.6, Spec 13.4.7)")
+	}
+	// Design choice: M3 Q-32. The typed event writers come together in M5;
+	// until then no outbox row is written, so a configured sink gets no event.
+	if len(c.Events.Sinks) > 0 {
+		l.warn("events.sinks", "is not empty in a release before milestone M5: the event writers come in M5, and until then no event reaches a sink (Section 7.9, Section 13.4.7)")
+	}
+	// Design choice: M3 Q-12. The 5 package operations come in M5; until then
+	// they have no route and get a plain 404.
+	if c.API.BetaPackagesEnabled {
+		l.warn("api.betaPackagesEnabled", "true in a release before milestone M5: the package operations come in M5, and until then they get 404 (Section 7.3.6, Section 13.4.7)")
+	}
 	declared := map[string]bool{}
 	for _, q := range c.Queues {
 		declared[q.Name] = true
@@ -366,6 +389,40 @@ func (l *loader) validateKeys() {
 			if q != QueueMain && q != QueueAll && !declared[q] {
 				l.warn(fmt.Sprintf("pools[%d].queues[%d]", i, j), "queue %q is not main, all or a declared queue; the API can make it later", q)
 			}
+		}
+	}
+}
+
+// githubSecondaryConcurrency is the GitHub secondary limit of 100 concurrent
+// requests (NFR-RATE-002, Spec 6.7).
+const githubSecondaryConcurrency = 100
+
+// warnRateBudgets gives the load warning of NFR-RATE-002 (Spec 6.7
+// "Installation scope"): for an installation-scope concurrentRequestLimit
+// budget B of api.github.com and C jobs of one installation, the sum of
+// max(1, min(16, floor(B / n))) for n from 1 to C must stay at 100 or less.
+// C is the largest tenant cap (Spec 9.8 warnings: "for n from 1 to the
+// largest tenant cap"; Spec 6.7: "the tenant cap must stay at 9 or less"),
+// not bounded by limits.clusterMaxJobs. Design choice: M2 Q-58 (a warning,
+// not an error) and Q-50 (the floor of 1).
+func (l *loader) warnRateBudgets() {
+	c := l.cfg
+	jobs := 0
+	for _, t := range c.Tenants {
+		jobs = max(jobs, t.MaxConcurrentJobs)
+	}
+	for i, b := range c.RateLimits.HostBudgets {
+		if b.Scope != "installation" || b.Option != "concurrentRequestLimit" || MatchHostName(b.MatchHost) != "api.github.com" {
+			continue
+		}
+		sum := 0
+		for n := 1; n <= jobs; n++ {
+			sum += max(1, min(16, int(b.Budget)/n))
+		}
+		if sum > githubSecondaryConcurrency {
+			l.warn(fmt.Sprintf("rateLimits.hostBudgets[%d].budget", i),
+				"with the budget %v and %d jobs of one installation, the jobs can hold %d concurrent requests, more than the GitHub secondary limit of %d (NFR-RATE-002, Spec 6.7); lower the budget or the tenant cap",
+				b.Budget, jobs, sum, githubSecondaryConcurrency)
 		}
 	}
 }

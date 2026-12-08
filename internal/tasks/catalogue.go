@@ -85,6 +85,31 @@ var M1Actions = []model.TaskAction{
 	model.TaskLogExpire, model.TaskSessionExpire, model.TaskIngest,
 }
 
+// M2Actions are the task actions of milestone M2 (Spec 13.4.4): the M1
+// actions and depot-kv-purge (Spec 4.10.2, Spec 7.4). The controller role
+// passes them as Config.Required once it registers the purge handler.
+var M2Actions = append(append([]model.TaskAction(nil), M1Actions...), model.TaskDepotKVPurge)
+
+// M3Actions are the task actions of milestone M3 (Spec 13.4.5): the M2
+// actions and rollup-repair (Spec 3.6.4, Spec 7.6). The controller role
+// passes them as Config.Required once it registers the repair handler.
+var M3Actions = append(append([]model.TaskAction(nil), M2Actions...), model.TaskRollupRepair)
+
+// DepotKVPurgePayload is the payload of a depot-kv-purge task: {"domain":
+// "<domainId>"} (Spec 4.10.2, Spec 7.4).
+type DepotKVPurgePayload struct {
+	Domain string `json:"domain"`
+}
+
+// DepotKVPurge is the task of POST /plumbline/v1/depot/kv/purge (Spec
+// 4.10.2): type internal, executor controller, reason api-request, the key
+// depot-kv-purge:<domainId> and the priority of the action (70). The caller
+// checks the domain ID first (Spec 7.4: pattern and known domain).
+func DepotKVPurge(domain string) queue.NewTask {
+	return newTask(model.TaskDepotKVPurge, model.TaskInternal, model.TaskReasonAPIRequest,
+		DepotKVPurgeKey(domain), DepotKVPurgePayload{Domain: domain})
+}
+
 // AppSyncPayload is the payload of an app-sync task (Spec 4.2.1, Spec 4.2.2,
 // Spec 4.2.5).
 //
@@ -120,8 +145,16 @@ type FirePayload struct {
 //
 // Design choice: Spec 4.7.6 gives no payload; requestedBy is the actor that
 // the history rows get in requested_by.
+//
+// Design choice: Purge stores only requestedBy, because the plumbline-api
+// binary of the release before decodes the payload strictly and runs the
+// same task (Spec 3.7.5 step 4, Spec 10.7.2). The task derives the
+// audit_log.actor_kind of the jobs.purge row from the actor form of Spec 8.3
+// (purgeActor). ActorKind is read but never written, so a later release can
+// write it once the release before reads it (M3 Q-34).
 type PurgePayload struct {
 	RequestedBy string `json:"requestedBy,omitempty"`
+	ActorKind   string `json:"actorKind,omitempty"`
 }
 
 // Decode decodes a task payload strictly: an unknown key is an error.
@@ -195,6 +228,10 @@ func AppSyncBatchChild(ids []int64, orgID *int64, fireAt time.Time) queue.NewTas
 }
 
 // Purge is the purge task of POST /system/v1/jobs/purge (Spec 4.7.6, EE-115).
+// requestedBy is the Subject of the requester; its form gives the audit
+// actor kind (Spec 8.3, PurgePayload). A request that merges into a waiting
+// task keeps the payload of that task (Spec 4.10.2 dedup), so its row covers
+// the merged request.
 func Purge(requestedBy string) queue.NewTask {
 	return newTask(model.TaskPurge, model.TaskInternal, model.TaskReasonAPIRequest, KeyPurge,
 		PurgePayload{RequestedBy: requestedBy})

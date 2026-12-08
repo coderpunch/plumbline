@@ -67,6 +67,15 @@ RETURNING scope, target, queue_name`
 	deleteQueueSQL  = `DELETE FROM plumbline.worker_queue WHERE name = $1`
 	releaseQueueSQL = `UPDATE plumbline.worker_queue SET declared = false, updated_at = now() WHERE name = $1`
 
+	// orgNameSQL and repoNameSQL give the stored name of an assignment
+	// target for its audit row (Spec 8.3, ADR-036, ADR-037): a row that is
+	// not removed first, then the highest id. The same queries as the API
+	// (restapi orgByNameSQL, repoByNameSQL), so both writers give one target.
+	orgNameSQL = `SELECT name FROM plumbline.org WHERE name_lower = lower($1)
+ ORDER BY (removed_at IS NOT NULL), id DESC LIMIT 1`
+	repoNameSQL = `SELECT full_name FROM plumbline.repo WHERE full_name_lower = lower($1)
+ ORDER BY (removed_at IS NOT NULL), id DESC LIMIT 1`
+
 	// auditSQL: step 5, one row for each change (Spec 8.3 audit catalogue:
 	// actor system:config, actor_kind system).
 	auditSQL = `INSERT INTO plumbline.audit_log (actor, actor_kind, action, target, result, details)
@@ -218,7 +227,11 @@ func (r *reconciler) upsertAssignment(a config.DeclaredAssignment) error {
 		return fmt.Errorf("declared: assignment %s %s: %w", a.Kind, a.Target, err)
 	}
 	r.res.AssignmentsSet++
-	return r.audit("assignment.set", string(a.Kind)+":"+a.Target, map[string]any{"queue": a.Queue})
+	target, err := r.assignmentTarget(string(a.Kind), a.Target)
+	if err != nil {
+		return err
+	}
+	return r.audit("assignment.set", target, map[string]any{"queue": a.Queue})
 }
 
 // clearAssignments is step 4: a declared assignment that left the file goes.
@@ -241,7 +254,11 @@ func (r *reconciler) clearAssignments(orgs, repos []string) error {
 	for _, g := range list {
 		r.res.AssignmentsCleared++
 		r.log.Info("declared: assignment left the file and was deleted", "scope", g.scope, "target", g.target)
-		if err := r.audit("assignment.clear", g.scope+":"+g.target, map[string]any{"queue": g.queue}); err != nil {
+		target, err := r.assignmentTarget(g.scope, g.target)
+		if err != nil {
+			return err
+		}
+		if err := r.audit("assignment.clear", target, map[string]any{"queue": g.queue}); err != nil {
 			return err
 		}
 	}
@@ -289,6 +306,29 @@ func (r *reconciler) dropQueues(names []string) error {
 		}
 	}
 	return nil
+}
+
+// assignmentTarget is the audit target of an assignment (Spec 8.3):
+// org:<stored org.name> or repo:<stored repo.full_name> when the row exists,
+// else the lower-case key of queue_assignment.target.
+//
+// Design choice: without a row the reconcile has only the lower-case key
+// (the load lower-cases the keys of the file, Spec 9.2 assignments), so
+// that key is "the spelling of the request" of Spec 8.3.
+func (r *reconciler) assignmentTarget(scope, target string) (string, error) {
+	query := orgNameSQL
+	if scope == string(config.AssignmentRepo) {
+		query = repoNameSQL
+	}
+	var stored string
+	err := r.tx.QueryRow(r.ctx, query, target).Scan(&stored)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return scope + ":" + target, nil
+	case err != nil:
+		return "", fmt.Errorf("declared: audit target %s %s: %w", scope, target, err)
+	}
+	return scope + ":" + stored, nil
 }
 
 func (r *reconciler) audit(action, target string, details map[string]any) error {

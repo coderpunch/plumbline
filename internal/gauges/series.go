@@ -54,3 +54,15 @@ func labelsN[K [2]string | [3]string](m map[K]float64) map[string]labeled {
 	}
 	return out
 }
+
+// setOne sets the series of values and keeps the other series of the last
+// apply: the update of one organization (Controller.SetRateSnapshot).
+func (s *series) setOne(values map[string]labeled) {
+	if s.prev == nil {
+		s.prev = map[string]labeled{}
+	}
+	for k, l := range values {
+		s.vec.WithLabelValues(l.values...).Set(l.v)
+		s.prev[k] = l
+	}
+}

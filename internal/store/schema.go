@@ -10,8 +10,9 @@ import (
 )
 
 // SchemaVersion is the newest migration that this binary embeds (Spec 3.7.3).
-// A test checks it against the embedded files.
-const SchemaVersion = 1
+// A test checks it against the embedded files. Version 2 is the expand-only
+// migration 0002 of milestone M3 (Design choice: M3 Q-46, Q-57, Q-83).
+const SchemaVersion = 2
 
 // Required schema versions of the roles (Spec 3.7.3).
 const (

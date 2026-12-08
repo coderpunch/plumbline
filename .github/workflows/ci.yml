@@ -34,6 +34,17 @@ env:
   # kubectl of the node minor version and its SHA-256 (dl.k8s.io).
   KUBECTL_VERSION: v1.34.13
   KUBECTL_SHA256: b4bb494e9466a7a94bb851414548bc0d3e2f8da90757e6eccc3371e648648591
+  # promtool of Prometheus v3.5.0 and the SHA-256 of the linux-amd64 archive
+  # (sha256sums.txt of the release): the promtool tests of the chart rules
+  # (Section 13.1.2, ADR-036; charts/promtool_test.go).
+  PROMETHEUS_VERSION: "3.5.0"
+  PROMETHEUS_SHA256: e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a
+  # The pinned Valkey image of depot-kv: equal to the VALKEY_IMAGE line of
+  # images/test/dt01_tls.sh (Section 13.1.2; test/kind/config_test.go checks it).
+  PLUMBLINE_TEST_VALKEY_IMAGE: docker.io/valkey/valkey:9.0.8@sha256:80def298b278d20a574e6b68d34e244c785f4600c7902fccd5f22c55743d5420
+  # The pinned versitygw image of the s3 log store tests: equal to
+  # s3test.Image (Section 13.1.2, ADR-037; internal/logstore/s3test checks it).
+  PLUMBLINE_TEST_S3_IMAGE: docker.io/versity/versitygw:v1.11.0@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
   # A digest-pinned test tag for the renders; the value is not pulled.
   TEST_IMAGE_TAG: 0.1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 
@@ -78,6 +89,26 @@ jobs:
           echo "${HELM_SHA256}  $dir/helm.tgz" | sha256sum -c -
           tar -xzf "$dir/helm.tgz" -C "$dir" linux-amd64/helm
           echo "$dir/linux-amd64" >> "$GITHUB_PATH"
+      # The promtool tests of the chart rules skip without promtool (Section
+      # 13.1.2); CI has the pinned one.
+      - name: Install promtool (charts/promtool_test.go)
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/prometheus"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/prometheus.tgz" \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+          echo "${PROMETHEUS_SHA256}  $dir/prometheus.tgz" | sha256sum -c -
+          tar -xzf "$dir/prometheus.tgz" -C "$dir" "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+          echo "$dir/prometheus-${PROMETHEUS_VERSION}.linux-amd64" >> "$GITHUB_PATH"
+      # The Valkey tests start the pinned image with docker run; in CI they
+      # fail without Docker (Section 13.1.2, M2 Q-16).
+      - name: Pull the pinned Valkey image
+        run: docker pull -q "$PLUMBLINE_TEST_VALKEY_IMAGE"
+      # The s3 log store tests start the pinned versitygw image; in CI they
+      # fail without Docker (Section 13.1.2, ADR-037).
+      - name: Pull the pinned S3 test image
+        run: docker pull -q "$PLUMBLINE_TEST_S3_IMAGE"
       - name: gofmt
         run: |
           set -euo pipefail
@@ -224,16 +255,19 @@ jobs:
           done
       # D-11, Section 9.5 check 1: the structure check embeds an extract of
       # renovate-global-schema.json of the pinned CLI, and cli-names-extract.json
-      # holds its datasource names and converted RENOVATE_X_* names. Generate
-      # both again from the verified base image and fail on a difference.
+      # holds its datasource names and converted RENOVATE_X_* names; the key
+      # count of Section 6.10 step 9 embeds namespaces-extract.json. Generate
+      # all again from the verified base image and fail on a difference.
       - name: Renovate schema extract (tools/renovate-schema)
         run: |
           set -euo pipefail
           go run ./tools/renovate-schema
-          if ! git diff --exit-code -- internal/config/renovate/ || [ -n "$(git status --porcelain -- internal/config/renovate/)" ]; then
-            echo "internal/config/renovate/ differs from the extract of the pinned CLI image: run go run ./tools/renovate-schema"
-            exit 1
-          fi
+          for d in internal/config/renovate/ internal/depot/kvadmin/; do
+            if ! git diff --exit-code -- "$d" || [ -n "$(git status --porcelain -- "$d")" ]; then
+              echo "$d differs from the extract of the pinned CLI image: run go run ./tools/renovate-schema"
+              exit 1
+            fi
+          done
       # The default target copies the binary from the test stage, so this
       # build also runs gofmt, go vet and go test -race (Section 2.8.4).
       - name: Server image
@@ -278,6 +312,36 @@ jobs:
       # version (FROM lines, labels, Section 5.3.1) and is never automerged.
       - name: Renovate rules of the job image pin (renovate.json5)
         run: images/test/renovate_config_test.sh
+      # Section 6.3 (support for V1, V3, IT-12 and ST-11): the per-job ACL
+      # users with the Valkey client of the pinned CLI, against the pinned
+      # Valkey image.
+      - name: depot-kv ACL users with the CLI client (images/test/kv_acl.sh)
+        env:
+          RENOVATE: ${{ steps.v.outputs.renovate }}
+        run: images/test/kv_acl.sh "localhost/plumbline-job:$RENOVATE"
+      # Section 10.10.16 step 2 (support for ET-19): the manual purge of the runbook.
+      - name: depot-kv purge of the runbook (images/test/kv_runbook.sh)
+        run: images/test/kv_runbook.sh
+      # SP-19 (Section 13.2, Section 6.7, ADR-036) for each CLI pin. The last
+      # line is the result to record; it goes into the job summary. While the
+      # release constant config.FractionalRequestsPerSecond is false, a FAIL
+      # records the gap and Plumbline writes integers only. Once the constant
+      # is true, a FAIL stops the merge.
+      - name: SP-19 fractional maxRequestsPerSecond (images/test/sp19_fractional.sh)
+        env:
+          RENOVATE: ${{ steps.v.outputs.renovate }}
+        run: |
+          set -uo pipefail
+          images/test/sp19_fractional.sh "localhost/plumbline-job:$RENOVATE" | tee "$RUNNER_TEMP/sp19.log"
+          rc="${PIPESTATUS[0]}"
+          tail -n 1 "$RUNNER_TEMP/sp19.log" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            if grep -q '^const FractionalRequestsPerSecond = true' internal/config/checks_depot.go; then
+              echo "SP-19 fails with config.FractionalRequestsPerSecond = true (Section 6.7)"
+              exit 1
+            fi
+            echo "::warning::SP-19 fails for the pinned CLI: the release constant stays false (Section 6.7)"
+          fi
       # The release guard test exports OCI layouts, which the docker driver
       # without the containerd image store cannot do. The builder is not the
       # default, so the steps above keep loading their images into Docker.
@@ -333,19 +397,20 @@ jobs:
           path: ${{ runner.temp }}/third_party_licenses
           if-no-files-found: error
 
-  # The kind tests of Section 13.2: KT-01 to KT-04, KT-07, ST-07 and SP-16 on
+  # The kind tests of Section 13.2: KT-01 to KT-04, KT-06, KT-07, ST-07, ST-16, SP-16 and the in-repo part of SP-17 on
   # one kind cluster with one control-plane node and three worker nodes for
   # jobs (Section 13.1.2; test/kind/README.md). Kata is not available in kind:
   # test/kind/deploy/infra.yaml makes the RuntimeClass kata-ci with the
-  # handler runc, a test-only substitute.
+  # handler runc, a test-only substitute. From M2 the cluster also runs
+  # depot-kv (the pinned Valkey image) and depot-http (KT-06).
   kind:
-    name: kind tests (KT-01 to KT-04, KT-07, ST-07, SP-16)
+    name: kind tests (KT-01 to KT-04, KT-06, KT-07, ST-07, ST-16, SP-16, SP-17)
     # The runner rule of Section 12.8.4, as each job of this file. Section
     # 13.1.2 expects kind to start on the ARC Kata runners (dockerd); SP-18
     # checks it. If SP-18 fails, this job gets runs-on: ubuntu-24.04 and the
     # specification says so (RISK-21).
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       KT_WORK: ${{ github.workspace }}/.kind-work
       KT_SERVER_IMAGE: dockerfile
@@ -382,7 +447,7 @@ jobs:
       - name: Compile the kind tests
         run: go vet -tags kind ./test/kind/...
       - name: Run the kind tests
-        run: go test -tags kind -count=1 -timeout 45m -v ./test/kind/
+        run: go test -tags kind -count=1 -timeout 60m -v ./test/kind/
       - name: Cluster state and logs on failure
         if: failure()
         run: |
@@ -392,6 +457,8 @@ jobs:
           kubectl --context "$ctx" -n plumbline-jobs get events --sort-by=.lastTimestamp || true
           kubectl --context "$ctx" -n plumbline-system logs -l app.kubernetes.io/name=plumbline-controller --tail=400 --prefix || true
           kubectl --context "$ctx" -n plumbline logs -l app.kubernetes.io/name=plumbline-api --tail=400 --prefix || true
+          kubectl --context "$ctx" -n plumbline logs -l app.kubernetes.io/name=depot-http --tail=200 --prefix || true
+          kubectl --context "$ctx" -n plumbline logs -l app.kubernetes.io/name=depot-kv --tail=200 --prefix || true
           kubectl --context "$ctx" -n kt-infra logs deployment/fakes --tail=200 || true
       - name: Delete the cluster
         if: always()

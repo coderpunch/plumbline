@@ -2,6 +2,7 @@ package jobapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,8 +12,15 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/klauspost/compress/gzip"
+	"golang.org/x/sync/semaphore"
+
+	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/logstore"
+	"github.com/coderpunch/plumbline/internal/queue"
 )
 
 // TestTokenHash checks the job API token of Spec 7.5: 256 random bits as
@@ -281,5 +289,102 @@ func TestSpoolMemory(t *testing.T) {
 				t.Errorf("read back %d bytes, %v; want %d bytes", len(got), err, len(tc.want))
 			}
 		})
+	}
+}
+
+// TestLimitsConfigured: Spec 7.5 and Spec 5.2 say that the wrapper and the
+// API apply the same caps; the job gets depot.state.maxBytes as
+// PLUMBLINE_CACHE_MAX_BYTES and limits.uploads.logMaxBytes and
+// reportMaxBytes as PLUMBLINE_LOG_MAX_BYTES and PLUMBLINE_REPORT_MAX_BYTES
+// (Spec 5.3, Spec 9.2). So the service uses each configured cap as it is:
+// a cap that is not positive is a start error, never a silent change to
+// the initial value (M2 review round 5). The initial values of Spec 9.2
+// give the constants of Spec 7.5.
+func TestLimitsConfigured(t *testing.T) {
+	// The dependencies are not used before the first call.
+	pool := new(pgxpool.Pool)
+	opts := func(l Limits) Options {
+		return Options{Pool: pool, Artifacts: new(logstore.Artifacts), Tasks: queue.NewTasks(pool, nil), Limits: l}
+	}
+	ok := Limits{LogMaxBytes: 1, ReportMaxBytes: 1, CacheMaxBytes: 1}
+	svc, err := NewService(opts(ok))
+	if err != nil {
+		t.Fatalf("NewService(caps of 1 byte): %v", err)
+	}
+	if l := svc.Limits(); l.LogMaxBytes != 1 || l.ReportMaxBytes != 1 || l.CacheMaxBytes != 1 {
+		t.Errorf("Limits() = %+v, want the configured caps of 1 byte", l)
+	}
+	for _, c := range []struct {
+		name string
+		set  func(*Limits)
+		key  string
+	}{
+		{"cache 0", func(l *Limits) { l.CacheMaxBytes = 0 }, "depot.state.maxBytes"},
+		{"cache negative", func(l *Limits) { l.CacheMaxBytes = -1 }, "depot.state.maxBytes"},
+		{"log 0", func(l *Limits) { l.LogMaxBytes = 0 }, "limits.uploads.logMaxBytes"},
+		{"report 0", func(l *Limits) { l.ReportMaxBytes = 0 }, "limits.uploads.reportMaxBytes"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			l := ok
+			c.set(&l)
+			svc, err := NewService(opts(l))
+			if err == nil || svc != nil || !strings.Contains(err.Error(), c.key) {
+				t.Errorf("NewService = %v, %v; want an error that names %s", svc, err, c.key)
+			}
+		})
+	}
+	want := Limits{LogMaxBytes: DefaultLogMaxBytes, ReportMaxBytes: DefaultReportMaxBytes, CacheMaxBytes: DefaultCacheMaxBytes}
+	got := LimitsFrom(config.Defaults())
+	if got.LogMaxBytes != want.LogMaxBytes || got.ReportMaxBytes != want.ReportMaxBytes || got.CacheMaxBytes != want.CacheMaxBytes {
+		t.Errorf("LimitsFrom(defaults) = %+v, want the caps of %+v", got, want)
+	}
+}
+
+// TestLogWriteBound checks the time limit of the store write of a debug log
+// (Spec 10.1.2 "The s3 log store is down": log uploads get 5xx): the base
+// plus the body at 1 MiB/s, below the upload deadline of 300 s (Spec 7.1)
+// at the initial logMaxBytes.
+func TestLogWriteBound(t *testing.T) {
+	s := &Service{logWriteTimeout: DefaultLogWriteTimeout}
+	for _, tc := range []struct {
+		size int64
+		want time.Duration
+	}{
+		{0, 30 * time.Second},
+		{-1, 30 * time.Second},
+		{1 << 20, 31 * time.Second},
+		{DefaultLogMaxBytes, 158 * time.Second},
+	} {
+		if got := s.logWriteBound(tc.size); got != tc.want {
+			t.Errorf("logWriteBound(%d) = %v, want %v", tc.size, got, tc.want)
+		}
+	}
+	if s.logWriteBound(DefaultLogMaxBytes) >= UploadReadDeadline {
+		t.Error("the bound of a full debug log is not below the upload deadline")
+	}
+}
+
+// TestReservationShrink checks the upload memory budget (reserveMemory):
+// shrink returns the part above n at once, never grows the reservation,
+// and release returns the rest once.
+func TestReservationShrink(t *testing.T) {
+	s := &Service{uploadMem: semaphore.NewWeighted(100), uploadMemSize: 100}
+	r, err := s.reserve(context.Background(), 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.uploadMem.TryAcquire(21) {
+		t.Fatal("the budget above the reservation was free")
+	}
+	r.shrink(30)
+	r.shrink(60) // no growth
+	if !s.uploadMem.TryAcquire(70) {
+		t.Fatal("shrink did not return the part above 30")
+	}
+	s.uploadMem.Release(70)
+	r.release()
+	r.release()
+	if !s.uploadMem.TryAcquire(100) || s.uploadMem.TryAcquire(1) {
+		t.Fatal("release did not return exactly the rest")
 	}
 }

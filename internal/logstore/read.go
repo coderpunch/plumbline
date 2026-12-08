@@ -198,3 +198,9 @@ SELECT id FROM plumbline.job_history WHERE repo_id = $1
 	}
 	return id, err
 }
+
+// Location is the full address of key in the current store (Spec 3.5.3:
+// JobReport.logLocation and LogsNotFound.logLocation show the full address,
+// for example s3://bucket/prefix/...). restapi uses it for a job without a
+// job_artifact row.
+func (r *Reader) Location(key string) string { return r.stores.Current().Location(key) }

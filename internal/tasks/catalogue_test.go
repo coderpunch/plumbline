@@ -30,6 +30,18 @@ func TestCatalogue(t *testing.T) {
 			n := AppSync(model.TaskReasonAPIRequest, AppSyncPayload{}, nil)
 			return string(n.Type), string(n.Executor), n.DedupKey, n.Priority, n.Reason
 		}, [5]any{"internal", "controller", "app-sync:all", 80, "api-request"}},
+		// Spec 4.10.2 row depot-kv-purge; Spec 7.4: payload {"domain": ...}.
+		{"depot-kv-purge", func() (string, string, string, int, string) {
+			n := DepotKVPurge("coderpunch.cs0123456789ab")
+			if string(n.Payload) != `{"domain":"coderpunch.cs0123456789ab"}` || n.Action != model.TaskDepotKVPurge {
+				t.Errorf("depot-kv-purge %+v %s", n, n.Payload)
+			}
+			var p DepotKVPurgePayload
+			if err := Decode(n.Payload, &p); err != nil || p.Domain != "coderpunch.cs0123456789ab" {
+				t.Errorf("decode %+v %v", p, err)
+			}
+			return string(n.Type), string(n.Executor), n.DedupKey, n.Priority, n.Reason
+		}, [5]any{"internal", "controller", "depot-kv-purge:coderpunch.cs0123456789ab", 70, "api-request"}},
 		{"app-sync webhook", func() (string, string, string, int, string) {
 			n := WebhookAppSync(77, &org)
 			if n.OrgID == nil || *n.OrgID != 5 || string(n.Payload) != `{"installationId":77,"fromWebhook":true}` {

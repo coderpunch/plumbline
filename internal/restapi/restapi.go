@@ -1,9 +1,10 @@
-// Package restapi is the HTTP API of port 8080 of plumbline-api for
-// milestone M1 (Spec 7.1 to 7.4, Spec 13.4.3): the EE REST common contract,
-// the server API secret, the minimal System API (status, sync, job add, the
-// job and task queues, the job logs), the enqueue of one repository by path
-// (row 19 of Spec 7.3.1, S in M1), GET /metrics, and the extension
-// operations of M1 (the OpenAPI file, the job detail and the cancel).
+// Package restapi is the HTTP API of port 8080 of plumbline-api (Spec 7.1
+// to 7.4): the EE REST common contract, the System API, the Jobs and
+// Reporting operations, GET /metrics and the extension API. Milestone M1
+// (Spec 13.4.3) has the minimal System API, row 19 and the job detail and
+// cancel; M2 (Spec 13.4.4) the five depot operations; M3 (Spec 13.4.5) the
+// other EE operations except the 5 package operations of M5, the worker
+// queue API, the API key, audit, pools and post-run operations.
 //
 // The handler serves only these paths. The role wiring mounts the health
 // endpoints of Spec 7.10 and the UI paths next to it.
@@ -11,8 +12,13 @@ package restapi
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,8 +30,10 @@ import (
 
 	"github.com/coderpunch/plumbline/api"
 	"github.com/coderpunch/plumbline/internal/apierr"
+	"github.com/coderpunch/plumbline/internal/apikey"
 	"github.com/coderpunch/plumbline/internal/appsync/rules"
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/jobconfig"
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/model"
@@ -46,6 +54,16 @@ const (
 	// ResponseWriteDeadline is the deadline of the full response that the
 	// handler sets through http.ResponseController.
 	ResponseWriteDeadline = 30 * time.Second
+	// AuthDeadline is the budget of the platform lookups of one request:
+	// the authentication step and every authorization of the request
+	// (Spec 8.2, Spec 8.4; list filters too) end their GitHub calls
+	// AuthDeadline after the start of the request. A lookup that the budget
+	// ends gives rbac-unavailable with Retry-After, as the timeout of one
+	// call does (Spec 8.4 "GitHub map"). Design choice: M3 round 4
+	// R4-FP-03. Each call has its own timeout of 10 s (rbac.CallTimeout),
+	// but one request can chain many calls; 5 s below
+	// ResponseWriteDeadline, the answer still reaches the client (Spec 7.1).
+	AuthDeadline = ResponseWriteDeadline - 5*time.Second
 	// LogWriteDeadline is the deadline of each write of a log download: the
 	// handler moves it forward before each write; none runs before the first.
 	LogWriteDeadline = 30 * time.Second
@@ -125,11 +143,28 @@ type Options struct {
 	// means the time of New.
 	BootTime time.Time
 	// Authenticator overrides the scheme of M1 (the server API secret of
-	// Config.Secrets.APIServerSecret). It is the seam of the API keys and
-	// the platform RBAC of M3.
+	// Config.Secrets.APIServerSecret). In M3 the role wiring sets an
+	// *auth.Chain with the API keys and the platform resolver (Spec 8.2).
 	Authenticator auth.Authenticator
-	// Authorizer overrides auth.StaticAuthorizer.
+	// Authorizer overrides auth.StaticAuthorizer. In M3 the role wiring
+	// always sets the rbac Authorizer: it uses platform scopes only with
+	// rbac.enabled, and checks the identity of an allowlist platform token
+	// for each System operation in both cases (Spec 8.2, Spec 8.4 "Caches").
 	Authorizer auth.Authorizer
+	// Keys is the api_key store of the key operations of Spec 7.4. Nil: the
+	// key operations answer 500 internal (a wiring error); the chain then
+	// refuses each plb_ value (M3 plan Section 2.6).
+	Keys *apikey.Store
+	// Now is the clock of the stale flags, isStale and the key expiry
+	// (tests). Nil: time.Now.
+	Now func() time.Time
+	// Depot is the admin client of the depot-http replicas
+	// (replicas.Client). The role wiring sets it when depot.http.enabled is
+	// true (Spec 7.4).
+	Depot DepotAdmin
+	// KnownDomains is the set of the known trust domains of the depot-kv
+	// purge (Spec 7.4). Nil: jobconfig.KnownDomainIDs(Config).
+	KnownDomains map[string]struct{}
 }
 
 // openAPIFile is the contract file api/plumbline-v1.yaml (Spec 7.4).
@@ -152,6 +187,10 @@ type Handler struct {
 	boot     time.Time
 	priority func(r model.Reason, repoFullName string) int
 	now      func() time.Time
+	depot    DepotAdmin
+	keys     *apikey.Store
+	// knownDomains are the trust domains of the depot-kv purge (Spec 7.4).
+	knownDomains map[string]struct{}
 }
 
 // New returns the handler of port 8080. Options.Config must be the loaded
@@ -163,6 +202,10 @@ func New(o Options) http.Handler {
 		pool: o.Pool, queue: o.Queue, tasks: o.Tasks, logs: o.Logs, cfg: o.Config,
 		authn: o.Authenticator, authz: o.Authorizer, log: o.Log,
 		version: o.Version, revision: o.Revision, boot: o.BootTime, now: time.Now,
+		depot: o.Depot, knownDomains: o.KnownDomains, keys: o.Keys,
+	}
+	if o.Now != nil {
+		h.now = o.Now
 	}
 	if h.log == nil {
 		h.log = slog.Default()
@@ -192,6 +235,9 @@ func New(o Options) http.Handler {
 		h.authz = auth.StaticAuthorizer{}
 	}
 	h.priority = priorityFunc(h.cfg, h.log)
+	if h.knownDomains == nil {
+		h.knownDomains = jobconfig.KnownDomainIDs(h.cfg)
+	}
 	return h
 }
 
@@ -220,7 +266,25 @@ const (
 	gateSystem                // master, System
 	gateJobs                  // master, Jobs
 	gateExtension             // master, Extension
+	gateReporting             // master, Reporting
 )
+
+// String is the gate name of RouteInfo.Gate.
+func (g gate) String() string {
+	switch g {
+	case gateMetrics:
+		return "metrics"
+	case gateSystem:
+		return "system"
+	case gateJobs:
+		return "jobs"
+	case gateExtension:
+		return "extension"
+	case gateReporting:
+		return "reporting"
+	}
+	return "none"
+}
 
 // open reports whether the switches of g are on.
 func (h *Handler) open(g gate) bool {
@@ -234,6 +298,8 @@ func (h *Handler) open(g gate) bool {
 		return a.Enabled && a.EnableJobs
 	case gateExtension:
 		return a.Enabled && a.EnableExtension
+	case gateReporting:
+		return a.Enabled && a.EnableReporting
 	}
 	return true
 }
@@ -249,9 +315,45 @@ type call struct {
 	// target is the audit target of the operation once the handler knows
 	// it (Spec 8.3), for the rows denied and failed.
 	target string
+	// details are the catalogue keys of the action that the handler knows,
+	// for the rows denied and failed (Spec 8.3; design choice M2 Q-68).
+	details map[string]any
+	// actx is the context of the platform lookups (authCtx).
+	actx context.Context
 }
 
 func (c *call) ctx() context.Context { return c.r.Context() }
+
+// errAuthDeadline is the cause of the end of the lookup budget of a request
+// (AuthDeadline).
+var errAuthDeadline = errors.New("restapi: the platform lookups of the request used up their budget")
+
+// authCtx is the context of the platform lookups of the request: the
+// request context with the deadline AuthDeadline after its start
+// (ServeHTTP). A call built without ServeHTTP uses the request context.
+func (c *call) authCtx() context.Context {
+	if c.actx != nil {
+		return c.actx
+	}
+	return c.ctx()
+}
+
+// lookupErr maps the error of a platform lookup that the budget of the
+// request ended to *auth.UnavailableError (Spec 8.4: a timeout gives
+// rbac-unavailable with Retry-After; no cache keeps it, because the lookup
+// returned an error). A decision (ErrForbidden, ErrUnauthenticated), an
+// UnavailableError, and any error after the client went away stay as they
+// are.
+func (c *call) lookupErr(err error) error {
+	if err == nil || c.actx == nil || !errors.Is(context.Cause(c.actx), errAuthDeadline) || c.ctx().Err() != nil ||
+		errors.Is(err, auth.ErrForbidden) || errors.Is(err, auth.ErrUnauthenticated) {
+		return err
+	}
+	if _, ok := errors.AsType[*auth.UnavailableError](err); ok {
+		return err
+	}
+	return &auth.UnavailableError{RetryAfter: auth.DefaultRetryAfter}
+}
 
 // route is one operation of Spec 7.3.1 or Spec 7.4.
 type route struct {
@@ -267,6 +369,15 @@ type route struct {
 	audit    string // the audit action of Spec 8.3, or ""
 	match    func(escapedPath string) ([]string, bool)
 	serve    func(h *Handler, c *call) error
+	// target sets c.target from the path before the authorization of a
+	// System route, so that a denied row, and a failed row of an error that
+	// the handler finds before its own lookup, carry the target (Spec 8.3).
+	// An org or repo target reads the stored name of the row.
+	target func(h *Handler, c *call)
+	// bodyTarget sets c.target from the request body for the denied row of
+	// a System route whose target is in the body (Spec 8.3); see
+	// targetFromBody.
+	bodyTarget func(h *Handler, c *call, body []byte)
 }
 
 func exact(p string) func(string) ([]string, bool) {
@@ -278,16 +389,34 @@ const (
 	opOpenAPI   = "getPlumblineOpenAPI"
 	opJobDetail = "getJobDetail"
 	opCancelJob = "cancelJob"
+	// The depot operations of M2 (Spec 7.4, ADR-036).
+	opDepotStats   = "getDepotStats"
+	opDepotPurge   = "purgeDepotHttp"
+	opDepotKVPurge = "purgeDepotKv"
+	opRollbackRC   = "rollbackRepoCache"
+	opDeleteRC     = "deleteRepoCache"
+	// The extension operations of M3 (Spec 7.4).
+	opPostRun      = "getPostRunRepositoryInfo"
+	opListPools    = "listPools"
+	opListAPIKeys  = "listApiKeys"
+	opCreateAPIKey = "createApiKey"
+	opRevokeAPIKey = "revokeApiKey"
+	opListAudit    = "listAuditLog"
 )
 
-// routes is the route table of M1. The order is the order of the match.
+// routes is the route table of M1 to M3. The order is the order of the
+// match: the fixed paths /api/v1/orgs, /api/v1/orgs/-/libyears and
+// /api/v1/orgs/-/rate-limit come before the paths with {org} (Spec 7.2 org
+// rule 3), and getRepositoryStats is the last route of /api/v1/repos. The 5
+// package operations of M5 have no route (Design choice: M3 Q-12).
 var routes = []*route{
 	{op: "getPrometheusMetrics", method: http.MethodGet, template: "/metrics", gate: gateMetrics, public: true,
 		match: exact("/metrics"), serve: (*Handler).getPrometheusMetrics},
 	{op: "requestAppSync", method: http.MethodPost, template: "/system/v1/sync", gate: gateSystem, system: true,
 		audit: "sync.request", match: exact("/system/v1/sync"), serve: (*Handler).requestAppSync},
 	{op: "enqueueRepoJob", method: http.MethodPost, template: "/system/v1/jobs/add", gate: gateSystem, system: true,
-		audit: "job.enqueue", body: true, match: exact("/system/v1/jobs/add"), serve: (*Handler).enqueueRepoJob},
+		audit: "job.enqueue", body: true, match: exact("/system/v1/jobs/add"), bodyTarget: bodyTargetEnqueue,
+		serve: (*Handler).enqueueRepoJob},
 	{op: "getStatus", method: http.MethodGet, template: "/system/v1/status", gate: gateSystem, system: true,
 		match: exact("/system/v1/status"), serve: (*Handler).getStatus},
 	{op: "getTaskQueue", method: http.MethodGet, template: "/system/v1/tasks/queue", gate: gateSystem, system: true,
@@ -298,12 +427,268 @@ var routes = []*route{
 		system: true, stream: true, match: matchJobLogs, serve: (*Handler).downloadJobLogs},
 	{op: "enqueueRepoJobPublic", method: http.MethodPost, template: "/api/v1/repos/{orgRepo}/-/jobs/run",
 		gate: gateJobs, body: true, match: matchRepoRoute("jobs/run"), serve: (*Handler).enqueueRepoJobPublic},
+	// M3 System operations (Spec 7.3.1 rows 3 and 11 to 18, Spec 7.3.3).
+	{op: "purgeFailedJobs", method: http.MethodPost, template: "/system/v1/jobs/purge", gate: gateSystem,
+		system: true, audit: "jobs.purge", match: exact("/system/v1/jobs/purge"), serve: (*Handler).purgeFailedJobs},
+	{op: "listWorkerQueues", method: http.MethodGet, template: "/system/v1/queues", gate: gateSystem, system: true,
+		match: exact("/system/v1/queues"), serve: (*Handler).listWorkerQueues},
+	{op: "createWorkerQueue", method: http.MethodPost, template: "/system/v1/queues", gate: gateSystem,
+		system: true, body: true, audit: "queue.create", match: exact("/system/v1/queues"),
+		bodyTarget: bodyTargetQueue, serve: (*Handler).createWorkerQueue},
+	{op: "updateWorkerQueue", method: http.MethodPatch, template: "/system/v1/queues/{queueName}",
+		gate: gateSystem, system: true, body: true, audit: "queue.update", match: matchSegment(queuesPrefix),
+		target: targetQueue, serve: (*Handler).updateWorkerQueue},
+	{op: "deleteWorkerQueue", method: http.MethodDelete, template: "/system/v1/queues/{queueName}",
+		gate: gateSystem, system: true, audit: "queue.delete", match: matchSegment(queuesPrefix),
+		target: targetQueue, serve: (*Handler).deleteWorkerQueue},
+	{op: "assignOrgQueue", method: http.MethodPatch, template: "/system/v1/orgs/{org}/queue", gate: gateSystem,
+		system: true, body: true, audit: "assignment.set", match: matchSuffix(systemOrgsPrefix, queueSuffix),
+		target: targetOrg, serve: (*Handler).assignOrgQueue},
+	{op: "clearOrgQueue", method: http.MethodDelete, template: "/system/v1/orgs/{org}/queue", gate: gateSystem,
+		system: true, audit: "assignment.clear", match: matchSuffix(systemOrgsPrefix, queueSuffix),
+		target: targetOrg, serve: (*Handler).clearOrgQueue},
+	{op: "assignRepoQueue", method: http.MethodPatch, template: "/system/v1/repos/{orgRepo}/queue",
+		gate: gateSystem, system: true, body: true, audit: "assignment.set",
+		match: matchSuffix(systemReposPrefix, queueSuffix), target: targetRepo, serve: (*Handler).assignRepoQueue},
+	{op: "clearRepoQueue", method: http.MethodDelete, template: "/system/v1/repos/{orgRepo}/queue",
+		gate: gateSystem, system: true, audit: "assignment.clear", match: matchSuffix(systemReposPrefix, queueSuffix),
+		target: targetRepo, serve: (*Handler).clearRepoQueue},
+	// M3 Jobs operations (Spec 7.3.1 rows 20 and 21, Spec 7.3.4).
+	{op: "downloadJobLogsPublic", method: http.MethodGet, template: "/api/v1/repos/{orgRepo}/-/jobs/{jobId}",
+		gate: gateJobs, stream: true, match: matchRepoParam("jobs"), serve: (*Handler).downloadJobLogsPublic},
+	{op: "getRepoJobs", method: http.MethodGet, template: "/api/v1/repos/{orgRepo}/-/jobs", gate: gateJobs,
+		match: matchRepoRoute("jobs"), serve: (*Handler).getRepoJobs},
+	// M3 Reporting operations (Spec 7.3.1 rows 22, 26 to 35, Spec 7.3.5).
+	{op: "getOrgs", method: http.MethodGet, template: "/api/v1/orgs", gate: gateReporting,
+		match: exact(orgsBase), serve: (*Handler).getOrgs},
+	{op: "systemLibYears", method: http.MethodGet, template: "/api/v1/orgs/-/libyears", gate: gateReporting,
+		match: exact(orgsPrefix + "-/libyears"), serve: (*Handler).systemLibYears},
+	{op: "getOrgRateLimitSnapshots", method: http.MethodGet, template: "/api/v1/orgs/-/rate-limit",
+		gate: gateReporting, match: exact(orgsPrefix + "-/rate-limit"), serve: (*Handler).getOrgRateLimitSnapshots},
+	{op: "orgLibYears", method: http.MethodGet, template: "/api/v1/orgs/{org}/-/libyears", gate: gateReporting,
+		match: matchOrgRoute("libyears"), serve: (*Handler).orgLibYears},
+	{op: "getOrgRateLimitSnapshot", method: http.MethodGet, template: "/api/v1/orgs/{org}/-/rate-limit",
+		gate: gateReporting, match: matchOrgRoute("rate-limit"), serve: (*Handler).getOrgRateLimitSnapshot},
+	{op: "getOrgRepos", method: http.MethodGet, template: "/api/v1/orgs/{org}/-/repos", gate: gateReporting,
+		match: matchOrgRoute("repos"), serve: (*Handler).getOrgRepos},
+	{op: "getOrgStats", method: http.MethodGet, template: "/api/v1/orgs/{org}", gate: gateReporting,
+		match: matchOrgStats, serve: (*Handler).getOrgStats},
+	{op: "repoLibYears", method: http.MethodGet, template: "/api/v1/repos/{orgRepo}/-/libyears",
+		gate: gateReporting, match: matchRepoRoute("libyears"), serve: (*Handler).repoLibYears},
+	{op: "getPullRequests", method: http.MethodGet, template: "/api/v1/repos/{orgRepo}/-/pulls",
+		gate: gateReporting, match: matchRepoRoute("pulls"), serve: (*Handler).getPullRequests},
+	{op: "getRepositoryDashboard", method: http.MethodGet, template: "/api/v1/repos/{orgRepo}/-/dashboard",
+		gate: gateReporting, match: matchRepoRoute("dashboard"), serve: (*Handler).getRepositoryDashboard},
+	{op: "getRepositoryStats", method: http.MethodGet, template: "/api/v1/repos/{orgRepo}", gate: gateReporting,
+		match: matchRepoStats, serve: (*Handler).getRepositoryStats},
 	{op: opOpenAPI, method: http.MethodGet, template: "/plumbline/v1/openapi.yaml", gate: gateNone, public: true,
 		ext: true, match: exact("/plumbline/v1/openapi.yaml"), serve: (*Handler).getOpenAPI},
 	{op: opJobDetail, method: http.MethodGet, template: "/plumbline/v1/jobs/{jobId}", gate: gateExtension,
 		ext: true, match: matchExtJob(""), serve: (*Handler).getJobDetail},
 	{op: opCancelJob, method: http.MethodPost, template: "/plumbline/v1/jobs/{jobId}/cancel", gate: gateExtension,
 		ext: true, match: matchExtJob("cancel"), serve: (*Handler).cancelJob},
+	// Spec 7.4: each depot operation needs system; the four that change
+	// state write one audit row (Spec 8.3); the stats read writes none.
+	{op: opDepotStats, method: http.MethodGet, template: "/plumbline/v1/depot/stats", gate: gateExtension,
+		system: true, ext: true, match: exact("/plumbline/v1/depot/stats"), serve: (*Handler).getDepotStats},
+	{op: opDepotPurge, method: http.MethodPost, template: "/plumbline/v1/depot/purge", gate: gateExtension,
+		system: true, ext: true, body: true, audit: "depot.purge", match: exact("/plumbline/v1/depot/purge"),
+		serve: (*Handler).purgeDepotHTTP},
+	{op: opDepotKVPurge, method: http.MethodPost, template: "/plumbline/v1/depot/kv/purge", gate: gateExtension,
+		system: true, ext: true, body: true, audit: "depot.kv-purge", match: exact("/plumbline/v1/depot/kv/purge"),
+		serve: (*Handler).purgeDepotKv},
+	{op: opRollbackRC, method: http.MethodPost, template: "/plumbline/v1/repos/{orgRepo}/-/repo-cache/rollback",
+		gate: gateExtension, system: true, ext: true, audit: "repo-cache.rollback",
+		match: matchExtRepoRoute("repo-cache/rollback"), serve: (*Handler).rollbackRepoCache},
+	{op: opDeleteRC, method: http.MethodDelete, template: "/plumbline/v1/repos/{orgRepo}/-/repo-cache",
+		gate: gateExtension, system: true, ext: true, audit: "repo-cache.delete",
+		match: matchExtRepoRoute("repo-cache"), serve: (*Handler).deleteRepoCache},
+	// M3 extension operations (Spec 7.4).
+	{op: opPostRun, method: http.MethodGet, template: "/plumbline/v1/repos/{orgRepo}/-/post-run",
+		gate: gateExtension, ext: true, match: matchExtRepoRoute("post-run"),
+		serve: (*Handler).getPostRunRepositoryInfo},
+	{op: opListPools, method: http.MethodGet, template: "/plumbline/v1/pools", gate: gateExtension, system: true,
+		ext: true, match: exact("/plumbline/v1/pools"), serve: (*Handler).listPools},
+	{op: opListAPIKeys, method: http.MethodGet, template: "/plumbline/v1/api-keys", gate: gateExtension,
+		system: true, ext: true, match: exact(apiKeysBase), serve: (*Handler).listAPIKeys},
+	{op: opCreateAPIKey, method: http.MethodPost, template: "/plumbline/v1/api-keys", gate: gateExtension,
+		system: true, ext: true, body: true, audit: "api-key.create", match: exact(apiKeysBase),
+		serve: (*Handler).createAPIKey},
+	{op: opRevokeAPIKey, method: http.MethodDelete, template: "/plumbline/v1/api-keys/{id}", gate: gateExtension,
+		system: true, ext: true, audit: "api-key.revoke", match: matchSegment(apiKeysBase + "/"),
+		target: targetAPIKey, serve: (*Handler).revokeAPIKey},
+	{op: opListAudit, method: http.MethodGet, template: "/plumbline/v1/audit", gate: gateExtension, system: true,
+		ext: true, match: exact("/plumbline/v1/audit"), serve: (*Handler).listAuditLog},
+}
+
+// The target functions of the System routes whose path names the target
+// (Spec 8.3: "Plumbline sets the target before it checks for the error, so
+// failed and denied rows have the target"). A path error is the handler's
+// to answer; the target then stays NULL.
+func targetQueue(_ *Handler, c *call) { _, _ = queueNameParam(c) }
+
+// targetOrg is the target org:<org> of assignOrgQueue and clearOrgQueue:
+// the stored organization name when the row exists, else the spelling of
+// the request (Spec 8.3).
+func targetOrg(h *Handler, c *call) {
+	if org, err := orgPath(c); err == nil {
+		c.target = orgTarget(h.storedOrgName(c.ctx(), org), org)
+	}
+}
+
+// targetRepo is the target repo:<org>/<repo> of assignRepoQueue and
+// clearRepoQueue: the stored repo.full_name when the row exists, else the
+// spelling of the request (Spec 8.3).
+func targetRepo(h *Handler, c *call) {
+	if full, err := repoPath(c); err == nil {
+		c.target = repoTarget(h.storedRepoName(c.ctx(), full), full)
+	}
+}
+
+// bodyTargetQueue is the target queue:<name> of a denied queue.create: the
+// name of the body if it matches the queue name pattern (Spec 8.3).
+func bodyTargetQueue(_ *Handler, c *call, body []byte) {
+	var req CreateWorkerQueueRequest
+	if apierr.DecodeStrictBytes(body, &req) == nil && req.Name != nil {
+		c.target = queueTarget(*req.Name)
+	}
+}
+
+// bodyTargetEnqueue is the target repo:<org>/<repo> of a denied
+// job.enqueue: the stored name when the row exists, else the spelling of
+// the body if a row can have it (Spec 8.3).
+func bodyTargetEnqueue(h *Handler, c *call, body []byte) {
+	var req AddJobRequest
+	if apierr.DecodeStrictBytes(body, &req) == nil && req.Repository != nil && *req.Repository != "" {
+		c.target = repoTarget(h.storedRepoName(c.ctx(), *req.Repository), *req.Repository)
+	}
+}
+
+func targetAPIKey(_ *Handler, c *call) {
+	if id, err := url.PathUnescape(c.params[0]); err == nil {
+		c.target = apiKeyTarget(id)
+	}
+}
+
+// RouteInfo describes one route of the table (Design choice: M3 Q-5): the
+// conformance tests and UT-11 compare their lists with it.
+type RouteInfo struct {
+	Op       string // operationId, or the extension name of Spec 7.4
+	Method   string
+	Template string // the path template of the OpenAPI file
+	Ext      bool   // the extension API (always strict, Spec 7.2)
+	System   bool   // the route needs System before the handler (Spec 8.4)
+	Gate     string // none, metrics, system, jobs, reporting or extension
+}
+
+// Routes returns the route table in match order.
+func Routes() []RouteInfo {
+	out := make([]RouteInfo, 0, len(routes))
+	for _, rt := range routes {
+		out = append(out, RouteInfo{Op: rt.op, Method: rt.method, Template: rt.template, Ext: rt.ext,
+			System: rt.system, Gate: rt.gate.String()})
+	}
+	return out
+}
+
+// The fixed path parts of the M3 routes.
+const (
+	queuesPrefix      = "/system/v1/queues/"
+	systemOrgsPrefix  = "/system/v1/orgs/"
+	systemReposPrefix = "/system/v1/repos/"
+	queueSuffix       = "/queue"
+	orgsBase          = "/api/v1/orgs"
+	orgsPrefix        = orgsBase + "/"
+	apiKeysBase       = "/plumbline/v1/api-keys"
+)
+
+// matchSegment matches prefix followed by one non-empty escaped segment;
+// the parameter is the escaped segment.
+func matchSegment(prefix string) func(string) ([]string, bool) {
+	return func(p string) ([]string, bool) {
+		rest, ok := strings.CutPrefix(p, prefix)
+		if !ok || rest == "" || strings.Contains(rest, "/") {
+			return nil, false
+		}
+		return []string{rest}, true
+	}
+}
+
+// matchSuffix matches prefix, then one or more characters, then suffix:
+// /system/v1/orgs/{org}/queue and /system/v1/repos/{orgRepo}/queue, where
+// the parameter is the text before the last segment queue (Spec 7.2 rule 4
+// and the org table). The parameter is the escaped path; the handler splits
+// it with SplitOrgQueue or SplitOrgRepoQueue after the authentication.
+func matchSuffix(prefix, suffix string) func(string) ([]string, bool) {
+	return func(p string) ([]string, bool) {
+		if len(p) < len(prefix)+len(suffix) || !strings.HasPrefix(p, prefix) || !strings.HasSuffix(p, suffix) {
+			return nil, false
+		}
+		return []string{p}, true
+	}
+}
+
+// matchRepoParam matches /api/v1/repos/{orgRepo}/-/<tail>/{param} with one
+// escaped segment as param. The parameters are the escaped path and the
+// escaped segment. An empty segment, or an empty orgRepo, also matches, so
+// that the handler of downloadJobLogsPublic (the only user) answers 400
+// "Missing jobId or orgRepo path params" (Spec 7.3.4, OA:L843-L854).
+func matchRepoParam(tail string) func(string) ([]string, bool) {
+	return func(p string) ([]string, bool) {
+		rest, ok := strings.CutPrefix(p, repoPrefix)
+		if !ok {
+			return nil, false
+		}
+		_, after, found := strings.Cut(rest, "/-/")
+		if !found {
+			return nil, false
+		}
+		param, ok := strings.CutPrefix(after, tail+"/")
+		if !ok || strings.Contains(param, "/") {
+			return nil, false
+		}
+		return []string{p, param}, true
+	}
+}
+
+// matchRepoStats matches GET /api/v1/repos/{orgRepo}, where orgRepo is the
+// rest of the path (Spec 7.2 rule 3). A path with /-/ belongs to another
+// operation or to none, so it does not match.
+func matchRepoStats(p string) ([]string, bool) {
+	rest, ok := strings.CutPrefix(p, repoPrefix)
+	if !ok || strings.Contains(rest, "/-/") {
+		return nil, false
+	}
+	return []string{p}, true
+}
+
+// matchOrgRoute matches /api/v1/orgs/{org}/-/<tail>, where org is the text
+// between /orgs/ and the first /-/ (Spec 7.2 org table). The fixed paths
+// /api/v1/orgs/-/... have no text before a /-/, so they do not match. The
+// parameter is the escaped path; the handler splits it with SplitOrg.
+func matchOrgRoute(tail string) func(string) ([]string, bool) {
+	return func(p string) ([]string, bool) {
+		rest, ok := strings.CutPrefix(p, orgsPrefix)
+		if !ok {
+			return nil, false
+		}
+		_, after, found := strings.Cut(rest, "/-/")
+		if !found || after != tail {
+			return nil, false
+		}
+		return []string{p}, true
+	}
+}
+
+// matchOrgStats matches GET /api/v1/orgs/{org}, where org is the rest of
+// the path after /orgs/ (Spec 7.2 org table). A path with /-/, or a path
+// of the fixed form /api/v1/orgs/-/..., does not match.
+func matchOrgStats(p string) ([]string, bool) {
+	rest, ok := strings.CutPrefix(p, orgsPrefix)
+	if !ok || strings.Contains(rest, "/-/") || strings.HasPrefix(rest, "-/") {
+		return nil, false
+	}
+	return []string{p}, true
 }
 
 // matchJobLogs matches /system/v1/jobs/logs/{jobId}. The path without the
@@ -372,7 +757,9 @@ func find(path, method string) (*route, []string, []string) {
 		if rt.method == method || (method == http.MethodHead && rt.method == http.MethodGet) {
 			return rt, params, nil
 		}
-		allow = append(allow, rt.method)
+		if !slices.Contains(allow, rt.method) {
+			allow = append(allow, rt.method)
+		}
 	}
 	return nil, nil, allow
 }
@@ -403,7 +790,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if (rt != nil && rt.ext) || strings.HasPrefix(path, "/plumbline/") {
 		mode = apierr.ModeStrict
 	}
-	if mode == apierr.ModeEE && h.version != "" {
+	if mode == apierr.ModeEE && h.version != "" && eePath(path) {
 		hd.Set(HeaderEEVersion, h.version)
 	}
 	label := "other"
@@ -447,16 +834,62 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = rc.SetWriteDeadline(start.Add(ResponseWriteDeadline))
 	}
 
+	// Spec 8.4, Spec 7.1 (M3 round 4 R4-FP-03): one budget for the platform
+	// lookups of the request.
+	actx, cancel := context.WithDeadlineCause(r.Context(), start.Add(AuthDeadline), errAuthDeadline)
+	defer cancel()
+	c.actx = actx
+
 	if !rt.public {
-		p, err := h.authn.AuthenticateAPI(r.Context(), r)
+		// An API key check reads the database, not the platform: it keeps
+		// the request context, so a slow database stays a fault (500).
+		lctx := actx
+		if strings.HasPrefix(auth.Credential(r.Header.Get("Authorization")), auth.KeyPrefix) {
+			lctx = r.Context()
+		}
+		p, err := h.authn.AuthenticateAPI(lctx, r)
+		if lctx == actx {
+			err = c.lookupErr(err)
+		}
+		if ue, ok := errors.AsType[*auth.UnavailableError](err); ok {
+			// Spec 8.4 and Spec 7.2: the identity lookup of a platform
+			// token did not get an answer; no cache keeps the result.
+			// Design choice: M3 Q-17 (also on the System operations).
+			apierr.Write(sw, r, mode, rbacUnavailable(mode, ue))
+			return
+		}
+		if err != nil && !errors.Is(err, auth.ErrUnauthenticated) {
+			// Spec 7.2: an internal fault of the check (for example a
+			// database that is not reachable) gives 500 internal; the full
+			// error and the request ID go to the log (Spec 10.6 rule 6).
+			// It is not an invalid credential (Spec 8.1).
+			apierr.WriteInternal(sw, r, h.log, fmt.Errorf("authentication: %w", err))
+			return
+		}
 		if err != nil || p == nil {
 			h.countAuth(r, "invalid")
 			apierr.WriteUnauthorized(sw)
 			return
 		}
 		c.p = p
+		if !rt.system && h.platformTokenRefused(c, false) {
+			// Spec 8.4, M3 critic addition C-6: with rbac.enabled false a
+			// platform token gets 403 on each scoped row of /plumbline/v1.
+			// The check runs in the authorization step, before the handler
+			// reads the job or the repository, so the answer does not depend
+			// on whether the job or the repository exists (Spec 8.1 order).
+			h.countAuthResult(p.Kind, "denied")
+			h.fail(c, errForbidden{})
+			return
+		}
 		if rt.system {
+			if rt.target != nil {
+				rt.target(h, c)
+			}
 			if err := h.authorize(c, auth.Requirement{System: true}); err != nil {
+				if _, denied := err.(errForbidden); denied && rt.bodyTarget != nil {
+					h.targetFromBody(w, c)
+				}
 				h.fail(c, err)
 				return
 			}
@@ -471,6 +904,27 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := rt.serve(h, c); err != nil {
 		h.fail(c, err)
 	}
+}
+
+// targetFromBody sets the audit target of the denied row of a System route
+// whose target is in the request body: queue.create and job.enqueue (Spec
+// 8.3: "Plumbline sets the target before it checks for the error, so
+// failed and denied rows have the target"; M3 round 3 SW3-02).
+//
+// Design choice: the body is read only for the denied row, after the
+// authorization refused the request, and with the limit of Spec 7.1. A
+// body above the limit, or one that does not decode, gives target NULL;
+// the answer stays 403 in each case, and the operation does not run.
+func (h *Handler) targetFromBody(w http.ResponseWriter, c *call) {
+	if c.r.ContentLength > BodyLimit {
+		return
+	}
+	c.r.Body = http.MaxBytesReader(w, c.r.Body, BodyLimit)
+	body, err := readBody(c.r)
+	if err != nil {
+		return
+	}
+	c.rt.bodyTarget(h, c, body)
 }
 
 // limitBody applies the body limit of Spec 7.1 ("HTTP server limits":
@@ -509,6 +963,13 @@ func callerKind(p *auth.Principal) string {
 	return p.Kind
 }
 
+// eePath reports the paths whose answers carry Renovate-EE-Version in ee
+// mode: the EE REST API under /api/ and /system/ (Spec 7.2 "Headers").
+// /metrics and the extension API do not carry it.
+func eePath(p string) bool {
+	return strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/system/")
+}
+
 // isRESTPath reports the paths with Cache-Control: no-store (Spec 7.2).
 func isRESTPath(p string) bool {
 	for _, pre := range []string{"/api/", "/system/", "/plumbline/"} {
@@ -526,22 +987,104 @@ type errForbidden struct{}
 func (errForbidden) Error() string { return "forbidden" }
 
 // authorize checks the requirement of an operation for the principal of c.
+// The answer of the Authorizer maps like this (Spec 8.1, Spec 8.4; Design
+// choice: M3 Q-4): auth.ErrForbidden gives 403; *auth.UnavailableError
+// gives rbac-unavailable (503 strict, 500 ee, always 503 on the extension
+// API because c.mode is strict there, Spec 7.2); any other error gives
+// 500 internal.
+//
+// Spec 8.4 "Platform tokens can call only the scoped rows, with RBAC on":
+// a platform token gets 403 on each System row of /plumbline/v1, also for
+// an allowlist user with System, and on each scoped row of /plumbline/v1
+// when rbac.enabled is false (M3 critic addition C-6).
 func (h *Handler) authorize(c *call, req auth.Requirement) error {
-	if err := h.authz.Check(c.ctx(), c.p, req); err != nil {
+	if h.platformTokenRefused(c, req.System) {
 		h.countAuthResult(c.p.Kind, "denied")
 		return errForbidden{}
 	}
-	h.countAuthResult(c.p.Kind, "ok")
-	return nil
+	err := c.lookupErr(h.authz.Check(c.authCtx(), c.p, req))
+	if err == nil {
+		h.countAuthResult(c.p.Kind, "ok")
+		return nil
+	}
+	if ue, ok := errors.AsType[*auth.UnavailableError](err); ok {
+		return errUndecided{rbacUnavailable(c.mode, ue)}
+	}
+	if errors.Is(err, auth.ErrForbidden) {
+		h.countAuthResult(c.p.Kind, "denied")
+		return errForbidden{}
+	}
+	if errors.Is(err, auth.ErrUnauthenticated) {
+		// Spec 8.1, Spec 8.4 "Caches": the platform refused the token at
+		// a scope refresh; the request gets 401 without a body.
+		h.countAuth(c.r, "invalid")
+		return errUnauthenticated{}
+	}
+	return fmt.Errorf("authorization of %s: %w", c.rt.op, err)
+}
+
+// platformTokenRefused is the rule of Spec 8.4 "Platform tokens can call
+// only the scoped rows, with RBAC on" (M3 critic addition C-6): a platform
+// token gets 403 on a route of /plumbline/v1 when the requirement is System,
+// and on each route of /plumbline/v1 when rbac.enabled is false.
+func (h *Handler) platformTokenRefused(c *call, system bool) bool {
+	return c.p != nil && c.p.Kind == auth.KindPlatformToken && c.rt != nil && c.rt.ext &&
+		(system || !h.cfg.RBAC.Enabled)
+}
+
+// errUndecided is the rbac-unavailable answer of the authorization step:
+// the platform did not answer the lookup (Spec 8.4), so the authorization
+// did not decide and the action did not start. It writes no audit row.
+//
+// Spec 8.3 "Audit catalogue": an rbac-unavailable answer writes no audit
+// row. Spec 8.3 writes failed for "the action started and gave an error"
+// and denied for a 403; neither holds here. The same outage at
+// the authentication step (an identity lookup without an answer) writes no
+// row either, so the audit log does not depend on the age of the identity
+// cache (M3 round 2 F-5).
+type errUndecided struct{ e *apierr.Error }
+
+func (u errUndecided) Error() string { return u.e.Error() }
+func (u errUndecided) Unwrap() error { return u.e }
+
+// errUnauthenticated is the 401 answer of a token that the platform
+// refused after the authentication step (Spec 8.1). It writes no audit row:
+// the request has no valid principal.
+type errUnauthenticated struct{}
+
+func (errUnauthenticated) Error() string { return "unauthenticated" }
+
+// MessageRBACUnavailable is the message of rbac-unavailable in strict mode
+// (Spec 7.2). The ee mode has the one 500 body (message "internal error").
+const MessageRBACUnavailable = "the platform does not answer the permission lookup; retry later"
+
+// rbacUnavailable is the answer of Spec 7.2 for rbac-unavailable: 503 in
+// strict mode, 500 in ee mode with reason Internal Server Error and message
+// "internal error", Retry-After in both modes (Design choice: M3 Q-18).
+func rbacUnavailable(mode apierr.Mode, ue *auth.UnavailableError) *apierr.Error {
+	msg := MessageRBACUnavailable
+	if mode == apierr.ModeEE {
+		msg = apierr.MessageInternal
+	}
+	return &apierr.Error{Code: apierr.CodeRBACUnavailable, Message: msg, RetryAfter: ue.RetryAfterSeconds()}
 }
 
 // fail writes the answer of a refused or failed operation and its audit
 // row (Spec 8.3: denied for a 403 of a System operation of the catalogue,
-// failed for an action that started and gave an error).
+// failed for an action that started and gave an error). A 401 and an
+// authorization that did not decide (errUndecided) write no row.
 func (h *Handler) fail(c *call, err error) {
+	if _, ok := err.(errUnauthenticated); ok {
+		apierr.WriteUnauthorized(c.w)
+		return
+	}
 	if _, ok := err.(errForbidden); ok {
 		h.auditOutside(c, auditDenied, "")
 		writePlain(c.w, c.r, http.StatusForbidden, "the credential does not have the scope of this operation")
+		return
+	}
+	if _, ok := errors.AsType[errUndecided](err); ok {
+		apierr.WriteError(c.w, c.r, c.mode, h.log, err)
 		return
 	}
 	var code apierr.Code
@@ -552,6 +1095,26 @@ func (h *Handler) fail(c *call, err error) {
 	}
 	h.auditOutside(c, auditFailed, code)
 	apierr.WriteError(c.w, c.r, c.mode, h.log, err)
+}
+
+// writeJSON writes v as the JSON body of an answer with status. A value
+// that json.Marshal refuses (for example a float64 that is not finite) is
+// an internal fault: 500 internal, and the error and the request ID go to
+// the log (Spec 7.2, Spec 10.6 rule 6; M3 round 4 R4-FP-02). apierr.WriteJSON
+// alone would answer 500 without a log line.
+func (h *Handler) writeJSON(c *call, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		op := ""
+		if c.rt != nil {
+			op = c.rt.op
+		}
+		apierr.WriteInternal(c.w, c.r, h.log, fmt.Errorf("encode the answer of %s: %w", op, err))
+		return
+	}
+	// json.Marshal of a RawMessage only checks and compacts the bytes, with
+	// the same HTML escape as the first encode.
+	apierr.WriteJSON(c.w, status, json.RawMessage(body))
 }
 
 // writePlain writes an ErrorResponse without a machine code: the 403 of
@@ -583,14 +1146,34 @@ func (h *Handler) observe(listener, route, method string, code int, start time.T
 // countAuth writes plumbline_auth_requests_total for a credential that the
 // authentication refused. A request without an Authorization header counts
 // nothing. A valid credential counts ok or denied in the authorization step.
-//
-// Design choice: in M1 the server secret is the only scheme, so each
-// refused credential counts under server-secret.
 func (h *Handler) countAuth(r *http.Request, result string) {
-	if r.Header.Get("Authorization") == "" {
+	v := r.Header.Get("Authorization")
+	if v == "" {
 		return
 	}
-	h.countAuthResult(auth.KindServerSecret, result)
+	h.countAuthResult(credentialScheme(auth.Credential(v)), result)
+}
+
+// gitHubTokenPrefixes are the prefixes of the GitHub token forms.
+var gitHubTokenPrefixes = []string{"ghp_", "github_pat_", "gho_", "ghu_", auth.ServerToServerPrefix, "ghr_"}
+
+// credentialScheme is the scheme label of a refused credential by its
+// form: plb_ is api-key, a GitHub token prefix is platform-token, any
+// other value is server-secret.
+//
+// Design choice: a refused value has no principal, so its form is the only
+// hint of the scheme; a value without a known prefix counts as a server
+// secret, the scheme of M1.
+func credentialScheme(v string) string {
+	if strings.HasPrefix(v, auth.KeyPrefix) {
+		return auth.KindAPIKey
+	}
+	for _, p := range gitHubTokenPrefixes {
+		if strings.HasPrefix(v, p) {
+			return auth.KindPlatformToken
+		}
+	}
+	return auth.KindServerSecret
 }
 
 func (h *Handler) countAuthResult(scheme, result string) {

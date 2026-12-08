@@ -32,6 +32,7 @@ type InformerCluster struct {
 	synced       []cache.InformerSynced
 	namespace    string
 	quotaName    string
+	cancel       context.CancelFunc
 }
 
 // NewInformerCluster builds the informers. namespace and quotaName "" give
@@ -60,11 +61,24 @@ func NewInformerCluster(client kubernetes.Interface, namespace, quotaName string
 }
 
 // Start starts the watches and waits until the first lists arrived. It
-// reports false if ctx ended first. The watches stop when ctx ends.
+// reports false if ctx ended first. The watches stop when ctx ends or at
+// Stop.
 func (c *InformerCluster) Start(ctx context.Context) bool {
+	ctx, c.cancel = context.WithCancel(ctx)
 	c.nodeFactory.Start(ctx.Done())
 	c.quotaFactory.Start(ctx.Done())
 	return cache.WaitForCacheSync(ctx.Done(), c.synced...)
+}
+
+// Stop ends the watches and returns when their goroutines have returned.
+// Thus no informer goroutine outlives the role, also not one that logs
+// through the process-wide klog logger.
+func (c *InformerCluster) Stop() {
+	if c.cancel != nil {
+		c.cancel()
+	}
+	c.nodeFactory.Shutdown()
+	c.quotaFactory.Shutdown()
 }
 
 // KataNodes implements Cluster (Spec 5.12.2): a ready Kata node has the

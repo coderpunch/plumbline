@@ -1,0 +1,92 @@
+{
+  "problems": [],
+  "repositories": {
+    "coderpunch/plumbline-sandbox-ct07": {
+      "problems": [
+        {"name": "renovate", "level": 40, "msg": "Package lookup failures", "repository": "coderpunch/plumbline-sandbox-ct07",
+         "warnings": ["Failed to look up npm package left-pad"], "files": ["package.json"]},
+        {"name": "renovate", "level": 40, "msg": "Package lookup failures", "repository": "coderpunch/plumbline-sandbox-ct07",
+         "warnings": ["Failed to look up npm package left-pad", "Failed to look up docker package nginx"], "files": ["package.json", "Dockerfile"]},
+        {"name": "renovate", "level": 50, "msg": "Lookup error", "repository": "coderpunch/plumbline-sandbox-ct07",
+         "depName": "left-pad", "packageFile": "package.json"},
+        {"name": "renovate", "level": 40, "msg": "Config warning", "repository": "coderpunch/plumbline-sandbox-ct07",
+         "packageFile": "Dockerfile"},
+        {"name": "renovate", "level": 40, "msg": "artifactErrors", "repository": "coderpunch/plumbline-sandbox-ct07",
+         "branch": "renovate/lock-file-maintenance",
+         "artifactErrors": [{"fileName": "package-lock.json", "stderr": "npm ERR! 401 https://user:hunter2@registry.example.com/"}]}
+      ],
+      "branches": [
+        {"branchName": "renovate/react-19.x", "prTitle": "Update dependency react to v19", "result": "needs-approval",
+         "upgrades": [{"datasource": "npm", "depName": "react", "packageName": "react", "currentValue": "18.3.1",
+                       "newValue": "19.2.0", "newVersion": "19.2.0", "packageFile": "package.json", "updateType": "major"}]},
+        {"branchName": "renovate/eslint-group", "prTitle": "Update eslint packages", "result": "minimum-group-size-not-met",
+         "upgrades": [{"depName": "eslint", "packageName": "eslint", "currentValue": "9.1.0", "newValue": "9.9.0",
+                       "newVersion": "9.9.0", "updateType": "minor"}]},
+        {"branchName": "renovate/vite-6.x", "prTitle": "Update dependency vite to v6", "result": "not-scheduled",
+         "upgrades": [{"depName": "vite", "packageName": "vite", "currentValue": "5.4.0", "newValue": "6.0.1",
+                       "newVersion": "6.0.1", "updateType": "major"}]},
+        {"branchName": "renovate/jest-30.x", "prTitle": "Update dependency jest to v30", "result": "pr-limit-reached",
+         "upgrades": [{"depName": "jest", "packageName": "jest", "currentValue": "29.7.0", "newValue": "30.0.0",
+                       "newVersion": "30.0.0", "updateType": "major"}]},
+        {"branchName": "renovate/nginx-1.x", "prTitle": "Update nginx Docker tag to v1.29", "result": "error",
+         "upgrades": [{"datasource": "docker", "depName": "nginx", "packageName": "nginx", "currentValue": "1.27",
+                       "newValue": "1.29", "newVersion": "1.29.0", "packageFile": "Dockerfile", "updateType": "minor"}]},
+        {"branchName": "renovate/express-5.x", "prTitle": "Update dependency express to v5", "result": "needs-pr-approval",
+         "upgrades": [{"depName": "express", "packageName": "express", "currentValue": "4.21.0", "newValue": "5.1.0",
+                       "newVersion": "5.1.0", "updateType": "major"}]},
+        {"branchName": "renovate/chalk-5.x", "prNo": 41, "prTitle": "Update dependency chalk to v5", "result": "pr-edited",
+         "upgrades": [{"depName": "chalk", "packageName": "chalk", "currentValue": "4.1.2", "newValue": "5.4.1",
+                       "newVersion": "5.4.1", "updateType": "major"}]},
+        {"branchName": "renovate/debug-4.x", "prNo": 43, "prTitle": "Update dependency debug to v4.4.1", "result": "pending",
+         "upgrades": [{"depName": "debug", "packageName": "debug", "currentValue": "4.3.4", "newValue": "4.4.1",
+                       "newVersion": "4.4.1", "updateType": "minor"}]},
+        {"branchName": "renovate/patch-updates", "prTitle": "Update all patch updates", "result": "done",
+         "prBlockedBy": "BranchAutomerge",
+         "upgrades": [{"depName": "semver", "packageName": "semver", "currentValue": "7.6.0", "newValue": "7.6.3",
+                       "newVersion": "7.6.3", "updateType": "patch"}]},
+        {"branchName": "renovate/uuid-11.x", "prNo": 45, "prTitle": "Update dependency uuid to v11", "result": "done",
+         "prBlockedBy": "AwaitingTests",
+         "upgrades": [{"depName": "uuid", "packageName": "uuid", "currentValue": "10.0.0", "newValue": "11.1.0",
+                       "newVersion": "11.1.0", "updateType": "major"}]},
+        {"branchName": "renovate/typescript-5.x", "prNo": 44, "prTitle": "Update dependency typescript to v5.9.3", "result": "done",
+         "upgrades": [{"depName": "typescript", "packageName": "typescript", "currentValue": "5.4.5", "newValue": "5.9.3",
+                       "newVersion": "5.9.3", "updateType": "minor"},
+                      {"depName": "@types/node", "packageName": "@types/node", "currentValue": null, "currentDigest": "sha256:abc",
+                       "newValue": "22.0.0", "newVersion": "22.0.0", "updateType": "not-an-update-type"}]},
+        {"branchName": "renovate/lodash-4.x", "prNo": 40, "prTitle": "Update dependency lodash to v4.18.1", "result": "already-existed",
+         "upgrades": [{"depName": "lodash", "packageName": "lodash", "currentValue": "4.17.20", "newValue": "4.18.1",
+                       "newVersion": "4.18.1", "updateType": "minor"}]},
+        {"branchName": "renovate/left-pad-2.x", "prNo": 39, "prTitle": "Update dependency left-pad to v2", "result": "automerged",
+         "upgrades": [{"depName": "left-pad", "packageName": "left-pad", "currentValue": "1.3.0", "newValue": "2.0.0",
+                       "newVersion": "2.0.0", "updateType": "major"}]}
+      ],
+      "packageFiles": {
+        "npm": [
+          {"packageFile": "package.json", "deps": [
+            {"depType": "dependencies", "depName": "lodash", "currentValue": "4.17.20", "datasource": "npm", "packageName": "lodash",
+             "sourceUrl": "https://github.com/lodash/lodash", "mostRecentTimestamp": "2026-04-01T21:01:20.458Z", "isAbandoned": false,
+             "updates": [{"newVersion": "4.18.1", "newValue": "4.18.1", "updateType": "minor", "branchName": "renovate/lodash-4.x"}]},
+            {"depType": "dependencies", "depName": "left-pad", "currentValue": "1.3.0", "datasource": "npm", "packageName": "left-pad",
+             "skipReason": "unsupported-version", "deprecationMessage": "use String.prototype.padStart()", "updates": []}
+          ]},
+          {"packageFile": "packages/web/package.json", "deps": []}
+        ],
+        "dockerfile": [
+          {"packageFile": "Dockerfile", "deps": [
+            {"depName": "nginx", "currentValue": "1.27", "currentDigest": "sha256:0123", "datasource": "docker", "packageName": "nginx",
+             "sourceUrl": null, "updates": [{"newVersion": "1.29.0", "newValue": "1.29", "updateType": "minor"}]}
+          ]}
+        ]
+      },
+      "libYearsWithStatus": {
+        "libYears": {"managers": {"npm": 7.5, "dockerfile": 0.25}, "total": 7.75},
+        "dependencyStatus": {"outdated": 3, "total": 5}
+      },
+      "platform": "github",
+      "defaultBranch": "main",
+      "dependencyDashboardIssue": 12,
+      "configFileName": "renovate.json",
+      "status": "activated"
+    }
+  }
+}

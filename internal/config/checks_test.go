@@ -97,7 +97,7 @@ func TestCHK03(t *testing.T) {
 			f.files["/etc/plumbline/secrets/depot-http/admin-token"] = secret40 + "\nshort"
 		}), "depot.http.adminTokenFile", "line 2 has 5 bytes"},
 		// One fault: the secret key file is there, the access key file is not.
-		{"s3 keys", nil, with(newFixture(RoleAPI, minimalYAML+"logStore: {type: s3, s3: {url: \"s3://bucket/logs\"}}\n"), func(f *fixture) {
+		{"s3 keys", nil, with(newFixture(RoleAPI, minimalYAML+"logStore: {type: s3, s3: {url: \"s3://bucket/logs\", region: eu-central-1}}\n"), func(f *fixture) {
 			f.files["/etc/plumbline/secrets/s3/secret-access-key"] = secret40 + "\n"
 		}), "logStore.s3.accessKeyIdFile", "needs this secret file"},
 		{"tenant host rules", newFixture(RoleController, minimalYAML+"tenants: [{id: t, orgs: [o]}]\n"),
@@ -709,9 +709,10 @@ func ruleKey(f *fixture, key string) *fixture {
 	return f
 }
 
-// TestChecksTable: the list has CHK-01 to CHK-21 in order.
+// TestChecksTable: the list has CHK-01 to CHK-26 in order (Spec 9.8; CHK-22
+// to CHK-25: M2 plan Section 2.4; CHK-26: M3 Q-76, Q-78).
 func TestChecksTable(t *testing.T) {
-	if len(Checks) != 21 {
+	if len(Checks) != 26 {
 		t.Fatalf("%d checks", len(Checks))
 	}
 	for i, c := range Checks {
@@ -885,9 +886,23 @@ func TestChecksWarnings(t *testing.T) {
 			t.Errorf("warnings = %v, want one at %s with %q", w, path, text)
 		}
 	}
+	// Spec 9.8 and Spec 6.7 "Switches": monitoringEnabled: false turns off
+	// only the snapshots and the low hold; the secondary hold stays. The
+	// warning must not say that the whole hold has no data, or an operator
+	// turns off the secondary hold too (review finding m2r5-spec-M2R5-SPEC-05).
 	t.Run("hold without monitoring", func(t *testing.T) {
-		one(t, newFixture(RoleController, minimalYAML+"rateLimits: {github: {holdEnabled: true, monitoringEnabled: false}}\n"),
-			"rateLimits.github.holdEnabled", "monitoringEnabled: false")
+		f := newFixture(RoleController, minimalYAML+"rateLimits: {github: {holdEnabled: true, monitoringEnabled: false}}\n")
+		one(t, f, "rateLimits.github.holdEnabled", "monitoringEnabled: false")
+		_, problems := f.load()
+		msg := Warnings(problems)[0].Message
+		for _, want := range []string{"the low hold has no data", "the secondary hold stays"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("warning %q does not contain %q (Spec 9.8, Spec 6.7)", msg, want)
+			}
+		}
+		if strings.Contains(msg, "the hold has no data") {
+			t.Errorf("warning %q says the whole hold has no data, but the secondary hold stays (Spec 6.7)", msg)
+		}
 	})
 	// Spec 9.8, Spec 4.11: the remediate scheduler comes in M5. Spec 5.16.2
 	// layer 5: the remediate presets still enter the configuration check and

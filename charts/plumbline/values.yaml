@@ -31,8 +31,9 @@ config: {}
 #  checksum: ""            # SHA-256 of that file for checksum/config; required with existingConfigMap
 
 # ConfigMap with the key ca.crt, the internal CA. Each role mounts it at
-# /etc/plumbline/ca/ (server.internalCaFile). Each rendered Plumbline role
-# needs a value, from <component>.caConfigMap or from this value.
+# /etc/plumbline/ca/ (server.internalCaFile). Each rendered component
+# (controller, api, webhook, depotKv, depotHttp) needs a value, from
+# <component>.caConfigMap or from this value; depot-kv does not mount it.
 caConfigMap: ""
 
 postgres:
@@ -117,7 +118,7 @@ api:
   replicas: 2
   resources:
     requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 64Mi}
-    limits: {cpu: "1", memory: 1Gi, ephemeral-storage: 512Mi}
+    limits: {cpu: "1", memory: 1536Mi, ephemeral-storage: 512Mi}
   nodeSelector: {}
   affinity: {}
   priorityClassName: ""
@@ -131,9 +132,19 @@ api:
     depotHttpAdmin: ""
     oidcClientSecret: ""
     githubOauth: ""
+    # The Secret of the S3 keys (access-key-id, secret-access-key); required
+    # with config.logStore.type: s3 (Spec 10.9.4). Only the api role mounts it.
     s3: ""
     eventsHttp: ""
   extraSecretMounts: []
+  # Host names of an extra egress rule of the plumbline-api network policy:
+  # toFQDNs on the port of config.logStore.s3.endpoint, default 443. With
+  # config.logStore.type: s3 and networkPolicies.enabled the render fails
+  # when the list is empty, or when it misses the S3 host of the inline
+  # config (the endpoint host, or s3.<region>.amazonaws.com, with the bucket
+  # in front for the virtual host style). The event sinks of M5 use the
+  # same list (Spec 10.9.4).
+  egressHosts: []
   # terminationGracePeriodSeconds of the Pods; 0 derives it from
   # config.server.shutdownGrace (ceil + 10 s, at least 30). Set it with
   # config.existingConfigMap and a shutdownGrace above 20s (Spec 9.2).
@@ -192,6 +203,9 @@ depotKv:
   # The liveness check of Spec 10.1.4 that restarts depot-kv after a
   # certificate renewal.
   restartOnCertificateChange: true
+  # Entries {secret, mountPath} (Spec 10.9.4); depotKv has no secretMounts
+  # keys, its Secrets are aclSecret and tlsSecret.
+  extraSecretMounts: []
 
 depotHttp:
   enabled: true
@@ -214,8 +228,16 @@ depotHttp:
   storage:
     # Empty: the default storage class of the cluster.
     storageClass: ""
-    # Must be larger than depot.http.cacheMaxBytes.
+    # Must be larger than depot.http.cacheMaxBytes; with an inline config
+    # the render fails otherwise (default limit 16Gi).
     size: 20Gi
   # Host names of the egress rule of the depot-http network policy. The list
-  # must cover depot.http.hosts and the Merge Confidence upstream.
+  # must cover depot.http.hosts and the Merge Confidence upstream. With an
+  # inline config, the render fails when a host or a redirect target of
+  # config.depot.http.hosts (else the host list of the release) is missing.
   egressHosts: []
+  # terminationGracePeriodSeconds of the Pods; 0 derives it from
+  # config.server.shutdownGrace (ceil + 10 s, at least 30), as for the api
+  # role (Spec 6.6). Set it with config.existingConfigMap and a shutdownGrace
+  # above 20s (Spec 9.2).
+  terminationGracePeriodSeconds: 0

@@ -254,7 +254,7 @@ var controllerDefs = []def{
 // depotHTTPDefs holds the rows of Spec 10.4.6: the metrics of depot-http.
 var depotHTTPDefs = []def{
 	{name: "plumbline_depot_http_requests_total", kind: kindCounter, labels: []string{"host", "result"},
-		help: "Client requests. result: hit, miss, revalidated, stale, coalesced, bypass, negative, refused, error. error is a client request that ended with 502 or 504 (Section 6.10). refused also counts a request with a credential header, which gets 400 credentials-not-allowed (ADR-030)."},
+		help: "Client requests. result: hit, miss, revalidated, stale, coalesced, bypass, negative, refused, error. error is a client request that ended with 502 or 504 (Section 6.10). refused also counts a request with a credential header, which gets 400 credentials-not-allowed (ADR-030). A request whose client goes away before depot-http answers is not counted. (Design decision.)"},
 	{name: "plumbline_depot_http_bytes_total", kind: kindCounter, labels: []string{"host", "result"},
 		help: "Bytes sent to clients"},
 	{name: "plumbline_depot_http_upstream_requests_total", kind: kindCounter, labels: []string{"host", "code"},

@@ -386,7 +386,7 @@ depotKv: {enabled: false}
 depotHttp: {enabled: false}
 podDisruptionBudget: {enabled: false}
 serviceMonitors: {enabled: true, namespaces: [plumbline-system, plumbline]}
-prometheusRules: {enabled: true, namespace: monitoring, depotAlerts: false, labels: {app.kubernetes.io/part-of: kube-prometheus-stack, release: h3xinfra-monitoring-main}}   # depotAlerts: no depot in M1
+prometheusRules: {enabled: true, namespace: monitoring, depotAlerts: true, labels: {app.kubernetes.io/part-of: kube-prometheus-stack, release: h3xinfra-monitoring-main}}   # depotAlerts: the depot runs from M2
 grafanaDashboard: {enabled: true, namespace: monitoring, folder: Plumbline}
 ```
 
@@ -397,9 +397,9 @@ grafanaDashboard: {enabled: true, namespace: monitoring, folder: Plumbline}
 - The chart value `controller.strategy` is the Deployment `strategy` of the controller. Its default is the Kubernetes default rolling update ([Section 10.9](10-operations.md), ADR-027). This release sets it to `RollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1`. A deployment with a required anti-affinity and only as many controller nodes as replicas must set these values, or the update cannot finish. With the required anti-affinity and two nodes, a surge Pod has no node. Thus, an update stops one replica, starts its new Pod on the same node, and then does the same for the second replica.
 - The PriorityClass `h3xinfra-app-background` (value 10000) is above the job Pods (`plumbline-job`, value 1000, Section 12.6) (h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61). Under node pressure, the kubelet first evicts Pods whose use is above their requests. Then it uses the priority (Kubernetes documentation "Node-pressure Eviction"). Thus, between two Pods above their requests, the kubelet evicts the job Pod first.
 - The release has the chart parts for monitoring (Section 12.7). The AppProject of `plumbline` does not allow these kinds.
-- M1 has no depot ([Section 13.4.3](13-testing-milestones.md)). Thus, the release sets `prometheusRules.depotAlerts: false`. Without this value, the `PlumblineDepot*` alerts fire all the time, because no depot exists. The chart file `ci/h3xinfra-controller-values.yaml` has the same value. Set it to `true` when the depot starts (M2). (Design decision.)
+- The block shows the state at the end of M2: `prometheusRules.depotAlerts: true`. M1 had no depot ([Section 13.4.3](13-testing-milestones.md)). Thus, the M1 release set `depotAlerts: false`, because the `PlumblineDepot*` alerts fire all the time without a depot. The chart file `ci/h3xinfra-controller-values.yaml` has the same value as the block. (Design decision, ADR-036.)
 
-Sources: ADR-003, ADR-005, ADR-007, ADR-008, ADR-013, ADR-016, ADR-020, ADR-026, ADR-027, ADR-034; Q8, Q14; U-39; r3 §6; J §4.2; Section 4.9; Section 5.3, Section 10.9, Section 11.3.3, Section 11.10, Section 13.4.2; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/ (README.md, backend.tf, versions.tf, chart-digests.tf, controller-values.yaml:L41-L44); h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L99-L107; terraform/layers/20-openwebui/main.tf:L62-L125, variables.tf:L26-L42, versions.auto.tfvars:L4-L7; inventory/production/hosts.yml:L12-L56; inventory/production/group_vars/k3s_cluster/main.yml:L26-L27; h3xinfra@d70d0fb:inventory/production/host_vars/k8s/certmanager.yml:L3; h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61; CNPG `docs/src/certificates.md` and `api/v1/cluster_types.go` (`main`, accessed 2026-11-28); valkey-io/valkey `valkey.conf` at tags 9.0.8 and 9.1.0; Kubernetes documentation "Node-pressure Eviction"; GitHub documentation "Configuring a package's access control and visibility" (accessed 2026-11-28); Section 3.1, Section 3.2.2, Section 5.8.3, Section 6.2, Section 9.1, Section 9.8, Section 10.1, Section 11.8.5, Section 13.1.
+Sources: ADR-003, ADR-005, ADR-007, ADR-008, ADR-013, ADR-016, ADR-020, ADR-026, ADR-027, ADR-034, ADR-036; Q8, Q14; U-39; r3 §6; J §4.2; Section 4.9; Section 5.3, Section 10.9, Section 11.3.3, Section 11.10, Section 13.4.2; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/ (README.md, backend.tf, versions.tf, chart-digests.tf, controller-values.yaml:L41-L44); h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L99-L107; terraform/layers/20-openwebui/main.tf:L62-L125, variables.tf:L26-L42, versions.auto.tfvars:L4-L7; inventory/production/hosts.yml:L12-L56; inventory/production/group_vars/k3s_cluster/main.yml:L26-L27; h3xinfra@d70d0fb:inventory/production/host_vars/k8s/certmanager.yml:L3; h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61; CNPG `docs/src/certificates.md` and `api/v1/cluster_types.go` (`main`, accessed 2026-11-28); valkey-io/valkey `valkey.conf` at tags 9.0.8 and 9.1.0; Kubernetes documentation "Node-pressure Eviction"; GitHub documentation "Configuring a package's access control and visibility" (accessed 2026-11-28); Section 3.1, Section 3.2.2, Section 5.8.3, Section 6.2, Section 9.1, Section 9.8, Section 10.1, Section 11.8.5, Section 13.1.
 
 ## 12.3 Layer `32-gitops` changes and the AppProject `h3xinfra-plumbline`
 
@@ -533,7 +533,7 @@ plumbline:
     replicas: 2
     resources:                                   # initial; the pilot measures them
       requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 64Mi}
-      limits: {cpu: "1", memory: 1Gi, ephemeral-storage: 512Mi}
+      limits: {cpu: "1", memory: 1536Mi, ephemeral-storage: 512Mi}  # above the sum of Section 10.2.3
     secretMounts:
       pgpass: plumbline-pgpass-api
       apiSecrets: plumbline-api-secrets
@@ -592,7 +592,7 @@ plumbline:
 
 All resource values are initial. The M1 pilot measures the memory and CPU use of each container. Then the owner sets the values. Test MT-10 records the free capacity of the Kata nodes.
 
-`depot-kv` runs as the user `valkey` (UID 999) with `readOnlyRootFilesystem: true` and no persistence (ADR-009). The entrypoint of the upstream image does the `chown` step only as root. As another user, it only warns if `/data` is not writable (valkey-io/valkey-container `docker-entrypoint.sh` and `9.1/debian/Dockerfile`, `mainline`, accessed 2026-11-28). (Inference: Valkey writes nothing to `/data` with `save ""` and AOF off. The M2 start check verifies it.)
+`depot-kv` runs as the user `valkey` (UID 999) with `readOnlyRootFilesystem: true` and no persistence (ADR-009). The entrypoint of the upstream image does the `chown` step only as root. As another user, it only warns if `/data` is not writable (valkey-io/valkey-container `docker-entrypoint.sh` and `9.1/debian/Dockerfile`, `mainline`, accessed 2026-11-28). (Inference: Valkey writes nothing to `/data` with `save ""` and AOF off. The M2 start check verifies it.) The start check of M2 is the `kind` deployment of `depot-kv` in test KT-06: the chart runs the pinned image with `readOnlyRootFilesystem: true`, the user 999 and the `cmp` liveness check. On 9.0.8, `sh`, `cmp` and the user 999 exist (ADR-036).
 
 `restartOnCertificateChange: true` gives `depot-kv` these parts (design decision; the rule of Section 12.2.5):
 
@@ -684,6 +684,7 @@ Rules for the policies:
 - Each Plumbline role (`plumbline-webhook`, `plumbline-api`, `plumbline-controller`, `depot-http`) accepts TCP 9090 only from Prometheus. `depot-kv` has no metrics port. The controller reads its `INFO` ([Section 10.1.3](10-operations.md)).
 - `plumbline-controller` and `plumbline-api` reach each `depot-http` replica by its Pod name under the headless Service `depot-http-headless` ([Section 6.6](06-depot.md), ADR-027). The controller uses port 8443 (`/readyz` of each replica). `plumbline-api` uses ports 8443 and 8445 of each replica. The policies select the Pods by label. Thus, the same rules allow the Service address and each Pod address, and port 8445 stays for `plumbline-api` only.
 - `depot-http` is a runc Pod. Thus, `toFQDNs` works for it without test T6. The DNS rule on kube-dns is necessary, because `toFQDNs` learns the addresses from it (h3xinfra-apps@9258439:apps/reports/networkpolicy.yaml:L56-L67).
+- With `logStore.type: s3`, `plumbline-api` also gets egress to the hosts of `api.egressHosts` on the port of the endpoint, default 443, by `toFQDNs` ([Section 10.9.4](10-operations.md)). The chart render fails without the host of the S3 endpoint. (Design decision, ADR-037.)
 - The list `depotHttp.egressHosts` must contain the hosts of `plumbline-config.yaml`. If a host is not in the list, the request fails closed: the upstream connection times out, and `depot-http` answers `502` or `504`. No other workload gets the access. Inspection IN-17 compares the two lists at each change. The address guard of Section 6.6 stays as a second control.
 
 The peer labels are these:
@@ -731,7 +732,7 @@ Layer 35 owns the related policies of the other two namespaces:
 
   The backup Job uses `pods/exec` through the Kubernetes API. Thus, it needs no rule (network-policies.yaml:L86-L87).
 
-Sources: ADR-009, ADR-010, ADR-013, ADR-019, ADR-020, ADR-024, ADR-027; OD-4; EE-244; h3xinfra-apps@9258439:charts/README.md:L1-L90; h3xinfra-apps@9258439:scripts/check-apps.py:L45-L67, L184; h3xinfra-apps@9258439:apps/reports/networkpolicy.yaml:L1-L88; h3xinfra-apps@9258439:apps/reports/httproute.yaml; h3xinfra-apps@9258439:apps/mailu/Chart.yaml; terraform/layers/20-openwebui/network-policies.yaml:L84-L142; valkey-io/valkey-container `docker-entrypoint.sh`, `9.1/debian/Dockerfile`; https://valkey.io/topics/acl/; Section 4.11, Section 5.7, Section 6.2, Section 6.6, Section 6.12, Section 9.2, Section 9.3, Section 10.1, Section 11.7.
+Sources: ADR-009, ADR-010, ADR-013, ADR-019, ADR-020, ADR-024, ADR-027, ADR-036, ADR-037; OD-4; EE-244; h3xinfra-apps@9258439:charts/README.md:L1-L90; h3xinfra-apps@9258439:scripts/check-apps.py:L45-L67, L184; h3xinfra-apps@9258439:apps/reports/networkpolicy.yaml:L1-L88; h3xinfra-apps@9258439:apps/reports/httproute.yaml; h3xinfra-apps@9258439:apps/mailu/Chart.yaml; terraform/layers/20-openwebui/network-policies.yaml:L84-L142; valkey-io/valkey-container `docker-entrypoint.sh`, `9.1/debian/Dockerfile`; https://valkey.io/topics/acl/; Section 4.11, Section 5.7, Section 6.2, Section 6.6, Section 6.12, Section 9.2, Section 9.3, Section 10.1, Section 11.7.
 
 ## 12.5 Ingress and authentication
 
@@ -1194,6 +1195,8 @@ The move:
 4. If the repository has a declared `dryrun` assignment, remove it. Apply layer 35. Then merge the checksum in `h3xinfra-apps`.
 5. Start one `api-request` job with `POST /system/v1/jobs/add`. Use a port-forward to `plumbline-api`, because the machine API has no route (Q15).
 
+Keep `rateLimits.github.measurePerJob: true` during the move window. The first and the second normal run of each moved repository then give `coreUsed` for test MT-13. MT-13 reads the `304` counts from the debug log of each run ([Section 6.10](06-depot.md); design decision, ADR-036).
+
 The CLI looks for a closed pull request with the same branch and the same title. If it finds one, it does not open the update again (renovate/lib/workers/repository/update/branch/check-existing.ts:L11-L61). The CLI adds ` - autoclosed` when it closes a pull request itself (renovate/lib/workers/repository/finalize/prune.ts:L105-L106). With the suffix of step 2, these closed pull requests do not block the updates after a rollback. (Inference.) Plumbline sees only the pull requests and issues of its own bot. The CLI filters them by the bot user if `ignorePrAuthor` is off (renovate/lib/modules/platform/github/index.ts:L644, L1036, L1424).
 
 After the move, check these items:
@@ -1252,7 +1255,7 @@ Rollback of one repository (before the close):
 
 Rollback of all repositories is the same steps for each moved repository. Plumbline can stay deployed for the analysis. To stop all new jobs, set `dispatch_enabled = false` in layer 35. [Section 13.5](13-testing-milestones.md) gives the triggers for a rollback.
 
-Sources: ADR-007, ADR-008, ADR-021, ADR-034; Q8; U-24; Section 12.8.3; P1 §10.6; P2 §10.6; P3 §10.4; Renovate spec Section 10.2, Section 10.3, Section 10.4 (R1, R3, R5, R6, R7, R8); renovate/lib/config/options/index.ts:L707-L714; renovate/lib/workers/repository/update/branch/check-existing.ts:L11-L61; renovate/lib/workers/repository/finalize/prune.ts:L105-L106; renovate/lib/modules/platform/github/index.ts:L644, L1036, L1424; coderpunch/h3xinfra-apps:renovate.json:L21, L59 (accessed 2026-11-28); Section 5.4.1, Section 6.7, Section 9.2, Section 9.5.
+Sources: ADR-007, ADR-008, ADR-021, ADR-034, ADR-036; Q8; U-24; Section 12.8.3; P1 §10.6; P2 §10.6; P3 §10.4; Renovate spec Section 10.2, Section 10.3, Section 10.4 (R1, R3, R5, R6, R7, R8); renovate/lib/config/options/index.ts:L707-L714; renovate/lib/workers/repository/update/branch/check-existing.ts:L11-L61; renovate/lib/workers/repository/finalize/prune.ts:L105-L106; renovate/lib/modules/platform/github/index.ts:L644, L1036, L1424; coderpunch/h3xinfra-apps:renovate.json:L21, L59 (accessed 2026-11-28); Section 5.4.1, Section 6.7, Section 9.2, Section 9.5.
 
 ## 12.10 Coderpunch configuration values
 
@@ -1337,7 +1340,7 @@ rateLimits:
     monitoringEnabled: true
     holdEnabled: true
     lowPercent: 10                                  # default
-    measurePerJob: false                            # true only during the cycles of MT-08
+    measurePerJob: false                            # true during the cycles of MT-08 and the move window of Section 12.9.4 (MT-13)
 limits:
   clusterMaxJobs: 6                                 # Q16 default
   perNodeMaxJobs: 2                                 # Q16 default

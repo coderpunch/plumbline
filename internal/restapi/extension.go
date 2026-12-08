@@ -198,7 +198,7 @@ func (h *Handler) getJobDetail(c *call) error {
 			d.AttemptList[i].PodName, d.AttemptList[i].NodeName = nil, nil
 		}
 	}
-	apierr.WriteJSON(c.w, http.StatusOK, d)
+	h.writeJSON(c, http.StatusOK, d)
 	return nil
 }
 
@@ -430,7 +430,7 @@ func (h *Handler) cancelJob(c *call) error {
 			if !ok {
 				continue // claimed or ended since the read
 			}
-			apierr.WriteJSON(c.w, http.StatusOK, CancelResponse{JobID: id.String(), State: CancelStateCancelled})
+			h.writeJSON(c, http.StatusOK, CancelResponse{JobID: id.String(), State: CancelStateCancelled})
 			return nil
 		default:
 			err := h.queue.RequestCancel(ctx, id, c.p.Subject)
@@ -440,7 +440,7 @@ func (h *Handler) cancelJob(c *call) error {
 			if err != nil {
 				return err
 			}
-			apierr.WriteJSON(c.w, http.StatusAccepted, CancelResponse{JobID: id.String(), State: CancelStateRequested})
+			h.writeJSON(c, http.StatusAccepted, CancelResponse{JobID: id.String(), State: CancelStateRequested})
 			return nil
 		}
 	}

@@ -32,13 +32,24 @@ tenants:
     # KT-04 and KT-03: the value of this file is a secret that the
     # controller redacts in stdout and the wrapper in the debug log.
     renovateSecretsFile: /etc/plumbline/secrets/tenants/kt/renovate-secrets.json
+  # M2 (KT-06, ST-16): the tenant of the pool depot. Its trust domain is
+  # kt-depot, the Valkey key prefix plb:kt-depot: (Spec 6.3). Above 1, so
+  # the cold-L1 rule (one active job per cold domain, Spec 6.7) shows.
+  - id: kt-depot
+    orgs: [kt-depot]
+    maxConcurrentJobs: 4
 queues:
   - {name: kt-bad, description: "Pool with a failing configuration check (KT-01)"}
+  - {name: kt-depot, description: "Pool with depot-kv, depot-http and depot-state (KT-06, ST-16)"}
+  - {name: kt-dry, description: "Pool with dryRun full (SP-17 in-repo part)"}
   - {name: kt-err, description: "Pool whose configuration check ends with an error (KT-01)"}
   - {name: kt-late, description: "Queue of a declared assignment before App Sync (SP-16)"}
   - {name: kt-slow, description: "Pool with a slow configuration check (KT-01, KT-02)"}
 assignments:
+  orgs:
+    kt-depot: kt-depot
   repos:
+    kt/dryrun: kt-dry
     kt/check-failed: kt-bad
     kt/check-error: kt-err
     kt/check-slow: kt-slow
@@ -54,7 +65,9 @@ pools:
     maxConcurrentJobs: 8
     jobTimeoutMinutes: 5
     # depot-state on: the wrapper restores and uploads the repository cache
-    # (KT-03). depot-kv and depot-http are M2 (Spec 13.4.3).
+    # (KT-03). depot-kv and depot-http stay off for the M1 tests, so the
+    # cold-L1 rule and the depot-kv outage of KT-06 do not touch them
+    # (Spec 6.7, M2 Q-4); the pool depot has them.
     depot: {kv: "off", http: false, state: true, mergeConfidence: false}
     egress: public443
     env:
@@ -92,6 +105,29 @@ pools:
     renovateConfig:
       variables:
         plumblineStub: {validateSleepSeconds: 120}
+  # M2: the pool of the tenant kt-depot with all three depot parts (KT-06,
+  # ST-16). Each job gets a Valkey user and RENOVATE_REDIS_URL (Spec 6.3)
+  # and the URL_REPLACE_* lines of depot-http (Spec 6.8).
+  - name: depot
+    queues: [kt-depot]
+    class: s
+    image: @JOB_IMAGE@
+    maxConcurrentJobs: 4
+    jobTimeoutMinutes: 5
+    depot: {kv: rw, http: true, state: true, mergeConfidence: false}
+    egress: public443
+  # M2 (SP-17 in-repo part): the pool key dryRun full (Spec 9.2, Spec
+  # 12.9.3); the job config.json and the configuration check Secret carry
+  # dryRun: full (Spec 5.4.1). Only this pool serves kt-dry (CHK-25).
+  - name: dryrun
+    queues: [kt-dry]
+    class: s
+    image: @JOB_IMAGE@
+    maxConcurrentJobs: 1
+    jobTimeoutMinutes: 5
+    dryRun: full
+    depot: {kv: "off", http: false, state: false, mergeConfidence: false}
+    egress: public443
   # SP-16: the only pool of the queue kt-late.
   - name: late
     queues: [kt-late]
@@ -136,12 +172,22 @@ repositoryRules:
   # KT-03: the report holds the token and the tenant secret before the
   # redaction of the wrapper.
   - {match: [kt/inspect], renovateConfig: {variables: {plumblineStub: {reportSecrets: true}}}}
-  # ST-16: the job prints its token and its job API token; it runs 20 s,
-  # so the test reads the job Secret while the Pod runs.
-  - {match: [kt/st16], renovateConfig: {variables: {plumblineStub: {printSecrets: true, sleepSeconds: 20}}}}
+  # ST-16: the job prints its token and its job API token and writes both
+  # into the report; it runs 20 s, so the test reads the job Secret while the
+  # Pod runs.
+  - {match: [kt/st16], renovateConfig: {variables: {plumblineStub: {printSecrets: true, reportSecrets: true, sleepSeconds: 20}}}}
   # KT-03: repository cache rules.
   - {match: [kt/cache-write], renovateConfig: {variables: {plumblineStub: {writeRepoCache: true}}}}
   - {match: [kt/cache-fail], renovateConfig: {variables: {plumblineStub: {writeRepoCache: true, exitCode: 2, finished: false}}}}
+  # SP-17 in-repo part: the job of the pool dryrun runs 20 s, so the test
+  # reads its Secret while the Pod runs.
+  - {match: [kt/dryrun], renovateConfig: {variables: {plumblineStub: {sleepSeconds: 20}}}}
+  # KT-06: jobs of the domain kt-depot that stay active, so a test sees the
+  # cold-L1 rule hold the second job of a cold domain (Spec 6.7).
+  - {match: ["kt-depot/kv-sleep-*"], renovateConfig: {variables: {plumblineStub: {sleepSeconds: 60}}}}
+  # ST-16 (M2 part): the job also prints its Valkey password and writes it
+  # into the report.
+  - {match: [kt-depot/st16], renovateConfig: {variables: {plumblineStub: {printSecrets: true, reportSecrets: true, sleepSeconds: 20}}}}
 limits:
   # KT-02 (Spec 5.12.2): the cluster cap is min(clusterMaxJobs, ready Kata
   # nodes x perNodeMaxJobs). With 3 nodes it is 5 (clusterMaxJobs); with one
@@ -166,9 +212,14 @@ limits:
     s: {cpuRequest: 100m, cpuLimit: "1", memory: 768Mi, tmp: 1Gi, containerbase: 1Gi, ephemeralRequest: 256Mi, ephemeralLimit: 3Gi, nodeMaxMemoryMiB: 384}
     m: {cpuRequest: 100m, cpuLimit: "1", memory: 768Mi, tmp: 1Gi, containerbase: 1Gi, ephemeralRequest: 256Mi, ephemeralLimit: 3Gi, nodeMaxMemoryMiB: 384}
     l: {cpuRequest: 100m, cpuLimit: "1", memory: 768Mi, tmp: 1Gi, containerbase: 1Gi, ephemeralRequest: 256Mi, ephemeralLimit: 3Gi, nodeMaxMemoryMiB: 384}
+# M2: no global depot switch (Spec 12.10); the defaults turn the three parts
+# on, and the pools choose (Spec 9.2). depot-kv and depot-http run in the
+# namespace plumbline, the namespace of the default addresses (Spec 9.2).
 depot:
-  kv: {enabled: false}
-  http: {enabled: false}
+  http:
+    # A small store for kind; the cache volume (deploy/apps-values.yaml,
+    # depotHttp.storage.size 1Gi) must be larger (Spec 10.9.4).
+    cacheMaxBytes: 256Mi
 api:
   enabled: true
   enableSystem: true

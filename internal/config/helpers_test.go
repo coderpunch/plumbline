@@ -116,7 +116,7 @@ func (f *fixture) wantProblem(t *testing.T, path string, texts ...string) {
 }
 
 // wantOneProblem is wantProblem for the bad case of a CHK rule: UT-01
-// (Spec 13.2.5) "Each rule CHK-01 to CHK-21 of Section 9.8 must refuse its
+// (Spec 13.2.5) "Each rule CHK-01 to CHK-26 of Section 9.8 must refuse its
 // bad case with one problem line". The load gives exactly one problem that
 // is not a warning, at the path and with each text.
 func (f *fixture) wantOneProblem(t *testing.T, path string, texts ...string) {

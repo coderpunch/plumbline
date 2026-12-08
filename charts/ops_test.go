@@ -306,11 +306,59 @@ func TestDepotAlertsOff(t *testing.T) {
 	if get(values, "prometheusRules", "depotAlerts") != true {
 		t.Errorf("prometheusRules.depotAlerts defaults to %v, want true (Spec 10.9.4)", get(values, "prometheusRules", "depotAlerts"))
 	}
-	// Spec 12.2.8: the controller release of M1 has no depot and sets
-	// depotAlerts: false; ci/h3xinfra-controller-values.yaml has the same value.
+	// Spec 12.2.8: the block shows the state at the end of M2, with the depot
+	// and depotAlerts: true; ci/h3xinfra-controller-values.yaml has the same
+	// value, so the controller release renders the depot group and alerts.
 	groups, ctl := alerts(mustRender(t, mainChart, "-f", "plumbline/ci/h3xinfra-controller-values.yaml"))
-	if slices.Contains(groups, "plumbline-depot") || slices.ContainsFunc(ctl, func(a string) bool { return strings.HasPrefix(a, "PlumblineDepot") }) {
-		t.Errorf("the h3xinfra controller values render the depot alerts: groups %v, alerts %v (Spec 12.2.8)", groups, ctl)
+	if !slices.Contains(groups, "plumbline-depot") || !reflect.DeepEqual(ctl, all) {
+		t.Errorf("the h3xinfra controller values: groups %v, alerts %v; want the group plumbline-depot and every alert (Spec 12.2.8)", groups, ctl)
+	}
+	raw, err = os.ReadFile(specDir + "12-h3xinfra-deployment.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "depotAlerts: true, labels:") {
+		t.Error("the controller values block of Spec 12.2.8 does not set depotAlerts: true")
+	}
+}
+
+// TestDepotHttpDownNamespace: Spec 10.5.2 (ADR-036): the chart writes the
+// namespace of depot-http into the expression of PlumblineDepotHttpDown.
+// The release namespace when the release renders depot-http; else the
+// namespace of an inline config.depot.http.adminUrl; else the namespace of
+// the default adminUrl of Spec 9.2. The h3xinfra controller release
+// (namespace plumbline-system) must name plumbline, the namespace of the
+// apps release (Spec 12.2.8, Spec 12.4.2).
+func TestDepotHttpDownNamespace(t *testing.T) {
+	expr := func(docs []object) string {
+		for _, g := range get(find(t, docs, "PrometheusRule", "plumbline"), "spec", "groups").([]any) {
+			for _, r := range get(g, "rules").([]any) {
+				if get(r, "alert") == "PlumblineDepotHttpDown" {
+					return get(r, "expr").(string)
+				}
+			}
+		}
+		t.Fatal("no alert PlumblineDepotHttpDown")
+		return ""
+	}
+	apps := append([]string{"-f", "plumbline/ci/h3xinfra-apps-values.yaml"}, "--set", "prometheusRules.enabled=true")
+	for _, c := range []struct {
+		name string
+		args []string
+		ns   string
+	}{
+		{"h3xinfra controller release", []string{"-f", "plumbline/ci/h3xinfra-controller-values.yaml", "--namespace", "plumbline-system"}, "plumbline"},
+		{"depot-http in the release", append(apps, "--namespace", "depot-x"), "depot-x"},
+		{"inline adminUrl", append(promRuleArgs(), "--set", "config.depot.http.adminUrl=https://depot-http.cache-ns.svc.cluster.local:8445", "--namespace", "other"), "cache-ns"},
+		{"defaults", append(promRuleArgs(), "--namespace", "other"), "plumbline"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := expr(mustRender(t, mainChart, c.args...))
+			want := fmt.Sprintf(`up{namespace=%q, job="depot-http"}`, c.ns)
+			if strings.Count(e, want) != 2 || strings.Count(e, "namespace=") != 2 {
+				t.Errorf("expression %q, want two selectors %s", e, want)
+			}
+		})
 	}
 }
 

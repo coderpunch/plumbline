@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"slices"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -54,25 +55,29 @@ type Controller struct {
 	LogCaptureBytes         prometheus.Counter
 	LogCaptureErrors        *prometheus.CounterVec // kind
 	// The depot-kv gauges have no series until the first INFO read sets
-	// them with WithLabelValues().Set (Spec 10.4.5 "1 if the last INFO
-	// read worked"): without depot-kv, max(plumbline_depot_kv_up) < 1 is
-	// empty and PlumblineDepotKvDown does not fire (Spec 10.5.1).
-	DepotKVUp             *prometheus.GaugeVec // no labels
-	DepotKVUsedMemory     *prometheus.GaugeVec // no labels
-	DepotKVMaxMemory      *prometheus.GaugeVec // no labels
-	DepotKVEvictedKeys    prometheus.Counter
-	DepotKVKeyspaceHits   prometheus.Counter
-	DepotKVKeyspaceMisses prometheus.Counter
-	DepotKVRestarts       prometheus.Counter
-	DepotKVACLUsers       *prometheus.GaugeVec     // no labels
-	DepotKVACLOperations  *prometheus.CounterVec   // op, result
-	RetentionDeleted      *prometheus.CounterVec   // target
-	RetentionLastSuccess  *prometheus.GaugeVec     // task
-	EventsDropped         *prometheus.CounterVec   // stream (always "typed" here), sink
-	DBTableBytes          *prometheus.GaugeVec     // table
-	Tasks                 *prometheus.CounterVec   // type, action, result (D-2, D-12: the labels of Spec 10.4.4)
-	TaskDuration          *prometheus.HistogramVec // type, action
-	WrapperInputRefused   *prometheus.CounterVec   // pool (Spec 5.9.3 rule 10)
+	// them (SetDepotKVInfo; Spec 10.4.5 "1 if the last INFO read worked"):
+	// without depot-kv, max(plumbline_depot_kv_up) < 1 is empty and
+	// PlumblineDepotKvDown does not fire (Spec 10.5.1). The three INFO
+	// counters (evicted keys, keyspace hits and misses) are the collector
+	// kv; SetDepotKVInfo sets them (M2 Q-7).
+	DepotKVUp            *prometheus.GaugeVec // no labels
+	DepotKVUsedMemory    *prometheus.GaugeVec // no labels
+	DepotKVMaxMemory     *prometheus.GaugeVec // no labels
+	DepotKVRestarts      prometheus.Counter
+	DepotKVACLUsers      *prometheus.GaugeVec     // no labels
+	DepotKVACLOperations *prometheus.CounterVec   // op, result
+	RetentionDeleted     *prometheus.CounterVec   // target
+	RetentionLastSuccess *prometheus.GaugeVec     // task
+	EventsDropped        *prometheus.CounterVec   // stream (always "typed" here), sink
+	DBTableBytes         *prometheus.GaugeVec     // table
+	Tasks                *prometheus.CounterVec   // type, action, result (D-2, D-12: the labels of Spec 10.4.4)
+	TaskDuration         *prometheus.HistogramVec // type, action
+	WrapperInputRefused  *prometheus.CounterVec   // pool (Spec 5.9.3 rule 10)
+
+	kv            *kvCounters
+	kvOff         bool // DisableDepotKV: depot.kv.enabled is false
+	hostMu        sync.Mutex
+	hostRuleHosts map[string]bool // the allowed host labels of HostRuleValue (M2 Q-52)
 }
 
 // LeaderSets are the fixed label sets of the controller that the YAML file
@@ -128,9 +133,6 @@ func NewController(reg prometheus.Registerer) (*Controller, error) {
 		DepotKVUp:               b.unsetGauge("plumbline_depot_kv_up"),
 		DepotKVUsedMemory:       b.unsetGauge("plumbline_depot_kv_used_memory_bytes"),
 		DepotKVMaxMemory:        b.unsetGauge("plumbline_depot_kv_maxmemory_bytes"),
-		DepotKVEvictedKeys:      b.counter("plumbline_depot_kv_evicted_keys_total"),
-		DepotKVKeyspaceHits:     b.counter("plumbline_depot_kv_keyspace_hits_total"),
-		DepotKVKeyspaceMisses:   b.counter("plumbline_depot_kv_keyspace_misses_total"),
 		DepotKVRestarts:         b.counter("plumbline_depot_kv_restarts_total"),
 		DepotKVACLUsers:         b.unsetGauge("plumbline_depot_kv_acl_users"),
 		DepotKVACLOperations:    b.counterVec("plumbline_depot_kv_acl_operations_total"),
@@ -141,7 +143,13 @@ func NewController(reg prometheus.Registerer) (*Controller, error) {
 		Tasks:                   b.counterVec("plumbline_tasks_total"),
 		TaskDuration:            b.histogramVec("plumbline_task_duration_seconds"),
 		WrapperInputRefused:     b.counterVec("plumbline_job_wrapper_input_refused_total"),
+		kv: &kvCounters{
+			evicted: b.constDesc("plumbline_depot_kv_evicted_keys_total", kindCounter),
+			hits:    b.constDesc("plumbline_depot_kv_keyspace_hits_total", kindCounter),
+			misses:  b.constDesc("plumbline_depot_kv_keyspace_misses_total", kindCounter),
+		},
 	}
+	b.add(m.kv)
 	b.checkAllUsed()
 	// D-13: the token operations count the work of the process, not of the
 	// term; Prometheus sums the replicas (Spec 10.4.5).
@@ -182,7 +190,9 @@ func (m *Controller) TakeLease(epoch int64, sets LeaderSets) {
 	ZeroInit(m.JobRetries, pools, retryCauses)
 	ZeroInit(m.RepoInfraFailureRepeats, pools)
 	ZeroInit(m.LogCaptureErrors, logCaptureKinds)
-	ZeroInit(m.DepotKVACLOperations, aclOps, aclResults)
+	if !m.kvOff {
+		ZeroInit(m.DepotKVACLOperations, aclOps, aclResults)
+	}
 	ZeroInit(m.RetentionDeleted, sets.RetentionTargets)
 	ZeroInit(m.EventsDropped, []string{streamTyped}, sets.Sinks)
 	ZeroInit(m.Tasks, strs(model.TaskTypes), taskActions(model.ExecutorController), append(strs(model.TaskResults), taskRetried))
@@ -199,6 +209,7 @@ func (m *Controller) LoseLease() {
 	for _, r := range m.reset {
 		r.Reset()
 	}
+	m.ResetDepotKV()
 }
 
 // SetConfigCheckState sets the series of the pool to 1 for state and to 0 for

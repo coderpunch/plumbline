@@ -9,6 +9,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/metrics"
+	"github.com/coderpunch/plumbline/internal/platform/github"
 	"github.com/coderpunch/plumbline/internal/roles/rolebase"
 )
 
@@ -24,7 +25,11 @@ func TestIngestDatasourceLabels(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := &rolebase.Deps{Config: config.Defaults(), Log: slog.New(slog.DiscardHandler), Replica: "plumbline-api-0"}
-	o, err := ingestOptions(d, nil, nil, am)
+	links, err := github.NewLinkBuilder(github.DefaultEndpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := ingestOptions(d, nil, nil, links, am)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,5 +45,10 @@ func TestIngestDatasourceLabels(t *testing.T) {
 	}
 	if o.Metrics != am || o.Log == nil {
 		t.Error("ingest options lost the metrics or the log")
+	}
+	// Spec 7.6 ingest steps 5 to 7 (M3): the report writer with the
+	// configuration and the pull request links of the platform.
+	if o.Reporter == nil || o.Config != d.Config || o.Links == nil {
+		t.Errorf("ingest options without the M3 report writer: reporter %v config %v links %v", o.Reporter, o.Config, o.Links)
 	}
 }

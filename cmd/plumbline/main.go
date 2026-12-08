@@ -1,10 +1,11 @@
 // Command plumbline is the one binary of the Plumbline control plane
-// (Spec 2.2, Spec 10.9.1). PLUMBLINE_ROLE selects the role: webhook, api or
-// controller (depot-http is milestone M2). The commands:
+// (Spec 2.2, Spec 10.9.1). PLUMBLINE_ROLE selects the role: webhook, api,
+// controller or depot-http. The commands:
 //
 //	plumbline                           run the role of PLUMBLINE_ROLE
 //	plumbline config check --file PATH  check a configuration file without its secret files (Spec 9.8)
 //	plumbline migrate                   run the migration step by hand (Spec 3.7.2)
+//	plumbline depot kv-keys --domain ID count the depot-kv keys of a trust domain (Spec 6.10 step 9)
 //	plumbline version                   print the version
 //
 // Exit codes: 0 after a clean stop (SIGTERM or SIGINT), 1 when the start or
@@ -30,6 +31,8 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/depot/kvadmin"
+	"github.com/coderpunch/plumbline/internal/memlimit"
 	"github.com/coderpunch/plumbline/internal/roles"
 	"github.com/coderpunch/plumbline/internal/roles/rolebase"
 	"github.com/coderpunch/plumbline/internal/store"
@@ -50,6 +53,7 @@ const usage = `Usage:
   plumbline                            run the role of PLUMBLINE_ROLE (webhook, api, controller)
   plumbline config check --file PATH   check a configuration file without its secret files
   plumbline migrate                    run the database migrations as the current PGUSER
+  plumbline depot kv-keys --domain ID  count the depot-kv keys of a trust domain by namespace
   plumbline version                    print the version
 `
 
@@ -106,6 +110,10 @@ func run(ctx context.Context, args []string, e env, stdout, stderr io.Writer) in
 	case "migrate":
 		if len(args) == 1 {
 			return migrateCmd(ctx, e, stdout, stderr)
+		}
+	case "depot":
+		if len(args) >= 2 && args[1] == "kv-keys" {
+			return kvadmin.RunKVKeys(ctx, args[2:], e.getenv, stdout, stderr)
 		}
 	case "version":
 		if len(args) == 1 {
@@ -172,11 +180,6 @@ func serve(ctx context.Context, e env, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, err)
 		return exitFail
 	}
-	if role == config.RoleDepotHTTP {
-		_, _ = fmt.Fprintln(stderr, roles.ErrDepotHTTPNotAvailable)
-		return exitFail
-	}
-
 	// The start checks of Spec 9.8: all problems in one report.
 	path := config.ConfigPath(e.getenv)
 	cfg, problems := config.LoadWith(path, config.Options{Role: role, Getenv: e.getenv, Environ: e.environ,
@@ -193,6 +196,11 @@ func serve(ctx context.Context, e env, stdout, stderr io.Writer) int {
 	out, log := componentLog(stdout, role, cfg, replica)
 	for _, p := range config.Warnings(problems) {
 		log.Warn("configuration warning", "problem", p.String())
+	}
+	// Spec 10.2.3: the soft memory limit of the Go runtime, from the
+	// memory limit of the container, unless GOMEMLIMIT sets it.
+	if limit, container := memlimit.Set(e.getenv, os.ReadFile); limit > 0 {
+		log.Info("soft memory limit set", "limit_bytes", limit, "container_limit_bytes", container)
 	}
 	sum, err := fileSHA256(path)
 	if err != nil {

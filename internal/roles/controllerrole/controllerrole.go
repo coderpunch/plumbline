@@ -28,6 +28,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/declared"
 	"github.com/coderpunch/plumbline/internal/dispatch"
 	"github.com/coderpunch/plumbline/internal/gauges"
+	"github.com/coderpunch/plumbline/internal/governance"
 	"github.com/coderpunch/plumbline/internal/jobconfig"
 	"github.com/coderpunch/plumbline/internal/jobpod"
 	"github.com/coderpunch/plumbline/internal/leader"
@@ -38,6 +39,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/platform/github"
 	"github.com/coderpunch/plumbline/internal/poolcheck"
 	"github.com/coderpunch/plumbline/internal/queue"
+	"github.com/coderpunch/plumbline/internal/report/aggregate/repair"
 	"github.com/coderpunch/plumbline/internal/retention"
 	"github.com/coderpunch/plumbline/internal/roles/rolebase"
 	"github.com/coderpunch/plumbline/internal/scheduler"
@@ -143,6 +145,10 @@ type controller struct {
 	runner    *tasks.Runner
 	limiter   platform.RateLimiter
 	gauges    *gauges.Controller
+	// depot holds the depot parts (Spec 6.7); gov the governor of the
+	// running term (Spec 6.7, termGovernor).
+	depot depotParts
+	gov   termGovernor
 
 	// Made at the first lease take (init).
 	checks     *poolcheck.Runner
@@ -192,6 +198,12 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 	if c.builder, err = jobconfig.New(cfg, d.ReadFile); err != nil {
 		return nil, err
 	}
+	// Spec 10.4.5 plumbline_host_rule_value: the allowed host labels (M2 Q-52).
+	m.SetHostRuleHosts(metrics.HostRuleHosts(cfg))
+	if c.depot, err = newDepotParts(cfg, d.ReadFile, d.DepotDial, c.queue, secretUsers(c),
+		reachableDomains(pool, c.builder), c, p.Common.TLSCertExpiry); err != nil {
+		return nil, fmt.Errorf("the depot: %w", err)
+	}
 	if c.images = d.Images; c.images == nil {
 		ri := NewRegistryImages(cfg, d.HTTPClient, "https", d.Log.With("component", "images"))
 		p.Go(ri.Run)
@@ -199,6 +211,8 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 	}
 	c.gate = dispatch.NewKubeAPIGate(nil)
 	c.cluster = dispatch.NewInformerCluster(c.kube, "", "", 0)
+	// Process.Close waits for this: no informer goroutine outlives Run.
+	p.Go(func(bg context.Context) { <-bg.Done(); c.cluster.Stop() })
 	if !c.cluster.Start(ctx) {
 		return nil, errors.New("the Kubernetes watches of the dispatcher did not sync")
 	}
@@ -223,8 +237,12 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 	if err != nil {
 		return nil, err
 	}
+	entries, err := schedulerEntries(cfg)
+	if err != nil {
+		return nil, err
+	}
 	c.scheduler, err = scheduler.New(scheduler.Options{
-		Config: cfg, Fires: leader.NewFireStore(pool, c.fencer), Fencer: c.fencer, Queue: c.queue,
+		Config: cfg, Entries: entries, Fires: leader.NewFireStore(pool, c.fencer), Fencer: c.fencer, Queue: c.queue,
 		RenewEvery: timings.RenewEvery, Metrics: m, JobsEnqueued: p.Common.JobsEnqueued,
 		Log: d.Log.With("component", "scheduler"),
 	})
@@ -241,6 +259,7 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 		Resume: lifecycle.PoolResume(pool), Listen: dispatch.PoolListener(pool),
 		Scheduler: c.scheduler, KubeAPI: c.gate, LeaseValid: c.elector.ValidFor,
 		Metrics: m, Log: d.Log.With("component", "lifecycle"), Redact: redact,
+		KV: c.depot.kvUsers(), Governance: &c.gov,
 	})
 	if err != nil {
 		return nil, err
@@ -268,15 +287,31 @@ func redactHook(cfg *config.Config, w *rolebase.RedactWriter) (func([]byte), err
 	return func(b []byte) { w.AddFor(ttl, string(b)) }, nil
 }
 
-// newTaskRunner registers the controller actions of M1 (Spec 4.10.2):
-// app-sync, schedule-fire and retention. A missing handler stops the start.
+// schedulerEntries are the schedulers of the controller: the M1 entries
+// (scheduler.Entries) and rollup-repair of M3 (Spec 3.4.4, Spec 7.6
+// "LibYears"), whose task handler newTaskRunner registers.
+func schedulerEntries(cfg *config.Config) ([]scheduler.Entry, error) {
+	entries, err := scheduler.Entries(cfg)
+	if err != nil {
+		return nil, err
+	}
+	repair, err := scheduler.RollupRepairEntry(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return append(entries, repair), nil
+}
+
+// newTaskRunner registers the controller actions of M3 (Spec 4.10.2):
+// app-sync, schedule-fire, retention, depot-kv-purge and rollup-repair. A
+// missing handler stops the start.
 // The runner counts plumbline_tasks_total{type, action, result} and
 // plumbline_task_duration_seconds{type, action} of the controller (Spec
 // 10.4.5, D-2, D-12).
 func (c *controller) newTaskRunner() (*tasks.Runner, error) {
 	r, err := tasks.New(tasks.Config{
 		Executor: model.ExecutorController, Holder: c.holder, Log: c.log.With("component", "tasks"),
-		Results: c.m.Tasks, Duration: c.m.TaskDuration,
+		Results: c.m.Tasks, Duration: c.m.TaskDuration, Required: tasks.M3Actions,
 	})
 	if err != nil {
 		return nil, err
@@ -285,6 +320,8 @@ func (c *controller) newTaskRunner() (*tasks.Runner, error) {
 		model.TaskAppSync:      c.syncer,
 		model.TaskScheduleFire: c.scheduler,
 		model.TaskRetention:    tasks.HandlerFunc(c.retention),
+		model.TaskDepotKVPurge: c.purgeHandler(),
+		model.TaskRollupRepair: repair.Handler{Pool: c.pool, Fence: c.fencer},
 	} {
 		if err := r.Register(a, h); err != nil {
 			return nil, err
@@ -556,12 +593,7 @@ func (c *controller) init(ctx context.Context, f leader.Fence) error {
 	if err != nil {
 		return err
 	}
-	disp, err := dispatch.New(dispatch.Options{
-		Config: c.cfg, Queue: c.queue, State: dispatch.PGState{Pool: c.pool}, Starter: c.lifecycle,
-		Images: c.images, Checksums: checks.Checksums(), Cluster: c.cluster, Depot: dispatch.NoDepot{},
-		KubeAPI: c.gate, Probe: dispatch.NamespaceProbe(c.kube, ""), Listen: dispatch.PoolListener(c.pool),
-		Metrics: c.m, Log: c.log.With("component", "dispatch"),
-	})
+	disp, err := dispatch.New(c.dispatchOptions(checks.Checksums()))
 	if err != nil {
 		return err
 	}
@@ -573,6 +605,24 @@ func (c *controller) init(ctx context.Context, f leader.Fence) error {
 		c.log.Warn(w)
 	}
 	return nil
+}
+
+// dispatchOptions returns the options of the dispatcher that init makes,
+// with the pool checksums sums.
+func (c *controller) dispatchOptions(sums dispatch.Checksums) dispatch.Options {
+	state := dispatch.PGState{Pool: c.pool, StaleAfter: c.cfg.RateLimits.GitHub.StaleAfter}
+	opts := dispatch.Options{
+		Config: c.cfg, Queue: c.queue, State: state, Starter: c.lifecycle,
+		Images: c.images, Checksums: sums, Cluster: c.cluster, Depot: c.depot.gates(),
+		KubeAPI: c.gate, Probe: dispatch.NamespaceProbe(c.kube, ""), Listen: dispatch.PoolListener(c.pool),
+		Metrics: c.m, Log: c.log.With("component", "dispatch"),
+	}
+	// Spec 6.7 "At dispatch": the refresh of the stale snapshots before a
+	// claim needs rateLimits.github.monitoringEnabled (FR-GOV-003).
+	if c.cfg.RateLimits.GitHub.MonitoringEnabled {
+		opts.Governor, opts.StaleOrgs = &c.gov, state
+	}
+	return opts
 }
 
 // checkPlatform is the platform configuration of the configuration check
@@ -628,16 +678,28 @@ func (c *controller) Lead(ctx context.Context, term leader.Term) {
 		}},
 		{"table-bytes", func(ctx context.Context) error { return c.tableBytes(ctx, log) }},
 	}
-	if c.cfg.RateLimits.GitHub.MonitoringEnabled {
-		parts = append(parts, termPart{"rate-limit", func(ctx context.Context) error { return c.rateLimits(ctx, f, log) }})
+	parts = append(parts, c.depot.termParts()...)
+	gov, err := c.startGovernor(ctx, f, log)
+	if err != nil {
+		c.endTerm(ctx, log, "rate governance", err)
+		return
 	}
+	defer c.stopGovernor(gov)
+	parts = append(parts, termPart{"rate-hold", gov.HoldLoop})
 	life := termPart{"lifecycle", func(ctx context.Context) error { return c.lifecycle.Run(ctx, f) }}
-	startup := func(ctx context.Context, term leader.Term) error {
+	// The cold mark of the term (Spec 6.7 cold-L1 rule) is set when the
+	// start-up tasks end, before step F (coldAfterStartup).
+	startup := c.depot.coldAfterStartup(func(ctx context.Context, term leader.Term) error {
 		if err := c.prepare(ctx, f, log); err != nil || ctx.Err() != nil {
 			return err
 		}
 		return c.syncer.Startup(ctx, term.Fence, term)
-	}
+	})
+	// The depot-kv state of the term starts before the lifecycle part, so the
+	// user deletes and the down state of the start-up phase belong to this
+	// term (Spec 6.3 "ACL reconcile", Spec 6.7); the monitor itself starts
+	// in step F.
+	c.depot.resetTerm()
 	wait := backoff{min: initRetryMin, max: initRetryMax}
 	if err := leadTerm(ctx, term, log, wait, stepC, life, startup, parts); err != nil {
 		c.endTerm(ctx, log, "leader work", err)
@@ -787,27 +849,37 @@ func (c *controller) tableBytes(ctx context.Context, log *slog.Logger) error {
 	return nil
 }
 
-// rateLimits refreshes the GET /rate_limit snapshots each
-// rateLimits.github.staleAfter (Spec 6.7, gauges.RateRefresh). A failed
-// call does not end the term (Spec 6.7: dispatch continues); a failed fence
-// does.
-func (c *controller) rateLimits(ctx context.Context, f leader.Fence, log *slog.Logger) error {
-	rr := gauges.RateRefresh{DB: c.pool, Fencer: c.fencer, Limiter: c.limiter, Gauges: c.gauges, Now: c.d.Now}
-	var fenceErr error
-	rctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	gauges.RunEvery(rctx, c.cfg.RateLimits.GitHub.StaleAfter, func(ctx context.Context) {
-		err := rr.Run(ctx, f)
-		switch {
-		case err == nil || ctx.Err() != nil:
-		case errors.Is(err, leader.ErrNotLeader):
-			fenceErr = err
-			cancel()
-		default:
-			log.Warn("the GitHub rate-limit snapshot failed; the last snapshot stays", "error", err.Error())
-		}
+// startGovernor makes the rate governor of the term (Spec 6.7) and hands
+// it to the dispatcher and the lifecycle controller (termGovernor). Its
+// hold timer wakes the dispatcher of the term (Spec 6.7: "A timer at the
+// earliest rate_hold_until wakes the dispatcher"). The periodic refresh of
+// M1 is gone: the snapshots are refreshed at dispatch, after each job and
+// during a hold (M2 Q-47).
+func (c *controller) startGovernor(ctx context.Context, f leader.Fence, log *slog.Logger) (*governance.Governor, error) {
+	gov, err := governance.New(ctx, governance.Options{
+		Config: c.cfg.RateLimits.GitHub, DB: c.pool, Fencer: c.fencer, Fence: f, Limiter: c.limiter,
+		Gauges: c.gauges, Wake: c.wakeDispatcher, Now: c.d.Now, Log: log.With("component", "governance"),
 	})
-	return fenceErr
+	if err != nil {
+		return nil, err
+	}
+	c.gov.g.Store(gov)
+	return gov, nil
+}
+
+// stopGovernor ends the governor of the term: later calls do nothing, and
+// the work that AfterJob started has ended when it returns.
+func (c *controller) stopGovernor(gov *governance.Governor) {
+	c.gov.g.CompareAndSwap(gov, nil)
+	gov.Wait()
+}
+
+// wakeDispatcher starts a dispatch pass (governance.Options.Wake). The hold
+// loop runs in step F, after init made the dispatcher.
+func (c *controller) wakeDispatcher() {
+	if d := c.dispatcher; d != nil {
+		d.Wake()
+	}
 }
 
 // endTerm logs why the term ends before its lease.

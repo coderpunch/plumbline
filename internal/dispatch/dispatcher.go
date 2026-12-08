@@ -58,6 +58,14 @@ type Options struct {
 	Cluster   Cluster
 	// Depot is the state of the depot gates; nil gives NoDepot (M1).
 	Depot Depot
+	// Governor refreshes the GET /rate_limit snapshots of the
+	// organizations of StaleOrgs before the claims of a pass (Spec 6.7 "At
+	// dispatch", FR-GOV-003; M2 Q-46). nil (monitoringEnabled false) gives
+	// no refresh.
+	Governor RateGovernor
+	// StaleOrgs reads the organizations of that refresh: PGState with
+	// StaleAfter. Required with Governor.
+	StaleOrgs StaleOrgReader
 	// KubeAPI is the gate kube-api, shared with the lifecycle controller,
 	// which reports its other calls with Observe. nil gives a new gate.
 	KubeAPI *KubeAPIGate
@@ -88,6 +96,8 @@ type Dispatcher struct {
 	checksums Checksums
 	cluster   Cluster
 	depot     Depot
+	governor  RateGovernor
+	stale     StaleOrgReader
 	kube      *KubeAPIGate
 	probe     func(context.Context) error
 	listen    Listener
@@ -113,9 +123,13 @@ func New(o Options) (*Dispatcher, error) {
 		o.Checksums == nil || o.Cluster == nil {
 		return nil, errors.New("dispatch: Config, Queue, State, Starter, Images, Checksums and Cluster are required")
 	}
+	if o.Governor != nil && o.StaleOrgs == nil {
+		return nil, errors.New("dispatch: a Governor needs StaleOrgs")
+	}
 	d := &Dispatcher{
 		cfg: o.Config, q: o.Queue, state: o.State, starter: o.Starter, images: o.Images,
-		checksums: o.Checksums, cluster: o.Cluster, depot: o.Depot, kube: o.KubeAPI, probe: o.Probe,
+		checksums: o.Checksums, cluster: o.Cluster, depot: o.Depot, governor: o.Governor, stale: o.StaleOrgs,
+		kube: o.KubeAPI, probe: o.Probe,
 		listen: o.Listen, m: o.Metrics, clock: o.Clock, log: o.Log, poll: o.Poll, startGrace: StartGrace,
 		wake: make(chan struct{}, 1), contentOrgs: map[string]bool{},
 	}
@@ -291,12 +305,20 @@ type passCounts struct {
 	total    int
 	byPool   map[string]int
 	byTenant map[string]int
+	// kvByTenant counts the active jobs of each tenant in the pools whose
+	// effective depot.kv is not off (kvPools), for the cold-L1 rule
+	// (Spec 6.7 step 3).
+	kvByTenant map[string]int
+	kvPools    map[string]bool
 }
 
 func (c *passCounts) add(pool, tenant string, n int) {
 	c.total += n
 	c.byPool[pool] += n
 	c.byTenant[tenant] += n
+	if c.kvPools[pool] {
+		c.kvByTenant[tenant] += n
+	}
 }
 
 // pass is one pass of Spec 4.9.1. It returns an error only when the fence
@@ -354,12 +376,32 @@ func (d *Dispatcher) pass(ctx context.Context, f queue.Fence) error {
 		d.log.Warn("dispatch: count query failed; no claim in this pass", "error", err.Error())
 		return nil
 	}
-	c := passCounts{total: counts.Total, byPool: map[string]int{}, byTenant: map[string]int{}}
+	c := passCounts{total: counts.Total, byPool: map[string]int{}, byTenant: map[string]int{},
+		kvByTenant: map[string]int{}, kvPools: map[string]bool{}}
 	for k, v := range counts.ByPool {
 		c.byPool[k] = v
 	}
 	for k, v := range counts.ByTenant {
 		c.byTenant[k] = v
+	}
+	// The cold-L1 rule applies only in the passes of pools whose effective
+	// depot.kv is not off, and only their active jobs count against a cold
+	// tenant (Spec 6.7 cold-L1 details; M2 Q-4).
+	//
+	// Design choice: these counts come from the state read above, not from
+	// the count query of Spec 3.3.5, which has no split by tenant and pool.
+	// Only this dispatcher makes active rows, so a job end between the two
+	// reads can only make the count too high, which holds and never lets
+	// more than one job through.
+	kvPool := make([]bool, len(d.pools))
+	for i, p := range d.pools {
+		kvPool[i] = d.cfg.EffectiveDepot(p).KV != "off"
+		c.kvPools[p.Name] = kvPool[i]
+	}
+	for k, v := range st.ActiveTenantPool {
+		if c.kvPools[k.Pool] {
+			c.kvByTenant[k.Tenant] += v
+		}
 	}
 
 	// Step 2: the cluster cap (Spec 4.9.3, Spec 5.12.2) is capacity above.
@@ -402,6 +444,16 @@ func (d *Dispatcher) pass(ctx context.Context, f queue.Fence) error {
 		return nil
 	}
 
+	// Spec 6.7 "At dispatch": before the claims, read the snapshot of each
+	// organization with a due entry and a stale snapshot. A hold that the
+	// refresh writes applies to the claims of this pass (a WHERE condition
+	// of the claim).
+	//
+	// Design choice: the refresh runs only when a claim can follow (after
+	// the gates of the scope all and the cluster cap), and the gauge of the
+	// gate rate-hold shows such a hold from the next pass.
+	d.refreshStale(ctx)
+
 	// Steps 3 to 5: claim one entry for each pool with a free slot, in YAML
 	// order, until no pool has a free slot or no entry is claimable.
 	for {
@@ -419,9 +471,10 @@ func (d *Dispatcher) pass(ctx context.Context, f queue.Fence) error {
 				usable[i] = false
 				continue
 			}
-			tenants := d.passingTenants(&c, held)
+			tenants := d.passingTenants(&c, held, kvPool[i])
 			if len(tenants) == 0 {
-				return nil
+				usable[i] = false
+				continue
 			}
 			if ctx.Err() != nil {
 				return nil // Spec 3.4.2: no new claim after the stop
@@ -562,9 +615,36 @@ func (d *Dispatcher) capacity() int {
 	return capacity
 }
 
+// refreshStale runs the refresh of Spec 6.7 "At dispatch" through the
+// governor. The organizations whose call waits after a failed call are left
+// out before the limit of MaxStaleOrgs: they send no call, so they must not
+// take the slots of the other stale organizations. A failed read of the
+// organizations is logged and does not block the claims (Spec 6.9).
+func (d *Dispatcher) refreshStale(ctx context.Context) {
+	if d.governor == nil {
+		return
+	}
+	orgs, err := d.stale.StaleOrgs(ctx, d.governor.Waiting())
+	if err != nil {
+		if ctx.Err() == nil {
+			d.log.Warn("dispatch: reading the organizations with a stale rate-limit snapshot failed", "error", err.Error())
+		}
+		return
+	}
+	if len(orgs) > MaxStaleOrgs {
+		orgs = orgs[:MaxStaleOrgs]
+	}
+	if len(orgs) > 0 {
+		d.governor.RefreshStale(ctx, orgs)
+	}
+}
+
 // passingTenants returns the tenants that pass the tenant cap, the start
-// rate and the cold-L1 rule (Spec 4.9.1 step 3, Spec 4.9.2).
-func (d *Dispatcher) passingTenants(c *passCounts, held map[string]bool) []string {
+// rate and, in the pass of a pool with depot-kv (kv), the cold-L1 rule
+// (Spec 4.9.1 step 3, Spec 4.9.2, Spec 6.7). The cold rule counts only the
+// active jobs of the pools with depot-kv: a cold tenant gets one such job,
+// and a job of a pool without depot-kv neither waits nor holds it.
+func (d *Dispatcher) passingTenants(c *passCounts, held map[string]bool, kv bool) []string {
 	down := d.depot.KVDown()
 	out := make([]string, 0, len(d.cfg.Tenants))
 	for _, t := range d.cfg.Tenants {
@@ -580,7 +660,7 @@ func (d *Dispatcher) passingTenants(c *passCounts, held map[string]bool) []strin
 			held[GateTenantCap] = true
 		case !d.rate.allow(t.ID):
 			held[GateStartRate] = true
-		case active >= 1 && d.depot.Cold(t.ID):
+		case kv && c.kvByTenant[t.ID] >= 1 && d.depot.Cold(t.ID):
 			held[GateDepotKVCold] = true
 		default:
 			out = append(out, t.ID)
