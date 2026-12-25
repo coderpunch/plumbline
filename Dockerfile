@@ -10,7 +10,7 @@
 # Test:   docker build --target test .
 #
 # Renovate updates the two digests through a normal pull request.
-ARG GO_IMAGE=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018
+ARG GO_IMAGE=golang:1.26.12-trixie@sha256:b2c8c53becd3d01a624909c470eb30447fd04bbdd6785b24dfc6ec9842f73045
 # Design choice: distroless static nonroot (UID 65532) as the runtime base. It
 # has the public CA bundle that the roles need for api.github.com and no shell.
 ARG RUNTIME_IMAGE=gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5

@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  GO_VERSION: "1.26.11"
+  GO_VERSION: "1.26.12"
   GOTOOLCHAIN: local
   # helm v4.2.0 and the SHA-256 of its linux-amd64 archive (get.helm.sh).
   HELM_VERSION: v4.2.0

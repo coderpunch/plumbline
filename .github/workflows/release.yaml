@@ -33,7 +33,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  GO_VERSION: "1.26.11"
+  GO_VERSION: "1.26.12"
   GOTOOLCHAIN: local
   CRANE_MODULE: github.com/google/go-containerregistry/cmd/crane@v0.22.1
   COSIGN_MODULE: github.com/sigstore/cosign/v3/cmd/cosign@v3.1.3
