@@ -384,8 +384,10 @@ jobs:
           RENOVATE: ${{ steps.v.outputs.renovate }}
         run: |
           set -uo pipefail
-          images/test/sp19_fractional.sh "localhost/plumbline-job:$RENOVATE" | tee "$RUNNER_TEMP/sp19.log"
-          rc="${PIPESTATUS[0]}"
+          # The step shell has -e: without "|| rc=$?" a failed record ends the
+          # step before the check of the release constant below.
+          rc=0
+          images/test/sp19_fractional.sh "localhost/plumbline-job:$RENOVATE" | tee "$RUNNER_TEMP/sp19.log" || rc=$?
           tail -n 1 "$RUNNER_TEMP/sp19.log" >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then
             if grep -q '^const FractionalRequestsPerSecond = true' internal/config/checks_depot.go; then
