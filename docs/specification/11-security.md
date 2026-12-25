@@ -508,6 +508,8 @@ Sources: ADR-008, ADR-009, ADR-010, ADR-011, ADR-032, ADR-034; OD-1, OD-3, OD-4;
 | Metrics | Each role | 9090 | Plain HTTP | Network policy |
 | PostgreSQL | `plumbline-pg` | 5432 | CNPG server TLS | Role password. The client verifies the server certificate. |
 
+FR-OPS-013, FR-OPS-014, EE-206 and EE-207 say "each role". In Plumbline this means each role with a plain listener for clients: `plumbline-webhook` and `plumbline-api`. `plumbline-controller` has only port 9090, and `depot-http` has only TLS listeners ([Section 7.1](07-api-reporting-events.md)). (Design decision, ADR-038.)
+
 ### 11.8.2 Server HTTPS options (EE-206, EE-207)
 
 These variables follow the EE names with the rule `MEND_RNV_<SUFFIX>` to `PLUMBLINE_<SUFFIX>` (ADR-016):
@@ -527,9 +529,19 @@ EE takes the options of Node.js `tls.createServer()`, `tls.createSecureContext()
 | `SNIConfig` | Yes | Map from a server name to options. The listener refuses a handshake with an unknown name, as in EE. |
 | `cert`, `key` | Yes | PEM data. Values `file://<absolute path>` and `base64://<data>`, as in EE. |
 | `ca` | Yes | CA certificates for client certificates |
-| `requestCert`, `rejectUnauthorized` | Yes | Both `true`: a client certificate is necessary. `requestCert` only: a client certificate is optional but verified. |
+| `requestCert`, `rejectUnauthorized` | Yes | Both `true`: a client certificate is necessary. `requestCert` only: a client certificate is optional but verified. With `server.httpDisabled: true`, `baseConfig` must not set both, because the probes send no client certificate (CHK-14). (Design decision.) |
 | `minVersion`, `maxVersion` | Yes | `TLSv1.2` or `TLSv1.3`. Default minimum `TLSv1.2` (design decision). |
 | `passphrase`, `pfx`, `ciphers` and all other Node.js keys | No | The role does not start. The error names the key. |
+
+These rules also apply to the file (design decision, ADR-038):
+
+- `ca` is one PEM string or an array of PEM strings. `cert` and `key` are one string; an array stops the start, and the error names the key.
+- A key whose case differs from the accepted name stops the start. The error names the full path of the key, for example `SNIConfig.a.example.pfx`.
+- A name of `SNIConfig` is an exact DNS name. `*`, a name with `*`, an empty name and two names that are equal after the change to lower case stop the start.
+- A `minVersion` above `maxVersion` and a duplicate key in the JSON stop the start.
+- A role other than `webhook` and `api` ignores `PLUMBLINE_SERVER_HTTPS_CONFIG` and logs a warning at the start.
+- `rejectUnauthorized` without `requestCert` has no effect. The role logs one warning at the start, so that an EE file still works.
+- A certificate or key that does not load stops the start, and the error names the file. When a file changes later, the role loads it again (Section 11.8.5); if the new file does not load, the listener keeps the last good certificate and logs the error. A role finds a change by the modification time, the size and the inode of the file, because a Kubernetes Secret changes by a symbolic link swap.
 
 ### 11.8.3 Client HTTPS options (EE-208, EE-235)
 
@@ -543,12 +555,19 @@ EE takes the options of Node.js `tls.createServer()`, `tls.createSecureContext()
 | `rejectUnauthorized` | Only `true`. With `false`, the role does not start (EE-235). |
 | `passphrase`, `pfx` | Refused |
 
+The key rules of Section 11.8.2 also apply to these options: the exact case of a key, `ca` as one string or an array, and `cert` and `key` as one string. (Design decision, ADR-038.)
+
+The `key` value of `PLUMBLINE_CLIENT_HTTPS_CONFIG` must be a `file://` value, as for `PLUMBLINE_SERVER_HTTPS_CONFIG` ([Section 9.3](09-configuration.md)). Thus no key material is in the Pod spec. (Design decision, ADR-038.)
+
 EE-235 has the status "not covered" by design. EE has chart switches that turn off TLS verification (`NODE_TLS_REJECT_UNAUTHORIZED=0`, `GIT_SSL_NO_VERIFY=true`; `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/_worker-pod.tpl:L200-L205`). Plumbline has no such switch. The job `env` allowlist does not contain these names (I-01). If `customEnvVariables` or another configuration layer sets one of them, the role does not start. Add a CA bundle instead.
+
+FR-JOBCFG-008 says "no switch". Thus the refused list also holds the known switches of the package managers and tools that the CLI runs: `NPM_CONFIG_STRICT_SSL` and `npm_config_strict_ssl` (npm), `YARN_ENABLE_STRICT_SSL` (Yarn 2 and later), `YARN_STRICT_SSL` (Yarn 1), `PYTHONHTTPSVERIFY` (Python), `GOINSECURE` (Go), `BUNDLE_SSL_VERIFY_MODE` (Bundler), `HEX_UNSAFE_HTTPS` (Hex, through mix), `PIP_TRUSTED_HOST` (pip), `UV_INSECURE_HOST` (uv) and `GIT_CONFIG_PARAMETERS` (git). Every git process reads `GIT_CONFIG_PARAMETERS`, which is how `git -c` passes config to child processes, and `'http.sslVerify'='false'` there has the effect of `GIT_SSL_NO_VERIFY`. Thus it is refused whatever its value. The check compares the names without regard to case, because npm, Yarn and pip read their names without regard to case. For a name that starts with `npm_config_`, `yarn_` or `pip_`, it also reads `-` as `_`. Thus `Npm_Config_Strict_Ssl`, `npm_config_strict-ssl`, `yarn_enable_strict_ssl`, `yarn_strict-ssl` and `PIP_TRUSTED-HOST` are refused too. git 2.31 and later reads the pairs `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`. Thus a `GIT_CONFIG_KEY_<n>` (in any case) whose value is the git key `http.sslVerify` or `http.<url>.sslVerify` (compared without regard to case) is refused too, whatever its `GIT_CONFIG_VALUE_<n>`, because it has the effect of `GIT_SSL_NO_VERIFY`. Other git keys pass. A layer also cannot set the five CA names that the wrapper sets at run time (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`; Section 11.8.5), because the value would replace the CA bundle of the job. The start check names the key. (Design decision, ADR-038.)
 
 ### 11.8.4 Job, UI and example (EE-209 to EE-211)
 
 - EE-209 (substitute): the job API on port 8444 always uses TLS. The job gets the internal CA at run time, as the key `ca.crt` of the job Secret. The wrapper adds it to the CA bundle of the job and sets `NODE_EXTRA_CA_CERTS` (Section 11.8.5, ADR-027). The wrapper and the CLI verify the certificates of the job API, `depot-kv` and `depot-http`. These clients need the CA: the wrapper (`curl` to the job API), the CLI (`depot-kv` and the Merge Confidence path of `depot-http`), the tool installs of Containerbase and the `osv-offline` download. The tests of [Section 13.2](13-testing-milestones.md) show that each one completes the TLS handshake with the run-time CA. If a client ignores the settings, a new image release adds the setting of that client to the wrapper. (Design decision.) No job VM holds an orchestrator-wide secret (EE-060).
 - EE-210: the UI is part of `plumbline-api` (ADR-014). It uses the server HTTPS options of Section 11.8.2. Version 1 has no separate UI role ([Section 8.6](08-auth-rbac-ui.md), ADR-034). Plumbline has no separate names for the EE UI variables `MEND_RNV_HTTPS_ENABLED`, `MEND_RNV_CERT_FILE`, `MEND_RNV_KEY_FILE` and `MEND_RNV_CLIENT_CA_CERT`. Thus one name exists for each setting (r1 §4).
+- The chart mounts the Secret of the HTTPS listener with `api.secretMounts.httpsTls` or `webhook.secretMounts.httpsTls` (the keys `tls.crt`, `tls.key` and the optional `ca.crt`) at `/etc/plumbline/tls/https/` ([Section 10.9](10-operations.md); design decision, ADR-038).
 - EE-211: the documentation gives a cert-manager example instead of the EE script:
 
 ```yaml
@@ -573,8 +592,8 @@ spec:
 ```json
 {
   "baseConfig": {
-    "cert": "file:///tls/tls.crt",
-    "key": "file:///tls/tls.key",
+    "cert": "file:///etc/plumbline/tls/https/tls.crt",
+    "key": "file:///etc/plumbline/tls/https/tls.key",
     "minVersion": "TLSv1.2",
     "maxVersion": "TLSv1.3"
   }
@@ -601,7 +620,7 @@ To change the CA, do these steps in this order:
 5. Restart `depot-kv`.
 6. Remove the old CA certificate from the file and apply layer 35. Then delete the old CA.
 
-Sources: ADR-007, ADR-009, ADR-014, ADR-016, ADR-027, ADR-036; Q14; r1 EE-060, EE-178, EE-206 to EE-211, EE-235, U-45, §4; Renovate spec Sections 6.12, 7.3; I-01; Sections 5.3, 5.16, 9.2, 9.3, 12.2.5, 13.2; `renovate-ce-ee/docs/tls.md` (variables, precedence of the JSON variables, `ServerHttpsConfig`, `file://` and `base64://`, the `ca` caution); `renovate-ce-ee/docs/web-ui.md:L124-L130` (UI TLS variables); `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/_worker-pod.tpl:L199-L206`.
+Sources: ADR-038; ADR-007, ADR-009, ADR-014, ADR-016, ADR-027, ADR-036; Q14; r1 EE-060, EE-178, EE-206 to EE-211, EE-235, U-45, §4; Renovate spec Sections 6.12, 7.3; I-01; Sections 5.3, 5.16, 9.2, 9.3, 12.2.5, 13.2; `renovate-ce-ee/docs/tls.md` (variables, precedence of the JSON variables, `ServerHttpsConfig`, `file://` and `base64://`, the `ca` caution); `renovate-ce-ee/docs/web-ui.md:L124-L130` (UI TLS variables); `renovate-ce-ee/helm-charts/mend-renovate-ee/templates/_worker-pod.tpl:L199-L206`.
 
 ## 11.9 Privacy and personal data
 
@@ -612,15 +631,17 @@ Plumbline stores some personal data. The documentation of Plumbline has one page
 | GitHub logins of pull request actors, pull request titles, branch names | `pull_request`, reports | While the repository is installed (P2 §3.5) | Users with `repo:read` |
 | Commit authors and e-mail addresses in CLI debug logs | Log store | 30 days (EE-102) | Users with `repo:read` |
 | Sender logins and commit data in webhook payloads | `webhook_inbox` | 7 days (P2 §3.5) | The owner (database access only) |
-| OIDC subject, name, e-mail address, groups | `ui_session`, `audit_log` | 12 h (U-35); 365 days (P2 §3.5) | Users with the role `admin` |
+| OIDC subject, name, groups | `ui_session`, `audit_log` | 12 h (U-35); 365 days (P2 §3.5) | Users with the role `admin` |
 | GitHub tokens of UI users | `ui_session`, encrypted | Session lifetime | Only the API process |
 | Client IP addresses | Loki, from the access logs of Envoy Gateway | 30 days (Loki) | The owner |
 | Package names and versions of the fleet | Mend, only if Merge Confidence is on | Not known (Mend terms not checked, OD-4) | Mend |
 | Events | Sinks, off for coderpunch (Q17) | The sink owner decides | The sink owner |
 
+Plumbline stores no e-mail address of a UI user. It does not read the claim `email` (design decision, ADR-038).
+
 The removal of a repository deletes its package index rows (U-30). Retention deletes the other rows ([Section 10.1.3](10-operations.md)). The Merge Confidence URLs contain the datasource, the package and the two versions. They contain no repository name (`renovate/lib/util/merge-confidence/index.ts:L169-L179`; Renovate spec Section 5.12). The proxy sends no header of the job (Section 11.12.2).
 
-Sources: OD-4; Q17; r1 EE-102, U-30, U-35; P2 §3.5, §9.5; Renovate spec Section 5.12; `renovate/lib/util/merge-confidence/index.ts:L169-L179`; `terraform/layers/25-logging/loki-values.yaml:L17-L23`; `terraform/layers/25-logging/alloy-values.yaml.tftpl:L19-L64`, `:L117-L150` (the Envoy access log pipeline).
+Sources: ADR-038; OD-4; Q17; r1 EE-102, U-30, U-35; P2 §3.5, §9.5; Renovate spec Section 5.12; `renovate/lib/util/merge-confidence/index.ts:L169-L179`; `terraform/layers/25-logging/loki-values.yaml:L17-L23`; `terraform/layers/25-logging/alloy-values.yaml.tftpl:L19-L64`, `:L117-L150` (the Envoy access log pipeline).
 
 ## 11.10 Supply chain
 
@@ -656,6 +677,7 @@ gh attestation verify "oci://ghcr.io/renovatebot/renovate@sha256:<index digest>"
 2. Build tools have exact versions. No tool uses `latest`. The mogenius release uses `latest` for two tools (r4 §2.15). Plumbline does not copy that.
 3. CI compiles the UI assets with pinned tools and embeds them in the binary. The UI loads nothing from a CDN (ADR-014).
 4. The GitOps Pod policies of the cluster pin image digests for the Argo CD parts (context.md).
+5. The npm tools `typescript` (UI build) and `playwright` (browser test KT-05) have exact versions in `package.json` and a committed lockfile. CI installs them with `npm ci --ignore-scripts`. They are development tools: the binary embeds only the compiled JavaScript of the UI, and no npm package goes into an image (design decision, ADR-038).
 
 ### 11.10.3 Licenses and the AGPL notice
 
@@ -666,8 +688,9 @@ gh attestation verify "oci://ghcr.io/renovatebot/renovate@sha256:<index digest>"
 5. The job image redistributes the AGPL-3.0 CLI unchanged. It keeps the upstream license files and the label `org.opencontainers.image.licenses=AGPL-3.0-only`. The label `org.opencontainers.image.source` points to the upstream source. The Dockerfile and the wrapper source are available to each person who can pull the image. While the repository `coderpunch/plumbline` and the image are private, these persons are the members with access. The files become public when the owner makes the repository public (Q12, ADR-018, ADR-034).
 6. If Plumbline ever needs a Renovate patch, the owner publishes the patch under AGPL-3.0 (ADR-018).
 7. Plumbline contains no Mend proprietary code (ADR-001).
+8. The About page of the Web UI shows the file `LICENSE`, the file `THIRD_PARTY_NOTICES.md` and a fixed notice that the job image holds the Renovate CLI under AGPL-3.0, with a link to the upstream source of the pinned version ([Section 8.6](08-auth-rbac-ui.md); design decision, ADR-038).
 
-Sources: ADR-001, ADR-007, ADR-014, ADR-018, ADR-034; OD-1; Q11, Q12; Section 12.2.6; r3 §5.8; r4 §2.15; P2 §5.9, §9.4 (S16); P3 §9.3 (TM-12); Renovate spec Sections 5.1, 5.15; context.md; `renovate/tools/docker/Dockerfile:L86-L89`; `renovate/tools/semantic-release-plugin.ts:L88-L124`; `renovate/.github/workflows/build.yml:L1043-L1078`; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L262-L270; https://cli.github.com/manual/gh_attestation_verify (accessed 2026-11-28).
+Sources: ADR-038; ADR-001, ADR-007, ADR-014, ADR-018, ADR-034; OD-1; Q11, Q12; Section 12.2.6; r3 §5.8; r4 §2.15; P2 §5.9, §9.4 (S16); P3 §9.3 (TM-12); Renovate spec Sections 5.1, 5.15; context.md; `renovate/tools/docker/Dockerfile:L86-L89`; `renovate/tools/semantic-release-plugin.ts:L88-L124`; `renovate/.github/workflows/build.yml:L1043-L1078`; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L262-L270; https://cli.github.com/manual/gh_attestation_verify (accessed 2026-11-28).
 
 ## 11.11 Depot poisoning and tenant isolation
 

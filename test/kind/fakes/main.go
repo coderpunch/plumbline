@@ -1,5 +1,6 @@
-// Command fakes serves the two outside services of the kind tests of
-// Spec 13.2 (KT-01, KT-03, KT-04, KT-07) inside the cluster. Test only; it is
+// Command fakes serves the outside services of the kind tests of Spec 13.2
+// (KT-01, KT-03, KT-04, KT-07 and, from M4, KT-05 and ST-06) inside the
+// cluster. Test only; it is
 // not part of a release image.
 //
 //  1. The fake GitHub API of internal/testfake/github. That package has no
@@ -17,6 +18,11 @@
 // Besides the GitHub routes, the first listener serves read-only views of the
 // records under /_fake/ for the tests: mints, revoked, requests and
 // token?value=<token>.
+//
+// M4 (KT-05, ST-06): ui.go adds three more TLS listeners with the
+// certificate of -ui-cert: the test OIDC provider, the OAuth web flow of the
+// fake GitHub (platform.webUrl) and the fake gateway in front of the release
+// plumbline-gw, and their control views under /_fake/ of the first listener.
 //
 // SP-16 needs a repository that App Sync adds later. The fake of
 // internal/testfake/github has a fixed set of repositories. Thus the flag
@@ -48,6 +54,7 @@ import (
 	"time"
 
 	fake "github.com/coderpunch/plumbline/internal/testfake/github"
+	oidcfake "github.com/coderpunch/plumbline/internal/testfake/oidc"
 )
 
 // tb is the testing.TB that fake.New needs outside a Go test. The embedded
@@ -70,6 +77,20 @@ func main() {
 	regAddr := flag.String("registry-addr", ":9443", "listen address of the registry")
 	regDir := flag.String("registry-dir", "/etc/fakes/registry", "directory with the registry objects, one file per sha256 hex digest")
 	hiddenList := flag.String("hidden", "", "comma-separated repositories (owner/name) that the installations do not have until POST /_fake/reveal")
+	uiCert := flag.String("ui-cert", "/etc/fakes/ui-tls/tls.crt", "TLS certificate of the OIDC, OAuth and gateway listeners")
+	uiKey := flag.String("ui-key", "/etc/fakes/ui-tls/tls.key", "TLS key of the OIDC, OAuth and gateway listeners")
+	oidcAddr := flag.String("oidc-addr", ":8444", "listen address of the test OIDC provider")
+	oidcIssuer := flag.String("oidc-issuer", "https://fake-oidc.kt-infra.svc:38444/realms/kt", "issuer URL of the test OIDC provider")
+	oidcClientID := flag.String("oidc-client-id", "plumbline", "client ID of the test OIDC provider")
+	oidcSecretFile := flag.String("oidc-client-secret-file", "/etc/fakes/ui/oidc-client-secret", "client secret of the test OIDC provider")
+	oauthAddr := flag.String("oauth-addr", ":8445", "listen address of the GitHub OAuth web flow (platform.webUrl)")
+	oauthClientID := flag.String("oauth-client-id", "Iv1.kt-ui-client", "client ID of the GitHub OAuth web flow")
+	oauthSecretFile := flag.String("oauth-client-secret-file", "/etc/fakes/ui/github-client-secret", "client secret of the GitHub OAuth web flow")
+	oauthExpiresIn := flag.Duration("oauth-expires-in", 8*time.Hour, "lifetime of a GitHub user token (0: no expiry)")
+	gwAddr := flag.String("gateway-addr", ":8446", "listen address of the fake gateway")
+	gwPublic := flag.String("gateway-public-url", "https://fake-gateway.kt-infra.svc:38446", "origin of the fake gateway for the browser")
+	gwUpstream := flag.String("gateway-upstream", "http://plumbline-api.plumbline-gw.svc:8080", "the api role behind the fake gateway")
+	gwHeader := flag.String("gateway-header", "X-Oidc-Id-Token", "the ID token header (ui.gateway.idTokenHeader)")
 	flag.Parse()
 
 	var cfg fake.Config
@@ -109,7 +130,30 @@ func main() {
 	mux.HandleFunc("GET /_fake/hidden", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, h.list()) })
 	mux.Handle("/", h.wrap(s.Config.Handler))
 
-	errc := make(chan error, 2)
+	// M4: the UI fakes (ui.go).
+	oidcSecret, err := readSecret(*oidcSecretFile)
+	if err != nil {
+		log.Fatalf("reading %s: %v", *oidcSecretFile, err)
+	}
+	oauthSecret, err := readSecret(*oauthSecretFile)
+	if err != nil {
+		log.Fatalf("reading %s: %v", *oauthSecretFile, err)
+	}
+	idp, err := oidcfake.New(oidcfake.Config{Issuer: *oidcIssuer, ClientID: *oidcClientID, ClientSecret: oidcSecret,
+		// Plumbline sends a PKCE challenge in the mode oidc (Spec 8.5); so
+		// does the fake gateway.
+		RequirePKCE: true})
+	if err != nil {
+		log.Fatal(err)
+	}
+	oauth := s.NewOAuth(fake.OAuthConfig{ClientID: *oauthClientID, ClientSecret: oauthSecret, ExpiresIn: *oauthExpiresIn})
+	gw, err := newGateway(idp, *gwPublic, *gwUpstream, *gwHeader)
+	if err != nil {
+		log.Fatal(err)
+	}
+	uiAdmin(mux, idp, oauth, gw)
+
+	errc := make(chan error, 5)
 	go func() {
 		srv := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 		log.Printf("fake GitHub App %d (%s) on %s", s.AppID(), s.BotLogin(), *addr)
@@ -120,7 +164,35 @@ func main() {
 		log.Printf("registry objects of %s on %s", *regDir, *regAddr)
 		errc <- srv.ListenAndServeTLS(*certFile, *tlsKeyFile)
 	}()
+	for _, l := range []struct {
+		name, addr string
+		h          http.Handler
+	}{
+		{"test OIDC provider " + *oidcIssuer, *oidcAddr, idp},
+		{"GitHub OAuth web flow", *oauthAddr, oauth},
+		{"fake gateway " + *gwPublic + " -> " + *gwUpstream, *gwAddr, gw},
+	} {
+		go func() {
+			srv := &http.Server{Addr: l.addr, Handler: l.h, ReadHeaderTimeout: 10 * time.Second}
+			log.Printf("%s on %s", l.name, l.addr)
+			errc <- srv.ListenAndServeTLS(*uiCert, *uiKey)
+		}()
+	}
 	log.Fatal(<-errc)
+}
+
+// readSecret reads a secret file without the line end. It never logs the
+// value.
+func readSecret(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	v := strings.TrimSpace(string(b))
+	if v == "" {
+		return "", errors.New("the file is empty")
+	}
+	return v, nil
 }
 
 // hider hides the repositories of -hidden from the GitHub routes until a

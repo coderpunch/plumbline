@@ -1,0 +1,20 @@
+{{define "main"}}<h1>Sessions</h1>
+<table data-testid="sessions-table">
+<thead><tr><th>Subject</th><th>Name</th><th>Mode</th><th>Created</th><th>Last seen</th><th>Ends</th><th>Actions</th></tr></thead>
+<tbody>
+{{range .Data.Rows}}<tr data-testid="session-row">
+<td><code>{{.Subject}}</code></td>
+<td>{{.Name}}</td>
+<td>{{.Mode}}</td>
+<td><time datetime="{{utc .CreatedAt}}">{{utc .CreatedAt}}</time></td>
+<td><time datetime="{{utc .LastSeenAt}}">{{utc .LastSeenAt}}</time></td>
+<td><time datetime="{{utc .ExpiresAt}}">{{utc .ExpiresAt}}</time></td>
+<td><form class="inline" method="post" action="{{.DeletePath}}" data-testid="session-delete-form">
+<input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
+<button type="submit" class="danger">Delete</button>
+</form></td>
+</tr>
+{{else}}<tr><td colspan="7" class="muted" data-testid="empty">No session.</td></tr>
+{{end}}</tbody>
+</table>
+<p class="pager" data-testid="pager">{{with .Data.Pager.First}}<a href="{{.}}" data-testid="page-first">First</a>{{end}}{{with .Data.Pager.Next}}<a href="{{.}}" data-testid="page-next">Next</a>{{end}}</p>{{end}}

@@ -19,4 +19,8 @@
 // Automated (M3, Spec 13.4.5): ET-08, ET-09 and SP-13. Owner procedures
 // (M3): the judgment and the CLI-update step of ET-08, and the SP-13 record
 // for an organization without an internal repository.
+//
+// Automated (M4, Spec 13.4.6): ET-10 (et10_parse_test.go has no build tag
+// and tests its parsers in each run) and ST-03 with the UI route. Owner
+// procedure (M4): the ET-10 fallback in a browser.
 package cluster

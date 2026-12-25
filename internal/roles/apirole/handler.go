@@ -14,12 +14,14 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/apikey"
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/livelog"
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/queue"
 	"github.com/coderpunch/plumbline/internal/rbac"
 	"github.com/coderpunch/plumbline/internal/restapi"
 	"github.com/coderpunch/plumbline/internal/restapi/auth"
 	"github.com/coderpunch/plumbline/internal/server"
+	"github.com/coderpunch/plumbline/internal/uiauth"
 )
 
 // APIOptions are the inputs of the handler of port 8080 (Spec 7.3, Spec
@@ -60,21 +62,46 @@ type APIOptions struct {
 	// KnownDomains are the trust domains of the depot-kv purge; nil: the
 	// domains of the configuration.
 	KnownDomains map[string]struct{}
-	Log          *slog.Logger
-	Version      string
-	Revision     string
-	BootTime     time.Time
-	Now          func() time.Time // nil: time.Now
+	// LiveLog is the live log Streamer of the replica (Spec 7.4); nil: a
+	// new Streamer on Pool. The REST stream and the UI stream share it, so
+	// the cap of Spec 10.2.3 counts both.
+	LiveLog  *livelog.Streamer
+	Log      *slog.Logger
+	Version  string
+	Revision string
+	BootTime time.Time
+	Now      func() time.Time // nil: time.Now
 }
 
 // API is the handler of port 8080 with the parts that the role shares with
 // the job API and the task runner.
 type API struct {
+	// Handler serves the REST paths and, with a sign-in mode, the UI paths
+	// /ui and /oauth (Spec 8.7 "Order of the UI checks").
 	Handler http.Handler
 	Stores  *logstore.Stores
 	Reader  *logstore.Reader
 	Keys    *apikey.Store
 	GitHub  *rbac.GitHub
+	// Service is the service layer of the REST handler and the UI (Spec
+	// 8.1, ADR-014).
+	Service *restapi.Service
+	// LiveLog is the live log Streamer of the REST stream and the UI
+	// stream; the role stops it at the start of the drain (Spec 10.1).
+	LiveLog *livelog.Streamer
+	// UIAuth is the UI authentication (Spec 8.5); nil without a sign-in
+	// mode.
+	UIAuth *uiauth.Service
+	warm   []func(context.Context)
+}
+
+// WarmUI starts the background discovery of the issuers of the modes oidc
+// and gateway (Spec 8.5: "a background try at the start"). It never
+// changes the readiness of the role (Spec 7.10).
+func (a *API) WarmUI(ctx context.Context) {
+	for _, w := range a.warm {
+		w(ctx)
+	}
 }
 
 // BuildAPI builds the handler of port 8080 as plumbline-api serves it:
@@ -98,7 +125,7 @@ func BuildAPI(o APIOptions) (*API, error) {
 	}
 	transport := o.Transport
 	if transport == nil {
-		wrap, err := server.ReloadingTransport(cfg.Process.ClientHTTPS)
+		wrap, err := server.ReloadingTransport(cfg.Process.ClientHTTPS, log)
 		if err != nil {
 			return nil, err
 		}
@@ -119,7 +146,7 @@ func BuildAPI(o APIOptions) (*API, error) {
 
 	client := o.HTTPClient
 	if client == nil {
-		if client, err = server.HTTPClient(cfg.Process.ClientHTTPS); err != nil {
+		if client, err = server.HTTPClient(cfg.Process.ClientHTTPS, log); err != nil {
 			return nil, err
 		}
 	}
@@ -153,14 +180,35 @@ func BuildAPI(o APIOptions) (*API, error) {
 	// younger than the rbac lifetime (Spec 8.4 "Caches"): the allowlist
 	// works with or without rbac.enabled (Spec 8.2 systemApiAllowedUser).
 	authz := gh.Authorizer(auth.StaticAuthorizer{})
+	live := o.LiveLog
+	if live == nil {
+		live = livelog.New(livelog.Options{DB: o.Pool, Now: now, Log: log.With("component", "livelog")})
+	}
+	chain := &auth.Chain{Secret: secret, Keys: keys, Platform: gh, RBAC: cfg.RBAC}
 	ropts := restapi.Options{
 		Pool: o.Pool, Queue: queue.New(o.Pool, nil), Tasks: queue.NewTasks(o.Pool, nil), Logs: reader, Config: cfg,
 		Metrics: o.Metrics, Log: log.With("component", "restapi"), Version: o.Version, Revision: o.Revision,
 		BootTime: o.BootTime, Depot: o.Depot, KnownDomains: o.KnownDomains,
-		Authenticator: &auth.Chain{Secret: secret, Keys: keys, Platform: gh, RBAC: cfg.RBAC},
-		Authorizer:    authz, Keys: keys,
+		Authenticator: chain, Authorizer: authz, Keys: keys, LiveLog: live,
+		// Design choice: no Now. The handler uses its clock for the auth
+		// deadline and the write deadline of the connection, both wall time.
 	}
-	return &API{Handler: restapi.New(ropts), Stores: stores, Reader: reader, Keys: keys, GitHub: gh}, nil
+	rest := restapi.NewHandler(ropts)
+	a := &API{Stores: stores, Reader: reader, Keys: keys, GitHub: gh, Service: rest.Service(), LiveLog: live}
+	u, err := buildUI(uiParts{o: o, log: log, now: now, client: client, gh: gh, authz: authz, rest: rest,
+		reader: reader, live: live})
+	if err != nil {
+		return nil, err
+	}
+	var uiHandler http.Handler
+	if u != nil {
+		// Spec 8.1: one Authenticator; the UI half reads only the
+		// session cookie or the Gateway header.
+		chain.UI = u.auth
+		a.UIAuth, a.warm, uiHandler = u.auth, u.warm, u.handler
+	}
+	a.Handler = dispatch(rest, uiHandler)
+	return a, nil
 }
 
 // CheckS3 is the start check of the s3 log store (Spec 3.5.2, Design

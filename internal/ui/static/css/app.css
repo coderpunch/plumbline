@@ -1,0 +1,271 @@
+/* The style sheet of the Plumbline Web UI (Spec 8.6). CSS custom properties
+   hold the colors of the two themes (Spec 8.6 "Dark and light mode",
+   EE-189): the light theme by default, the dark theme for
+   prefers-color-scheme: dark unless the page has data-theme="light", and
+   for data-theme="dark". theme-init.js sets data-theme before the first
+   paint. The UI has no inline style (Spec 8.7). */
+
+:root {
+  color-scheme: light;
+  --bg: #ffffff;
+  --bg-alt: #f4f6f8;
+  --fg: #1b1f24;
+  --fg-muted: #57606a;
+  --border: #d0d7de;
+  --link: #0a58ca;
+  --accent: #1f6feb;
+  --accent-fg: #ffffff;
+  --ok: #1a7f37;
+  --warn: #9a6700;
+  --error: #cf222e;
+  --code-bg: #f6f8fa;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0d1117;
+  --bg-alt: #161b22;
+  --fg: #e6edf3;
+  --fg-muted: #9198a1;
+  --border: #30363d;
+  --link: #58a6ff;
+  --accent: #2f81f7;
+  --accent-fg: #ffffff;
+  --ok: #3fb950;
+  --warn: #d29922;
+  --error: #f85149;
+  --code-bg: #161b22;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0d1117;
+    --bg-alt: #161b22;
+    --fg: #e6edf3;
+    --fg-muted: #9198a1;
+    --border: #30363d;
+    --link: #58a6ff;
+    --accent: #2f81f7;
+    --accent-fg: #ffffff;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --error: #f85149;
+    --code-bg: #161b22;
+  }
+}
+
+[hidden] { display: none !important; }
+
+* { box-sizing: border-box; }
+
+html, body { margin: 0; padding: 0; }
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+a { color: var(--link); }
+
+header.site {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.5rem 1.5rem;
+  background: var(--bg-alt);
+  border-bottom: 1px solid var(--border);
+}
+
+header.site .brand {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 600;
+  color: var(--fg);
+  text-decoration: none;
+}
+
+header.site .brand img { width: 24px; height: 24px; }
+
+nav.main ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+nav.main a { text-decoration: none; }
+nav.main a[aria-current="page"] { font-weight: 600; text-decoration: underline; }
+
+header.site .tools {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+main {
+  flex: 1;
+  width: 100%;
+  max-width: 80rem;
+  margin: 0 auto;
+  padding: 1rem 1.5rem 2rem;
+}
+
+footer.site {
+  padding: 0.75rem 1.5rem;
+  border-top: 1px solid var(--border);
+  color: var(--fg-muted);
+  font-size: 0.875rem;
+}
+
+h1 { font-size: 1.5rem; margin: 0.5rem 0 1rem; }
+h2 { font-size: 1.2rem; margin: 1.5rem 0 0.75rem; }
+
+.muted { color: var(--fg-muted); }
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.5rem 0 1rem;
+}
+
+th, td {
+  text-align: left;
+  vertical-align: top;
+  padding: 0.4rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+}
+
+th { background: var(--bg-alt); font-weight: 600; }
+
+dl.fields { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; }
+dl.fields dt { font-weight: 600; }
+dl.fields dd { margin: 0; }
+
+form.inline { display: inline; }
+
+button, input, select, textarea { font: inherit; color: inherit; }
+
+input, select, textarea {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.25rem 0.5rem;
+}
+
+button, .button {
+  display: inline-block;
+  background: var(--accent);
+  color: var(--accent-fg);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  padding: 0.3rem 0.8rem;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+button.secondary, .button.secondary {
+  background: transparent;
+  color: var(--fg);
+  border-color: var(--border);
+}
+
+button.danger { background: var(--error); border-color: var(--error); }
+
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.flash {
+  border: 1px solid var(--ok);
+  border-left-width: 4px;
+  padding: 0.5rem 0.75rem;
+  margin: 0 0 1rem;
+}
+
+.error-box {
+  border: 1px solid var(--error);
+  border-left-width: 4px;
+  padding: 0.5rem 0.75rem;
+  margin: 0 0 1rem;
+}
+
+.badge {
+  display: inline-block;
+  padding: 0 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 0.8rem;
+}
+
+.status-ok, .status-success { color: var(--ok); }
+.status-warn, .status-pending, .status-running { color: var(--warn); }
+.status-error, .status-failed { color: var(--error); }
+
+.pager { display: flex; gap: 1rem; margin: 0.5rem 0 1rem; }
+
+.avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  vertical-align: middle;
+}
+
+.initials {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: 0.65rem;
+  vertical-align: middle;
+}
+
+.sign-in { max-width: 28rem; margin: 3rem auto; text-align: center; }
+.sign-in ul { list-style: none; padding: 0; display: grid; gap: 0.75rem; }
+
+code, pre, .log {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85rem;
+}
+
+pre {
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.75rem;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+pre.notice { max-height: 24rem; overflow-y: auto; }
+
+.log {
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.5rem;
+  overflow-x: auto;
+}
+
+.log-line { white-space: pre-wrap; word-break: break-word; }
+.log-line details summary { cursor: pointer; }
+.lvl-trace, .lvl-debug { color: var(--fg-muted); }
+.lvl-warn { color: var(--warn); }
+.lvl-error, .lvl-fatal { color: var(--error); }
+.lvl-info { color: var(--fg); }
+.tok-key { color: var(--accent); }
+.tok-string { color: var(--ok); }
+.tok-number, .tok-literal { color: var(--warn); }
+.tok-punct { color: var(--fg-muted); }

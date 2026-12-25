@@ -26,7 +26,10 @@ type dbHarness struct {
 	pg  *queue.PG
 }
 
-func newDBHarness(t *testing.T) (*dbHarness, *queue.Claimed) {
+// newDBHarness claims one job. With run, the controller runs first: the
+// claim comes after the first adoption, which ends a claimed row without a
+// Pod that is not inside Start (Spec 5.10.6).
+func newDBHarness(t *testing.T, run bool) (*dbHarness, *queue.Claimed) {
 	t.Helper()
 	env := queuetest.New(t) // skips without the tag integration or a database URL
 	ctrl := env.Pool(dbtest.RoleController)
@@ -39,6 +42,9 @@ func newDBHarness(t *testing.T) (*dbHarness, *queue.Claimed) {
 		o.Queue, o.Facts, o.Resume = pg, pg, PoolResume(ctrl)
 	})
 	h.f = f
+	if run {
+		h.run()
+	}
 	if _, err := queue.New(api, nil).Enqueue(context.Background(), nil, queue.EnqueueRequest{
 		RepoID: repo, Reason: string(model.ReasonMainCommit), Priority: 40,
 	}); err != nil {
@@ -56,8 +62,7 @@ func newDBHarness(t *testing.T) (*dbHarness, *queue.Claimed) {
 // last_alive, finishing, the ingest wait on the task table and the history
 // row with the revoked job API token.
 func TestDBJobLifecycle(t *testing.T) {
-	h, cl := newDBHarness(t)
-	h.run()
+	h, cl := newDBHarness(t, true)
 	w := h.logs.pipe(podName(cl.JobID))
 	if res := h.start(cl); res != dispatch.StartOK {
 		t.Fatalf("Start = %v", res)
@@ -106,7 +111,7 @@ VALUES ('api', 'internal', 'ingest', 'parent-task', 'ingest:' || $1::text)`, cl.
 // TestDBStaleEpoch (Spec 5.10.5, ADR-005): after another holder took the
 // lease, a start with the old fence writes nothing and creates no object.
 func TestDBStaleEpoch(t *testing.T) {
-	h, cl := newDBHarness(t)
+	h, cl := newDBHarness(t, false)
 	h.env.ExpireLease(leader.LeaseController)
 	ctrl := h.env.Pool(dbtest.RoleController)
 	h.env.Lease(ctrl, leader.LeaseController)
@@ -132,7 +137,7 @@ func TestDBStaleEpoch(t *testing.T) {
 // again with the attempts of before the claim and no job_attempt row, not a
 // claimed row that the next adoption ends with infra-failure.
 func TestDBStartContextEnds(t *testing.T) {
-	h, cl := newDBHarness(t)
+	h, cl := newDBHarness(t, false)
 	var before int64
 	h.env.Scan(`SELECT attempts - 1 FROM plumbline.job WHERE id = $1`, []any{cl.JobID}, &before)
 	ctx, cancel := context.WithCancel(context.Background())

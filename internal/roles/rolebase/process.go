@@ -42,6 +42,11 @@ const (
 	CertExpiryEvery = time.Minute
 )
 
+// EndpointClient is the endpoint label of the client certificate of the
+// client HTTPS options in plumbline_tls_certificate_expiry_timestamp_seconds
+// (Spec 10.4.2).
+const EndpointClient = "client"
+
 // Process is one running role: the metrics of all roles, the probes, the
 // listeners and the database pool.
 type Process struct {
@@ -101,6 +106,17 @@ func Start(d *Deps, role config.Role, requiredSchema int) (*Process, error) {
 	}
 	p.Group.WithProbes(p.Probes)
 	p.bg, p.stop = context.WithCancel(context.Background())
+	// Spec 10.4.2: "client is the client certificate of the client HTTPS
+	// options". Each role has outbound HTTPS (Spec 11.8.3); a certificate
+	// that does not load stops the start.
+	client, err := server.ClientCertSource(d.Config.Process.ClientHTTPS)
+	if err != nil {
+		p.stop()
+		return nil, fmt.Errorf("the client HTTPS configuration: %w", err)
+	}
+	if client != nil {
+		p.WatchCert(EndpointClient, client)
+	}
 	d.Log.Info("starting", "config_file", d.Config.Process.ConfigFile, "config_sha256", d.ConfigSHA256,
 		"secret_files", SecretPaths(d.Config, role), "dev_mode", d.Config.Process.DevMode)
 	if d.Config.Process.DevMode {
@@ -177,8 +193,12 @@ func (p *Process) ListenMetrics(withProbes bool) error {
 }
 
 // HTTPS returns the TLS of the optional HTTPS listener of the webhook and api
-// roles (Spec 11.8.2), or nil without an HTTPS configuration. It reports the
-// certificates in plumbline_tls_certificate_expiry_timestamp_seconds.
+// roles (Spec 11.8.2), or nil without an HTTPS configuration. A certificate
+// that does not load is an error that stops the start and names the file
+// (Spec 11.8.2). It reports the certificates in
+// plumbline_tls_certificate_expiry_timestamp_seconds with the endpoints
+// https, https-1, ... in the order of Spec 10.4.2 (baseConfig, then
+// SNIConfig in the byte order of the names; server.ServerHTTPS keeps it).
 func (p *Process) HTTPS() (*tls.Config, error) {
 	c := p.Deps.Config.Process.ServerHTTPS
 	if c == nil {
@@ -188,6 +208,9 @@ func (p *Process) HTTPS() (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A client CA file that does not load later is logged as a certificate
+	// file is (Spec 11.8.2).
+	h.LogReloadErrors(p.Deps.Log)
 	for i, src := range h.Sources {
 		endpoint := server.ListenerHTTPS
 		if i > 0 {
@@ -221,8 +244,11 @@ func (p *Process) ListenPublic(h http.Handler, route server.RouteFunc) error {
 }
 
 // WatchCert keeps plumbline_tls_certificate_expiry_timestamp_seconds of
-// endpoint up to date (Spec 10.4.2, Spec 11.8.5 rule 5).
+// endpoint up to date (Spec 10.4.2, Spec 11.8.5 rule 5). The source logs a
+// failed reload with the role logger while it keeps the last good
+// certificate (Spec 11.8.2).
 func (p *Process) WatchCert(endpoint string, src *server.CertSource) {
+	src.LogReloadErrors(p.Deps.Log)
 	set := func() {
 		if t := src.NotAfter(); !t.IsZero() {
 			p.Common.TLSCertExpiry.WithLabelValues(endpoint).Set(float64(t.Unix()))

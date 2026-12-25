@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -174,23 +175,40 @@ func (h *Handler) getJobDetail(c *call) error {
 	if err != nil {
 		return err
 	}
+	d, err := h.jobDetail(c, id, "")
+	if err != nil {
+		return err
+	}
+	h.writeJSON(c, http.StatusOK, d)
+	return nil
+}
+
+// jobDetailScopes are the scopes of getJobDetail on the repository of the
+// job (Spec 8.4).
+var jobDetailScopes = []auth.Scope{auth.ScopeRepoRead, auth.ScopeOrgWrite}
+
+// jobDetail reads the job detail of id and authorizes it on the repository
+// of the job: the core of getJobDetail and of the Job log screen (Spec 8.6;
+// M4 Q-1). orgRepo "" accepts the job of any repository; else a job of
+// another repository is job-not-found, as for the log of the repository
+// (EE-132). podName and nodeName are null for a caller without system.
+func (h *Handler) jobDetail(c *call, id uuid.UUID, orgRepo string) (*JobDetail, error) {
 	ctx := c.ctx()
 	var d *JobDetail
-	err = h.readTx(ctx, func(tx pgx.Tx) error {
+	err := h.readTx(ctx, func(tx pgx.Tx) error {
 		var err error
 		d, err = readJobDetail(ctx, tx, id)
 		return err
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if d == nil {
-		return errJobNotFound()
+	if d == nil || (orgRepo != "" && !strings.EqualFold(d.Repository, orgRepo)) {
+		return nil, errJobNotFound()
 	}
 	org, repo := splitOrgRepoName(d.Repository)
-	if err := h.authorize(c, auth.Requirement{AnyOf: []auth.Scope{auth.ScopeRepoRead, auth.ScopeOrgWrite},
-		Org: org, Repo: repo}); err != nil {
-		return err
+	if err := h.authorize(c, auth.Requirement{AnyOf: jobDetailScopes, Org: org, Repo: repo}); err != nil {
+		return nil, err
 	}
 	if !c.p.System {
 		d.PodName, d.NodeName = nil, nil
@@ -198,8 +216,7 @@ func (h *Handler) getJobDetail(c *call) error {
 			d.AttemptList[i].PodName, d.AttemptList[i].NodeName = nil, nil
 		}
 	}
-	h.writeJSON(c, http.StatusOK, d)
-	return nil
+	return d, nil
 }
 
 // readJobDetail reads the job row of an active job or the history row of
@@ -404,45 +421,64 @@ func (h *Handler) cancelJob(c *call) error {
 	if err != nil {
 		return err
 	}
+	res, err := h.cancel(c, id, "")
+	if err != nil {
+		return err
+	}
+	status := http.StatusAccepted
+	if res.State == CancelStateCancelled {
+		status = http.StatusOK
+	}
+	h.writeJSON(c, status, res)
+	return nil
+}
+
+// cancelJobScopes are the scopes of cancelJob on the repository of the job
+// (Spec 8.4).
+var cancelJobScopes = []auth.Scope{auth.ScopeRepoWrite, auth.ScopeOrgWrite}
+
+// cancel runs the cancel of Spec 7.4 for the job id: the core of cancelJob
+// and of the Cancel action of the UI (Spec 8.6; M4 Q-1). orgRepo "" accepts
+// the job of any repository; else a job of another repository is
+// job-not-found (EE-132). The state of the answer is cancelled (200) or
+// cancel-requested (202).
+func (h *Handler) cancel(c *call, id uuid.UUID, orgRepo string) (CancelResponse, error) {
 	ctx := c.ctx()
 	for range cancelRounds {
 		var state, repoName string
 		err := h.pool.QueryRow(ctx, cancelStateSQL, id).Scan(&state, &repoName)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return errJobNotFound()
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && orgRepo != "" && !strings.EqualFold(repoName, orgRepo)) {
+			return CancelResponse{}, errJobNotFound()
 		}
 		if err != nil {
-			return err
+			return CancelResponse{}, err
 		}
 		org, repo := splitOrgRepoName(repoName)
-		if err := h.authorize(c, auth.Requirement{AnyOf: []auth.Scope{auth.ScopeRepoWrite, auth.ScopeOrgWrite},
-			Org: org, Repo: repo}); err != nil {
-			return err
+		if err := h.authorize(c, auth.Requirement{AnyOf: cancelJobScopes, Org: org, Repo: repo}); err != nil {
+			return CancelResponse{}, err
 		}
 		switch {
 		case state == JobStateFinished:
-			return apierr.New(apierr.CodeJobFinished, "the job has ended")
+			return CancelResponse{}, apierr.New(apierr.CodeJobFinished, "the job has ended")
 		case state == string(model.JobPending):
 			ok, err := h.queue.CancelPending(ctx, id, c.p.Subject)
 			if err != nil {
-				return err
+				return CancelResponse{}, err
 			}
 			if !ok {
 				continue // claimed or ended since the read
 			}
-			h.writeJSON(c, http.StatusOK, CancelResponse{JobID: id.String(), State: CancelStateCancelled})
-			return nil
+			return CancelResponse{JobID: id.String(), State: CancelStateCancelled}, nil
 		default:
 			err := h.queue.RequestCancel(ctx, id, c.p.Subject)
 			if errors.Is(err, queue.ErrNoJobRow) {
 				continue // finalized since the read: the next read gives 409 (Spec 7.4)
 			}
 			if err != nil {
-				return err
+				return CancelResponse{}, err
 			}
-			h.writeJSON(c, http.StatusAccepted, CancelResponse{JobID: id.String(), State: CancelStateRequested})
-			return nil
+			return CancelResponse{JobID: id.String(), State: CancelStateRequested}, nil
 		}
 	}
-	return errors.New("restapi: the job changed its state in each round of the cancel")
+	return CancelResponse{}, errors.New("restapi: the job changed its state in each round of the cancel")
 }

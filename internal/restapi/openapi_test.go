@@ -157,9 +157,35 @@ func TestOpenAPIDocumentsRBACUnavailable(t *testing.T) {
 		}
 		op := doc.Paths[rt.template][strings.ToLower(rt.method)]
 		r, _ := op.Responses["503"].(map[string]any)
-		if ref, _ := r["$ref"].(string); ref != "#/components/responses/RBACUnavailable" {
-			t.Errorf("%s (%s): 503 is %v, want RBACUnavailable", rt.op, rt.template, op.Responses["503"])
+		want := "#/components/responses/RBACUnavailable"
+		if rt.op == opStreamJobLog {
+			// Spec 7.4 (M4 Q-51): the stream also answers 503
+			// too-many-streams; its response names both codes.
+			want = "#/components/responses/StreamUnavailable"
 		}
+		if ref, _ := r["$ref"].(string); ref != want {
+			t.Errorf("%s (%s): 503 is %v, want %s", rt.op, rt.template, op.Responses["503"], want)
+		}
+	}
+	b, err := os.ReadFile(contractFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw struct {
+		Components struct {
+			Responses map[string]struct {
+				Description string         `json:"description"`
+				Headers     map[string]any `json:"headers"`
+			} `json:"responses"`
+		} `json:"components"`
+	}
+	if err := yaml.Unmarshal(b, &raw); err != nil {
+		t.Fatal(err)
+	}
+	su := raw.Components.Responses["StreamUnavailable"]
+	if !strings.Contains(su.Description, "rbac-unavailable") || !strings.Contains(su.Description, "too-many-streams") ||
+		su.Headers["Retry-After"] == nil {
+		t.Errorf("StreamUnavailable = %+v", su)
 	}
 }
 
@@ -195,7 +221,67 @@ func TestExtensionIdentityUnavailable(t *testing.T) {
 		}
 		n++
 	}
-	if n != 13 {
-		t.Fatalf("%d extension operations with authentication, want 13 (Spec 7.4: 14 operations at M3)", n)
+	if n != 14 {
+		t.Fatalf("%d extension operations with authentication, want 14 (Spec 7.4: 15 operations at M4)", n)
+	}
+}
+
+// Spec 7.4 (M4 Q-41, Q-42, Q-44): the stream route matches
+// /plumbline/v1/jobs/{jobId}/log/stream only, the job detail and the cancel
+// keep their paths, and the contract file documents the header
+// Last-Event-ID with the form <digits>:<digits> and text/event-stream.
+func TestStreamJobLogRoute(t *testing.T) {
+	for _, tc := range []struct {
+		path, op string
+	}{
+		{"/plumbline/v1/jobs/abc/log/stream", opStreamJobLog},
+		{"/plumbline/v1/jobs/abc/cancel", ""},
+		{"/plumbline/v1/jobs/abc", opJobDetail},
+		{"/plumbline/v1/jobs/abc/log", ""},
+		{"/plumbline/v1/jobs//log/stream", ""},
+		{"/plumbline/v1/jobs/abc/log/stream/x", ""},
+		{"/plumbline/v1/jobs/abc/stream", ""},
+	} {
+		rt, params, _ := find(tc.path, http.MethodGet)
+		got := ""
+		if rt != nil {
+			got = rt.op
+		}
+		if got != tc.op || (rt != nil && (len(params) != 1 || params[0] != "abc")) {
+			t.Errorf("GET %s: route %q params %v, want %q", tc.path, got, params, tc.op)
+		}
+	}
+	if rt, _, _ := find("/plumbline/v1/jobs/abc/cancel", http.MethodPost); rt == nil || rt.op != opCancelJob {
+		t.Fatal("POST cancel lost its route")
+	}
+	rt, _, _ := find("/plumbline/v1/jobs/abc/log/stream", http.MethodHead)
+	if rt == nil || rt.op != opStreamJobLog || !rt.stream || rt.system || !rt.ext || rt.gate != gateExtension {
+		t.Fatalf("stream route = %+v", rt)
+	}
+	b, err := os.ReadFile(contractFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"version: 1.3.0", "name: Last-Event-ID", "pattern: '^[0-9]+:[0-9]+$'", "text/event-stream:"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("api/plumbline-v1.yaml has no %q", want)
+		}
+	}
+}
+
+// M4 plan Section 2.9: without Options.LiveLog the stream route answers
+// 500 internal (a wiring error) after the authentication.
+func TestStreamJobLogWithoutLiveLog(t *testing.T) {
+	o := testOptions(nil, testConfig("strict"))
+	o.Authenticator = fakeAuthn{}
+	o.Authorizer = &fakeAuthz{}
+	h := New(o)
+	const path = "/plumbline/v1/jobs/0d9c6b8e-0000-4000-8000-000000000000/log/stream"
+	if w := do(h, http.MethodGet, path, "", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("no credential: %d", w.Code)
+	}
+	w := do(h, http.MethodGet, path, "", "key")
+	if b := decode[errBody](t, w); w.Code != http.StatusInternalServerError || b.PlumblineCode != "internal" {
+		t.Fatalf("without LiveLog: %d %+v", w.Code, b)
 	}
 }

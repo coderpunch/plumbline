@@ -39,6 +39,20 @@ python3 tools/spec_check.py
 [docs/specification/README.md](docs/specification/README.md) gives the
 conventions and the ID schemes.
 
+## Web UI modules
+
+The TypeScript modules of the Web UI are in `web/ui`. The repository also
+holds their compiled output in `internal/ui/static/js`. After a change to a
+module, compile the modules and commit the output:
+
+```bash
+npm ci --ignore-scripts --prefix web/ui && npm run --prefix web/ui build
+```
+
+The CI job `ui` compiles the modules again. It fails when
+`git diff --exit-code -- internal/ui/static/js` finds a difference, or when
+that directory has an untracked file.
+
 ## Branches and pull requests
 
 1. Make a branch from `main`. Name it `<topic>/<short-name>`, for example

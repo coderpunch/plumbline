@@ -111,51 +111,11 @@ func (h *Handler) getOrgRepos(c *call) error {
 	if err != nil {
 		return err
 	}
-	ctx := c.ctx()
-	org, err := lookupOrg(ctx, h.pool, name)
+	rows, err := h.orgRepoRows(c, name, orgRepoQuery{state: state, statuses: internal, search: likePattern(search),
+		cur: cur, limit: limit, op: op, filter: filter})
 	if err != nil {
 		return err
 	}
-	anyName := holdsEveryName(c.p, routeScopes(c)) || c.p.System
-	if org == nil {
-		if !anyName {
-			return errForbidden{}
-		}
-		h.writeJSON(c, http.StatusOK, []RepositoryInfo{})
-		return nil
-	}
-	// org:write on the organization keeps every repository (Spec 8.4).
-	all, err := h.visible(c, auth.Requirement{AnyOf: []auth.Scope{auth.ScopeOrgWrite}, Org: org.Name})
-	if err != nil {
-		return err
-	}
-	sql := fmt.Sprintf(orgReposSQL, repoStateWhere(state))
-	rows, err := collectVisible(limit, func(last *orgRepoRow, n int) ([]orgRepoRow, error) {
-		var lk *nameKey
-		if last != nil {
-			lk = &nameKey{last.nameLower, last.id}
-		}
-		k1, k2 := keyArgs(lk, cur)
-		return h.queryOrgRepos(ctx, sql, org.ID, internal, likePattern(search), k1, k2, n)
-	}, func(r orgRepoRow) (bool, error) {
-		if all {
-			return true, nil
-		}
-		return h.visible(c, auth.Requirement{AnyOf: routeScopes(c), Org: org.Name, Repo: r.info.Name})
-	})
-	if err != nil {
-		return err
-	}
-	if len(rows) == 0 && !all && !anyName {
-		ok, err := h.anyVisibleRepo(c, org)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return errForbidden{}
-		}
-	}
-	rows = cutPage(c, op, filter, rows, limit, func(r orgRepoRow) []string { return nameKey{r.nameLower, r.id}.cursor() })
 	out := make([]RepositoryInfo, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, r.info)
@@ -164,12 +124,100 @@ func (h *Handler) getOrgRepos(c *call) error {
 	return nil
 }
 
+// orgRepoQuery is the checked query of a repository list of one
+// organization: the state filter, the internal statuses (nil: all), the
+// escaped LIKE operand of q, the cursor, the page size, and the operation
+// and the filter string of the cursor (Spec 7.2).
+type orgRepoQuery struct {
+	state    string
+	statuses []string
+	search   *string
+	cur      *nameKey
+	limit    int
+	op       string
+	filter   string
+	// orgScopes are scopes on the organization that give an empty list
+	// instead of 403 when the caller sees no repository: none for
+	// getOrgRepos, org:read or org:write for the Repositories screen of
+	// the UI (Spec 8.4 "UI lists": organizations where the caller has any
+	// scope; M4 Q-3).
+	orgScopes []auth.Scope
+}
+
+// orgRepoRows is the core of getOrgRepos and of the Repositories screen of
+// the UI (Spec 8.4 "List filters", Spec 8.6; M4 Q-1): the page of the
+// repositories of the organization name that the caller may see, after
+// listAccess. It applies the rules of getOrgRepos: 403 for a caller without
+// a scope on the organization (a scope of the operation on one of its
+// repositories, or one of q.orgScopes on it), an empty page for an
+// organization without a row and a caller with a scope on every name or
+// with system. c.next gets the cursor of the next page.
+func (h *Handler) orgRepoRows(c *call, name string, q orgRepoQuery) ([]orgRepoRow, error) {
+	ctx := c.ctx()
+	org, err := lookupOrg(ctx, h.pool, name)
+	if err != nil {
+		return nil, err
+	}
+	anyName := holdsEveryName(c.p, routeScopes(c)) || c.p.System
+	if org == nil {
+		if !anyName {
+			return nil, errForbidden{}
+		}
+		return nil, nil
+	}
+	// org:write on the organization keeps every repository (Spec 8.4).
+	all, err := h.visible(c, auth.Requirement{AnyOf: []auth.Scope{auth.ScopeOrgWrite}, Org: org.Name})
+	if err != nil {
+		return nil, err
+	}
+	sql := fmt.Sprintf(orgReposSQL, repoStateWhere(q.state))
+	rows, err := collectVisible(q.limit, func(last *orgRepoRow, n int) ([]orgRepoRow, error) {
+		var lk *nameKey
+		if last != nil {
+			lk = &nameKey{last.nameLower, last.id}
+		}
+		k1, k2 := keyArgs(lk, q.cur)
+		return h.queryOrgRepos(ctx, sql, org.ID, q.statuses, q.search, k1, k2, n)
+	}, func(r orgRepoRow) (bool, error) {
+		if all {
+			return true, nil
+		}
+		return h.visible(c, auth.Requirement{AnyOf: routeScopes(c), Org: org.Name, Repo: r.info.Name})
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 && !all && !anyName {
+		ok := false
+		if len(q.orgScopes) > 0 {
+			if ok, err = h.visible(c, auth.Requirement{AnyOf: q.orgScopes, Org: org.Name}); err != nil {
+				return nil, err
+			}
+		}
+		if !ok {
+			if ok, err = h.anyVisibleRepo(c, org, routeScopes(c)); err != nil {
+				return nil, err
+			}
+		}
+		if !ok {
+			return nil, errForbidden{}
+		}
+	}
+	return cutPage(c, q.op, q.filter, rows, q.limit, func(r orgRepoRow) []string {
+		return nameKey{r.nameLower, r.id}.cursor()
+	}), nil
+}
+
 // anyVisibleRepo reports whether the caller of getOrgRepos has a scope of
 // the operation on one repository of org, in any state and without the
 // filters of the request: the scope on the organization of Spec 8.4 "List
 // filters" for a caller whose filtered list is empty (M3 round 3
 // R3-AUTH-2). It stops at the first such repository.
-func (h *Handler) anyVisibleRepo(c *call, org *orgRow) (bool, error) {
+//
+// anyOf are the scopes of the check: the scopes of the operation for
+// getOrgRepos, repo:read for the Organizations screen of the UI (Spec 8.4
+// "UI lists").
+func (h *Handler) anyVisibleRepo(c *call, org *orgRow, anyOf []auth.Scope) (bool, error) {
 	sql := fmt.Sprintf(orgReposSQL, repoStateWhere("all"))
 	ctx := c.ctx()
 	found, err := collectVisible(0, func(last *orgRepoRow, n int) ([]orgRepoRow, error) {
@@ -180,7 +228,7 @@ func (h *Handler) anyVisibleRepo(c *call, org *orgRow) (bool, error) {
 		k1, k2 := keyArgs(lk, nil)
 		return h.queryOrgRepos(ctx, sql, org.ID, nil, nil, k1, k2, n)
 	}, func(r orgRepoRow) (bool, error) {
-		return h.visible(c, auth.Requirement{AnyOf: routeScopes(c), Org: org.Name, Repo: r.info.Name})
+		return h.visible(c, auth.Requirement{AnyOf: anyOf, Org: org.Name, Repo: r.info.Name})
 	})
 	return len(found) > 0, err
 }

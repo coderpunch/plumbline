@@ -184,13 +184,14 @@ func (e *UnavailableError) RetryAfterSeconds() int {
 	return max(1, int((d+time.Second-1)/time.Second))
 }
 
-// Authenticator checks the credential of a REST request (Spec 8.1). It reads
-// only the Authorization header and ignores all cookies.
-//
-// Design choice: Spec 8.1 also has AuthenticateUI; the Web UI is M4, so the
-// seam of M1 has only the REST method.
+// Authenticator checks the credential of a request (Spec 8.1).
+// AuthenticateAPI serves the REST paths: it reads only the Authorization
+// header and ignores all cookies. AuthenticateUI serves the UI paths /ui and
+// /oauth: it reads only the session cookie or the Gateway header (see
+// UIAuthenticator).
 type Authenticator interface {
-	AuthenticateAPI(ctx context.Context, r *http.Request) (*Principal, error)
+	AuthenticateAPI(ctx context.Context, r *http.Request) (*Principal, error)          // Authorization header only
+	AuthenticateUI(ctx context.Context, r *http.Request) (*Principal, *Session, error) // cookie or Gateway header only
 }
 
 // Authorizer decides whether a principal meets a requirement (Spec 8.1).

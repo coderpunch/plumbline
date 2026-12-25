@@ -668,10 +668,11 @@ Sources: design.md Part C.1, Part C.2; ADR-009, ADR-010, ADR-012, ADR-013, ADR-0
 | ADR-035 | M1 implementation decisions: the stub job image has the tag of the CLI version and the label `plumbline.h3x.cat/stub="true"`, and no workflow pushes it; exit code 80 has a counter and an alert; version 1 reads job images without registry credentials | — | [Section 5.3](05-execution.md), [Section 10.5](10-operations.md), [Section 13.1](13-testing-milestones.md) |
 | ADR-036 | M2 implementation decisions: `resetpass` in the job ACL user, a failed `ACL SETUSER` fails open, the cold-L1 state for each trust domain, the `depot-http` error codes and readiness, the admin client rules, the refresh points of `GET /rate_limit`, the start checks CHK-22 to CHK-25 | — | [Section 6.3](06-depot.md), [Section 6.6](06-depot.md), [Section 6.7](06-depot.md), [Section 7.4](07-api-reporting-events.md), [Section 9.8](09-configuration.md) |
 | ADR-037 | M3 implementation decisions: CT-04 covers 30 operations, hand-written REST types, the RBAC failure codes, the audit and `404` rules of the worker queue API, counts from `org_aggregate`, the operation IDs and `isStale` rules of the extension API, the ingest guards and limits, the report memory limits, the `s3` store rules, migration 0002, the start check CHK-26 | — | [Section 3.2](03-data-model.md), [Section 3.5](03-data-model.md), [Section 7.2](07-api-reporting-events.md), [Section 7.3](07-api-reporting-events.md), [Section 7.4](07-api-reporting-events.md), [Section 7.6](07-api-reporting-events.md), [Section 7.11](07-api-reporting-events.md), [Section 8.1](08-auth-rbac-ui.md), [Section 8.3](08-auth-rbac-ui.md), [Section 8.4](08-auth-rbac-ui.md), [Section 9.8](09-configuration.md), [Section 10.2](10-operations.md), [Section 11.5](11-security.md) |
+| ADR-038 | M4 implementation decisions: the sign-in paths, the UI answers and the order of the UI checks, the auth cookie, the session rules (new ID at a link, roles from the stored groups, a mode that is no longer configured), the audit causes, the return path rule, the live log stream rules (contract 1.3.0, `seq` across attempts, the stream cap), the screen and action rules, the TLS file rules, the chart values of the UI, the modules of M4 | — | [Section 7.1](07-api-reporting-events.md), [Section 7.4](07-api-reporting-events.md), [Section 8.1](08-auth-rbac-ui.md), [Section 8.3](08-auth-rbac-ui.md), [Section 8.4](08-auth-rbac-ui.md), [Section 8.5](08-auth-rbac-ui.md), [Section 8.6](08-auth-rbac-ui.md), [Section 8.7](08-auth-rbac-ui.md), [Section 10.9](10-operations.md), [Section 11.8](11-security.md), [Section 12.4](12-h3xinfra-deployment.md) |
 
 ADR-025 to ADR-034 record the defaults of the specification review of 2026-11-28. The owner can change each of them. For ADR-027, ADR-032 and ADR-034, the owner chose the long-term option after the review.
 
-Sources: ADR-001 to ADR-037; OD-1 to OD-4; design.md Part A, Part F; owner-decisions.md.
+Sources: ADR-001 to ADR-038; OD-1 to OD-4; design.md Part A, Part F; owner-decisions.md.
 
 ## 2.7 Technology stack
 
@@ -689,7 +690,8 @@ All libraries are pinned in `go.mod`. Renovate pull requests in the Plumbline re
 | Kafka | `franz-go` | Optional sink; no cgo | ADR-015 |
 | Valkey client | `valkey-go` | ACL administration only | ADR-009 |
 | Valkey server | Upstream Valkey image, pinned by index digest | `depot-kv` | ADR-009 |
-| OIDC | `go-oidc` | UI sign-in and gateway mode | ADR-012 |
+| OIDC | `github.com/coreos/go-oidc/v3` v3.21.0 (Apache-2.0), with `github.com/go-jose/go-jose/v4` v4.1.9 (Apache-2.0) for the key set of [Section 8.5](08-auth-rbac-ui.md) | UI sign-in and gateway mode; `plumbline-api` only | ADR-012, ADR-038 |
+| OAuth 2.0 client | `golang.org/x/oauth2` v0.37.0 (BSD-3-Clause) | The code exchange and PKCE of the modes `oidc` and `github` and of the GitHub account link; `plumbline-api` only | ADR-038 |
 | Metrics | `prometheus/client_golang` | Names `plumbline_*` | ADR-019 |
 | Compression | `klauspost/compress` (zstd) | Log chunks | ADR-023 |
 | Brotli decoder | `github.com/andybalholm/brotli` v1.3.0 (MIT, pure Go) | The repository cache payload in the ingest ([Section 7.6](07-api-reporting-events.md)); `plumbline-api` only | ADR-037 |
@@ -699,13 +701,14 @@ All libraries are pinned in `go.mod`. Renovate pull requests in the Plumbline re
 | Outbound retry | `httpx.DoWithRetry`: retries `429`, `500`, `502`, `503`, `504` and network errors; honors `Retry-After` up to 60 s | Ported from the prototype with one change: the context deadline bounds the total wait ([Section 6.13](06-depot.md)) | prototype:internal/httpx/httpx.go:L14-L63 |
 | Cron parser | Chosen in M0 by a conformance list; candidate `netresearch/go-cron` v0.19.0 | EE-029 is partial without `L`, `#`, `W` | ADR-002; P3 §4.2 |
 | Renovate configuration checks | The Renovate JSON schema as data; `renovate-config-validator` in a Kata job of mode `validate` | No Renovate code in the server. [Section 5.16](05-execution.md) specifies the job. | ADR-002, ADR-018, ADR-025 |
-| Web UI | Go `html/template` and small TypeScript modules, compiled in CI and embedded | Strict CSP; no CDN | ADR-014 |
+| Web UI | Go `html/template` and small TypeScript modules, compiled in CI and embedded | Strict CSP; no CDN. The compiler is the npm package `typescript` at the exact version of `web/ui/package.json`, without a bundler. The compiled JavaScript is in the repository, and CI checks that a new compile gives the same files ([Section 8.6](08-auth-rbac-ui.md)). | ADR-014, ADR-038 |
+| Browser test | The npm package `playwright` 1.63.0 with its pinned Chromium | KT-05 and ST-06 on kind; a test tool, not in an image | ADR-038 |
 | Job image | `FROM ghcr.io/renovatebot/renovate:<version>@sha256:<index digest>` (slim), plus the wrapper. The image holds no CA of a deployment. The job gets the internal CA at run time from its job Secret. | linux/amd64 only | ADR-007, ADR-027 |
 | Database | PostgreSQL 18.x through CNPG; PostgreSQL 19 is blocked | Two instances on Longhorn | ADR-003; ctx |
 | VM runtime | Kata Containers 4.4.0 (runtime-rs and QEMU), RuntimeClass `kata-ci` | Only on `h3xsrv01` to `h3xsrv03` | ADR-006; ctx |
 | Build | CI on the ARC Kata runners; images attested | The image uses the output of a test stage: `gofmt`, `go vet`, `go test -race` | ADR-007; prototype:Dockerfile:L14-L25, L32-L34 |
 
-Sources: ADR-002, ADR-003, ADR-006, ADR-007, ADR-009, ADR-011, ADR-012, ADR-014, ADR-015, ADR-018, ADR-023, ADR-024, ADR-025, ADR-027, ADR-028, ADR-037; r4 §7; P2 §2.1; P3 §4.2, §7.1; ctx; prototype:go.mod:L1-L13.
+Sources: ADR-002, ADR-003, ADR-006, ADR-007, ADR-009, ADR-011, ADR-012, ADR-014, ADR-015, ADR-018, ADR-023, ADR-024, ADR-025, ADR-027, ADR-028, ADR-037, ADR-038; r4 §7; P2 §2.1; P3 §4.2, §7.1; ctx; prototype:go.mod:L1-L13.
 
 ## 2.8 Code sources and the prototype port map
 

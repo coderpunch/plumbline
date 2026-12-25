@@ -1,0 +1,49 @@
+{{define "main"}}{{with .Data.Repo}}<h1 data-testid="repo-title">{{.Name}}</h1>
+<nav class="pager" aria-label="Repository" data-testid="repo-nav">{{range .Tabs}}<a href="{{.Path}}" data-testid="repo-tab-{{.ID}}"{{if .Active}} aria-current="page"{{end}}>{{.Label}}</a>
+{{end}}{{with .Link}}<a href="{{.}}" rel="noreferrer" data-testid="platform-link">Open on the platform</a>{{end}}</nav>{{end}}
+<h2>Job <code data-testid="job-id">{{.Data.JobID}}</code></h2>
+<dl class="fields" data-testid="job-detail">
+<dt>State</dt><dd data-testid="job-state">{{.Data.State}}{{if .Data.CancelRequested}} <span class="badge">cancel requested</span>{{end}}</dd>
+<dt>Status</dt><dd><span class="status-{{.Data.Status}}" data-testid="job-status">{{.Data.Status}}</span></dd>
+{{with .Data.Outcome}}<dt>Outcome</dt><dd data-testid="job-outcome">{{.}}</dd>{{end}}
+<dt>Reason</dt><dd>{{.Data.Reason}}</dd>
+<dt>Added</dt><dd><time datetime="{{utc .Data.AddedAt}}">{{utc .Data.AddedAt}}</time></dd>
+{{with utc .Data.StartedAt}}<dt>Started</dt><dd><time datetime="{{.}}">{{.}}</time></dd>{{end}}
+{{with utc .Data.CompletedAt}}<dt>Completed</dt><dd><time datetime="{{.}}">{{.}}</time></dd>{{end}}
+{{with .Data.ErrorName}}<dt>Error</dt><dd data-testid="job-error">{{.}}: {{$.Data.ErrorMessage}}</dd>{{end}}
+</dl>
+<p class="pager"><a class="button secondary" href="{{.Data.DownloadPath}}" data-testid="log-download">Download the log</a>
+{{if .Data.Cancel}}<form class="inline" method="post" action="{{.Data.CancelPath}}" data-testid="cancel-form">
+<input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+<button type="submit" class="danger" data-testid="cancel">Cancel the job</button>
+</form>{{end}}</p>
+{{with .Data.ArtifactErrors}}<h3>Artifact errors</h3>
+<table data-testid="artifact-errors">
+<thead><tr><th>Branch</th><th>File</th><th>Lock file</th><th>Output</th></tr></thead>
+<tbody>{{range .}}<tr><td><code>{{.Branch}}</code></td><td><code>{{.File}}</code></td><td><code>{{.LockFile}}</code></td><td><pre>{{.Stderr}}</pre></td></tr>
+{{end}}</tbody>
+</table>{{end}}
+{{with .Data.Attempts}}<h3>Attempts</h3>
+<table data-testid="attempts">
+<thead><tr><th>Attempt</th><th>Pool</th><th>Queue</th><th>Started</th><th>Ended</th><th>Outcome</th><th>Exit code</th></tr></thead>
+<tbody>{{range .}}<tr><td>{{.Attempt}}</td><td>{{.Pool}}</td><td>{{.Queue}}</td>
+<td>{{with utc .StartedAt}}<time datetime="{{.}}">{{.}}</time>{{end}}</td>
+<td>{{with utc .EndedAt}}<time datetime="{{.}}">{{.}}</time>{{end}}</td>
+<td>{{.Outcome}}{{range .Flags}} <span class="badge">{{.}}</span>{{end}}</td><td>{{.ExitCode}}</td></tr>
+{{end}}</tbody>
+</table>{{end}}
+<h3>Log</h3>
+<p class="pager" data-testid="log-levels">Minimum level:
+{{range .Data.Levels}}<a href="{{.Href}}" data-testid="level-{{.Label}}"{{if .Active}} aria-current="true"{{end}}>{{.Label}}</a>
+{{end}}</p>
+<p class="pager" id="log-tools" data-testid="log-tools" hidden><button type="button" class="secondary" id="log-collapse" data-testid="log-collapse">Collapse all</button><button type="button" class="secondary" id="log-expand" data-testid="log-expand">Expand all</button></p>
+{{with .Data.LogMessage}}<p class="muted" data-testid="log-message">{{.}}</p>{{end}}
+<div class="log" id="log" data-testid="log"{{if .Data.Live}} data-stream="{{.Data.StreamPath}}"{{end}}>
+{{range .Data.Lines}}<div class="log-line{{with .LevelName}} lvl-{{.}}{{end}}" data-line="{{.Number}}">{{if .Context}}<details><summary>{{template "logline" .}}</summary><pre>{{range .Context}}<span class="tok-{{.Kind}}">{{.Text}}</span>{{end}}</pre></details>{{else}}{{template "logline" .}}{{end}}</div>
+{{end}}</div>
+<p data-testid="live-status" id="live-status" hidden></p>
+<p><a href="{{.Data.Path}}" id="live-reload" data-testid="live-reload" hidden>Reload</a></p>
+<p class="pager" data-testid="pager">{{with .Data.Pager.First}}<a href="{{.}}" data-testid="page-first">First</a>{{end}}{{with .Data.Pager.Next}}<a href="{{.}}" data-testid="page-next">Next</a>{{end}}</p>{{end}}
+{{define "logline"}}{{if .JSON}}{{with .Time}}<time datetime="{{.}}">{{.}}</time> {{end}}{{with .LevelName}}<span class="badge">{{.}}</span> {{end}}{{if .Msg}}{{.Msg}}{{else}}{{.Text}}{{end}}{{else}}{{.Text}}{{end}}{{if .Cut}} <span class="muted">(cut)</span>{{end}}{{end}}
+{{define "scripts"}}<script type="module" src="{{asset "logview.js"}}"></script>
+{{if .Data.Live}}<script type="module" src="{{asset "livelog.js"}}"></script>{{end}}{{end}}

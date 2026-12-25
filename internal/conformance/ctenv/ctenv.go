@@ -25,6 +25,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/apikey"
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/conformance/harness"
+	"github.com/coderpunch/plumbline/internal/livelog"
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/logstore/logstoretest"
 	"github.com/coderpunch/plumbline/internal/metrics"
@@ -204,6 +205,9 @@ type Options struct {
 	KnownDomains map[string]struct{}
 	// Registry receives the metrics; nil: a new registry.
 	Registry *prometheus.Registry
+	// LiveLog serves the live log streams of streamJobLog (Spec 7.4); nil:
+	// a Streamer of the pool with the initial values.
+	LiveLog *livelog.Streamer
 }
 
 // Handler builds the handler of port 8080 of plumbline-api with the builder
@@ -236,10 +240,14 @@ func (e *Env) Handler(t *testing.T, o Options) http.Handler {
 	if o.GitHubDown {
 		base = e.deadURL
 	}
+	ll := o.LiveLog
+	if ll == nil {
+		ll = livelog.New(livelog.Options{DB: pool, Log: discard()})
+	}
 	api, err := apirole.BuildAPI(apirole.APIOptions{
 		Config: cfg, Pool: pool, Metrics: &restapi.Metrics{Common: common, API: am, Gatherer: reg},
 		GitHubRequests: common.GitHubRequests, HTTPClient: http.DefaultClient, GitHubBaseURL: base,
-		Transport: http.DefaultTransport, Depot: o.Depot, KnownDomains: o.KnownDomains,
+		Transport: http.DefaultTransport, Depot: o.Depot, KnownDomains: o.KnownDomains, LiveLog: ll,
 		Log: discard(), Version: Version, Revision: "0123abc", BootTime: time.Now().Add(-time.Hour),
 	})
 	if err != nil {

@@ -163,10 +163,17 @@ func TestRateGovernance(t *testing.T) {
  WHERE o.id = s.org_id AND o.name = $1 RETURNING now()`, org).Scan(&aged); err != nil {
 		t.Fatalf("make the snapshot stale: %v", err)
 	}
-	oneAtATime(t, d, ctrl, hook, "restart", nil, func(string) {
+	_, last := oneAtATime(t, d, ctrl, hook, "restart", nil, func(string) {
 		if n := d.count(snapshotSQL+` AND s.updated_at >= $2`, org, aged); n != 1 {
 			t.Errorf("the stale snapshot of %s was not read again before the claim", org)
 		}
+	})
+	// The refresh after the last job end of round 2 runs after the job end;
+	// it must read the answer of round 2, not the 6 % answer of round 3, or
+	// the hold starts (and can end) before the job of round 3.
+	eventually(t, 30*time.Second, "the refresh after the last job end of round 2", func() bool {
+		return d.count(snapshotSQL+` AND s.updated_at >= (SELECT completed_at FROM plumbline.job_history WHERE id = $2)`,
+			org, last) == 1
 	})
 
 	// Round 3: the refresh after a job end reads 6 % core: the hold of the

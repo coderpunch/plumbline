@@ -1,0 +1,8 @@
+{{define "main"}}<section class="sign-in" data-testid="sign-in">
+<h1>Sign in to Plumbline</h1>
+{{with .Data.Links}}<ul>
+{{range .}}<li><a class="button" href="{{.URL}}" data-testid="sign-in-{{.Mode}}">{{.Label}}</a></li>
+{{end}}</ul>
+{{else}}<p>No sign-in mode is available.</p>{{end}}
+</section>{{end}}
+{{define "footer"}}{{with .Data.CLIVersion}} · Renovate CLI <span data-testid="cli-version">{{.}}</span>{{end}}{{end}}

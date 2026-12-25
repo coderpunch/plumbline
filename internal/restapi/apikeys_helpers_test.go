@@ -21,6 +21,12 @@ var g5Now = time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 // p (the Authenticator seam of Options).
 type principalAuth struct{ p *auth.Principal }
 
+// AuthenticateUI implements auth.Authenticator (Spec 8.1): the REST tests
+// send no UI request.
+func (principalAuth) AuthenticateUI(context.Context, *http.Request) (*auth.Principal, *auth.Session, error) {
+	return nil, nil, auth.ErrUnauthenticated
+}
+
 func (a principalAuth) AuthenticateAPI(_ context.Context, r *http.Request) (*auth.Principal, error) {
 	if r.Header.Get("Authorization") == "" {
 		return nil, auth.ErrUnauthenticated

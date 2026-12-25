@@ -1,0 +1,37 @@
+# The Web UI with the modes oidc and github and the HTTPS listener (Spec
+# 10.9.4, Spec 11.8.4, ADR-038): the api Secret with the session key and the
+# encryption key, the client secrets of the two modes, the HTTPS Secret of
+# api and webhook, and the HTTPRoute plumbline-ui. The depot is off, as in
+# ci/minimal-values.yaml.
+image:
+  tag: 0.1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+caConfigMap: plumbline-ca
+depotKv: {enabled: false}
+depotHttp: {enabled: false}
+uiRoute:
+  enabled: true
+  parentRefs:
+    - {name: gateway, namespace: envoy-gateway-system, sectionName: https}
+  hostnames: [plumbline.example.test]
+api:
+  secretMounts:
+    apiSecrets: plumbline-api-secrets
+    oidcClientSecret: plumbline-oidc
+    githubOauth: plumbline-github-oauth
+    httpsTls: plumbline-https-tls
+  # The OIDC issuer outside the cluster (discovery and JWKS of the mode oidc).
+  egressHosts: [auth.example.test]
+webhook:
+  secretMounts:
+    httpsTls: plumbline-https-tls
+config:
+  server:
+    httpsConfigFile: /etc/plumbline/tls/https/config.json
+  ui:
+    signInModes: [oidc, github]
+    publicUrl: https://plumbline.example.test
+    oidc:
+      issuerUrl: https://auth.example.test/realms/test
+      clientId: plumbline
+    github:
+      clientId: Iv1.0123456789abcdef

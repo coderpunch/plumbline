@@ -102,7 +102,7 @@ func (h *Handler) enqueueRepoJob(c *call) error {
 	// Spec 7.3.2 rules 1 and 2: a name that no row can have (Spec 3.2.4),
 	// for example one segment, is a repository that is not in the
 	// database, so it gets the 404 of rule 2 from the lookup, not a 400.
-	return h.enqueue(c, *req.Repository, req.CheckedBranches, nullBranches(body), nil)
+	return h.writeEnqueue(c, *req.Repository, req.CheckedBranches, nullBranches(body), nil)
 }
 
 // enqueueRepoJobScopes are the scopes of enqueueRepoJobPublic (Spec 7.3.1
@@ -136,7 +136,7 @@ func (h *Handler) enqueueRepoJobPublic(c *call) error {
 		}
 		null = nullBranches(body)
 	}
-	return h.enqueue(c, orgRepo, opts.CheckedBranches, null, enqueueRepoJobScopes)
+	return h.writeEnqueue(c, orgRepo, opts.CheckedBranches, null, enqueueRepoJobScopes)
 }
 
 // holdsEveryName reports whether p holds one scope of anyOf on every name:
@@ -302,7 +302,7 @@ func checkBranches(branches []string) error {
 // repository name: 404 repo-not-installed for an unknown or removed
 // repository, a state other than installed or enabled = false (Spec
 // 4.7.2), 404 installation-suspended for a suspended installation, else the
-// enqueue upsert of Spec 3.3.2 with reason api-request, the priority of
+// enqueue upsert of Spec 3.3.2 with the reason (below), the priority of
 // Spec 4.6 (130, ADR-021) and not_before now(). The answer always names the
 // pending entry. The audit row job.enqueue of the System operation commits
 // with the upsert (Spec 8.3).
@@ -312,7 +312,12 @@ func checkBranches(branches []string) error {
 // every name gets 403 for a name without a row, not 404 (Spec 8.4 "List
 // filters"). null is a checkedBranches value null (nullBranches): 400
 // invalid-body, as a bad list.
-func (h *Handler) enqueue(c *call, name string, branches []string, null bool, anyOf []auth.Scope) error {
+//
+// reason is api-request for the two REST operations and web-ui for the
+// actions Run job and Create/Rebase of the UI (Spec 8.6, FR-UI-008); the
+// priority of Spec 4.6 and the label reason of
+// plumbline_jobs_enqueued_total follow it (Spec 10.4.2).
+func (h *Handler) enqueue(c *call, name string, branches []string, null bool, anyOf []auth.Scope, reason model.Reason) (queue.EnqueueResult, error) {
 	ctx := c.ctx()
 	err := checkBranches(branches)
 	if null {
@@ -325,7 +330,7 @@ func (h *Handler) enqueue(c *call, name string, branches []string, null bool, an
 		if c.rt != nil && c.rt.audit != "" {
 			c.target = repoTarget(h.storedRepoName(ctx, name), name)
 		}
-		return err
+		return queue.EnqueueResult{}, err
 	}
 	var res queue.EnqueueResult
 	err = h.inTx(ctx, func(tx pgx.Tx) error {
@@ -351,8 +356,8 @@ func (h *Handler) enqueue(c *call, name string, branches []string, null bool, an
 		}
 		res, err = h.queue.Enqueue(ctx, tx, queue.EnqueueRequest{
 			RepoID:          ref.ID,
-			Reason:          string(model.ReasonAPIRequest),
-			Priority:        h.priority(model.ReasonAPIRequest, ref.FullName),
+			Reason:          string(reason),
+			Priority:        h.priority(reason, ref.FullName),
 			CheckedBranches: branches,
 			RequestedBy:     c.p.Subject,
 		})
@@ -362,10 +367,20 @@ func (h *Handler) enqueue(c *call, name string, branches []string, null bool, an
 		return h.audit(ctx, tx, c, auditOK, map[string]any{"jobId": res.JobID.String(), "enqueueResult": res.Change})
 	})
 	if err != nil {
-		return err
+		return queue.EnqueueResult{}, err
 	}
 	if h.metrics.Common != nil {
-		h.metrics.Common.JobsEnqueued.WithLabelValues(string(model.ReasonAPIRequest), res.Change).Inc()
+		h.metrics.Common.JobsEnqueued.WithLabelValues(string(reason), res.Change).Inc()
+	}
+	return res, nil
+}
+
+// writeEnqueue runs enqueue with the reason api-request and writes the
+// EnqueueJobResponse of Spec 7.3.2: 201 for a new pending entry, else 200.
+func (h *Handler) writeEnqueue(c *call, name string, branches []string, null bool, anyOf []auth.Scope) error {
+	res, err := h.enqueue(c, name, branches, null, anyOf, model.ReasonAPIRequest)
+	if err != nil {
+		return err
 	}
 	status, msg := http.StatusOK, MessageJobUnchanged
 	switch res.Change {

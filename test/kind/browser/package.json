@@ -1,0 +1,14 @@
+{
+  "name": "plumbline-kind-browser",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Browser tests KT-05 and ST-06 of the Plumbline Web UI on the kind cluster (test/kind/README.md).",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}

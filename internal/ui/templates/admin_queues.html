@@ -1,0 +1,80 @@
+{{define "main"}}<h1>Queues and pools</h1>
+<h2>Worker queues</h2>
+<table data-testid="queues-table">
+<thead><tr><th>Queue</th><th>Description</th><th>Locked</th><th>Pending</th><th>Running</th><th>Declared</th><th>Actions</th></tr></thead>
+<tbody>
+{{range .Data.Queues}}<tr data-testid="queue-row">
+<td><code>{{.Name}}</code></td>
+<td>{{.Description}}</td>
+<td>{{if .Locked}}yes{{else}}no{{end}}</td>
+<td>{{.Jobs.Pending}}</td>
+<td>{{.Jobs.Running}}</td>
+<td data-testid="queue-declared">{{if .Declared}}yes{{else}}no{{end}}</td>
+<td>{{if not .Declared}}<form class="inline" method="post" action="{{.Path}}/update" data-testid="queue-update-form">
+<input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
+<input name="description" value="{{.Description}}" aria-label="Description of {{.Name}}" maxlength="1024">
+<label><input type="checkbox" name="locked" value="true"{{if .Locked}} checked{{end}}> locked</label>
+<button type="submit" class="secondary">Change</button>
+</form>
+<form class="inline" method="post" action="{{.Path}}/delete" data-testid="queue-delete-form">
+<input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
+<button type="submit" class="danger">Delete</button>
+</form>{{else}}<span class="muted">declared in the configuration</span>{{end}}</td>
+</tr>
+{{else}}<tr><td colspan="7" class="muted" data-testid="empty">No queue.</td></tr>
+{{end}}</tbody>
+</table>
+<h3>Create a queue</h3>
+<form method="post" action="/ui/admin/queues" data-testid="queue-create-form">
+<input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+<label for="queue-name">Name</label> <input id="queue-name" name="name" required maxlength="63">
+<label for="queue-description">Description</label> <input id="queue-description" name="description" maxlength="1024">
+<button type="submit">Create</button>
+</form>
+<h2>Queue assignments</h2>
+<form method="get" action="/ui/admin/queues" data-testid="assignment-lookup">
+<label for="lookup-org">Organization</label> <input id="lookup-org" name="org" value="{{.Data.LookupOrg}}" maxlength="255">
+<label for="lookup-repo">or repository (organization/repository)</label> <input id="lookup-repo" name="repo" value="{{.Data.LookupRepo}}" maxlength="512">
+<button type="submit" class="secondary">Show</button>
+</form>
+{{with .Data.Target}}<div data-testid="assignment-target"><h3>{{.Kind}} <code>{{.Name}}</code></h3>
+{{if .Unknown}}<p class="muted" data-testid="assignment-unknown">Plumbline does not know this repository.</p>
+{{else if .Unreadable}}<p class="muted" data-testid="assignment-unreadable">The current queue of this repository is not readable with your account.</p>
+{{else if .Queue}}<p>Current queue: <span data-testid="assignment-current"><code>{{.Queue}}</code></span></p>
+{{end}}{{if .Declared}}<p class="muted" data-testid="assignment-declared">The configuration declares the assignment of {{.Name}}.</p>
+{{else}}<form method="post" action="{{.Path}}" data-testid="assignment-form">
+<input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
+<input type="hidden" name="action" value="assign">
+<label for="assign-queue">Queue</label> <select id="assign-queue" name="queue">{{range $.Data.QueueNames}}<option value="{{.}}">{{.}}</option>{{end}}</select>
+<button type="submit">Assign</button>
+</form>
+<form method="post" action="{{.Path}}" data-testid="assignment-clear-form">
+<input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
+<input type="hidden" name="action" value="clear">
+<button type="submit" class="secondary">Clear the assignment</button>
+</form>{{end}}</div>{{end}}
+<h3>Assignments</h3>
+<table data-testid="assignments-table">
+<thead><tr><th>Kind</th><th>Target</th><th>Queue</th><th>Declared</th></tr></thead>
+<tbody>
+{{range .Data.Assignments}}<tr data-testid="assignment-row"><td>{{.Kind}}</td><td><code>{{.Target}}</code></td><td><code>{{.Queue}}</code></td><td>{{if .Declared}}yes{{else}}no{{end}}</td></tr>
+{{else}}<tr><td colspan="4" class="muted">None. Each organization uses <code>main</code>.</td></tr>
+{{end}}</tbody>
+</table>
+<h2>Pools</h2>
+<table data-testid="pools-table">
+<thead><tr><th>Pool</th><th>Queues</th><th>Class</th><th>CLI version</th><th>Max jobs</th><th>Timeout (min)</th><th>Active jobs</th><th>Configuration check</th></tr></thead>
+<tbody>
+{{range .Data.Pools}}<tr data-testid="pool-row">
+<td><code>{{.Name}}</code></td>
+<td>{{range $i, $q := .Queues}}{{if $i}}, {{end}}<code>{{$q}}</code>{{end}}</td>
+<td>{{.Class}}{{if .Exec}} <span class="badge">exec</span>{{end}}</td>
+<td>{{with .RenovateVersion}}{{.}}{{else}}pending{{end}}</td>
+<td>{{.Caps.MaxConcurrentJobs}}</td>
+<td>{{.Caps.JobTimeoutMinutes}}</td>
+<td>{{len .ActiveJobs}}</td>
+<td data-testid="pool-check"><span class="badge">{{.ConfigCheck.State}}</span>{{with .ConfigCheck.Message}} {{.}}{{end}}</td>
+</tr>
+{{else}}<tr><td colspan="8" class="muted">No pool.</td></tr>
+{{end}}</tbody>
+</table>{{end}}

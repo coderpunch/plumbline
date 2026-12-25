@@ -351,7 +351,8 @@ func TestRouteMatchM3(t *testing.T) {
 
 // Spec 7.3.1 and Spec 7.4 (Design choice: M3 Q-5, Q-12): Routes lists the
 // 30 EE operations of M3 (the 35 of OA without the 5 package operations of
-// M5) and the 14 extension operations, each once, with its gate.
+// M5) and the 15 extension operations of M4 (streamJobLog, M4 Q-41), each
+// once, with its gate.
 func TestRoutes(t *testing.T) {
 	ee := []string{
 		"getPrometheusMetrics", "requestAppSync", "purgeFailedJobs", "enqueueRepoJob", "getStatus", "getTaskQueue",
@@ -364,7 +365,7 @@ func TestRoutes(t *testing.T) {
 	ext := []string{
 		"getPlumblineOpenAPI", "getJobDetail", "cancelJob", "getPostRunRepositoryInfo", "listPools", "getDepotStats",
 		"purgeDepotHttp", "purgeDepotKv", "rollbackRepoCache", "deleteRepoCache", "listApiKeys", "createApiKey",
-		"revokeApiKey", "listAuditLog",
+		"revokeApiKey", "listAuditLog", "streamJobLog",
 	}
 	var gotEE, gotExt []string
 	gates := map[string]string{}
@@ -395,7 +396,7 @@ func TestRoutes(t *testing.T) {
 	for op, want := range map[string]string{
 		"getOrgs": "reporting", "getRepositoryStats": "reporting", "systemLibYears": "reporting",
 		"getRepoJobs": "jobs", "downloadJobLogsPublic": "jobs", "purgeFailedJobs": "system", "clearRepoQueue": "system",
-		"listAuditLog": "extension", "getPlumblineOpenAPI": "none", "getPrometheusMetrics": "metrics",
+		"listAuditLog": "extension", "streamJobLog": "extension", "getPlumblineOpenAPI": "none", "getPrometheusMetrics": "metrics",
 	} {
 		if gates[op] != want {
 			t.Fatalf("%s: gate %q, want %q", op, gates[op], want)
@@ -435,6 +436,12 @@ func TestReportingSwitch(t *testing.T) {
 // principal with System, "key" an API key principal without grants, "down"
 // gives an UnavailableError.
 type fakeAuthn struct{}
+
+// AuthenticateUI implements auth.Authenticator (Spec 8.1): the REST tests
+// send no UI request.
+func (fakeAuthn) AuthenticateUI(context.Context, *http.Request) (*auth.Principal, *auth.Session, error) {
+	return nil, nil, auth.ErrUnauthenticated
+}
 
 func (fakeAuthn) AuthenticateAPI(_ context.Context, r *http.Request) (*auth.Principal, error) {
 	switch r.Header.Get("Authorization") {

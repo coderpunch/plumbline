@@ -21,23 +21,50 @@ type authorizer struct {
 }
 
 // platform reports whether p resolves platform RBAC (Spec 8.4 "Grants of
-// each principal"): a platform token with rbac.enabled. An API key, the
-// server secret and a platform token with RBAC off never do; a bypass user
-// holds org:write@* statically, so the platform is not used.
+// each principal"): a platform token with rbac.enabled, or a UI session
+// with a GitHub token (mode github or an account link) also with RBAC off
+// (U-35 rule, Spec 8.5: rbac.enabled turns on only platform tokens on the
+// REST API). An API key, the server secret and a platform token with RBAC
+// off never do; a bypass user holds org:write@* statically, so the platform
+// is not used.
 func (a *authorizer) platform(p *auth.Principal) bool {
-	if p == nil || p.Kind != auth.KindPlatformToken || p.Platform == nil || !a.g.o.Config.Enabled {
+	if p == nil || p.Platform == nil {
+		return false
+	}
+	switch {
+	case p.Kind == auth.KindPlatformToken && a.g.o.Config.Enabled:
+	case p.Kind == auth.KindUISession:
+	default:
 		return false
 	}
 	_, _, ok := auth.PlatformToken(p)
 	return ok
 }
 
+// freshSystem reports whether a System check of p needs an identity entry
+// younger than the rbac lifetime (Spec 8.4 "Caches"): a platform token (an
+// allowlist user), and a session of the mode github, whose system comes
+// only from the allowlist (Spec 8.4 UI user rules, U-35; Design choice: M4
+// Q-24 applied at the System operation, as for a platform token). A UI
+// session of the modes oidc and gateway has system from its role; its
+// GitHub account link never gives system, so it needs no identity check.
+func freshSystem(p *auth.Principal) bool {
+	switch p.Kind {
+	case auth.KindPlatformToken:
+		return true
+	case auth.KindUISession:
+		_, _, ok := auth.PlatformToken(p)
+		return ok && p.ActorKind == auth.ActorKindGitHub
+	}
+	return false
+}
+
 // Check implements auth.Authorizer (Spec 8.1, Spec 8.4).
 //
 //   - A System requirement needs p.System (RBAC never gives System,
-//     EE-171). For a platform token (an allowlist user) the identity entry
-//     counts only if it is younger than the rbac lifetime; else GET /user
-//     runs again (Spec 8.4 "Caches").
+//     EE-171). For a platform token (an allowlist user) and a session of
+//     the mode github the identity entry counts only if it is younger than
+//     the rbac lifetime; else GET /user runs again (Spec 8.4 "Caches").
 //   - Else a static grant that holds one scope of req.AnyOf passes
 //     (auth.StaticAuthorizer).
 //   - Else, for a platform token with rbac.enabled, the platform scopes on
@@ -51,7 +78,7 @@ func (a *authorizer) Check(ctx context.Context, p *auth.Principal, req auth.Requ
 		if !p.System {
 			return auth.ErrForbidden
 		}
-		if p.Kind == auth.KindPlatformToken {
+		if freshSystem(p) {
 			return a.g.freshIdentity(ctx, p)
 		}
 		return nil

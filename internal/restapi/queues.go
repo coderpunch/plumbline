@@ -159,23 +159,29 @@ func queueNameParam(c *call) (string, error) {
 	if err != nil {
 		return "", apierr.New(apierr.CodeInvalidParameter, MessageInvalidQueueName)
 	}
+	return name, checkQueueName(c, name)
+}
+
+// checkQueueName applies the rules of queueNameParam to a decoded queue
+// name, after it sets the audit target (Spec 8.3).
+func checkQueueName(c *call, name string) error {
 	c.target = queueTarget(name)
 	if reservedQueueName(name) {
-		return "", apierr.New(apierr.CodeReservedQueueName, MessageReservedQueueName)
+		return apierr.New(apierr.CodeReservedQueueName, MessageReservedQueueName)
 	}
 	if !validQueueName(name) {
-		return "", apierr.New(apierr.CodeInvalidParameter, MessageInvalidQueueName)
+		return apierr.New(apierr.CodeInvalidParameter, MessageInvalidQueueName)
 	}
-	return name, nil
+	return nil
 }
 
 // decodeSegment decodes one escaped path segment one time (Spec 7.2 rule 1).
 func decodeSegment(s string) (string, error) { return url.PathUnescape(s) }
 
-// noContent runs fn in one read-write transaction and answers 204 without
-// a body after the commit.
-func (h *Handler) noContent(c *call, fn func(pgx.Tx) error) error {
-	if err := h.inTx(c.ctx(), fn); err != nil {
+// noContent answers 204 without a body after a change that err did not
+// fail (the change committed).
+func noContent(c *call, err error) error {
+	if err != nil {
 		return err
 	}
 	c.w.WriteHeader(http.StatusNoContent)
@@ -250,6 +256,18 @@ func (h *Handler) listWorkerQueues(c *call) error {
 		}
 		filter = names
 	}
+	out, err := h.listQueues(c, filter)
+	if err != nil {
+		return err
+	}
+	h.writeJSON(c, http.StatusOK, out)
+	return nil
+}
+
+// listQueues reads the worker queues of listWorkerQueues; filter is the
+// list of names, or nil for all queues: the core of the REST operation and
+// of the Queues screen of the UI (M4 Q-1).
+func (h *Handler) listQueues(c *call, filter any) ([]WorkerQueue, error) {
 	out := []WorkerQueue{}
 	err := h.readTx(c.ctx(), func(tx pgx.Tx) error {
 		rows, err := tx.Query(c.ctx(), listQueuesSQL, filter)
@@ -265,10 +283,9 @@ func (h *Handler) listWorkerQueues(c *call) error {
 		return err
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	h.writeJSON(c, http.StatusOK, out)
-	return nil
+	return out, nil
 }
 
 // The statements of the queue changes.
@@ -313,23 +330,36 @@ func (h *Handler) createWorkerQueue(c *call) error {
 	if err := decodeQueueBody(c, &req); err != nil {
 		return err
 	}
+	name, err := h.createQueue(c, req)
+	if err != nil {
+		return err
+	}
+	c.w.Header().Set("Location", queuesPrefix+name)
+	c.w.WriteHeader(http.StatusCreated)
+	return nil
+}
+
+// createQueue runs createWorkerQueue for a decoded body and returns the
+// name of the new queue: the core of the REST operation and of the queue
+// create of the UI (M4 Q-1).
+func (h *Handler) createQueue(c *call, req CreateWorkerQueueRequest) (string, error) {
 	if req.Name == nil {
-		return apierr.New(apierr.CodeInvalidBody, "the body is missing a required field: name")
+		return "", apierr.New(apierr.CodeInvalidBody, "the body is missing a required field: name")
 	}
 	name := *req.Name
 	c.target = queueTarget(name)
 	if reservedQueueName(name) {
-		return apierr.New(apierr.CodeReservedQueueName, MessageReservedQueueName)
+		return "", apierr.New(apierr.CodeReservedQueueName, MessageReservedQueueName)
 	}
 	if !validQueueName(name) {
-		return apierr.New(apierr.CodeInvalidBody, "name: "+MessageInvalidQueueName)
+		return "", apierr.New(apierr.CodeInvalidBody, "name: "+MessageInvalidQueueName)
 	}
 	desc := ""
 	if req.Description != nil {
 		desc = *req.Description
 	}
 	if err := checkDescription(desc); err != nil {
-		return err
+		return "", err
 	}
 	ctx := c.ctx()
 	err := h.inTx(ctx, func(tx pgx.Tx) error {
@@ -360,11 +390,9 @@ func (h *Handler) createWorkerQueue(c *call) error {
 		return h.audit(ctx, tx, c, auditOK, map[string]any{"description": desc, "locked": true})
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
-	c.w.Header().Set("Location", queuesPrefix+name)
-	c.w.WriteHeader(http.StatusCreated)
-	return nil
+	return name, nil
 }
 
 // updateWorkerQueue is PATCH /system/v1/queues/{queueName} (EE-125, Spec
@@ -383,6 +411,13 @@ func (h *Handler) updateWorkerQueue(c *call) error {
 	if err := decodeQueueBody(c, &req); err != nil {
 		return err
 	}
+	return noContent(c, h.updateQueue(c, name, req))
+}
+
+// updateQueue runs updateWorkerQueue for a checked name and a decoded body:
+// the core of the REST operation and of the queue change of the UI (M4
+// Q-1).
+func (h *Handler) updateQueue(c *call, name string, req UpdateWorkerQueueRequest) error {
 	if req.Description == nil && req.Locked == nil {
 		return apierr.New(apierr.CodeInvalidBody, "the body must have description or locked")
 	}
@@ -392,7 +427,7 @@ func (h *Handler) updateWorkerQueue(c *call) error {
 		}
 	}
 	ctx := c.ctx()
-	return h.noContent(c, func(tx pgx.Tx) error {
+	return h.inTx(ctx, func(tx pgx.Tx) error {
 		row, err := lockQueue(ctx, tx, name)
 		if err != nil {
 			return err
@@ -432,8 +467,14 @@ func (h *Handler) deleteWorkerQueue(c *call) error {
 	if err != nil {
 		return err
 	}
+	return noContent(c, h.deleteQueue(c, name))
+}
+
+// deleteQueue runs deleteWorkerQueue for a checked name: the core of the
+// REST operation and of the queue delete of the UI (M4 Q-1).
+func (h *Handler) deleteQueue(c *call, name string) error {
 	ctx := c.ctx()
-	return h.noContent(c, func(tx pgx.Tx) error {
+	return h.inTx(ctx, func(tx pgx.Tx) error {
 		row, err := lockQueue(ctx, tx, name)
 		if err != nil {
 			return err
@@ -510,16 +551,24 @@ func assignBody(c *call, repo bool) (string, error) {
 	if req.Queue == nil {
 		return "", apierr.New(apierr.CodeInvalidBody, msg)
 	}
-	q := *req.Queue
+	return *req.Queue, checkAssignQueue(*req.Queue, repo)
+}
+
+// checkAssignQueue applies the value rules of assignBody to the queue q.
+func checkAssignQueue(q string, repo bool) error {
+	msg := MessageOrgQueueValue
+	if repo {
+		msg = MessageRepoQueueValue
+	}
 	switch {
 	case repo && (q == config.QueueAll || q == config.QueueNull):
-		return "", apierr.New(apierr.CodeReservedQueueName, repoQueueReserved(q))
+		return apierr.New(apierr.CodeReservedQueueName, repoQueueReserved(q))
 	case !repo && reservedQueueName(q):
-		return "", apierr.New(apierr.CodeReservedQueueName, msg)
+		return apierr.New(apierr.CodeReservedQueueName, msg)
 	case !validQueueName(q):
-		return "", apierr.New(apierr.CodeInvalidBody, msg)
+		return apierr.New(apierr.CodeInvalidBody, msg)
 	}
-	return q, nil
+	return nil
 }
 
 // orgPath splits the path of assignOrgQueue and clearOrgQueue. The target
@@ -691,8 +740,15 @@ func (h *Handler) assignOrgQueue(c *call) error {
 	if pathErr != nil {
 		return pathErr
 	}
+	return noContent(c, h.assignOrg(c, org, q))
+}
+
+// assignOrg runs the organization lookup and the assign of assignOrgQueue
+// for a checked organization and queue: the core of the REST operation and
+// of the queue assignment of the UI (M4 Q-1).
+func (h *Handler) assignOrg(c *call, org, q string) error {
 	ctx := c.ctx()
-	return h.noContent(c, func(tx pgx.Tx) error {
+	return h.inTx(ctx, func(tx pgx.Tx) error {
 		t, err := lookupOrgTarget(ctx, tx, c, org)
 		if err != nil {
 			return err
@@ -707,8 +763,13 @@ func (h *Handler) clearOrgQueue(c *call) error {
 	if err != nil {
 		return err
 	}
+	return noContent(c, h.clearOrg(c, org))
+}
+
+// clearOrg is the core of clearOrgQueue (M4 Q-1).
+func (h *Handler) clearOrg(c *call, org string) error {
 	ctx := c.ctx()
-	return h.noContent(c, func(tx pgx.Tx) error {
+	return h.inTx(ctx, func(tx pgx.Tx) error {
 		t, err := lookupOrgTarget(ctx, tx, c, org)
 		if err != nil {
 			return err
@@ -730,8 +791,13 @@ func (h *Handler) assignRepoQueue(c *call) error {
 	if pathErr != nil {
 		return pathErr
 	}
+	return noContent(c, h.assignRepo(c, full, q))
+}
+
+// assignRepo is the core of assignRepoQueue (M4 Q-1).
+func (h *Handler) assignRepo(c *call, full, q string) error {
 	ctx := c.ctx()
-	return h.noContent(c, func(tx pgx.Tx) error {
+	return h.inTx(ctx, func(tx pgx.Tx) error {
 		t, err := lookupRepoTarget(ctx, tx, c, full)
 		if err != nil {
 			return err
@@ -748,8 +814,13 @@ func (h *Handler) clearRepoQueue(c *call) error {
 	if err != nil {
 		return err
 	}
+	return noContent(c, h.clearRepo(c, full))
+}
+
+// clearRepo is the core of clearRepoQueue (M4 Q-1).
+func (h *Handler) clearRepo(c *call, full string) error {
 	ctx := c.ctx()
-	return h.noContent(c, func(tx pgx.Tx) error {
+	return h.inTx(ctx, func(tx pgx.Tx) error {
 		t, err := lookupRepoTarget(ctx, tx, c, full)
 		if err != nil {
 			return err

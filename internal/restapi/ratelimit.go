@@ -220,16 +220,42 @@ func (h *Handler) getOrgRateLimitSnapshots(c *call) error {
 			return err
 		}
 	}
+	out, err := h.rateSnapshots(c, rateQuery{state: state, search: likePattern(text), usage: usage, stale: stale,
+		byUsage: byUsage, cur: cur, limit: limit, op: op, filter: filter})
+	if err != nil {
+		return err
+	}
+	h.writeJSON(c, http.StatusOK, out)
+	return nil
+}
+
+// rateQuery is the checked query of getOrgRateLimitSnapshots.
+type rateQuery struct {
+	state   string
+	search  *string // the escaped LIKE operand of q
+	usage   *float64
+	stale   *bool
+	byUsage bool
+	cur     *rateKey
+	limit   int
+	op      string
+	filter  string
+}
+
+// rateSnapshots reads one page of getOrgRateLimitSnapshots after listAccess,
+// with the organizations where the caller has org:read (Spec 8.4): the core
+// of the REST operation and of the Rate limits screen of the UI (M4 Q-1).
+// c.next gets the cursor of the next page.
+func (h *Handler) rateSnapshots(c *call, q rateQuery) ([]OrgRateLimitSnapshotItem, error) {
 	key, order := rateKeyName, rateOrderName
-	if byUsage {
+	if q.byUsage {
 		key, order = rateKeyUsage, rateOrderUsage
 	}
-	sql := fmt.Sprintf(rateLimitsSQL, orgStateWhere(state), key, order)
-	search := likePattern(text)
+	sql := fmt.Sprintf(rateLimitsSQL, orgStateWhere(q.state), key, order)
 	staleBefore := h.now().Add(-h.cfg.RateLimits.GitHub.StaleAfter)
 	ctx := c.ctx()
-	rows, err := collectVisible(limit, func(last *rateRow, n int) ([]rateRow, error) {
-		k := cur
+	rows, err := collectVisible(q.limit, func(last *rateRow, n int) ([]rateRow, error) {
+		k := q.cur
 		if last != nil {
 			k = &rateKey{nameKey: nameKey{last.NameLower, last.ID}, Usage: last.Usage}
 		}
@@ -237,8 +263,8 @@ func (h *Handler) getOrgRateLimitSnapshots(c *call) error {
 		if k != nil {
 			k1, k2, k3 = k.Name, k.ID, k.Usage
 		}
-		args := []any{search, usage, stale, staleBefore, k1, k2, n}
-		if byUsage {
+		args := []any{q.search, q.usage, q.stale, staleBefore, k1, k2, n}
+		if q.byUsage {
 			args = append(args, k3)
 		}
 		return h.queryRates(ctx, sql, args...)
@@ -246,10 +272,10 @@ func (h *Handler) getOrgRateLimitSnapshots(c *call) error {
 		return h.visible(c, auth.Requirement{AnyOf: routeScopes(c), Org: r.Name})
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	rows = cutPage(c, op, filter, rows, limit, func(r rateRow) []string {
-		return rateKey{nameKey: nameKey{r.NameLower, r.ID}, Usage: r.Usage}.cursor(byUsage)
+	rows = cutPage(c, q.op, q.filter, rows, q.limit, func(r rateRow) []string {
+		return rateKey{nameKey: nameKey{r.NameLower, r.ID}, Usage: r.Usage}.cursor(q.byUsage)
 	})
 	out := make([]OrgRateLimitSnapshotItem, 0, len(rows))
 	for _, r := range rows {
@@ -257,8 +283,7 @@ func (h *Handler) getOrgRateLimitSnapshots(c *call) error {
 			Snapshot: h.snapshot(c, r.Raw), UpdatedAt: Time(r.UpdatedAt), IsStale: h.isStale(r.UpdatedAt),
 		}})
 	}
-	h.writeJSON(c, http.StatusOK, out)
-	return nil
+	return out, nil
 }
 
 func (h *Handler) queryRates(ctx context.Context, sql string, args ...any) ([]rateRow, error) {

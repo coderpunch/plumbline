@@ -73,12 +73,49 @@ func (h *Handler) downloadJobLogs(c *call) error {
 
 // sendJobLog sends the log of the job id, or with latest the log of the
 // finished job of the repository repoID with the newest completedAt
-// (OA:L1795-L1800, U-43), in the source order of Spec 7.3.4. repoID 0
-// means no repository. With a repository, a job of another repository
-// gets 404 LogsNotFound job-not-found (EE-132). The other 404 answers are
-// LogsNotFound of Spec 7.3.4: log-not-found, log-expired (U-27) with the
-// full address of the log (Spec 3.5.3).
+// (OA:L1795-L1800, U-43), in the source order of Spec 7.3.4 (openJobLog).
+// A logMiss gives the 404 LogsNotFound of Spec 7.3.4.
 func (h *Handler) sendJobLog(c *call, id uuid.UUID, latest bool, repoID int64) error {
+	jl, err := h.openJobLog(c, id, latest, repoID)
+	if miss, ok := errors.AsType[*logMiss](err); ok {
+		apierr.WriteLogsNotFound(c.w, miss.code, miss.jobID, miss.location)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer jl.Body.Close()
+	return h.streamLog(c, jl.Body)
+}
+
+// logMiss is a 404 LogsNotFound answer of the log operations (Spec 7.3.4):
+// the plumblineCode, the jobId of the body and the full address of the log
+// (Spec 3.5.3), "" when unknown.
+type logMiss struct {
+	code            apierr.Code
+	jobID, location string
+}
+
+func (m *logMiss) Error() string { return "restapi: " + string(m.code) + " for the job " + m.jobID }
+
+// apiError is the miss as an *apierr.Error with the message of the
+// LogsNotFound body: the form of the service layer (M4 Q-1, Q-57).
+func (m *logMiss) apiError() *apierr.Error {
+	msg := apierr.MessageLogNotFound
+	if m.code == apierr.CodeLogExpired {
+		msg = apierr.MessageLogExpired
+	}
+	return apierr.New(m.code, msg)
+}
+
+// openJobLog opens the log of the job id, or with latest of the finished
+// job of the repository repoID with the newest completedAt: the core of
+// the log downloads and of the UI log reads (M4 Q-1). repoID 0 means no
+// repository. With a repository, a job of another repository is a miss
+// job-not-found (EE-132). The other misses are those of Spec 7.3.4:
+// log-not-found, log-expired (U-27) with the full address of the log
+// (Spec 3.5.3). The caller closes the body.
+func (h *Handler) openJobLog(c *call, id uuid.UUID, latest bool, repoID int64) (*logstore.JobLog, error) {
 	ctx := c.ctx()
 	if latest {
 		found, err := h.logs.LatestJob(ctx, repoID)
@@ -88,11 +125,10 @@ func (h *Handler) sendJobLog(c *call, id uuid.UUID, latest bool, repoID int64) e
 			// OA:L3612-L3614); no row of the 7.11 table allows another
 			// value. Design choice: with no finished job there is no job ID,
 			// so the body has the nil UUID (RFC 9562), never "latest".
-			apierr.WriteLogsNotFound(c.w, apierr.CodeLogNotFound, uuid.Nil.String(), "")
-			return nil
+			return nil, &logMiss{code: apierr.CodeLogNotFound, jobID: uuid.Nil.String()}
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		id = found
 	}
@@ -101,28 +137,24 @@ func (h *Handler) sendJobLog(c *call, id uuid.UUID, latest bool, repoID int64) e
 	var nf *logstore.NotFoundError
 	switch {
 	case errors.Is(err, logstore.ErrJobNotFound):
-		apierr.WriteLogsNotFound(c.w, apierr.CodeJobNotFound, id.String(), "")
-		return nil
+		return nil, &logMiss{code: apierr.CodeJobNotFound, jobID: id.String()}
 	case errors.As(err, &nf):
 		if repoID != 0 && nf.RepoID != repoID {
-			apierr.WriteLogsNotFound(c.w, apierr.CodeJobNotFound, id.String(), "")
-			return nil
+			return nil, &logMiss{code: apierr.CodeJobNotFound, jobID: id.String()}
 		}
 		code := apierr.CodeLogNotFound
 		if nf.Expired {
 			code = apierr.CodeLogExpired
 		}
-		apierr.WriteLogsNotFound(c.w, code, id.String(), nf.Location)
-		return nil
+		return nil, &logMiss{code: code, jobID: id.String(), location: nf.Location}
 	case err != nil:
-		return err
+		return nil, err
 	}
-	defer jl.Body.Close()
 	if repoID != 0 && jl.RepoID != repoID {
-		apierr.WriteLogsNotFound(c.w, apierr.CodeJobNotFound, id.String(), "")
-		return nil
+		_ = jl.Body.Close()
+		return nil, &logMiss{code: apierr.CodeJobNotFound, jobID: id.String()}
 	}
-	return h.streamLog(c, jl.Body)
+	return jl, nil
 }
 
 // parseLogJobID parses the path parameter jobId of the log operations: a
@@ -161,7 +193,7 @@ func (h *Handler) streamLog(c *call, body io.Reader) error {
 		if n > 0 {
 			_ = rc.SetWriteDeadline(h.now().Add(LogWriteDeadline))
 			if _, werr := c.w.Write(buf[:n]); werr != nil {
-				h.log.Warn("log download ended by the client", "error", werr.Error(), "requestId", apierr.RequestID(c.w))
+				h.log.Warn("log download ended by the client", "error", werr.Error(), "requestId", c.requestID())
 				return nil
 			}
 		}
@@ -170,7 +202,7 @@ func (h *Handler) streamLog(c *call, body io.Reader) error {
 		}
 		if rerr != nil {
 			h.log.Error("log download failed after the first byte", "error", rerr.Error(),
-				"requestId", apierr.RequestID(c.w))
+				"requestId", c.requestID())
 			return nil
 		}
 	}

@@ -1,0 +1,40 @@
+{{define "main"}}<h1>Rate limits and depot</h1>
+<h2>GitHub rate limits</h2>
+<table data-testid="rate-table">
+<thead><tr><th>Organization</th><th>Remaining</th><th>Used</th><th>Limit</th><th>Reset</th><th>Updated</th></tr></thead>
+<tbody>
+{{range .Data.Rates}}<tr data-testid="rate-row">
+<td>{{.Org}}</td><td>{{.Remaining}}</td><td>{{.Used}}</td><td>{{.Limit}}</td>
+<td>{{if .Reset}}<time datetime="{{utc .ResetAt}}">{{utc .ResetAt}}</time>{{end}}</td>
+<td><time datetime="{{utc .UpdatedAt}}">{{utc .UpdatedAt}}</time>{{if .Stale}} <span class="badge status-warn">stale</span>{{end}}</td>
+</tr>
+{{else}}<tr><td colspan="6" class="muted" data-testid="empty">No snapshot.</td></tr>
+{{end}}</tbody>
+</table>
+{{if or .Data.Pager.First .Data.Pager.Next}}<p class="pager" data-testid="pager">{{with .Data.Pager.First}}<a href="{{.}}" data-testid="page-first">First</a>{{end}}{{with .Data.Pager.Next}}<a href="{{.}}" data-testid="page-next">Next</a>{{end}}</p>{{end}}
+<h2>Dispatch holds</h2>
+<table data-testid="holds-table">
+<thead><tr><th>Organization</th><th>Held until</th></tr></thead>
+<tbody>
+{{range .Data.Holds}}<tr data-testid="hold-row"><td>{{.Org}}</td><td><time datetime="{{utc .Until}}">{{utc .Until}}</time></td></tr>
+{{else}}<tr><td colspan="2" class="muted">No hold.</td></tr>
+{{end}}</tbody>
+</table>
+<h2>Depot</h2>
+{{if .Data.DepotOff}}<p class="muted" data-testid="depot-off">The depot is off (<code>depot.http.enabled</code> is false).</p>
+{{else}}{{if .Data.Partial}}<p class="status-warn" data-testid="depot-partial">A depot-http replica did not answer. The table shows the sum of the replicas that answered.</p>
+{{end}}<table data-testid="depot-table">
+<thead><tr><th>Host</th><th>Entries</th><th>Bytes</th><th>Hits</th><th>Misses</th><th>Errors</th><th>Hit ratio</th></tr></thead>
+<tbody>
+{{range .Data.Depot}}<tr data-testid="depot-row"><td><code>{{.Host}}</code></td><td>{{.Entries}}</td><td>{{.Bytes}}</td><td>{{.Hit}}</td><td>{{.Miss}}</td><td>{{.Err}}</td><td>{{.Ratio}}</td></tr>
+{{end}}{{with .Data.Total}}<tr data-testid="depot-total"><th>Total</th><th>{{.Entries}}</th><th>{{.Bytes}}</th><th>{{.Hit}}</th><th>{{.Miss}}</th><th>{{.Err}}</th><th>{{.Ratio}}</th></tr>{{end}}
+</tbody>
+</table>
+{{with .Data.Replicas}}<ul data-testid="depot-replicas">{{range .}}<li><code>{{.Name}}</code>{{with .Error}} <span class="status-error">{{.}}</span>{{else}} ok{{end}}</li>{{end}}</ul>{{end}}
+<h3>Purge</h3>
+<form method="post" action="/ui/admin/limits/purge" data-testid="purge-form">
+<input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+<label for="purge-url">URL</label> <input id="purge-url" name="url" maxlength="2048">
+<label for="purge-host">or host</label> <input id="purge-host" name="host" maxlength="253">
+<button type="submit" class="danger">Purge</button>
+</form>{{end}}{{end}}

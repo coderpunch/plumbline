@@ -10,7 +10,7 @@
 # Test:   docker build --target test .
 #
 # Renovate updates the two digests through a normal pull request.
-ARG GO_IMAGE=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018
+ARG GO_IMAGE=golang:1.26.12-trixie@sha256:b2c8c53becd3d01a624909c470eb30447fd04bbdd6785b24dfc6ec9842f73045
 # Design choice: distroless static nonroot (UID 65532) as the runtime base. It
 # has the public CA bundle that the roles need for api.github.com and no shell.
 ARG RUNTIME_IMAGE=gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
@@ -27,6 +27,10 @@ COPY cmd ./cmd
 COPY internal ./internal
 # The contract file of the extension API, embedded by package api (Spec 7.4).
 COPY api ./api
+# The root package plumbline (legal.go) embeds LICENSE and
+# THIRD_PARTY_NOTICES.md for the About page of the Web UI (Spec 8.6, Spec
+# 11.10.3); internal/ui imports it, so go build needs the files.
+COPY *.go LICENSE THIRD_PARTY_NOTICES.md ./
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=dev
@@ -39,7 +43,8 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
 
 # --- test stage: `docker build --target test .` (prototype:Dockerfile:L23-L25) ---
 # gofmt, go vet and go test -race. The tests read the specification, the Mend
-# files, the job wrapper and the charts, so the stage copies them too. The
+# files, the job wrapper, the charts and the CI workflow (the pinned test
+# images of Section 13.1.2), so the stage copies them too. The
 # database tests and the chart tests skip here (no database, no helm, no CI
 # variable); the CI workflow runs them.
 FROM build AS test
@@ -49,7 +54,13 @@ COPY third_party ./third_party
 COPY images ./images
 # The file schema of Spec 9.8, checked against the Go types by charts/schema_test.go.
 COPY config.schema.json ./
-RUN test -z "$(gofmt -l api cmd internal charts)" \
+# The TypeScript sources of the Web UI: internal/ui checks that each module of
+# web/ui/src has its compiled file in internal/ui/static/js (Spec 8.6). The
+# image has no Node; the CI job ui compiles and compares the output.
+COPY web ./web
+# internal/logstore/s3test reads the S3 test image pin of the CI workflow.
+COPY .github/workflows/ci.yml ./.github/workflows/ci.yml
+RUN test -z "$(gofmt -l api cmd internal charts *.go)" \
     && go vet ./... \
     && CGO_ENABLED=1 go test -race ./...
 

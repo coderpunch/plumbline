@@ -106,15 +106,17 @@ var specGates = map[string]string{
 	"purgeDepotHttp": "extension", "purgeDepotKv": "extension", "rollbackRepoCache": "extension",
 	"deleteRepoCache": "extension", "listApiKeys": "extension", "createApiKey": "extension",
 	"revokeApiKey": "extension", "listAuditLog": "extension",
+	// Spec 7.4: the live log stream of M4 (M4 critic addition C-3).
+	"streamJobLog": "extension",
 }
 
 // CT-04, Spec 7.1 "API switches" (each operation group is gated by its own
-// switch) and Spec 7.4: the gate of each of the 44 routes of port 8080 at
-// M3 (30 EE operations, 14 extension operations) is the gate of the table
+// switch) and Spec 7.4: the gate of each of the 45 routes of port 8080 at
+// M4 (30 EE operations, 15 extension operations) is the gate of the table
 // "Necessary switches".
 func TestCT04Gates(t *testing.T) {
-	if len(specGates) != 44 {
-		t.Fatalf("specGates has %d routes, want 30 EE + 14 extension", len(specGates))
+	if len(specGates) != 45 {
+		t.Fatalf("specGates has %d routes, want 30 EE + 15 extension", len(specGates))
 	}
 	seen := map[string]bool{}
 	for _, r := range restapi.Routes() {

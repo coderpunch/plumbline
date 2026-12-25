@@ -88,6 +88,8 @@ flowchart LR
 
 ### 12.1.3 Apply order
 
+Step 0 (from M4): the owner adds the Keycloak client `plumbline` of Section 12.5.3 and runs the standup of `10-keycloak`. The SecurityPolicy of layer 35 needs this client and its secret. (Design decision, ADR-038.)
+
 1. Layer `32-gitops`: the namespace `plumbline` and the AppProject `h3xinfra-plumbline`.
 2. Layer `34-gha-runners`: no change. Layer 35 needs its RuntimeClass `kata-ci`.
 3. Layer `35-plumbline`: all objects of Section 12.2. The controller runs the migrations at start (U-39).
@@ -98,7 +100,7 @@ The numeric order of the layers is also the dependency order (h3xinfra-private@e
 
 An update follows the same order: layer 35 first, then the Argo CD application. The API works with a schema one version newer (ADR-020, [Section 10.7](10-operations.md)).
 
-Sources: ADR-003, ADR-020, ADR-025, ADR-027; U-39; `NFR-OPS-004`; Section 5.16; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L22; terraform/layers/33-media-edge/main.tf:L1-L11; terraform/layers/20-openwebui/main.tf:L62-L125; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L38-L101; h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L361-L368; h3xinfra-private@ed707d8:playbooks/stack-standup.yml:L49-L75, L96-L129.
+Sources: ADR-038; ADR-003, ADR-020, ADR-025, ADR-027; U-39; `NFR-OPS-004`; Section 5.16; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/README.md:L22; terraform/layers/33-media-edge/main.tf:L1-L11; terraform/layers/20-openwebui/main.tf:L62-L125; h3xinfra-private@ed707d8:terraform/charts/h3xinfra-gitops-main/templates/appproject.yaml:L38-L101; h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L361-L368; h3xinfra-private@ed707d8:playbooks/stack-standup.yml:L49-L75, L96-L129.
 
 ## 12.2 Terraform layer `35-plumbline`
 
@@ -259,6 +261,7 @@ spec:
 | `plumbline-job-api` | `plumbline` | `plumbline-job-api-tls` | `plumbline-api.plumbline.svc` and the long form | `plumbline-api` port 8444 |
 | `plumbline-depot-kv` | `plumbline` | `plumbline-depot-kv-tls` | `depot-kv.plumbline.svc` and the long form | `depot-kv` port 6379 |
 | `plumbline-depot-http` | `plumbline` | `plumbline-depot-http-tls` | `depot-http.plumbline.svc` and the long form. `*.depot-http-headless.plumbline.svc` and the long form, for the Pod names of the replicas under the headless Service `depot-http-headless` ([Section 6.6](06-depot.md), ADR-027). | `depot-http` ports 8443 and 8445 |
+| `plumbline-api-https` (optional) | `plumbline` | `plumbline-api-https-tls` | `plumbline-api.plumbline.svc` and the long form | The optional HTTPS listener of `plumbline-api` on port 8443 ([Section 11.8](11-security.md)), mounted with `api.secretMounts.httpsTls`. coderpunch does not use it, because Envoy Gateway terminates TLS of the UI route (U-45; design decision, ADR-038). |
 | `plumbline-pg-server` | `plumbline-system` | `plumbline-pg-server-tls` (label `cnpg.io/reload`) | `plumbline-pg-rw`, `plumbline-pg-ro`, `plumbline-pg-r`, each also with `.plumbline-system` and `.plumbline-system.svc` (the CNPG example form) | `plumbline-pg` |
 
 The PostgreSQL server certificate comes from the same CA (design decision). CNPG takes it through `spec.certificates.serverTLSSecret` (a Secret of type `kubernetes.io/tls` with `tls.crt` and `tls.key`) and `serverCASecret` (a Secret with the key `ca.crt`). The cert-manager example of CNPG sets both fields to the same Secret, as Section 12.2.7 does (CNPG documentation, `docs/src/certificates.md`, sections "Server certificates" and "Cert-manager example", accessed 2026-11-28). CNPG still makes and manages the client certificates. Thus, every client uses one CA file, `PGSSLROOTCERT=/etc/plumbline/ca/ca.crt`, with `PGSSLMODE=verify-full`.
@@ -399,7 +402,7 @@ grafanaDashboard: {enabled: true, namespace: monitoring, folder: Plumbline}
 - The release has the chart parts for monitoring (Section 12.7). The AppProject of `plumbline` does not allow these kinds.
 - The block shows the state at the end of M2: `prometheusRules.depotAlerts: true`. M1 had no depot ([Section 13.4.3](13-testing-milestones.md)). Thus, the M1 release set `depotAlerts: false`, because the `PlumblineDepot*` alerts fire all the time without a depot. The chart file `ci/h3xinfra-controller-values.yaml` has the same value as the block. (Design decision, ADR-036.)
 
-Sources: ADR-003, ADR-005, ADR-007, ADR-008, ADR-013, ADR-016, ADR-020, ADR-026, ADR-027, ADR-034, ADR-036; Q8, Q14; U-39; r3 §6; J §4.2; Section 4.9; Section 5.3, Section 10.9, Section 11.3.3, Section 11.10, Section 13.4.2; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/ (README.md, backend.tf, versions.tf, chart-digests.tf, controller-values.yaml:L41-L44); h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L99-L107; terraform/layers/20-openwebui/main.tf:L62-L125, variables.tf:L26-L42, versions.auto.tfvars:L4-L7; inventory/production/hosts.yml:L12-L56; inventory/production/group_vars/k3s_cluster/main.yml:L26-L27; h3xinfra@d70d0fb:inventory/production/host_vars/k8s/certmanager.yml:L3; h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61; CNPG `docs/src/certificates.md` and `api/v1/cluster_types.go` (`main`, accessed 2026-11-28); valkey-io/valkey `valkey.conf` at tags 9.0.8 and 9.1.0; Kubernetes documentation "Node-pressure Eviction"; GitHub documentation "Configuring a package's access control and visibility" (accessed 2026-11-28); Section 3.1, Section 3.2.2, Section 5.8.3, Section 6.2, Section 9.1, Section 9.8, Section 10.1, Section 11.8.5, Section 13.1.
+Sources: ADR-038; ADR-003, ADR-005, ADR-007, ADR-008, ADR-013, ADR-016, ADR-020, ADR-026, ADR-027, ADR-034, ADR-036; Q8, Q14; U-39; r3 §6; J §4.2; Section 4.9; Section 5.3, Section 10.9, Section 11.3.3, Section 11.10, Section 13.4.2; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/ (README.md, backend.tf, versions.tf, chart-digests.tf, controller-values.yaml:L41-L44); h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L99-L107; terraform/layers/20-openwebui/main.tf:L62-L125, variables.tf:L26-L42, versions.auto.tfvars:L4-L7; inventory/production/hosts.yml:L12-L56; inventory/production/group_vars/k3s_cluster/main.yml:L26-L27; h3xinfra@d70d0fb:inventory/production/host_vars/k8s/certmanager.yml:L3; h3xinfra@d70d0fb:playbooks/01-priorityclasses/standup.yml:L48-L61; CNPG `docs/src/certificates.md` and `api/v1/cluster_types.go` (`main`, accessed 2026-11-28); valkey-io/valkey `valkey.conf` at tags 9.0.8 and 9.1.0; Kubernetes documentation "Node-pressure Eviction"; GitHub documentation "Configuring a package's access control and visibility" (accessed 2026-11-28); Section 3.1, Section 3.2.2, Section 5.8.3, Section 6.2, Section 9.1, Section 9.8, Section 10.1, Section 11.8.5, Section 13.1.
 
 ## 12.3 Layer `32-gitops` changes and the AppProject `h3xinfra-plumbline`
 
@@ -674,7 +677,7 @@ The namespace gets a default-deny NetworkPolicy, as `apps/reports` has (h3xinfra
 | Component | Ingress (port: peers) | Egress (port: peers) |
 | --- | --- | --- |
 | `plumbline-webhook` | 8080: Envoy Gateway Pods of `h3xinfra-gateway-pre-shared`; host (probes). With an HTTPS configuration also the port `https` ([Section 10.1.4](10-operations.md)). 9090: Prometheus. | 53: kube-dns. 5432: `plumbline-pg` instances in `plumbline-system`. |
-| `plumbline-api` | 8080: Envoy Gateway Pods; host (probes). With an HTTPS configuration also the port `https` (Section 10.1.4). 8444: `plumbline-job` Pods in `plumbline-jobs`. 9090: Prometheus. | 53: kube-dns with the DNS rule. 5432: `plumbline-pg`. 8443 and 8445: `depot-http`. 10443: Envoy Gateway Pods (Keycloak JWKS through the Gateway, as `apps/reports`). 443: `api.github.com` and `github.com` by `toFQDNs` (RBAC calls, GitHub sign-in). |
+| `plumbline-api` | 8080: Envoy Gateway Pods; host (probes). With an HTTPS configuration also the port `https` (Section 10.1.4). 8444: `plumbline-job` Pods in `plumbline-jobs`. 9090: Prometheus. | 53: kube-dns with the DNS rule. 5432: `plumbline-pg`. 8443 and 8445: `depot-http`. 10443: Envoy Gateway Pods (Keycloak JWKS through the Gateway, as `apps/reports`). 443: `api.github.com` and `github.com` by `toFQDNs` (RBAC calls, GitHub sign-in). The entries of `api.egressHosts` by `toFQDNs`, each on its port ([Section 10.9.4](10-operations.md)). |
 | `depot-kv` | 6379: `plumbline-job` Pods in `plumbline-jobs`; `plumbline-controller` in `plumbline-system`. | None |
 | `depot-http` | 8443: `plumbline-job` Pods; `plumbline-controller` (`/readyz`); `plumbline-api` (OSV, [Section 4.11](04-discovery-scheduling.md)). 8445: `plumbline-api`. 9090: Prometheus. Host (probes). | 53: kube-dns with the DNS rule. 443 by `toFQDNs` `matchName`, only to the names of `depotHttp.egressHosts`. These are each `host` and each `redirectTargets` entry of `depot.http.hosts` ([Section 6.6](06-depot.md)). The list also has `osv-vulnerabilities.storage.googleapis.com` for the OSV export and `developer.mend.io` for the Merge Confidence pass-through (ADR-024). |
 
@@ -684,7 +687,8 @@ Rules for the policies:
 - Each Plumbline role (`plumbline-webhook`, `plumbline-api`, `plumbline-controller`, `depot-http`) accepts TCP 9090 only from Prometheus. `depot-kv` has no metrics port. The controller reads its `INFO` ([Section 10.1.3](10-operations.md)).
 - `plumbline-controller` and `plumbline-api` reach each `depot-http` replica by its Pod name under the headless Service `depot-http-headless` ([Section 6.6](06-depot.md), ADR-027). The controller uses port 8443 (`/readyz` of each replica). `plumbline-api` uses ports 8443 and 8445 of each replica. The policies select the Pods by label. Thus, the same rules allow the Service address and each Pod address, and port 8445 stays for `plumbline-api` only.
 - `depot-http` is a runc Pod. Thus, `toFQDNs` works for it without test T6. The DNS rule on kube-dns is necessary, because `toFQDNs` learns the addresses from it (h3xinfra-apps@9258439:apps/reports/networkpolicy.yaml:L56-L67).
-- With `logStore.type: s3`, `plumbline-api` also gets egress to the hosts of `api.egressHosts` on the port of the endpoint, default 443, by `toFQDNs` ([Section 10.9.4](10-operations.md)). The chart render fails without the host of the S3 endpoint. (Design decision, ADR-037.)
+- `plumbline-api` also gets egress by `toFQDNs` to the entries of `api.egressHosts`, whatever the log store ([Section 10.9.4](10-operations.md)). An entry is `host` or `host:port`. A host without a port takes the port of the S3 endpoint with `logStore.type: s3`, else 443. The chart renders one `toFQDNs` rule for each port. With `logStore.type: s3`, the chart render fails when the list is empty, or when the list does not have the host of the S3 endpoint on the port of the endpoint. (Design decision, ADR-037, ADR-038.)
+- An OIDC issuer outside the cluster also belongs in `api.egressHosts`. `plumbline-api` reads its discovery and its JWKS, and in the mode `oidc` it also calls its token endpoint ([Section 8.5](08-auth-rbac-ui.md)). The event sinks of M5 use the same list. The h3x deployment needs no entry for its issuer: `plumbline-api` reaches Keycloak through the Gateway on port 10443 (the egress row of `plumbline-api` above). (Design decision, ADR-038.)
 - The list `depotHttp.egressHosts` must contain the hosts of `plumbline-config.yaml`. If a host is not in the list, the request fails closed: the upstream connection times out, and `depot-http` answers `502` or `504`. No other workload gets the access. Inspection IN-17 compares the two lists at each change. The address guard of Section 6.6 stays as a second control.
 
 The peer labels are these:
@@ -732,7 +736,7 @@ Layer 35 owns the related policies of the other two namespaces:
 
   The backup Job uses `pods/exec` through the Kubernetes API. Thus, it needs no rule (network-policies.yaml:L86-L87).
 
-Sources: ADR-009, ADR-010, ADR-013, ADR-019, ADR-020, ADR-024, ADR-027, ADR-036, ADR-037; OD-4; EE-244; h3xinfra-apps@9258439:charts/README.md:L1-L90; h3xinfra-apps@9258439:scripts/check-apps.py:L45-L67, L184; h3xinfra-apps@9258439:apps/reports/networkpolicy.yaml:L1-L88; h3xinfra-apps@9258439:apps/reports/httproute.yaml; h3xinfra-apps@9258439:apps/mailu/Chart.yaml; terraform/layers/20-openwebui/network-policies.yaml:L84-L142; valkey-io/valkey-container `docker-entrypoint.sh`, `9.1/debian/Dockerfile`; https://valkey.io/topics/acl/; Section 4.11, Section 5.7, Section 6.2, Section 6.6, Section 6.12, Section 9.2, Section 9.3, Section 10.1, Section 11.7.
+Sources: ADR-009, ADR-010, ADR-013, ADR-019, ADR-020, ADR-024, ADR-027, ADR-036, ADR-037, ADR-038; OD-4; EE-244; h3xinfra-apps@9258439:charts/README.md:L1-L90; h3xinfra-apps@9258439:scripts/check-apps.py:L45-L67, L184; h3xinfra-apps@9258439:apps/reports/networkpolicy.yaml:L1-L88; h3xinfra-apps@9258439:apps/reports/httproute.yaml; h3xinfra-apps@9258439:apps/mailu/Chart.yaml; terraform/layers/20-openwebui/network-policies.yaml:L84-L142; valkey-io/valkey-container `docker-entrypoint.sh`, `9.1/debian/Dockerfile`; https://valkey.io/topics/acl/; Section 4.11, Section 5.7, Section 6.2, Section 6.6, Section 6.12, Section 9.2, Section 9.3, Section 10.1, Section 11.7.
 
 ## 12.5 Ingress and authentication
 
@@ -841,8 +845,11 @@ spec:
     redirectURL: https://plumbline.app.h3x.cat/oauth2/callback
     logoutPath: /oauth2/sign_out
     forwardIDToken: {header: X-Oidc-Id-Token}
+    refreshToken: true                  # renew the ID token before it expires (ADR-038)
     scopes: [openid, email, profile]
 ```
+
+A Keycloak ID token lives about 5 minutes. Without `refreshToken`, Envoy redirects each request to Keycloak after the expiry, and a reconnect of the live log or a form `POST` then fails. With `refreshToken: true`, the filter uses the refresh token of its session to get a new ID token. ET-10 holds a session past one token lifetime ([Section 13.2](13-testing-milestones.md)). (Design decision, ADR-038.)
 
 The OIDC filter removes a header that the client sends and sets it from the session (terraform/charts/h3xinfra-logging-post/templates/securitypolicy.yaml:L51-L52). Plumbline then checks the token again: the JWKS, the issuer, the audience `plumbline` and the expiry. It never trusts a plain user header (ADR-012).
 
@@ -880,7 +887,7 @@ Add this row to the table of Gateway routes (EXPOSURE_MATRIX.md:L28-L52):
 
 The record of the Renovate specification states that no GitHub webhook comes into the cluster today ([Renovate spec Section 10.1](../reference/renovate-specification/10-coderpunch-environment.md)). This row changes that fact.
 
-Sources: ADR-012, ADR-020; Q15; EE-038, EE-177; https://gateway.envoyproxy.io/docs/tasks/security/oidc/ (accessed 2026-11-28); https://docs.github.com/en/webhooks/webhook-events-and-payloads ("Payloads are capped at 25 MB", accessed 2026-11-28); terraform/charts/h3xinfra-media-edge/templates/httproute.yaml:L1-L38; terraform/charts/h3xinfra-media-edge/templates/securitypolicy.yaml:L9-L70; terraform/charts/h3xinfra-media-edge/values.yaml:L4-L5, L30-L32; terraform/charts/h3xinfra-logging-post/templates/securitypolicy.yaml:L36-L82; terraform/layers/25-logging/main.tf:L212-L224; inventory/production/host_vars/k8s/keycloak.yml:L110-L117, L278-L292; EXPOSURE_MATRIX.md:L28-L52; Renovate spec Section 10.1; Section 7.1, Section 8.5, Section 8.8, Section 11.2.3.
+Sources: ADR-038; ADR-012, ADR-020; Q15; EE-038, EE-177; https://gateway.envoyproxy.io/docs/tasks/security/oidc/ (accessed 2026-11-28); https://docs.github.com/en/webhooks/webhook-events-and-payloads ("Payloads are capped at 25 MB", accessed 2026-11-28); terraform/charts/h3xinfra-media-edge/templates/httproute.yaml:L1-L38; terraform/charts/h3xinfra-media-edge/templates/securitypolicy.yaml:L9-L70; terraform/charts/h3xinfra-media-edge/values.yaml:L4-L5, L30-L32; terraform/charts/h3xinfra-logging-post/templates/securitypolicy.yaml:L36-L82; terraform/layers/25-logging/main.tf:L212-L224; inventory/production/host_vars/k8s/keycloak.yml:L110-L117, L278-L292; EXPOSURE_MATRIX.md:L28-L52; Renovate spec Section 10.1; Section 7.1, Section 8.5, Section 8.8, Section 11.2.3.
 
 ## 12.6 Kata, quota and admission
 

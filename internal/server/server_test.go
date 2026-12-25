@@ -635,7 +635,7 @@ func TestServerHTTPS(t *testing.T) {
 
 	data, _ := os.ReadFile(baseCert)
 	mtls, _ := serve(&config.ServerHTTPSConfig{BaseConfig: &config.TLSServerOptions{
-		Cert: string(data), Key: "file://" + baseKey, CA: string(caPEM), RequestCert: true, RejectUnauthorized: true,
+		Cert: string(data), Key: "file://" + baseKey, CA: []string{string(caPEM)}, RequestCert: true, RejectUnauthorized: true,
 	}})
 	if _, err := dial(mtls, "base.test"); err == nil {
 		t.Error("a client without a certificate passed requestCert and rejectUnauthorized")
@@ -674,7 +674,7 @@ func TestClientTLS(t *testing.T) {
 	ts.StartTLS()
 	defer ts.Close()
 
-	plain, err := HTTPClient(nil)
+	plain, err := HTTPClient(nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -682,7 +682,7 @@ func TestClientTLS(t *testing.T) {
 		t.Error("a certificate of an unknown CA passed")
 	}
 	for _, replace := range []bool{false, true} {
-		c, err := HTTPClient(&config.ClientHTTPSConfig{CA: string(certPEM), ReplaceSystemCAs: replace})
+		c, err := HTTPClient(&config.ClientHTTPSConfig{CA: []string{string(certPEM)}, ReplaceSystemCAs: replace}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -696,7 +696,7 @@ func TestClientTLS(t *testing.T) {
 		}
 		_ = resp.Body.Close()
 	}
-	if _, err := ClientTLS(&config.ClientHTTPSConfig{CA: "not a pem value"}); err == nil {
+	if _, err := ClientTLS(&config.ClientHTTPSConfig{CA: []string{"not a pem value"}}); err == nil {
 		t.Error("a bad ca value passed")
 	}
 }

@@ -435,14 +435,14 @@ func (h *Handler) visible(c *call, req auth.Requirement) (bool, error) {
 		return true, nil
 	}
 	if ue, ok := errors.AsType[*auth.UnavailableError](err); ok {
-		return false, errUndecided{rbacUnavailable(c.mode, ue)}
+		return false, errUndecided{rbacUnavailable(c.mode, ue), ue}
 	}
 	if errors.Is(err, auth.ErrForbidden) {
 		return false, nil
 	}
 	if errors.Is(err, auth.ErrUnauthenticated) {
 		// Spec 8.1: a refused token fails the full request with 401.
-		h.countAuth(c.r, "invalid")
+		h.countCall(c, "invalid")
 		return false, errUnauthenticated{}
 	}
 	return false, err

@@ -1,0 +1,15 @@
+{{define "main"}}{{with .Data.Repo}}<h1 data-testid="repo-title">{{.Name}}</h1>
+<nav class="pager" aria-label="Repository" data-testid="repo-nav">{{range .Tabs}}<a href="{{.Path}}" data-testid="repo-tab-{{.ID}}"{{if .Active}} aria-current="page"{{end}}>{{.Label}}</a>
+{{end}}{{with .Link}}<a href="{{.}}" rel="noreferrer" data-testid="platform-link">Open on the platform</a>{{end}}</nav>
+<h2>LibYears</h2>{{else}}<h1>LibYears: <a href="{{.Data.Path}}">{{.Data.Name}}</a></h1>{{end}}
+<dl class="fields" data-testid="libyears">
+<dt>LibYears</dt><dd data-testid="libyears-total">{{printf "%.2f" .Data.Total}}</dd>
+<dt>Outdated dependencies</dt><dd data-testid="deps-outdated">{{.Data.Outdated}} of {{.Data.DepTotal}}</dd>
+</dl>
+<table data-testid="libyears-managers">
+<thead><tr><th>Manager</th><th>LibYears</th></tr></thead>
+<tbody>
+{{range .Data.Managers}}<tr><td>{{.Manager}}</td><td>{{printf "%.2f" .Years}}</td></tr>
+{{else}}<tr><td colspan="2" class="muted" data-testid="empty">No dependency data.</td></tr>
+{{end}}</tbody>
+</table>{{end}}

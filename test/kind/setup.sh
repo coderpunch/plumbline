@@ -55,6 +55,12 @@ if ! kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
   kind "${args[@]}"
 fi
 kind export kubeconfig --name "$CLUSTER" >/dev/null
+# M4: a cluster of an older setup.sh lacks the host ports of the Web UI
+# services (cluster.yaml).
+if ! docker port "$CLUSTER-control-plane" 30843/tcp >/dev/null 2>&1; then
+  log "the cluster $CLUSTER has no host port 38843 (M4): run test/kind/teardown.sh, then setup.sh"
+  exit 1
+fi
 # Spec 13.1.2: one control-plane node and three worker nodes for jobs
 # (cluster.yaml). The workers have the label of a Kata node (Spec 5.12.1):
 # the dispatcher counts them, and the RuntimeClass kata-ci selects them.
@@ -97,9 +103,14 @@ cert fakes "DNS:fake-github.kt-infra.svc,DNS:fake-github.kt-infra.svc.cluster.lo
 # (Spec 6.6, Spec 11.8; deploy/apps-values.yaml has 2 replicas).
 cert depot-kv "DNS:depot-kv.plumbline.svc,DNS:depot-kv.plumbline.svc.cluster.local"
 cert depot-http "DNS:depot-http.plumbline.svc,DNS:depot-http.plumbline.svc.cluster.local,DNS:depot-http-0.depot-http-headless.plumbline.svc,DNS:depot-http-1.depot-http-headless.plumbline.svc,DNS:depot-http-0.depot-http-headless.plumbline.svc.cluster.local,DNS:depot-http-1.depot-http-headless.plumbline.svc.cluster.local"
+# M4 (KT-05, ST-06): the UI fakes (fakes/ui.go) under the host names that the
+# browser maps to 127.0.0.1, and the HTTPS listener of plumbline-api
+# (ui.publicUrl https://plumbline-api.plumbline.svc:38843).
+cert ui-fakes "DNS:fake-oidc.kt-infra.svc,DNS:fake-github-web.kt-infra.svc,DNS:fake-gateway.kt-infra.svc,DNS:localhost,IP:127.0.0.1"
+cert api-https "DNS:plumbline-api.plumbline.svc,DNS:plumbline-api.plumbline.svc.cluster.local,DNS:localhost,IP:127.0.0.1"
 [ -f "$pki/app.pem" ] || openssl genrsa -traditional -out "$pki/app.pem" 2048 2>/dev/null
 for p in pg-superuser pg-migrate pg-controller pg-api pg-webhook api-server-secret api-session-key api-encryption-key \
-  kv-admin-password depot-http-admin-token; do
+  kv-admin-password depot-http-admin-token ui-oidc-client-secret ui-github-client-secret; do
   [ -f "$pki/$p" ] || rand > "$pki/$p"
 done
 chmod 600 "$pki"/*
@@ -204,7 +215,8 @@ apply_cm() {
   local ns="$1" name="$2"; shift 2
   "${KUBECTL[@]}" -n "$ns" create configmap "$name" "$@" --dry-run=client -o yaml | "${KUBECTL[@]}" apply -f - >/dev/null
 }
-inputs="$(cat "$HERE/deploy/fake-github.json" "$pki/app.pem" "$pki/fakes.crt" "$WORK/registry"/* | sha256sum | cut -c1-16)"
+inputs="$(cat "$HERE/deploy/fake-github.json" "$pki/app.pem" "$pki/fakes.crt" "$pki/ui-fakes.crt" "$pki/ui-oidc-client-secret" \
+  "$pki/ui-github-client-secret" "$WORK/registry"/* | sha256sum | cut -c1-16)"
 sed "s/@FAKES_INPUTS@/$inputs/" "$HERE/deploy/infra.yaml" | "${KUBECTL[@]}" apply -f - >/dev/null
 
 pw() { cat "$pki/$1"; }
@@ -246,6 +258,21 @@ apply_secret plumbline plumbline-depot-kv-tls --from-file=tls.crt="$pki/depot-kv
 apply_secret plumbline-system plumbline-depot-kv-admin --from-literal=admin-password="$(pw kv-admin-password)"
 apply_secret plumbline plumbline-depot-http-tls --from-file=tls.crt="$pki/depot-http.crt" --from-file=tls.key="$pki/depot-http.key"
 apply_secret plumbline plumbline-depot-http-admin --from-literal=admin-token="$(pw depot-http-admin-token)"
+# M4: the UI Secrets. The client secrets are the same in the fakes and in
+# plumbline-api; the release plumbline-gw gets the api Secrets too (the same
+# database, M4 Q-93).
+apply_secret kt-infra kt-ui-fakes-tls --from-file=tls.crt="$pki/ui-fakes.crt" --from-file=tls.key="$pki/ui-fakes.key"
+apply_secret kt-infra kt-ui-clients --from-file=oidc-client-secret="$pki/ui-oidc-client-secret" \
+  --from-file=github-client-secret="$pki/ui-github-client-secret"
+apply_secret plumbline plumbline-ui-oidc --from-file=client-secret="$pki/ui-oidc-client-secret"
+apply_secret plumbline plumbline-ui-github --from-file=client-secret="$pki/ui-github-client-secret"
+apply_secret plumbline plumbline-api-https-tls --from-file=tls.crt="$pki/api-https.crt" --from-file=tls.key="$pki/api-https.key"
+apply_cm plumbline-gw plumbline-ca --from-file=ca.crt="$pki/ca.crt"
+apply_secret plumbline-gw plumbline-pgpass-api --from-literal=pgpass="$(pgpass api)"
+apply_secret plumbline-gw plumbline-api-secrets --from-literal=server-secret="$(pw api-server-secret)" \
+  --from-literal=session-key="$(pw api-session-key)" --from-literal=encryption-key="$(pw api-encryption-key)"
+apply_secret plumbline-gw plumbline-job-api-tls --from-file=tls.crt="$pki/job-api.crt" --from-file=tls.key="$pki/job-api.key"
+apply_secret plumbline-gw plumbline-depot-http-admin --from-literal=admin-token="$(pw depot-http-admin-token)"
 apply_cm kt-infra kt-fake-github --from-file=config.json="$HERE/deploy/fake-github.json"
 apply_cm kt-infra kt-fake-registry --from-file="$WORK/registry"
 apply_secret kt-infra kt-fake-app --from-file=private-key.pem="$pki/app.pem"
@@ -281,6 +308,17 @@ log "installing plumbline (api, depot-kv, depot-http) in plumbline"
 "${HELM[@]}" upgrade --install plumbline "$ROOT/charts/plumbline" -n plumbline \
   -f "$HERE/deploy/apps-values.yaml" -f "$WORK/config-values.yaml" "${image[@]}" \
   --set "depotKv.image.tag=$VALKEY_TAG@$VALKEY_DIGEST" --wait --timeout 5m >/dev/null
+
+# M4 (M4 Q-93): the api-only release plumbline-gw with the mode gateway. Its
+# configuration is config.yaml.tmpl up to the marker line # @UI@, then
+# deploy/ui-gateway.yaml, in a ConfigMap of its own (config.existingConfigMap
+# with the SHA-256 of the file as config.checksum, Spec 10.9.4).
+{ sed '/^# @UI@/,$d' "$WORK/config.yaml"; cat "$HERE/deploy/ui-gateway.yaml"; } > "$WORK/config-gw.yaml"
+apply_cm plumbline-gw plumbline-gw-config --from-file=config.yaml="$WORK/config-gw.yaml"
+log "installing plumbline (api, mode gateway) in plumbline-gw"
+"${HELM[@]}" upgrade --install plumbline "$ROOT/charts/plumbline" -n plumbline-gw \
+  -f "$HERE/deploy/gateway-values.yaml" "${image[@]}" --set config.existingConfigMap=plumbline-gw-config \
+  --set "config.checksum=$(sha256sum "$WORK/config-gw.yaml" | cut -c1-64)" --wait --timeout 5m >/dev/null
 
 cat > "$WORK/env" <<EOF
 KT_CLUSTER=$CLUSTER

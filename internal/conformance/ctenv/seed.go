@@ -19,10 +19,10 @@ import (
 
 // Seed holds the objects of Spec 7.11 step 2 that the cases name.
 type Seed struct {
-	Finished     uuid.UUID // a finished job of FinishedRepo with a stored debug log
+	Finished     uuid.UUID // a finished job of FinishedRepo with a stored debug log and stdout chunks
 	FinishedRepo string
 	Expired      uuid.UUID // a finished job whose log the retention deleted (coderpunch/expired)
-	Running      uuid.UUID // an active job of coderpunch/running with a stored debug log
+	Running      uuid.UUID // an active job of coderpunch/running with a stored debug log and stdout chunks
 	Pending      uuid.UUID // a pending job of coderpunch/pending
 	// Reported is the repository with a report, a dashboard, LibYears, pull
 	// requests in each state and more than one job (Spec 7.6).
@@ -96,6 +96,7 @@ func (e *Env) seed(t *testing.T, cfg *config.Config) {
 	run := e.ActiveJob(t, "coderpunch/running")
 	e.Exec(t, `UPDATE plumbline.job SET last_alive = now() WHERE id = $1`, run.ID)
 	e.Upload(t, run, "running job line\n")
+	e.Chunk(t, run, 0, `{"level":30,"msg":"Repository started"}`, "a line that is not JSON", `{"level":20,"msg":"debug"}`)
 	e.Seed.Running = run.ID
 	for _, st := range []string{"claimed", "starting", "finishing"} {
 		j := e.ActiveJob(t, "coderpunch/state-"+st)
@@ -128,6 +129,10 @@ VALUES ($1, $2, $3, $4, now() - make_interval(secs => $5), now() - make_interval
 	for i, term := range terms {
 		j := e.ActiveJob(t, "coderpunch/done-"+term)
 		e.Upload(t, j, `{"msg":"Repository finished","result":"done"}`+"\n")
+		if term == "success" {
+			e.Chunk(t, j, 0, `{"level":30,"msg":"Repository started"}`)
+			e.Chunk(t, j, 1, `{"level":30,"msg":"Repository finished","result":"done"}`)
+		}
 		e.Finish(t, j, time.Duration(len(terms)-i)*time.Minute)
 		e.finishedAs(t, j, term)
 		if i == len(terms)-1 {
@@ -292,6 +297,29 @@ func (e *Env) Upload(t *testing.T, j logstoretest.Job, body string) {
 	if _, err := e.Arts.Put(context.Background(), e.API, logstore.PutRequest{JobID: j.ID, Attempt: j.Attempt,
 		RepoID: j.RepoID, Kind: logstore.KindDebugLog, LogKey: j.LogKey, Body: strings.NewReader(body), Max: 1 << 20}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Chunk stores the lines as the stdout chunk seq of the attempt of j, as
+// plumbline_controller (Spec 5.11.1): the source of the live log stream
+// (Spec 7.4).
+func (e *Env) Chunk(t *testing.T, j logstoretest.Job, seq int, lines ...string) {
+	t.Helper()
+	w, err := logstore.NewChunkWriter(logstore.ChunkWriterConfig{JobID: j.ID, Attempt: j.Attempt, NextSeq: seq})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := j.ClaimedAt.Add(time.Duration(seq) * time.Second)
+	for _, l := range lines {
+		w.WriteLine(at, []byte(l))
+	}
+	c, _ := w.Flush()
+	for _, r := range c.Rows {
+		if _, err := e.Controller.Exec(context.Background(), `INSERT INTO plumbline.job_log_chunk
+       (job_id, attempt, seq, data, raw_bytes, line_count, first_time, last_time)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, c.JobID, c.Attempt, r.Seq, r.Data, r.RawBytes, r.LineCount, r.FirstTime, r.LastTime); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

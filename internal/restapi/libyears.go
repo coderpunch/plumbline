@@ -15,7 +15,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/coderpunch/plumbline/internal/apierr"
 	"github.com/coderpunch/plumbline/internal/restapi/auth"
 )
 
@@ -318,7 +317,7 @@ func (h *Handler) systemLibYears(c *call) error {
 		// has the value 0 with a warning (Spec 7.3.5 "stored JSON"), not a
 		// 500 for every caller.
 		h.log.Warn("the sum of the organization LibYears is not a finite number; the answer has the zero value",
-			"operation", c.rt.op, "requestId", apierr.RequestID(c.w))
+			"operation", c.op(), "requestId", c.requestID())
 		sum = zeroLibYears()
 	}
 	out := LibYearsWithContext{LibYearsWithStatus: sum, ID: LibYearsTypeSystem,
@@ -351,6 +350,18 @@ func (h *Handler) orgLibYears(c *call) error {
 	if err != nil {
 		return err
 	}
+	out, err := h.orgLibYearsOf(c, name, details, limit)
+	if err != nil {
+		return err
+	}
+	h.writeJSON(c, http.StatusOK, out)
+	return nil
+}
+
+// orgLibYearsOf reads the LibYears of orgLibYears after the authorization:
+// the core of the REST operation and of the LibYears screen of the UI (M4
+// Q-1).
+func (h *Handler) orgLibYearsOf(c *call, name string, details bool, limit int) (*LibYearsWithContext, error) {
 	ctx := c.ctx()
 	var (
 		org   *orgRow
@@ -358,7 +369,7 @@ func (h *Handler) orgLibYears(c *call) error {
 		at    *time.Time
 		repos []repoLibRow
 	)
-	err = h.readTx(ctx, func(tx pgx.Tx) error {
+	err := h.readTx(ctx, func(tx pgx.Tx) error {
 		var err error
 		if org, err = lookupOrg(ctx, tx, name); err != nil || org == nil {
 			return err
@@ -371,10 +382,10 @@ func (h *Handler) orgLibYears(c *call) error {
 		return err
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if org == nil {
-		return notFoundOr(c, errOrgNotFound())
+		return nil, notFoundOr(c, errOrgNotFound())
 	}
 	out := orgEntry(*org, v, at)
 	if details {
@@ -385,8 +396,7 @@ func (h *Handler) orgLibYears(c *call) error {
 		d = sortDetails(d, limit)
 		out.Details = &d
 	}
-	h.writeJSON(c, http.StatusOK, out)
-	return nil
+	return &out, nil
 }
 
 // repoLibYears is GET /api/v1/repos/{orgRepo}/-/libyears (EE-141, Spec
@@ -398,20 +408,31 @@ func (h *Handler) repoLibYears(c *call) error {
 	if err != nil {
 		return err
 	}
-	ctx := c.ctx()
+	out, err := h.repoLibYearsOf(c, orgRepo)
+	if err != nil {
+		return err
+	}
+	h.writeJSON(c, http.StatusOK, out)
+	return nil
+}
+
+// repoLibYearsOf reads the LibYears of repoLibYears after the
+// authorization: the core of the REST operation and of the LibYears screen
+// of the UI (M4 Q-1).
+func (h *Handler) repoLibYearsOf(c *call, orgRepo string) (*LibYearsWithContext, error) {
 	// Spec 7.2 rule 6: the row with removed_at IS NULL first, then the
 	// newest id.
-	rows, err := queryRepoLibRows(ctx, h.pool, repoLibYearsSelect+`
+	rows, err := queryRepoLibRows(c.ctx(), h.pool, repoLibYearsSelect+`
  WHERE r.full_name_lower = lower($1)
  ORDER BY (r.removed_at IS NOT NULL), r.id DESC
  LIMIT 1`, orgRepo)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(rows) == 0 {
-		return notFoundOr(c, errRepoNotFound())
+		return nil, notFoundOr(c, errRepoNotFound())
 	}
 	r := rows[0]
-	h.writeJSON(c, http.StatusOK, repoEntry(r, h.decodeLibYears(c, "repo_report.libyears", r.Raw)))
-	return nil
+	out := repoEntry(r, h.decodeLibYears(c, "repo_report.libyears", r.Raw))
+	return &out, nil
 }

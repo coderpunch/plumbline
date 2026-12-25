@@ -16,6 +16,8 @@ import (
 type Group struct {
 	log    *slog.Logger
 	probes []*Probes
+	// onDrain runs at the start of the drain (step 3 of Shutdown).
+	onDrain []func()
 
 	mu        sync.Mutex
 	listeners []*listener
@@ -38,6 +40,12 @@ func NewGroup(log *slog.Logger) *Group {
 
 // WithProbes adds probes whose readiness Shutdown turns off first.
 func (g *Group) WithProbes(p *Probes) { g.probes = append(g.probes, p) }
+
+// OnDrain adds fn to the start of the drain (step 3 of Shutdown), after the
+// drain delay and before the listeners wait for their open requests:
+// plumbline-api ends its open live log streams there (Spec 10.1, Spec 7.4).
+// Call it before Shutdown.
+func (g *Group) OnDrain(fn func()) { g.onDrain = append(g.onDrain, fn) }
 
 // Listen binds srv.Addr at once, so that a port in use stops the start, and
 // serves in its own goroutine. A server with TLSConfig serves TLS: the
@@ -97,9 +105,9 @@ func DrainDelay(grace time.Duration) time.Duration { return min(MaxDrainDelay, g
 //  2. drain delay: a group with a client listener (any listener but
 //     metrics) still accepts new connections for DrainDelay(grace), while
 //     the endpoint removal reaches the Service proxies and the gateway;
-//  3. drain: each listener stops accepting and waits for its open requests,
-//     until grace (server.shutdownGrace, initial 20 s) after the start of
-//     Shutdown;
+//  3. drain: the OnDrain functions run; each listener stops accepting and
+//     waits for its open requests, until grace (server.shutdownGrace,
+//     initial 20 s) after the start of Shutdown;
 //  4. close: a listener whose requests did not end within grace is closed.
 //
 // Job Pods do not depend on it (U-15). It returns the error of a listener
@@ -119,6 +127,9 @@ func (g *Group) Shutdown(grace time.Duration) error {
 			time.Sleep(DrainDelay(grace))
 			break
 		}
+	}
+	for _, fn := range g.onDrain {
+		fn()
 	}
 	var (
 		wg   sync.WaitGroup

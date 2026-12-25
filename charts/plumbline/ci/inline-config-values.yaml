@@ -11,6 +11,10 @@ caConfigMap: plumbline-ca
 # values; the depot renders are tested with ci/h3xinfra-apps-values.yaml.
 depotKv: {enabled: false}
 depotHttp: {enabled: false}
+# The UI of Spec 12.10 (signInModes [gateway]) reads the session key and
+# the encryption key of the api Secret (Spec 10.9.4).
+api:
+  secretMounts: {apiSecrets: plumbline-api-secrets}
 config:
   # Spec 12.10 with the placeholders replaced by test values.
   schemaVersion: 1

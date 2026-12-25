@@ -148,9 +148,21 @@ func (h *Handler) listAuditLog(c *call) error {
 	if err != nil {
 		return err
 	}
+	items, err := h.auditPage(c, a)
+	if err != nil {
+		return err
+	}
+	h.writeJSON(c, http.StatusOK, items)
+	return nil
+}
+
+// auditPage reads one page of listAuditLog: the core of the REST operation
+// and of the Audit screen of the UI (M4 Q-1). c.next gets the cursor of the
+// next page.
+func (h *Handler) auditPage(c *call, a auditQuery) ([]AuditItem, error) {
 	ctx := c.ctx()
 	items := []AuditItem{}
-	err = h.readTx(ctx, func(tx pgx.Tx) error {
+	err := h.readTx(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, auditListSQL, a.actor, a.action, a.from, a.to, a.after, a.limit+1)
 		if err != nil {
 			return err
@@ -172,14 +184,9 @@ func (h *Handler) listAuditLog(c *call) error {
 		return rows.Err()
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if len(items) > a.limit {
-		items = items[:a.limit]
-		SetNextPage(c.w.Header(), c.r, EncodeCursor(opListAudit, a.filter, []string{items[a.limit-1].ID}))
-	}
-	h.writeJSON(c, http.StatusOK, items)
-	return nil
+	return cutPage(c, opListAudit, a.filter, items, a.limit, func(it AuditItem) []string { return []string{it.ID} }), nil
 }
 
 // auditDetails is the field details of Spec 7.4: never null, {} if empty.

@@ -16,16 +16,16 @@ import (
 	"github.com/coderpunch/plumbline/internal/restapi"
 )
 
-// extOperations are the 14 operations of the contract file at M3 (Spec
-// 7.4: version 1.2.0, 14 operations).
+// extOperations are the 15 operations of the contract file at M4 (Spec
+// 7.4: version 1.3.0, 15 operations; M4 Q-41).
 var extOperations = []string{"getPlumblineOpenAPI", "getJobDetail", "cancelJob", "getDepotStats", "purgeDepotHttp",
 	"purgeDepotKv", "rollbackRepoCache", "deleteRepoCache", "getPostRunRepositoryInfo", "listPools", "listApiKeys",
-	"createApiKey", "revokeApiKey", "listAuditLog"}
+	"createApiKey", "revokeApiKey", "listAuditLog", "streamJobLog"}
 
 // scopedOperations are the scoped rows of Spec 7.4 (R or G repo:read,
 // repo:write or org:write); the other rows except the OpenAPI file need G
 // system.
-var scopedOperations = []string{"getJobDetail", "cancelJob", "getPostRunRepositoryInfo"}
+var scopedOperations = []string{"getJobDetail", "cancelJob", "getPostRunRepositoryInfo", "streamJobLog"}
 
 // systemOperations are the rows of Spec 7.4 that need G system.
 var systemOperations = []string{"getDepotStats", "purgeDepotHttp", "purgeDepotKv", "rollbackRepoCache",
@@ -37,7 +37,7 @@ func pointer(path string) string {
 
 // CT-05, Spec 7.4 and Spec 7.11: the paths, methods and operation IDs of
 // the contract file are the extension routes of the server
-// (restapi.Routes, M3 plan Q-5); version 1.2.0 with 14 operations; the
+// (restapi.Routes, M3 plan Q-5); version 1.3.0 with 15 operations; the
 // three security schemes, githubRoleBasedAccessControl only on the scoped
 // rows; the copies of PostRunRepositoryInfo and PostRunPullRequestSummary
 // have the members of OA.
@@ -49,8 +49,8 @@ func TestCT05Contract(t *testing.T) {
 	if v, _ := d.Node("#/openapi"); v != "3.1.0" {
 		t.Errorf("openapi %v, Spec 7.4 says OpenAPI 3.1", v)
 	}
-	if v, _ := d.Node("#/info/version"); v != "1.2.0" {
-		t.Errorf("version %v, Spec 7.4 says 1.2.0 at M3", v)
+	if v, _ := d.Node("#/info/version"); v != "1.3.0" {
+		t.Errorf("version %v, Spec 7.4 says 1.3.0 at M4", v)
 	}
 	var ids []string
 	file := map[string]*openapi.Operation{}
@@ -181,6 +181,7 @@ func TestCT05Conformance(t *testing.T) {
 			t.Run("getJobDetail", s.jobDetailCases)
 			t.Run("cancelJob", s.cancelCases)
 			t.Run("getPostRunRepositoryInfo", s.postRunCases)
+			t.Run("streamJobLog", s.streamCases)
 			t.Run("depot", s.depotCases)
 			t.Run("repo-cache", s.repoCacheCases)
 			t.Run("listPools", s.poolCases)

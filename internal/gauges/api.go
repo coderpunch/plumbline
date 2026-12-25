@@ -4,7 +4,8 @@
 //   - plumbline-api: the queue gauges plumbline_queue_size,
 //     plumbline_queue_max_wait, plumbline_worker_queue_size,
 //     plumbline_worker_queue_max_wait, plumbline_worker_queue_pools,
-//     plumbline_repositories and plumbline_task_queue_size (Spec 10.4.4);
+//     plumbline_repositories, plumbline_task_queue_size and
+//     plumbline_ui_sessions (Spec 10.4.4);
 //   - the plumbline-controller leader: plumbline_db_table_bytes (Spec
 //     10.4.5, Spec 3.9.2) and the GitHub rate-limit snapshots
 //     plumbline_github_rate_remaining, plumbline_github_rate_limit,
@@ -54,6 +55,7 @@ type API struct {
 	WorkerPools   map[string]float64    // queue
 	Repositories  map[string]float64    // status
 	TaskQueue     map[[2]string]float64 // type, executor
+	UISessions    float64               // plumbline_ui_sessions
 }
 
 // jobsSQL groups the active queue entries by queue, reason and status. The
@@ -81,6 +83,11 @@ const reposSQL = `SELECT status, count(*)::float8 FROM plumbline.repo WHERE stat
 // tasksSQL counts the tasks that wait (Spec 10.4.4: state pending, also
 // with a not_before in the future).
 const tasksSQL = `SELECT type, executor, count(*)::float8 FROM plumbline.task WHERE state = 'pending' GROUP BY type, executor`
+
+// uiSessionsSQL counts the sessions that did not expire
+// (plumbline_ui_sessions, Spec 10.4.4; M4 critic C-3). The task
+// session-expire deletes expired rows only each day (Spec 8.5).
+const uiSessionsSQL = `SELECT count(*)::float8 FROM plumbline.ui_session WHERE expires_at > now()`
 
 // ReadAPI reads the queue gauges. poolQueues are the queues of each pool of
 // the YAML file (pools[].queues), for plumbline_worker_queue_pools.
@@ -188,6 +195,9 @@ func ReadAPI(ctx context.Context, q Querier, poolQueues [][]string) (API, error)
 	}); err != nil {
 		return API{}, err
 	}
+	if err := scan(ctx, q, uiSessionsSQL, func(r pgx.Rows) error { return r.Scan(&a.UISessions) }); err != nil {
+		return API{}, err
+	}
 	return a, nil
 }
 
@@ -212,6 +222,9 @@ func (g *APIGauges) Apply(a API) {
 	g.set(g.m.WorkerQueueSize, labelsN(a.WorkerSize))
 	g.set(g.m.WorkerQueueMaxWait, labelsN(a.WorkerMaxWait))
 	g.set(g.m.TaskQueueSize, labelsN(a.TaskQueue))
+	if g.m.UISessions != nil {
+		g.m.UISessions.Set(a.UISessions)
+	}
 }
 
 func (g *APIGauges) set(vec *prometheus.GaugeVec, values map[string]labeled) {

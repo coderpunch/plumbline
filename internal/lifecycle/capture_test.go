@@ -549,3 +549,26 @@ func TestCapturePendingCap(t *testing.T) {
 		t.Fatalf("plumbline_log_capture_errors_total{kind=store} = %v, want the 10 failures and the drops", v)
 	}
 }
+
+// TestCaptureRetryObservesStartup (Spec 5.11.1, M4 Q-43, ADR-038; Spec
+// 10.4.5): the chunk seq of a retry goes on after the largest stored seq of
+// the job, so a seq above 0 no longer means a resumed capture. A retry has
+// no stored line of its own attempt (zero time): its capture starts at the
+// first CLI line, observes plumbline_job_startup_seconds and writes its
+// first chunk with the next seq of the job.
+func TestCaptureRetryObservesStartup(t *testing.T) {
+	h := newHarness(t, func(o *Options) {
+		o.Resume = func(context.Context, uuid.UUID, int) (int, time.Time, error) { return 5, time.Time{}, nil }
+	})
+	h.run()
+	cl := h.claim("app", 1)
+	w := h.logs.pipe(podName(cl.JobID))
+	h.start(cl)
+	h.setStatus(cl.JobID, running)
+	go func() { _, _ = w.Write([]byte(stamp(time.Now().Add(time.Second), "first line of the retry"))) }()
+	h.eventually("a chunk", func() bool { return len(h.q.snapshot().chunks) > 0 })
+	if c := h.q.snapshot().chunks[0].c; c.Rows[0].Seq != 5 {
+		t.Fatalf("seq %d, want 5", c.Rows[0].Seq)
+	}
+	h.eventually("the startup observation", func() bool { return h.histogramCount("plumbline_job_startup_seconds") == 1 })
+}

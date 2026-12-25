@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -209,6 +210,21 @@ func (g *GitHub) Resolve(ctx context.Context, token string) (*auth.PlatformUser,
 	return g.fetchUser(ctx, token, sum)
 }
 
+// UIGrants returns the system flag and the static grants of a session of
+// the mode github for the GitHub user login (U-35 rule, Spec 8.5): the
+// allowlist rbac.systemAllowedUsers gives system and the bypass list
+// rbac.bypassUsers gives org:write@*, also when rbac.enabled is false. The
+// scopes of the GitHub map come from the Authorizer. A GitHub account link
+// of the modes oidc and gateway never uses it (Spec 8.4; Design choice: M4
+// Q-23). The lists compare the login exactly, with case (as Spec 8.2).
+func (g *GitHub) UIGrants(login string) (system bool, grants []auth.Grant) {
+	system = slices.Contains(g.o.Config.SystemAllowedUsers, login)
+	if slices.Contains(g.o.Config.BypassUsers, login) {
+		grants = []auth.Grant{{Scope: auth.ScopeOrgWrite, Org: auth.Any}}
+	}
+	return system, grants
+}
+
 // fetchUser calls GET /user and keeps the answer in the caches.
 func (g *GitHub) fetchUser(ctx context.Context, token string, sum [32]byte) (*auth.PlatformUser, error) {
 	var body struct {
@@ -244,7 +260,12 @@ func (g *GitHub) refuse(sum [32]byte) {
 // identity entry of the token counts only if it is younger than the rbac
 // lifetime; else Plumbline calls GET /user again. A refused token gives
 // auth.ErrUnauthenticated; a call without an answer gives
-// *auth.UnavailableError and removes no identity entry (Spec 8.4).
+// *auth.UnavailableError and removes no identity entry (Spec 8.4). The
+// system flag came from the login of the principal (Spec 8.2: the lists
+// compare logins): a fresh answer with the same id and another login (a
+// renamed GitHub account) gives auth.ErrForbidden, because the token is
+// still valid; the next request takes the new login from the renewed
+// identity entry.
 func (g *GitHub) freshIdentity(ctx context.Context, p *auth.Principal) error {
 	token, sum, ok := auth.PlatformToken(p)
 	if !ok || p.Platform == nil {
@@ -260,8 +281,11 @@ func (g *GitHub) freshIdentity(ctx context.Context, p *auth.Principal) error {
 	if err != nil {
 		return err
 	}
-	if u.ID != p.Platform.ID {
+	switch {
+	case u.ID != p.Platform.ID:
 		return auth.ErrUnauthenticated
+	case u.Login != p.Platform.Login:
+		return auth.ErrForbidden
 	}
 	return nil
 }

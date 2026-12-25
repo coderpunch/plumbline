@@ -17,9 +17,9 @@
         },
         "egressHosts": {
           "default": [],
-          "description": "Host names of an extra egress rule of the plumbline-api network policy (toFQDNs on the port of the endpoint, default 443): the S3 host of the log store s3 (Spec 10.9.4)",
+          "description": "Host names of an extra egress rule of the plumbline-api network policy: host or host:port; one toFQDNs rule for each port; a host without a port takes the port of the S3 endpoint with the log store s3, else 443 (Spec 10.9.4)",
           "items": {
-            "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$",
+            "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]{1,5})?$",
             "type": "string"
           },
           "type": "array"
@@ -150,6 +150,7 @@
             "depotHttpAdmin": "",
             "eventsHttp": "",
             "githubOauth": "",
+            "httpsTls": "",
             "jobApiTls": "",
             "oidcClientSecret": "",
             "pgpass": "",
@@ -174,6 +175,11 @@
             "githubOauth": {
               "default": "",
               "description": "Name of a Secret that exists (Spec 10.9.4)",
+              "type": "string"
+            },
+            "httpsTls": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4): tls.crt, tls.key and the optional ca.crt of the HTTPS listener, mounted at /etc/plumbline/tls/https/ (Spec 11.8.4)",
               "type": "string"
             },
             "jobApiTls": {
@@ -2967,6 +2973,37 @@
       },
       "type": "object"
     },
+    "uiRoute": {
+      "additionalProperties": false,
+      "default": {
+        "enabled": false,
+        "hostnames": [],
+        "parentRefs": []
+      },
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "hostnames": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "parentRefs": {
+          "default": [],
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object",
+      "description": "The HTTPRoute plumbline-ui of /ui and /oauth/ for the modes oidc and github (Spec 10.9.4)"
+    },
     "webhook": {
       "additionalProperties": false,
       "properties": {
@@ -3097,10 +3134,16 @@
         "secretMounts": {
           "additionalProperties": false,
           "default": {
+            "httpsTls": "",
             "pgpass": "",
             "webhookSecret": ""
           },
           "properties": {
+            "httpsTls": {
+              "default": "",
+              "description": "Name of a Secret that exists (Spec 10.9.4): tls.crt, tls.key and the optional ca.crt of the HTTPS listener, mounted at /etc/plumbline/tls/https/ (Spec 11.8.4)",
+              "type": "string"
+            },
             "pgpass": {
               "default": "",
               "description": "Name of a Secret that exists (Spec 10.9.4)",

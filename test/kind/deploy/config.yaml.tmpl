@@ -9,6 +9,11 @@ schemaVersion: 1
 platform:
   type: github
   endpoint: https://fake-github.kt-infra.svc/
+  # M4 (KT-05): the OAuth web flow of the fake GitHub (test/kind/fakes,
+  # ui.go) for the mode github and the account link, and the base of the
+  # platform links of the UI (Spec 8.5, Spec 4.1.2). The browser and the api
+  # Pods reach it under this name and port (README.md, "Web UI").
+  webUrl: https://fake-github-web.kt-infra.svc:38445/
 github:
   appId: 12345
 sync:
@@ -188,6 +193,19 @@ repositoryRules:
   # ST-16 (M2 part): the job also prints its Valkey password and writes it
   # into the report.
   - {match: [kt-depot/st16], renovateConfig: {variables: {plumblineStub: {printSecrets: true, reportSecrets: true, sleepSeconds: 20}}}}
+  # KT-05 (M4): the live log of a job that runs 30 s. The stub prints the
+  # lines at the start and the line "Repository finished" at the end, so the
+  # page sees lines before and after a reconnect of the stream (Spec 8.6
+  # "Job log viewer and live log").
+  - match: [kt/ui-live]
+    renovateConfig:
+      variables:
+        plumblineStub:
+          sleepSeconds: 30
+          logLines:
+            - {level: 30, msg: "kt-ui-live line 1"}
+            - {level: 40, msg: "kt-ui-live line 2", kt: {depth: 1}}
+            - {level: 20, msg: "kt-ui-live line 3"}
 limits:
   # KT-02 (Spec 5.12.2): the cluster cap is min(clusterMaxJobs, ready Kata
   # nodes x perNodeMaxJobs). With 3 nodes it is 5 (clusterMaxJobs); with one
@@ -227,3 +245,27 @@ api:
   enableExtension: true
 logStore:
   type: postgres
+# M4 (KT-05, ST-06): the UI roles of the OIDC groups of the test OIDC
+# provider (Spec 8.5 "Group map") and the allowlist user of the mode github
+# (Spec 8.4: system in the UI also with rbac.enabled false, U-35). The REST
+# API keeps rbac.enabled false, as for the M1 to M3 tests.
+rbac:
+  systemAllowedUsers: [kt-gh-admin]
+  oidcGroups:
+    kt-admins: admin
+    kt-operators: operator
+    kt-viewers: viewer
+# @UI@ setup.sh replaces the lines from here to the end with
+# deploy/ui-gateway.yaml for the release plumbline-gw (README.md, "Web UI").
+# The release plumbline: the modes oidc and github with the test OIDC
+# provider and the OAuth web flow of the fake GitHub, over the HTTPS listener
+# of the api role (Spec 8.5, Spec 11.8; M4 Q-34). The browser reaches it
+# under this name and port (NodePort kt-api-nodeport).
+ui:
+  signInModes: [oidc, github]
+  publicUrl: https://plumbline-api.plumbline.svc:38843
+  oidc:
+    issuerUrl: https://fake-oidc.kt-infra.svc:38444/realms/kt
+    clientId: plumbline
+  github:
+    clientId: Iv1.kt-ui-client

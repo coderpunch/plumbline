@@ -1,0 +1,20 @@
+{{define "main"}}<h1>Organizations</h1>
+<p class="pager" data-testid="org-state-filter">State:
+{{range .Data.States}}<a href="{{.Href}}" data-testid="org-state-{{.Label}}"{{if .Active}} aria-current="true"{{end}}>{{.Label}}</a>
+{{end}}</p>
+<table data-testid="orgs-table">
+<thead><tr><th>Organization</th><th>Installed</th><th>State</th><th>Queue</th><th>Repositories by status</th><th>Platform</th></tr></thead>
+<tbody>
+{{range .Data.Rows}}<tr data-testid="org-row">
+<td>{{with .Avatar.URL}}<img class="avatar" src="{{.}}" alt="" data-testid="avatar">{{else}}<span class="initials" data-testid="initials">{{.Avatar.Initials}}</span>{{end}}
+<a href="{{.Path}}" data-testid="org-link">{{.Name}}</a></td>
+<td>{{with utc .InstalledAt}}<time datetime="{{.}}">{{.}}</time>{{end}}</td>
+<td><span class="badge">{{.State}}</span></td>
+<td>{{.Queue}}</td>
+<td data-testid="org-counts">{{if .Counts}}{{range .Counts}}{{if .Count}}<span class="badge status-{{.Status}}">{{.Status}} {{.Count}}</span> {{end}}{{end}}<span class="muted">total {{.Total}}</span>{{else}}—{{end}}</td>
+<td>{{with .Link}}<a href="{{.}}" rel="noreferrer" data-testid="platform-link">Open</a>{{end}}</td>
+</tr>
+{{else}}<tr><td colspan="6" class="muted" data-testid="empty">No organization.</td></tr>
+{{end}}</tbody>
+</table>
+<p class="pager" data-testid="pager">{{with .Data.Pager.First}}<a href="{{.}}" data-testid="page-first">First</a>{{end}}{{with .Data.Pager.Next}}<a href="{{.}}" data-testid="page-next">Next</a>{{end}}</p>{{end}}

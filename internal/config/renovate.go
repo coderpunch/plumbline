@@ -2,7 +2,11 @@ package config
 
 import (
 	"fmt"
+	"maps"
+	"regexp"
+	"slices"
 	"sort"
+	"strings"
 )
 
 // RenovateConfig is the Spec 9.2 type `object`: Renovate configuration
@@ -98,7 +102,87 @@ var ExecOptions = []string{
 // TLSOffEnvNames are the environment names that turn TLS verification off
 // (Spec 11.8.3, EE-235). Plumbline has no such switch: a layer that sets one
 // in customEnvVariables or env stops the start.
-var TLSOffEnvNames = []string{"NODE_TLS_REJECT_UNAUTHORIZED", "GIT_SSL_NO_VERIFY"}
+//
+// Design choice: M4 Q-83 (FR-JOBCFG-008 "no switch"). Besides the two EE
+// chart switches, the list has the known switches of the package managers
+// that the CLI runs: npm (the two spellings of Spec 11.8.3), Yarn 2+
+// (YARN_ENABLE_STRICT_SSL), Yarn 1 (YARN_STRICT_SSL), Python (PEP 493), Go
+// (GOINSECURE), Bundler, Hex (HEX_UNSAFE_HTTPS, run through mix), pip
+// (PIP_TRUSTED_HOST: pip accepts the host without valid HTTPS), uv
+// (UV_INSECURE_HOST) and git (GIT_CONFIG_PARAMETERS: every git process
+// reads it, and 'http.sslVerify'='false' there has the effect of
+// GIT_SSL_NO_VERIFY; refused whatever its value, as the other names, so
+// the check does not depend on the quoting rules of git). The check
+// compares a name with tlsOffKey, not with these spellings only: see
+// tlsOffKey. gitConfigKeyTLSOff covers the git config pairs.
+var TLSOffEnvNames = []string{
+	"NODE_TLS_REJECT_UNAUTHORIZED", "GIT_SSL_NO_VERIFY",
+	"NPM_CONFIG_STRICT_SSL", "npm_config_strict_ssl", "YARN_ENABLE_STRICT_SSL",
+	"YARN_STRICT_SSL", "PYTHONHTTPSVERIFY", "GOINSECURE", "BUNDLE_SSL_VERIFY_MODE",
+	"HEX_UNSAFE_HTTPS", "PIP_TRUSTED_HOST", "UV_INSECURE_HOST", "GIT_CONFIG_PARAMETERS",
+}
+
+// tlsOffKeys are the names of TLSOffEnvNames in the form of tlsOffKey.
+var tlsOffKeys = func() map[string]bool {
+	m := make(map[string]bool, len(TLSOffEnvNames))
+	for _, n := range TLSOffEnvNames {
+		m[tlsOffKey(n)] = true
+	}
+	return m
+}()
+
+// tlsOffKey is the form in which the TLS-off check compares an environment
+// name (Spec 11.8.3, FR-JOBCFG-008): lower case, and for a name with the
+// prefix npm_config_, yarn_ or pip_ (in any case) also "-" as "_". pip
+// lower-cases the rest of a PIP_ name and turns "_" into "-"
+// (pip/_internal/configuration.py _normalize_name). npm reads
+// npm_config_* without regard to case and turns "_" into "-" in the rest of
+// the name (@npmcli/config loadEnv); Yarn 2+ lower-cases each name before it
+// checks the prefix yarn_ and splits the rest at "_" and "-"; Yarn 1
+// lower-cases the name, strips yarn_ and turns "_" into "-" (yarn@1.22.22
+// lib/cli.js mergeEnv). Thus
+// Npm_Config_Strict_Ssl, npm_config_strict-ssl, yarn_enable_strict_ssl and
+// PIP_TRUSTED-HOST are the same switches as the names of the list.
+//
+// Design choice: the other names of the list are compared without regard
+// to case as well. A spelling that the tool does not read is then refused
+// too, which costs nothing: no tool needs such a name.
+func tlsOffKey(name string) string {
+	k := strings.ToLower(name)
+	if strings.HasPrefix(k, "npm_config_") || strings.HasPrefix(k, "yarn_") || strings.HasPrefix(k, "pip_") {
+		k = strings.ReplaceAll(k, "-", "_")
+	}
+	return k
+}
+
+// gitConfigKeyRe matches the environment name GIT_CONFIG_KEY_<n> (any
+// case, as tlsOffKey).
+var gitConfigKeyRe = regexp.MustCompile(`^git_config_key_[0-9]+$`)
+
+// gitConfigKeyTLSOff reports whether an environment entry sets the git key
+// http.sslVerify or http.<url>.sslVerify through the pairs
+// GIT_CONFIG_KEY_<n>/GIT_CONFIG_VALUE_<n> of git 2.31 and later: that has
+// the effect of GIT_SSL_NO_VERIFY (Spec 11.8.3, FR-JOBCFG-008 "no
+// switch"). git compares the section and the variable name without regard
+// to case. Design choice: the key is refused whatever its value, as the
+// names of TLSOffEnvNames are; other git keys pass.
+func gitConfigKeyTLSOff(name string, value any) bool {
+	if !gitConfigKeyRe.MatchString(strings.ToLower(name)) {
+		return false
+	}
+	v, ok := value.(string)
+	if !ok {
+		return false
+	}
+	k := strings.ToLower(v)
+	return strings.HasPrefix(k, "http.") && strings.HasSuffix(k, ".sslverify")
+}
+
+// CAEnvNames are the five CA names that the wrapper sets at run time
+// (Spec 5.3, Spec 9.2, ADR-027). A layer that sets one in
+// customEnvVariables or env would replace the run-time CA bundle of the
+// job, so it stops the start. Design choice: M4 Q-83.
+var CAEnvNames = []string{"SSL_CERT_FILE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"}
 
 // envObjectOptions are the options whose object keys are environment names
 // of the CLI or of its child processes (Spec 11.8.3: "customEnvVariables or
@@ -175,9 +259,14 @@ func CheckLayerPolicy(layer Layer, path string, rc RenovateConfig) []Problem {
 			}
 			if contains(envObjectOptions, k) {
 				if env, ok := obj[k].(map[string]any); ok {
-					for _, name := range TLSOffEnvNames {
-						if _, set := env[name]; set {
+					for _, name := range slices.Sorted(maps.Keys(env)) {
+						if tlsOffKeys[tlsOffKey(name)] || gitConfigKeyTLSOff(name, env[name]) {
 							add(kp+"."+name, "%s turns TLS verification off; Plumbline has no such switch, add a CA bundle instead (Spec 11.8.3, EE-235)", name)
+						}
+					}
+					for _, name := range CAEnvNames {
+						if _, set := env[name]; set {
+							add(kp+"."+name, "%s is a CA name that the job wrapper sets at run time; no layer can set it (Spec 5.3, Spec 11.8.3, ADR-027)", name)
 						}
 					}
 				}

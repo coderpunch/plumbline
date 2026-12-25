@@ -82,11 +82,15 @@ func (h *Handler) authorizeRepo(c *call, prefix string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return orgRepo, h.authorizeRepoName(c, orgRepo)
+}
+
+// authorizeRepoName checks the scopes of the operation of c on the
+// repository orgRepo (Spec 8.4): the step of authorizeRepo after the path,
+// and the first step of the service layer on one repository.
+func (h *Handler) authorizeRepoName(c *call, orgRepo string) error {
 	org, repo := splitOrgRepoName(orgRepo)
-	if err := h.authorize(c, repoRequirement(c, org, repo)); err != nil {
-		return "", err
-	}
-	return orgRepo, nil
+	return h.authorize(c, repoRequirement(c, org, repo))
 }
 
 // The values of RepositoryStats.state (OA RepositoryState, Spec 7.3.5).
@@ -148,12 +152,23 @@ func (h *Handler) getRepositoryStats(c *call) error {
 	if _, err := parseLimit(c.r.URL.Query(), DefaultLimit); err != nil {
 		return err
 	}
+	out, err := h.repoStats(c, orgRepo)
+	if err != nil {
+		return err
+	}
+	h.writeJSON(c, http.StatusOK, out)
+	return nil
+}
+
+// repoStats reads the RepositoryStats of getRepositoryStats after the
+// authorization (the core of the REST operation and of the UI; M4 Q-1).
+func (h *Handler) repoStats(c *call, orgRepo string) (*RepositoryStats, error) {
 	ctx := c.ctx()
 	var (
 		r *repoRow
 		n prCounts
 	)
-	err = h.readTx(ctx, func(tx pgx.Tx) error {
+	err := h.readTx(ctx, func(tx pgx.Tx) error {
 		var err error
 		if r, err = lookupRepoRow(ctx, tx, orgRepo); err != nil || r == nil {
 			return err
@@ -162,18 +177,17 @@ func (h *Handler) getRepositoryStats(c *call) error {
 		return err
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if r == nil {
-		return notFoundOr(c, errRepoNotFound())
+		return nil, notFoundOr(c, errRepoNotFound())
 	}
-	h.writeJSON(c, http.StatusOK, RepositoryStats{
+	return &RepositoryStats{
 		ID: strconv.FormatInt(r.ID, 10), Name: r.Name, FullName: r.FullName, QueueName: r.QueueName,
 		InstalledAt: timePtr(r.InstalledAt), RemovedAt: timePtr(r.RemovedAt), State: repoState(r),
 		Status:           string(r.Status.EEStatus()),
 		PullRequestStats: PullRequestSummary{Merged: n.Merged, Open: n.Open, Ignored: n.Ignored, Total: n.Total},
-	})
-	return nil
+	}, nil
 }
 
 // PullRequestStats is the OA schema PullRequestStats (OA:L3219-L3248),
@@ -194,9 +208,13 @@ type PullRequestStats struct {
 // PullRequestStateExtended).
 var pullStates = []string{"merged", "closed", "open", "all"}
 
+// pullRequestsSQL reads the pull requests of one repository by number,
+// highest first. $4 is the keyset of the pages of the UI (the number of the
+// last row of the previous page); getPullRequests has no cursor and passes
+// NULL.
 const pullRequestsSQL = `SELECT number, title, branch, state, pr_created_at, created_in_db, updated_in_db, link
   FROM plumbline.pull_request
- WHERE repo_id = $1 AND ($2::text IS NULL OR state = $2)
+ WHERE repo_id = $1 AND ($2::text IS NULL OR state = $2) AND ($4::bigint IS NULL OR number < $4)
  ORDER BY number DESC
  LIMIT $3`
 
@@ -220,6 +238,26 @@ func (h *Handler) getPullRequests(c *call) error {
 	if err != nil {
 		return err
 	}
+	out, found, err := h.pullRequests(c, orgRepo, state, nil, limit)
+	if err != nil {
+		return err
+	}
+	if !found {
+		if err := notFoundOr(c, errRepoNotFound()); c.mode != apierr.ModeEE || errors.Is(err, errForbidden{}) {
+			return err
+		}
+		// ee mode: 200 with [] (OA:L1460, EE-145).
+	}
+	h.writeJSON(c, http.StatusOK, out)
+	return nil
+}
+
+// pullRequests reads up to limit pull requests of the repository orgRepo
+// after the authorization, with the state filter (all: no filter) and the
+// keyset before (nil: the first page): the core of getPullRequests and of
+// the Pull requests screen of the UI (M4 Q-1, Q-62). found is false when no
+// repository has the name.
+func (h *Handler) pullRequests(c *call, orgRepo, state string, before *int64, limit int) ([]PullRequestStats, bool, error) {
 	var stateArg *string
 	if state != "all" {
 		stateArg = &state
@@ -229,12 +267,12 @@ func (h *Handler) getPullRequests(c *call) error {
 		r   *repoRow
 		out = []PullRequestStats{}
 	)
-	err = h.readTx(ctx, func(tx pgx.Tx) error {
+	err := h.readTx(ctx, func(tx pgx.Tx) error {
 		var err error
 		if r, err = lookupRepoRow(ctx, tx, orgRepo); err != nil || r == nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, pullRequestsSQL, r.ID, stateArg, limit)
+		rows, err := tx.Query(ctx, pullRequestsSQL, r.ID, stateArg, limit, before)
 		if err != nil {
 			return err
 		}
@@ -256,16 +294,9 @@ func (h *Handler) getPullRequests(c *call) error {
 		return rows.Err()
 	})
 	if err != nil {
-		return err
+		return nil, false, err
 	}
-	if r == nil {
-		if err := notFoundOr(c, errRepoNotFound()); c.mode != apierr.ModeEE || errors.Is(err, errForbidden{}) {
-			return err
-		}
-		// ee mode: 200 with [] (OA:L1460, EE-145).
-	}
-	h.writeJSON(c, http.StatusOK, out)
-	return nil
+	return out, r != nil, nil
 }
 
 // RenovateDashboard is the OA schema RenovateDashboard (OA:L3523-L3531).
@@ -448,12 +479,24 @@ func (h *Handler) getRepositoryDashboard(c *call) error {
 	if err != nil {
 		return err
 	}
+	d, err := h.dashboard(c, orgRepo)
+	if err != nil {
+		return err
+	}
+	h.writeJSON(c, http.StatusOK, d)
+	return nil
+}
+
+// dashboard reads the RenovateDashboard of getRepositoryDashboard after the
+// authorization (the core of the REST operation and of the Dependency
+// Dashboard screen; M4 Q-1).
+func (h *Handler) dashboard(c *call, orgRepo string) (*RenovateDashboard, error) {
 	ctx := c.ctx()
 	var (
 		r   *repoRow
 		raw []byte
 	)
-	err = h.readTx(ctx, func(tx pgx.Tx) error {
+	err := h.readTx(ctx, func(tx pgx.Tx) error {
 		var err error
 		if r, err = lookupRepoRow(ctx, tx, orgRepo); err != nil || r == nil {
 			return err
@@ -465,15 +508,14 @@ func (h *Handler) getRepositoryDashboard(c *call) error {
 		return err
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if r == nil {
-		return notFoundOr(c, errRepoNotFound())
+		return nil, notFoundOr(c, errRepoNotFound())
 	}
 	var d RenovateDashboard
 	if !h.decodeStored(c, "repo_report.dashboard", raw, &d, d.valid) {
 		d = RenovateDashboard{}
 	}
-	h.writeJSON(c, http.StatusOK, d)
-	return nil
+	return &d, nil
 }

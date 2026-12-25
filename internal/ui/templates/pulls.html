@@ -1,0 +1,22 @@
+{{define "main"}}{{with .Data.Repo}}<h1 data-testid="repo-title">{{.Name}}</h1>
+<nav class="pager" aria-label="Repository" data-testid="repo-nav">{{range .Tabs}}<a href="{{.Path}}" data-testid="repo-tab-{{.ID}}"{{if .Active}} aria-current="page"{{end}}>{{.Label}}</a>
+{{end}}{{with .Link}}<a href="{{.}}" rel="noreferrer" data-testid="platform-link">Open on the platform</a>{{end}}</nav>{{end}}
+<h2>Pull requests</h2>
+<p class="pager" data-testid="pull-state-filter">State:
+{{range .Data.States}}<a href="{{.Href}}" data-testid="pull-state-{{.Label}}"{{if .Active}} aria-current="true"{{end}}>{{.Label}}</a>
+{{end}}</p>
+<table data-testid="pulls-table">
+<thead><tr><th>Number</th><th>Title</th><th>Branch</th><th>State</th><th>Created</th><th>Updated</th></tr></thead>
+<tbody>
+{{range .Data.Rows}}<tr data-testid="pull-row">
+<td>{{if .Link}}<a href="{{.Link}}" rel="noreferrer">#{{.Number}}</a>{{else}}#{{.Number}}{{end}}</td>
+<td>{{.Title}}</td>
+<td><code>{{.Branch}}</code></td>
+<td><span class="badge">{{.State}}</span></td>
+<td>{{with utc .CreatedAt}}<time datetime="{{.}}">{{.}}</time>{{end}}</td>
+<td>{{with utc .UpdatedAt}}<time datetime="{{.}}">{{.}}</time>{{end}}</td>
+</tr>
+{{else}}<tr><td colspan="6" class="muted" data-testid="empty">No pull request.</td></tr>
+{{end}}</tbody>
+</table>
+<p class="pager" data-testid="pager">{{with .Data.Pager.First}}<a href="{{.}}" data-testid="page-first">First</a>{{end}}{{with .Data.Pager.Next}}<a href="{{.}}" data-testid="page-next">Next</a>{{end}}</p>{{end}}

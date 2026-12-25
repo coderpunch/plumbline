@@ -43,9 +43,10 @@ type Chain struct {
 	Keys     KeyChecker       // nil: every plb_ value gets 401 (M1 behaviour)
 	Platform PlatformResolver // nil: every platform token gets 401
 	RBAC     config.RBAC
+	// UI is the UI half of the Authenticator (Spec 8.1 AuthenticateUI): the
+	// uiauth service. Nil: every UI request gets ErrUnauthenticated.
+	UI UIAuthenticator
 }
-
-var _ Authenticator = (*Chain)(nil)
 
 // AuthenticateAPI implements Authenticator (Spec 8.2 "Order of the checks").
 // It reads only the Authorization header (Spec 8.1). The first rule that

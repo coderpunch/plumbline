@@ -52,9 +52,17 @@ version="$(docker image inspect --format '{{ index .Config.Labels "plumbline.h3x
 work="$(mktemp -d)"
 id="sp19-$$"
 net="plumbline-$id"
+# own UID:GID gives the test repository to that owner. A CI runner user may
+# not chown, so a root container of the image does it.
+own() {
+  docker run --rm --network none --user 0 --entrypoint chown \
+    -v "$work/repo:/repo" "$image" -R "$1" /repo
+}
 cleanup() {
   docker rm -f "$id-host" > /dev/null 2>&1 || true
   docker network rm "$net" > /dev/null 2>&1 || true
+  # The files of user 12021 go back to the runner user, who removes them.
+  if [ -d "$work/repo" ]; then own "$(id -u):$(id -g)" > /dev/null 2>&1 || true; fi
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -181,7 +189,7 @@ git -C "$repo" init -q -b main
 git -C "$repo" -c user.name=sp19 -c user.email=sp19@example.invalid add -A
 git -C "$repo" -c user.name=sp19 -c user.email=sp19@example.invalid commit -q -m "SP-19 test repository"
 # The CLI runs as user 12021 and git refuses a repository of another owner.
-chown -R 12021:12021 "$repo"
+own 12021:12021
 
 run_job() { # $1 mode (job or validate); sets rc and out
   rc=0

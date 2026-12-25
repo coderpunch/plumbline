@@ -74,18 +74,28 @@ func depotPartial(results []depotwire.ReplicaResult) *apierr.Error {
 // each replica and their sum. It needs system (route table) and writes no
 // audit row.
 func (h *Handler) getDepotStats(c *call) error {
+	out, err := h.depotStats(c)
+	if err != nil {
+		return err
+	}
+	h.writeJSON(c, http.StatusOK, out)
+	return nil
+}
+
+// depotStats is the core of getDepotStats and of the Rate limits and depot
+// screen of the UI (M4 Q-1).
+func (h *Handler) depotStats(c *call) (*DepotStatsResponse, error) {
 	if !h.cfg.Depot.HTTP.Enabled {
-		return errDepotDisabled("depot.http.enabled")
+		return nil, errDepotDisabled("depot.http.enabled")
 	}
 	if h.depot == nil {
-		return errNoDepotAdmin
+		return nil, errNoDepotAdmin
 	}
 	total, results, ok := h.depot.Stats(c.ctx())
 	if !ok {
-		return depotPartial(results)
+		return nil, depotPartial(results)
 	}
-	h.writeJSON(c, http.StatusOK, DepotStatsResponse{Total: total, Replicas: results})
-	return nil
+	return &DepotStatsResponse{Total: total, Replicas: results}, nil
 }
 
 // dnsName is a lowercase DNS name (Spec 6.6: "host is a lowercase DNS name
@@ -188,19 +198,30 @@ func (h *Handler) purgeDepotHTTP(c *call) error {
 	if err != nil {
 		return err
 	}
-	pt, err := parsePurge(body)
+	out, err := h.purgeHTTP(c, body)
 	if err != nil {
 		return err
+	}
+	h.writeJSON(c, http.StatusOK, out)
+	return nil
+}
+
+// purgeHTTP runs purgeDepotHttp for the request body: the core of the REST
+// operation and of the depot purge of the UI (M4 Q-1).
+func (h *Handler) purgeHTTP(c *call, body []byte) (depotwire.PurgeResponse, error) {
+	pt, err := parsePurge(body)
+	if err != nil {
+		return depotwire.PurgeResponse{}, err
 	}
 	c.target = "depot-http:" + pt.host
 	c.details = pt.details
 	if h.depot == nil {
-		return errNoDepotAdmin
+		return depotwire.PurgeResponse{}, errNoDepotAdmin
 	}
 	deleted, results, ok := h.depot.Purge(c.ctx(), pt.req)
 	c.details["deleted"] = deleted
 	if !ok {
-		return depotPartial(results)
+		return depotwire.PurgeResponse{}, depotPartial(results)
 	}
 	// Spec 8.3: the replicas deleted their entries, so the action ran and
 	// the row is ok. The purge cannot commit with its row as the other
@@ -211,10 +232,9 @@ func (h *Handler) purgeDepotHTTP(c *call) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx()), auditTimeout)
 	defer cancel()
 	if err := h.inTx(ctx, func(tx pgx.Tx) error { return h.audit(ctx, tx, c, auditOK, c.details) }); err != nil {
-		return err
+		return depotwire.PurgeResponse{}, err
 	}
-	h.writeJSON(c, http.StatusOK, depotwire.PurgeResponse{Deleted: deleted})
-	return nil
+	return depotwire.PurgeResponse{Deleted: deleted}, nil
 }
 
 // kvPurgeBody is the body of POST /plumbline/v1/depot/kv/purge.

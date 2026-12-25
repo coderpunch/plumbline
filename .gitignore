@@ -1,0 +1,4 @@
+# npm installs of the Web UI toolchain and the kind browser tests
+# (npm ci --ignore-scripts; the lockfiles are committed, Spec 11.10.2).
+/web/ui/node_modules/
+/test/kind/browser/node_modules/
