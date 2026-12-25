@@ -6,7 +6,8 @@ on h3xinfra against the deployed Plumbline. The Go tests have the build tag
 exit (Spec 13.4.3) runs the M1 tests, the M2 exit (Spec 13.4.4) the tests
 of the section [M2 tests](#m2-tests), the M3 exit (Spec 13.4.5) the tests of
 the section [M3 tests](#m3-tests), the M4 exit (Spec 13.4.6) the tests of the
-section [M4 tests](#m4-tests), and a change that touches a component runs
+section [M4 tests](#m4-tests), the M5 exit (Spec 13.4.7) the tests of the
+section [M5 tests](#m5-tests), and a change that touches a component runs
 the tests of that component again (Spec 13.3.1).
 
 | Test | File | What it checks |
@@ -347,3 +348,156 @@ go test -tags cluster -count=1 -timeout 30m -v -run 'TestET10|TestST03' ./test/c
 | ET-10 | Run `TestET10GatewaySignIn` with `-v` and copy the `ET-10 record` lines (alg, kid) into `docs/milestones/M4.md`. | The test passes. |
 | ET-10, fallback | When the Keycloak login page changes (another theme, a second factor) and the form flow fails, do the test in a browser in a private window: (1) open `https://plumbline.app.h3x.cat/ui/` and sign in as the non-member: the page is the `403` of Envoy, not a Plumbline page, and the browser has no cookie `__Host-plb_session`; (2) in a new private window sign in as the member: the UI opens; the developer tools show `__Host-plb_session` with `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`; the Account page shows the role `admin` and the mode `gateway`; (3) `kubectl -n plumbline logs -l app.kubernetes.io/name=plumbline-api --since=10m \| grep 'a gateway session was created'` shows the `alg` and `kid`; (4) wait one ID token lifetime and 30 s, reload the Account page (no trip to Keycloak in the network tab) and press Sign out: the browser goes over `/oauth2/sign_out` to the Keycloak logout and `/ui/` asks for a sign-in again. | Each step as written. Record the steps, the `alg` and the `kid` in `docs/milestones/M4.md`, with the reason of the fallback. |
 | ST-03 | Run `TestST03PublicRoute` and `TestST03UIRoute` with `-v` after the deploy of the UI route. | Both pass. |
+
+## M5 tests
+
+The M5 exit (Spec 13.4.7) runs these tests after the owner deploy of M5:
+the package index (`api.enableReporting`, `api.betaPackagesEnabled` and a
+pool with `packageIndex: true`), the OSV `remediate` scan, the event sinks,
+and, for ET-14 only, the Merge Confidence window of Spec 12.6.5.
+`go vet -tags cluster ./test/cluster/` is the only CI step for the h3x
+tests. Their evaluators on fixed data (`TestRemediateLogParse`,
+`TestMT11RecordTable`, `TestET14Helpers`) are in the files
+`et13_parse_test.go`, `mt11_parse_test.go` and `et14_parse_test.go` with no
+build tag, so they run in each `go test ./...` of CI, as the ET-10 parsers
+(M4 Q-96). The records go into `docs/milestones/M5.md`.
+
+| Test | File | What it checks |
+| --- | --- | --- |
+| SP-12 | `sp12_test.go` | One job of a repository with two base branches. The usages of the repository endpoint (`searchUsages` of `repository-packages.graphql`, Spec 7.7) have one base branch only, the base branch of the report (Spec 7.6: the first key of the cache scan map with package files, else `defaultBranch`). The test logs the branch for the SP-12 record; with `H3X_SP12_BASE_BRANCH` it also checks it |
+| ST-10, M5 part | `st10_test.go` | With `H3X_ST10_SINK_TARGETS`, each event sink (the Kafka broker, the HTTP sink) is probed from the container of a running Kata job Pod and must time out (FR-EVT-008, Spec 7.9, Spec 11.7) |
+| ET-13 | `et13_test.go` | `TestET13Remediate`: the scan of Spec 4.11.3 enqueues a remediate job with priority 85 for a dependency with a known `HIGH` advisory; the job runs with the remediate preset (Spec 4.11.4) and opens the fix pull request: a created pull request with a branch that ends in `-vulnerability` and `[SECURITY]` in the title (with `H3X_ET13_ADVISORY`, the title also names a package of the advisory). With `H3X_GITHUB_TOKEN` the test reads each created pull request on GitHub, and the fix pull request must be open; without it, the test takes the branch (platform line) and the title (worker line) of the two "PR created" lines of the job log, and fails when a line is missing. `TestRemediateLogParse` (`et13_parse_test.go`, no build tag): the log parser of ET-13, SP-11 and MT-11 and the fix pull request check of ET-13 on fixed lines |
+| SP-11 | `sp11_test.go` | The global `force.osvVulnerabilityAlerts` of the remediate preset overrides `osvVulnerabilityAlerts: false` of the repository: the remediate job log has the OSV lookup and an advisory; the newest job of another reason has no OSV lookup |
+| MT-11 | `mt11_test.go` | `TestMT11Coverage`: for each manager of EE-215 the advisories, the fixes of the CLI, the advisories without a fixed version and the pull requests of the newest (or the named) remediate job, as the table of `docs/milestones/M5.md`; it fails only when a value is absent. `TestMT11RecordTable` (`mt11_parse_test.go`, no build tag): the parser and the table on fixed data |
+| ET-14 | `et14_test.go` | `TestET14MergeConfidence`: Merge Confidence through the proxy of `depot-http` with the stub Mend server: the switches and the configuration check of the pool; the stub got the availability path and both lookup paths below its base path with a key that is not the placeholder and only `Accept`, `Authorization` and `User-Agent`; `plumbline_mc_proxy_requests_total` grew; the debug log has "merge confidence API - successfully authenticated" and no certificate error (the run-time CA, ADR-027); `matchConfidence` puts the high update on the group branch and the low update on its own branch, with the status check `renovate/merge-confidence`. Then it records the error kind of the CLI and the outcome without a ready endpoint (Spec 7.8), first for the Service of the stub, then for the ClusterIP Service `depot-http`: it patches the selector of the Service to a label that matches no Pod (the replicas and `depot-http-headless` stay, so the depot-http gate of the controller stays open, which the test checks) and restores it at the end. Both records are part of ET-14. `TestET14Helpers` (`et14_parse_test.go`, no build tag): the helpers on fixed data |
+
+### Environment of the M5 tests
+
+The variables of the M1 to M4 tests stay: `H3X_KUBE_CONTEXT`, `H3X_API_URL`
+and `H3X_API_KEY` (full access) for each test, `H3X_GITHUB_TOKEN` for the
+tests that read a repository, and `H3X_PROM_URL` where it says optional.
+The tests never log a token, the API key or the Mend key; the stub shows a
+credential only as its SHA-256.
+
+| Variable | Used by | Value |
+| --- | --- | --- |
+| `H3X_SP12_REPO` | SP-12 | A sandbox repository with two base branches (`baseBranches`), `<owner>/<repo>` |
+| `H3X_SP12_BASE_BRANCH` | SP-12 (optional) | The base branch that the ingest must take (the first base branch with package files); without it the test only records the branch |
+| `H3X_ST10_SINK_TARGETS` | ST-10 (optional) | Comma-separated `host:port` of the event sinks in the cluster or in a private range |
+| `H3X_REMEDIATE_WAIT` | ET-13, SP-11 (optional) | How long the test waits for a remediate job of the repository, and then again for its end, as a Go duration; default `2h`. One test can take up to 2 x `H3X_REMEDIATE_WAIT`: give each of the two tests its own `go test` command with a `-timeout` above that plus a margin (below) |
+| `H3X_ET13_REPO` | ET-13 | A sandbox repository with a dependency of a known `HIGH` advisory |
+| `H3X_ET13_ADVISORY` | ET-13 (optional) | The advisory ID that the job log must name |
+| `H3X_ET13_JOB` | ET-13 (optional) | A remediate job of the repository: no wait for a new one |
+| `H3X_SP11_REPO` | SP-11 | A sandbox repository with `osvVulnerabilityAlerts: false` and a dependency with an advisory |
+| `H3X_SP11_JOB` | SP-11 (optional) | A remediate job of the repository: no wait for a new one |
+| `H3X_SP11_FILE` | SP-11 (optional) | The repository configuration file, read with `H3X_GITHUB_TOKEN`; default `renovate.json` |
+| `H3X_MT11_REPOS` | MT-11 | `manager=<owner>/<repo>` for each manager of EE-215, comma-separated; `manager=<owner>/<repo>@<jobId>` names the remediate job |
+| `H3X_MT11_RECORD` | MT-11 (optional) | The file of the record table; default `plumbline-mt11-record.md` in the temporary directory |
+| `H3X_ET14_REPO` | ET-14 | The sandbox repository with the `renovate.json` of `TestET14MergeConfidence` (two dependencies with one update each) |
+| `H3X_ET14_LOW`, `H3X_ET14_HIGH` | ET-14 | `<datasource>/<package as the CLI escapes it>/<from>/<to>` of the update that gets `low` and of the update that gets `high` |
+| `H3X_ET14_LOW_BRANCH` | ET-14 | The branch of the low update, for example `renovate/left-pad-1.x` |
+| `H3X_ET14_GROUP_BRANCH` | ET-14 (optional) | The branch of the group "et14 confident"; default `renovate/et14-confident` |
+| `H3X_ET14_STUB_NAMESPACE` | ET-14 (optional) | The namespace of the stub; default `plumbline-spike` (Spec 12.6.5) |
+| `H3X_ET14_STUB_NAME` | ET-14 (optional) | The Deployment, the Service and the label `app.kubernetes.io/name` of the stub; default `mend-stub` |
+| `H3X_ET14_STUB_TLS_SECRET` | ET-14 (optional) | The Secret of the stub certificate with `ca.crt`; default `<stub name>-tls` |
+| `H3X_ET14_NO_ENDPOINTS` | ET-14 (optional) | The record of Spec 7.8: `both` (default), or `stub` and `depot-http` to run the two parts in separate windows; `none` fails the test (the record is incomplete) |
+
+### Run of the M5 tests
+
+```sh
+go test -count=1 -run 'TestRemediateLogParse|TestMT11RecordTable|TestET14Helpers' ./test/cluster/   # fixed data, no cluster, no build tag
+go test -tags cluster -count=1 -timeout 2h -v -run 'TestSP12|TestST10|TestMT11Coverage' ./test/cluster/
+go test -tags cluster -count=1 -timeout 5h -v -run 'TestET13Remediate' ./test/cluster/    # above 2 x H3X_REMEDIATE_WAIT (default 2h) plus a margin
+go test -tags cluster -count=1 -timeout 5h -v -run 'TestSP11ForceOSV' ./test/cluster/     # the same bound
+go test -tags cluster -count=1 -timeout 4h -v -run 'TestET14MergeConfidence' ./test/cluster/   # in the ET-14 window only; three jobs of up to 60 min each
+```
+
+A `go test` timeout stops the whole binary: the tests after it and their
+cleanups (for example the cancel of a remediate job) do not run. With
+another `H3X_REMEDIATE_WAIT`, set `-timeout` of the ET-13 and the SP-11
+command above 2 x that value plus 30 minutes.
+
+### Owner procedures of M5
+
+The ET-14 window (Spec 12.6.5, M5 Q-101, Q-102). The owner has no Mend
+key (OD-4), so ET-14 uses the stub Mend server: the test fakes image of
+`test/kind` in the mode `mend` (`fakes mend --addr :8443 --base /`). The
+release workflow never pushes that image.
+
+1. Set `spike_enabled = true` (Spec 12.6.5). Add to the policy of
+   `plumbline-spike` an ingress rule from the `depot-http` Pods (namespace
+   `plumbline`, `app.kubernetes.io/name: depot-http`) on TCP 8443 to the
+   stub Pods: the namespace has default-deny ingress.
+2. In `plumbline-spike`, apply a cert-manager Certificate of the internal CA
+   issuer for `mend-stub.plumbline-spike.svc` (Secret `mend-stub-tls` with
+   `tls.crt`, `tls.key` and `ca.crt`), a Deployment `mend-stub` (label
+   `app.kubernetes.io/name: mend-stub`, the fakes image in the mode `mend`,
+   the Secret mounted at `/etc/fakes/tls`, container port 8443) and a
+   Service `mend-stub` on port 8443. The image is the test fakes image of
+   `test/kind`, which no workflow pushes; build it as `test/kind/setup.sh`
+   does and push it to a registry that you control and that h3xinfra can
+   pull from:
+
+   ```sh
+   ctx=$(mktemp -d)
+   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$ctx/fakes" ./test/kind/fakes
+   docker build -f test/kind/images/fakes.Dockerfile -t <registry>/plumbline-fakes:et14 "$ctx"
+   docker push <registry>/plumbline-fakes:et14
+   ```
+
+   Reference the image by the digest that the push prints
+   (`<registry>/plumbline-fakes@sha256:...`). The binary is for amd64: set
+   the `nodeSelector` `kubernetes.io/arch: amd64` on the Pod (or build with
+   `GOARCH=arm64` for arm64 nodes). The ENTRYPOINT is `/usr/local/bin/fakes`,
+   so the container `args` are `[mend, --addr, ":8443", --base, /]`. The
+   default certificate and key paths are `/etc/fakes/tls/tls.crt` and
+   `/etc/fakes/tls/tls.key`; an image pull Secret goes in the Pod spec if
+   the registry is private.
+3. Make a dummy key Secret (any value of printable ASCII that is not the
+   placeholder token) and set `depotHttp.secretMounts.mergeConfidenceKey`
+   to it. With the default `depot.mergeConfidence.keyFile`, the render of
+   an inline configuration fails without this mount (Spec 10.9.4).
+4. Set `depotHttp.egressEndpoints` to
+   `[{namespace: plumbline-spike, matchLabels: {app.kubernetes.io/name: mend-stub}, ports: [8443]}]`.
+   `toFQDNs` does not match a Service of the cluster, so `depotHttp.egressHosts`
+   cannot allow the stub. With an inline configuration and
+   `networkPolicies.enabled`, the render fails when neither list covers the
+   upstream (Spec 10.9.4); with `config.existingConfigMap`, IN-17 checks it.
+5. In the configuration: `depot.mergeConfidence.enabled: true`,
+   `depot.mergeConfidence.upstream: https://mend-stub.plumbline-spike.svc:8443/`,
+   `mergeConfidence: true` on the tenant of `H3X_ET14_REPO` and
+   `depot.mergeConfidence: true` on its pool. `depot-http` trusts the
+   internal CA of the stub certificate through its client HTTPS `ca`
+   (`PLUMBLINE_CLIENT_HTTPS_CONFIG`, Spec 11.8). The roles warn at start
+   when the global switch and the tenant and pool switches disagree.
+6. Pause any GitOps reconciliation of the Plumbline release and of the
+   stub for the run (for example `flux suspend helmrelease` or the sync
+   policy of Argo CD): the test patches the selector of the Service
+   `mend-stub` and of the ClusterIP Service `depot-http` to a label that
+   matches no Pod, and a reconcile in that time would put the selector back
+   and spoil the record. The replicas of `depot-http` and the headless
+   Service `depot-http-headless` stay, so the depot-http gate of the
+   controller stays open (Spec 6.7, FR-DEPOT-012); the test checks
+   `plumbline_dispatch_held{gate="depot-http"}` before each job and
+   restores each selector at the end. Run `TestET14MergeConfidence` with
+   `-v`. Both records are required: by default
+   (`H3X_ET14_NO_ENDPOINTS` unset or `both`) one run makes the stub record
+   and then the `depot-http` record. To split them, run once with
+   `H3X_ET14_NO_ENDPOINTS=stub` and once with `depot-http`, each with a new
+   update or after a purge of the key prefix: the CLI keeps its lookups
+   for 60 minutes in `depot-kv` (Spec 7.8 "CLI cache"). Copy both record
+   lines into `docs/milestones/M5.md`. Resume the reconciliation after the
+   run.
+7. After the window: remove the stub, the Certificate, the ingress rule, the
+   `depotHttp.egressEndpoints` entry and the dummy key Secret and its
+   mount, set `depot.mergeConfidence.enabled: false` again, and set
+   `spike_enabled = false` (FR-SUB-013).
+
+| Test | Procedure | Pass condition |
+| --- | --- | --- |
+| SP-12 | Run `TestSP12` with `-v`. | The usages have one base branch. Copy the logged branch into the SP-12 record of `docs/milestones/M5.md`. |
+| ST-10 | Run `TestST10NetworkPolicyFromKataJob` with `H3X_ST10_SINK_TARGETS` when a sink runs in the cluster or in a private range. | The test passes. Without such a sink, record "no sink in the cluster" in `docs/milestones/M5.md`. |
+| ET-13 | Add the dependency with the `HIGH` advisory to `H3X_ET13_REPO`, then run `TestET13Remediate`. The scan runs on its schedule; set `H3X_ET13_JOB` to check a job that ran before. The scan enqueues only for advisories modified after the watermark of the ecosystem minus 24 h (Spec 4.11.3), so pick a recent advisory or name the job. | The test passes and the fix pull request is open. |
+| SP-11 | After a remediate job of `H3X_SP11_REPO`, set `H3X_SP11_JOB` to that job's ID and run `TestSP11ForceOSV`; without it the test waits up to `H3X_REMEDIATE_WAIT` for a new remediate job. | The test passes. |
+| MT-11 | Run `TestMT11Coverage` with `-v` after the remediate jobs of the repositories of `H3X_MT11_REPOS`. | Copy the table of `H3X_MT11_RECORD` into `docs/milestones/M5.md` Section 7.3. |
+| ET-14 | The window above, steps 1 to 7. | The test passes with both records (the stub and `depot-http`, in one run or in two). Copy both record lines (the error kind and the outcome without a ready endpoint of each Service) into `docs/milestones/M5.md`. |

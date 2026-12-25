@@ -8,6 +8,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/platform"
+	"github.com/coderpunch/plumbline/internal/platform/github"
 )
 
 // TestSettingsFrom: the MapConfig of Spec 4.5.3 from the configuration. The
@@ -37,7 +38,8 @@ func TestSettingsFrom(t *testing.T) {
 		BaseBranches: []string{"master", "main", "develop", "release"}, BranchPrefixes: []string{"renovate/", "deps/"},
 		ConfigFileNames: []string{"ci/renovate.json", "x.json"}, PushTrigger: "any", PushExtraPatterns: []string{"*.nix"},
 		CheckTrigger: "off", DisabledReposHandling: "full",
-		TenantOrgs: []string{"coderpunch", "h3x", "lab"},
+		TenantOrgs:       []string{"coderpunch", "h3x", "lab"},
+		RemediateEnabled: true, // the tenant lab turns remediate on (Spec 4.11.2)
 	}
 	if fmt.Sprint(s.Map) != fmt.Sprint(want) {
 		t.Errorf("map config\n got %+v\nwant %+v", s.Map, want)
@@ -50,33 +52,40 @@ func TestSettingsFrom(t *testing.T) {
 	}
 }
 
-// TestSettingsFromRemediateM1: Spec 13.4.3 and Spec 13.4.7 put the OSV
-// remediate scheduler in M5, and in M1 no executor has a handler for the
-// action remediate-scan (Spec 4.10.2). Thus in M1 the map never gets
-// RemediateEnabled, whatever schedulers.remediate.enabled and the tenant
-// remediate.enabled values are: row 43 of Spec 4.5.4 then gives no task.
-func TestSettingsFromRemediateM1(t *testing.T) {
+// TestSettingsFromRemediate: Spec 4.5.4 row 43 and Spec 4.11.2 (Design
+// choice: M5 Q-66): the map gets RemediateEnabled when the remediate
+// scheduler is on for any tenant: schedulers.remediate.enabled, unless a
+// tenant sets remediate.enabled false, or a tenant that sets it true. Row 43
+// then maps a security advisory to the remediate-scan task (UT-04).
+func TestSettingsFromRemediate(t *testing.T) {
 	on, off := true, false
 	cases := []struct {
 		name      string
 		scheduler bool
-		tenant    *bool
+		tenants   []*bool
+		want      bool
 	}{
-		{"all off", false, nil},
-		{"scheduler on", true, nil},
-		{"tenant on", false, &on},
-		{"scheduler on, tenant off", true, &off},
-		{"scheduler and tenant on", true, &on},
+		{"all off", false, []*bool{nil}, false},
+		{"scheduler on", true, []*bool{nil}, true},
+		{"tenant on", false, []*bool{&on}, true},
+		{"scheduler on, tenant off", true, []*bool{&off}, false},
+		{"scheduler and tenant on", true, []*bool{&on}, true},
+		{"scheduler on, one tenant off, one inherits", true, []*bool{&off, nil}, true},
+		{"scheduler off, one tenant off, one on", false, []*bool{&off, &on}, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			cfg := &config.Config{Tenants: []config.Tenant{{ID: "core", Orgs: []string{"coderpunch"}}}}
-			cfg.Schedulers.Remediate.Enabled = c.scheduler
-			if c.tenant != nil {
-				cfg.Tenants[0].Remediate = &config.TenantRemediate{Enabled: c.tenant}
+			cfg := &config.Config{}
+			for i, en := range c.tenants {
+				ten := config.Tenant{ID: fmt.Sprintf("t%d", i), Orgs: []string{fmt.Sprintf("org%d", i)}}
+				if en != nil {
+					ten.Remediate = &config.TenantRemediate{Enabled: en}
+				}
+				cfg.Tenants = append(cfg.Tenants, ten)
 			}
-			if SettingsFrom(cfg).Map.RemediateEnabled {
-				t.Error("RemediateEnabled in M1, want false (no remediate-scan handler before M5)")
+			cfg.Schedulers.Remediate.Enabled = c.scheduler
+			if got := SettingsFrom(cfg).Map.RemediateEnabled; got != c.want {
+				t.Errorf("RemediateEnabled = %v, want %v", got, c.want)
 			}
 		})
 	}
@@ -114,5 +123,29 @@ func TestPriorityFrom(t *testing.T) {
 	}
 	if _, err := PriorityFrom(&config.Config{RepositoryRules: []config.RepositoryRule{{Match: []string{"/(/"}}}}); err == nil {
 		t.Error("a pattern that does not compile must fail")
+	}
+}
+
+// TestRow43WithRemediateScheduler: UT-04 row 43 of Spec 4.5.4 through the
+// settings of the configuration: with the remediate scheduler on for a
+// tenant, a security_advisory delivery maps to the remediate-scan task;
+// with it off, to security-advisory-off (Spec 4.11.2; Design choice: M5
+// Q-66).
+func TestRow43WithRemediateScheduler(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		cfg := &config.Config{Tenants: []config.Tenant{{ID: "core", Orgs: []string{"coderpunch"}}}}
+		cfg.Schedulers.Remediate.Enabled = on
+		e := platform.Event{Name: github.EventSecurityAdvisory, Action: "published", DeliveryID: "d-43"}
+		acts := github.Mapper{}.Map(e, platform.RepoView{}, platform.Bot{Login: "bot[bot]"}, SettingsFrom(cfg).Map)
+		if len(acts) != 1 {
+			t.Fatalf("remediate %v: actions %+v, want one", on, acts)
+		}
+		want := platform.Action{Kind: platform.ActionRemediateScan, Rule: github.RuleSecurityAdvisory}
+		if !on {
+			want = platform.Action{Kind: platform.ActionIgnore, Rule: github.RuleSecurityAdvisoryOff}
+		}
+		if acts[0].Kind != want.Kind || acts[0].Rule != want.Rule {
+			t.Errorf("remediate %v: action %s/%s, want %s/%s", on, acts[0].Kind, acts[0].Rule, want.Kind, want.Rule)
+		}
 	}
 }

@@ -1,0 +1,5 @@
+{"schema_version": "1.6.0", "id": "GHSA-crit-v4-FIXTURE", "modified": "2026-12-20T00:00:00Z", "published": "2026-12-19T00:00:00Z",
+ "summary": "Fixture: CVSS 4.0 critical",
+ "severity": [{"type": "CVSS_V4", "score": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"}],
+ "affected": [{"package": {"ecosystem": "npm", "name": "lodash"}, "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "4.17.21"}]}]}],
+ "database_specific": {"severity": "CRITICAL"}}

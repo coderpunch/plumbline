@@ -125,12 +125,6 @@ func msgLines(lines []map[string]any, msg string) []map[string]any {
 	return out
 }
 
-// num reads a JSON number of a decoded log line.
-func num(v any) (float64, bool) {
-	f, ok := v.(float64)
-	return f, ok
-}
-
 // secretValue reads one key of a Secret. The value is never logged and never
 // part of an error message.
 func (k kube) secretValue(t *testing.T, ns, name, key string) []byte {

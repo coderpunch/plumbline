@@ -9,6 +9,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/depot/depotwire"
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/pkgindex"
 	"github.com/coderpunch/plumbline/internal/restapi"
 	"github.com/coderpunch/plumbline/internal/restapi/auth"
 )
@@ -52,6 +53,12 @@ type Services interface {
 	ListAudit(ctx context.Context, p *auth.Principal, q restapi.AuditQuery) (restapi.Page[restapi.AuditItem], error)
 	DepotStats(ctx context.Context, p *auth.Principal) (*restapi.DepotStatsResponse, error)
 	PurgeDepot(ctx context.Context, p *auth.Principal, in restapi.DepotPurgeInput) (depotwire.PurgeResponse, error)
+
+	// The Packages screen (Spec 8.6; M5 Q-37): org "" is the System scope
+	// of all organizations, else the organization (org:write).
+	SearchPackages(ctx context.Context, p *auth.Principal, org string, f pkgindex.PackageFilter, cursor string, first int) (restapi.PackagePage, error)
+	SearchUsages(ctx context.Context, p *auth.Principal, org string, f pkgindex.UsageFilter, cursor string, first int) (restapi.UsagePage, error)
+	EnqueuePackageJobs(ctx context.Context, p *auth.Principal, org string, f pkgindex.TriggerFilter, requestID string) (int, error)
 }
 
 var _ Services = (*restapi.Service)(nil)

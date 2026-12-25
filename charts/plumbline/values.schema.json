@@ -15,6 +15,43 @@
           "description": "ConfigMap with ca.crt for this component; empty: caConfigMap",
           "type": "string"
         },
+        "egressEndpoints": {
+          "default": [],
+          "description": "Egress to peers in the cluster of the plumbline-api network policy: entries {namespace, matchLabels, ports}, one toEndpoints rule for each entry; an in-cluster event sink needs one; ports are the Pod (container) ports, so list the Service port of the URL and its targetPort when they differ (Spec 10.9.4, ADR-039)",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "matchLabels": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "minProperties": 1,
+                "type": "object"
+              },
+              "namespace": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "ports": {
+                "description": "The Pod (container) ports that Cilium enforces after the Service translation; the render check needs the port of the URL in the list, so when a Service maps a port to another targetPort, list both (Spec 10.9.4, ADR-039)",
+                "items": {
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "namespace",
+              "matchLabels",
+              "ports"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
         "egressHosts": {
           "default": [],
           "description": "Host names of an extra egress rule of the plumbline-api network policy: host or host:port; one toFQDNs rule for each port; a host without a port takes the port of the S3 endpoint with the log store s3, else 443 (Spec 10.9.4)",
@@ -99,7 +136,7 @@
           "default": {
             "limits": {
               "cpu": "1",
-              "ephemeral-storage": "512Mi",
+              "ephemeral-storage": "1Gi",
               "memory": "1536Mi"
             },
             "requests": {
@@ -1909,9 +1946,6 @@
               "remediate": {
                 "additionalProperties": false,
                 "properties": {
-                  "cron": {
-                    "type": "string"
-                  },
                   "enabled": {
                     "type": "boolean"
                   },
@@ -2444,6 +2478,43 @@
           "default": "",
           "description": "ConfigMap with ca.crt for this component; empty: caConfigMap",
           "type": "string"
+        },
+        "egressEndpoints": {
+          "default": [],
+          "description": "Egress to peers in the cluster of the depot-http network policy: entries {namespace, matchLabels, ports}, one toEndpoints rule for each entry; the stub Mend server of ET-14 needs one; ports are the Pod (container) ports, so list the Service port of the URL and its targetPort when they differ (Spec 10.9.4, ADR-039)",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "matchLabels": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "minProperties": 1,
+                "type": "object"
+              },
+              "namespace": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "ports": {
+                "description": "The Pod (container) ports that Cilium enforces after the Service translation; the render check needs the port of the URL in the list, so when a Service maps a port to another targetPort, list both (Spec 10.9.4, ADR-039)",
+                "items": {
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "namespace",
+              "matchLabels",
+              "ports"
+            ],
+            "type": "object"
+          },
+          "type": "array"
         },
         "egressHosts": {
           "default": [],
@@ -2980,6 +3051,7 @@
         "hostnames": [],
         "parentRefs": []
       },
+      "description": "The HTTPRoute plumbline-ui of /ui and /oauth/ for the modes oidc and github (Spec 10.9.4)",
       "properties": {
         "enabled": {
           "default": false,
@@ -3001,8 +3073,7 @@
           "type": "array"
         }
       },
-      "type": "object",
-      "description": "The HTTPRoute plumbline-ui of /ui and /oauth/ for the modes oidc and github (Spec 10.9.4)"
+      "type": "object"
     },
     "webhook": {
       "additionalProperties": false,

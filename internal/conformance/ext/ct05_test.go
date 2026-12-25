@@ -152,8 +152,8 @@ func sameMembers(a, b any) bool {
 	return slices.Equal(keys(a), keys(b))
 }
 
-// CT-05 (Spec 13.2, Spec 7.11 steps 2 to 5 and 7): each extension operation
-// of M3, one time for each documented status code, in both compatibility
+// CT-05 (Spec 13.2, Spec 7.11 steps 2 to 5 and 7): each of the 15 extension
+// operations, one time for each documented status code, in both compatibility
 // modes, against the seeded database, through the real authentication
 // chain with the fake GitHub, with the local fake DepotAdmin; the null rules
 // of the tables of Spec 7.4; the critic additions C-5, C-6 and C-13 of the

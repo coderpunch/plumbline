@@ -201,7 +201,7 @@ The connection uses the libpq names `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, 
 | `schedulers.remediate.cron` | `cron` | `15 * * * *` (initial) | `PLUMBLINE_CRON_REMEDIATE_SCAN` | Time of the OSV scan |
 | `schedulers.remediate.spread` | `duration` | `10m` (initial) | `PLUMBLINE_REMEDIATE_SPREAD` | As `schedulers.spread` |
 | `schedulers.remediate.preset` | `object` | Section 4.11 | — | Overlay of the jobs with the reason `remediate` (EE-216) |
-| `schedulers.remediate.orgs` | `map<string,object>` | `{}` | — | `minSeverity` and `preset` for one organization. They win over the tenant and the global values (EE-216, EE-217). |
+| `schedulers.remediate.orgs` | `map<string,object>` | `{}` | — | `minSeverity` and `preset` for one organization. They win over the tenant and the global values (EE-216, EE-217). A key must be an organization of some `tenants[].orgs`, compared without case; two keys that are equal without case are refused (ADR-039). |
 
 ### `webhook`
 
@@ -236,7 +236,7 @@ A tenant is one trust domain: one set of organizations with the same credentials
 | `npmrcFile` | `path` | `""` | `npmrc` (EE-230) |
 | `jobEnvFile` | `path` | `""` | `KEY=VALUE` lines with secret values. Only the names `PIP_INDEX_URL` and `RENOVATE_X_*` (EE-231). |
 | `renovateConfig` | `object` | `{}` | Tenant layer of the Renovate configuration (Section 9.5) |
-| `remediate` | `object` | not set | The keys of `schedulers.remediate`. They win for the tenant (EE-217, Section 4.11). |
+| `remediate` | `object` | not set | The keys `enabled`, `minSeverity`, `spread` and `preset` of `schedulers.remediate`. They win for the tenant (EE-217, Section 4.11). `cron` and `orgs` are refused (ADR-039). |
 | `mergeConfidence` | `bool` | `false` | Tenant switch of the Merge Confidence pass-through (ADR-024) |
 
 The controller mounts all tenant files from Secrets of Terraform (ADR-020). No other role gets them.
@@ -351,10 +351,10 @@ Rules change settings for a set of repositories (ADR-016). For each field, the r
 | `depot.mergeConfidence.keyFile` | `path` | `/etc/plumbline/mc/key` | `PLUMBLINE_MC_KEY_FILE` | The Mend key of the owner. Only `depot-http` mounts it. It never enters a job VM (OD-4). |
 | `depot.mergeConfidence.placeholderToken` | `string` | `plumbline-mc-placeholder` | — | Non-secret token of the host type `merge-confidence` in `config.json`. The CLI needs a token to turn the feature on (renovate/lib/util/merge-confidence/index.ts:L37-L51, L111-L113). |
 | `depot.mergeConfidence.datasources` | `list<string>` | `[go, maven, npm, nuget, packagist, pypi, rubygems]` | — | The list of the pinned CLI (renovate/lib/config/presets/internal/merge-confidence.preset.ts:L3-L11, ADR-024) |
-| `depot.mergeConfidence.upstreamTimeout` | `duration` | `30s` (initial) | — | ADR-024 |
-| `depot.mergeConfidence.maxQueueWait` | `duration` | `30s` (initial) | — | ADR-024 |
+| `depot.mergeConfidence.upstreamTimeout` | `duration` | `30s` (initial) | — | ADR-024. Above 0 and below 60 s, the request timeout of the CLI (ADR-039) |
+| `depot.mergeConfidence.maxQueueWait` | `duration` | `30s` (initial) | — | ADR-024. 0 or more (ADR-039) |
 | `depot.mergeConfidence.budget` | `object` | `{concurrency: 4}` (initial) | — | Not measured |
-| `depot.mergeConfidence.responseCacheTTL` | `duration` | `0s` | — | No store, because nobody checked the Mend terms for a cache (OD-4) |
+| `depot.mergeConfidence.responseCacheTTL` | `duration` | `0s` | — | No store, because nobody checked the Mend terms for a cache (OD-4). 0 to 60 min; a higher value is a load problem (ADR-039) |
 
 The keys `depot.kv.enabled`, `depot.http.enabled` and `depot.state.enabled` are global switches. The value `false` turns that depot part off for all pools. The controller then uses `depot.kv: off`, `depot.http: false` or `depot.state: false` for each pool, also if the pool sets another value. The M1 file of h3xinfra uses these switches ([Section 12.10](12-h3xinfra-deployment.md)). (Design decision.)
 
@@ -428,7 +428,7 @@ The admission policy caps each Pod at the `l` values. A larger class needs a cha
 | `api.keys.defaultLifetime` | `duration` | `2160h` (initial) | — | Section 8.3 |
 | `api.keys.maxLifetime` | `duration` | `8760h` (initial) | — | Section 8.3 |
 | `api.graphql.maxDepth` | `int` | `10` (initial) | — | GraphQL depth limit ([Section 7.7](07-api-reporting-events.md)) |
-| `api.graphql.maxCost` | `int` | `10000` (initial) | — | GraphQL cost limit (Section 7.7) |
+| `api.graphql.maxCost` | `int` | `10000` (initial) | — | GraphQL cost limit in `gqlgen` complexity units (Section 7.7). The owner can raise it for larger pages (ADR-039). |
 
 ### `rbac`
 
@@ -479,16 +479,16 @@ The admission policy caps each Pod at the `l` values. A larger class needs a cha
 
 | Key | Type | Default | Environment | Rule |
 | --- | --- | --- | --- | --- |
-| `events.sinks` | `list<enum(log, http, kafka)>` | `[]` | `PLUMBLINE_EVENTS_SINKS` | `[]` is the sink `none` (ADR-015, Q17) |
+| `events.sinks` | `list<enum(log, http, kafka)>` | `[]` | `PLUMBLINE_EVENTS_SINKS` | `[]` is the sink `none` (ADR-015, Q17). The value `none` is refused; an empty environment value is `[]` (ADR-039). |
 | `events.rawStream` | `bool` | `true` | — | The EE stream: each CLI line at `info` or higher, for the `kafka` sink (EE-196) |
 | `events.typed` | `bool` | `true` | — | Typed events with a schema version (U-25) |
 | `events.http.url` | `url` | `""` | `PLUMBLINE_EVENTS_HTTP_URL` | HTTPS only |
 | `events.http.hmacSecretFile` | `path` | `/etc/plumbline/secrets/events/http-hmac` | `PLUMBLINE_EVENTS_HTTP_HMAC_SECRET_FILE` | Signature key of the HTTP sink |
 | `events.http.batchMaxEvents` | `int` | `100` (initial) | — | Events in one `POST` |
 | `events.http.timeout` | `duration` | `10s` (initial) | — | One `POST` |
-| `events.kafka.producerGlobalConfig` | `map<string,string>` | `{}` | — | Mapped librdkafka keys only (list below). A value can be `file://<path>` or `base64://<data>` (EE-197). |
+| `events.kafka.producerGlobalConfig` | `map<string,string>` | `{}` | — | Mapped librdkafka keys only (list below). A value can be `file://<path>` or `base64://<data>` (EE-197), except a `ssl.*.location` value, which is a plain absolute path. The map is not accepted as one string with a JSON object (ADR-039). |
 | `events.kafka.topic` | `string` | `plumbline-events` | `PLUMBLINE_EVENTS_KAFKA_TOPIC_NAME` | EE-195 |
-| `events.kafka.topicConfig` | `map<string,string>` | `{}` | — | Mapped keys only (EE-195) |
+| `events.kafka.topicConfig` | `map<string,string>` | `{}` | — | Mapped keys only (EE-195). Values as in `producerGlobalConfig` |
 | `events.kafka.partitionKeyCandidates` | `list<string>` | `[]` | `PLUMBLINE_EVENTS_KAFKA_PARTITION_KEY_CANDIDATES` | `[]`: a `null` key (EE-196) |
 
 The two Kafka maps accept only these `librdkafka` keys. An alias is the same key with a second name. [Section 7.9](07-api-reporting-events.md) owns the accepted values and the effect of each key.
@@ -540,7 +540,7 @@ The key names and the aliases are those of the `librdkafka` configuration list (
 
 [Section 3.6](03-data-model.md) gives the cleanup of each table.
 
-Sources: ADR-004 to ADR-011; ADR-013; ADR-015; ADR-016; ADR-017; ADR-021; ADR-023; ADR-024; ADR-027; ADR-032; ADR-033; ADR-034; ADR-036; ADR-037; OD-1; OD-2; OD-4; Q5; Q6; Q8; Q9; Q14; Q16; Q17; TM-23; P2 §3.5, Appendix B; r2 §4, §8.2; r3 §5.5; Renovate spec Appendix C; renovate/lib/config/options/index.ts:L163-L182; renovate/lib/util/merge-confidence/index.ts:L37-L51; renovate/lib/config/presets/internal/merge-confidence.preset.ts:L3-L11; renovate/lib/workers/repository/process/vulnerabilities.ts:L764-L796; renovate/lib/workers/global/config/parse/env.ts:L159-L189; renovate/lib/workers/global/config/parse/index.ts:L109-L123; renovate-ce-ee/docs/events.md:L20-L58; https://raw.githubusercontent.com/confluentinc/librdkafka/6d8ce88c6a2d02881e6c93f405c4518dcec9570a/CONFIGURATION.md (accessed 2026-11-28); https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api (accessed 2026-11-28); Section 3.2; Section 3.3; Section 3.5; Section 5.3; Section 5.6; Section 6.3; Section 7.5; Section 7.9.
+Sources: ADR-004 to ADR-011; ADR-013; ADR-015; ADR-016; ADR-017; ADR-021; ADR-023; ADR-024; ADR-027; ADR-032; ADR-033; ADR-034; ADR-036; ADR-037; ADR-039; OD-1; OD-2; OD-4; Q5; Q6; Q8; Q9; Q14; Q16; Q17; TM-23; P2 §3.5, Appendix B; r2 §4, §8.2; r3 §5.5; Renovate spec Appendix C; renovate/lib/config/options/index.ts:L163-L182; renovate/lib/util/merge-confidence/index.ts:L37-L51; renovate/lib/config/presets/internal/merge-confidence.preset.ts:L3-L11; renovate/lib/workers/repository/process/vulnerabilities.ts:L764-L796; renovate/lib/workers/global/config/parse/env.ts:L159-L189; renovate/lib/workers/global/config/parse/index.ts:L109-L123; renovate-ce-ee/docs/events.md:L20-L58; https://raw.githubusercontent.com/confluentinc/librdkafka/6d8ce88c6a2d02881e6c93f405c4518dcec9570a/CONFIGURATION.md (accessed 2026-11-28); https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api (accessed 2026-11-28); Section 3.2; Section 3.3; Section 3.5; Section 5.3; Section 5.6; Section 6.3; Section 7.5; Section 7.9.
 
 ## 9.3 Environment variables and secret files
 
@@ -581,6 +581,7 @@ Test-only variables:
 | `PLUMBLINE_TEST_DATABASE_URL` | The Go test helper (port of `prototype:internal/dbtest`) | URL of the PostgreSQL test server. In CI, the tests fail if it is absent. Local runs skip the tests ([Section 3.7](03-data-model.md), [Section 13.1](13-testing-milestones.md)). |
 | `PLUMBLINE_TEST_VALKEY_IMAGE` | The Valkey test helper | Replaces the pinned Valkey image of the `depot-kv` tests (Section 13.1.2, ADR-036). |
 | `PLUMBLINE_TEST_S3_IMAGE` | The S3 test helper | Replaces the pinned `versitygw` image of the `s3` log store tests (Section 13.1.2, ADR-037). |
+| `PLUMBLINE_TEST_KAFKA_IMAGE` | The Kafka test helper | Replaces the pinned `apache/kafka` image of the `kafka` sink tests (Section 13.1.2, ADR-039). |
 
 Job names. The controller writes them into the job Pod or into the `env` file of the job Secret. The wrapper reads them. They are not settings of the Plumbline roles. `PLUMBLINE_RELEASE` is a build argument of the job image. It is not a runtime variable of a role or of a job. The table of job-internal `PLUMBLINE_*` names in [Section 5.2.5](05-execution.md) owns them and their values. This copy is for the search only.
 
@@ -644,7 +645,7 @@ The TLS files `server.jobApiCertFile`, `server.jobApiKeyFile`, `depot.http.tlsCe
 
 Make a key for `ui.sessionKeyFile` or `ui.encryptionKeyFile` with `openssl rand -hex 32`. A new session key ends all UI sessions ([Section 8.5](08-auth-rbac-ui.md)). The encryption key file can hold the new key in line 1 and the old key in line 2 for a change without a sign-out (Section 8.5, ADR-034).
 
-Sources: ADR-011; ADR-012; ADR-013; ADR-016; ADR-020; ADR-024; ADR-025; ADR-027; ADR-034; ADR-037, ADR-038; OD-4; Q14; design.md Part B, C.5; P2 Appendix B.1; r1 EE-012, EE-092, EE-178; Renovate spec Section 10.4; https://kubernetes.io/docs/concepts/services-networking/service/ (accessed 2026-11-28); prototype:charts/renovate-orchestrator/values.yaml:L386-L393; Section 3.7; Section 5.2; Section 5.3; Section 13.1.
+Sources: ADR-011; ADR-012; ADR-013; ADR-016; ADR-020; ADR-024; ADR-025; ADR-027; ADR-034; ADR-037, ADR-038; ADR-039; OD-4; Q14; design.md Part B, C.5; P2 Appendix B.1; r1 EE-012, EE-092, EE-178; Renovate spec Section 10.4; https://kubernetes.io/docs/concepts/services-networking/service/ (accessed 2026-11-28); prototype:charts/renovate-orchestrator/values.yaml:L386-L393; Section 3.7; Section 5.2; Section 5.3; Section 13.1.
 
 ## 9.4 Map of the Mend variables to Plumbline names
 
@@ -829,8 +830,8 @@ This table is a reference for migration only. Plumbline does not read the Mend n
 | Mend variable | EE row | Plumbline key | Plumbline environment | Note |
 | --- | --- | --- | --- | --- |
 | `MEND_RNV_KAFKA_TOPIC_NAME` | EE-195 | `events.kafka.topic` | `PLUMBLINE_EVENTS_KAFKA_TOPIC_NAME` | Default `plumbline-events`. A topic that does not exist never stops jobs. |
-| `MEND_RNV_KAFKA_TOPIC_CONFIG` | EE-195 | `events.kafka.topicConfig` | — | YAML map |
-| `MEND_RNV_KAFKA_PRODUCER_GLOBAL_CONFIG` | EE-194 | `events.kafka.producerGlobalConfig` | — | YAML map of the mapped keys |
+| `MEND_RNV_KAFKA_TOPIC_CONFIG` | EE-195 | `events.kafka.topicConfig` | — | YAML map; no JSON string form (ADR-039) |
+| `MEND_RNV_KAFKA_PRODUCER_GLOBAL_CONFIG` | EE-194 | `events.kafka.producerGlobalConfig` | — | YAML map of the mapped keys. The EE form of one string with a JSON object (also as a `file://` or `base64://` value) is not accepted (ADR-039). |
 | `MEND_RNV_KAFKA_PRODUCER_GLOBAL_CONFIG_PATH` | EE-194 | Not applicable | — | The YAML file holds the map. Secret values use `file://`. |
 | `MEND_RNV_KAFKA_PARTITION_KEY_CANDIDATES` | EE-196 | `events.kafka.partitionKeyCandidates` | `PLUMBLINE_EVENTS_KAFKA_PARTITION_KEY_CANDIDATES` | — |
 
@@ -886,7 +887,7 @@ This table is a reference for migration only. Plumbline does not read the Mend n
 | `MC_API_SECRET_STATIC` | EE-254 | Not applicable | — | Removed by Mend |
 | `WS_HOST_RULES_PRIVATE_KEY` | EE-254 | `tenants[].privateKeyFile` | — | — |
 
-Sources: Renovate spec Appendix C.1 to C.16; r1 §1 rows named in the table; ADR-007; ADR-008; ADR-011; ADR-016; ADR-018; ADR-019; ADR-023; ADR-033; OD-4; design.md Part C.6, D.3; renovate/lib/config/options/index.ts:L203-L211, L3362-L3369.
+Sources: Renovate spec Appendix C.1 to C.16; r1 §1 rows named in the table; ADR-007; ADR-008; ADR-011; ADR-016; ADR-018; ADR-019; ADR-023; ADR-033; ADR-039; OD-4; design.md Part C.6, D.3; renovate/lib/config/options/index.ts:L203-L211, L3362-L3369.
 
 ## 9.5 Renovate configuration layers of the jobs
 
@@ -1111,23 +1112,23 @@ Sources: design.md Part C.5, F; owner-decisions.md (OD-4, Q5 to Q17); ADR-016; A
 | CHK-04 | `api.serverSecretFile`, if present: one or two lines; each line 32 bytes or more; not `abc123`, `renovate` or `renovate-api-secret` ([Section 8.2](08-auth-rbac-ui.md)) |
 | CHK-05 | `webhook.secretFile`: 32 bytes or more; not `renovate` |
 | CHK-06 | `limits.jobTimeoutMinutes`, `pools[].jobTimeoutMinutes` and `repositoryRules[].jobTimeoutMinutes` from 1 to 50 |
-| CHK-07 | Each organization in one tenant only. Each tenant, pool and rule name unique. Each `tenants[].presetRepositories` list has at most 5 values of the form `<owner>/<repo>`, and each `<owner>` is in `orgs` of the same tenant (Section 5.5.8). |
+| CHK-07 | Each organization in one tenant only. Each tenant, pool and rule name unique. Each key of `schedulers.remediate.orgs` is an organization of some `tenants[].orgs`, compared without case, and no two keys are equal without case (ADR-039). Each `tenants[].presetRepositories` list has at most 5 values of the form `<owner>/<repo>`, and each `<owner>` is in `orgs` of the same tenant (Section 5.5.8). |
 | CHK-08 | Each `pools[].image` matches the digest pattern. Each `pools[].env` name is on the allowlist and is not a refused `RENOVATE_X_*` name (Section 9.2). |
-| CHK-09 | Each `renovateConfig` and each `preset` passes the checks of Section 9.5 |
+| CHK-09 | Each `renovateConfig` and each `preset` passes the checks of Section 9.5. No remediate preset (global, tenant or organization) has `force.osvVulnerabilityAlerts: false` ([Section 4.11.4](04-discovery-scheduling.md), ADR-039). |
 | CHK-10 | An exec pool does not have `depot.kv: rw`. Its `queues` list has only queues of the `queues` section, not `main` and not `all` (TM-23). |
 | CHK-11 | `ui.signInModes`: `gateway` alone; the keys of each mode set; `ui.publicUrl` with `https://`. With a mode, `ui.sessionKeyFile` has one line and `ui.encryptionKeyFile` has one or two lines, each of 64 hexadecimal characters. `ui.publicUrl` is an origin: no path other than `/`, no query and no fragment. With `gateway`, `ui.gateway.signOutPath` is a path that starts with one `/`, or an `https://` URL (`http://` only with `PLUMBLINE_DEV_MODE`). With `gateway`, `ui.gateway.idTokenHeader` is not `Authorization` (compared without regard to case): UI paths ignore the Authorization header (Section 8.1), and in that header Envoy sends `Bearer <token>`, not the raw token (Section 8.5). (Design decision, ADR-038.) |
 | CHK-12 | `ui.csp.*` values without `*`, `'unsafe-inline'` or `'unsafe-eval'` (Section 8.7). Each `ui.csp` value is a list of CSP sources separated by single spaces: printable ASCII characters without `;` or `,`. `ui.csp.formAction` without `'none'` while `ui.signInModes` is not empty. `ui.cliDocsUrlTemplate` starts with `https://` and contains `{version}`. (Design decision, ADR-038.) |
 | CHK-13 | `rbac.oidcGroups` values are `admin`, `operator` or `viewer`. The `rbac.cacheTtl` values are below the maximum. |
 | CHK-14 | `server.httpDisabled: true` needs an HTTPS configuration in the `webhook` and `api` roles: `server.httpsConfigFile` or `PLUMBLINE_SERVER_HTTPS_CONFIG` (Section 9.3). The probes then use the port `https` by the Pod IP, with no SNI name and no client certificate (Section 10.1.4). So the configuration needs `baseConfig`, and `baseConfig` must not set both `requestCert` and `rejectUnauthorized`; an `SNIConfig` entry can require a client certificate. The other roles do not run the check. `plumbline config check` cannot see the environment of the roles. Without `server.httpsConfigFile`, it gives a warning. (Design decision.) |
-| CHK-15 | `events.sinks` with `kafka` needs `metadata.broker.list` or its alias `bootstrap.servers`. Each key of the two Kafka maps is in the table of Section 9.2. With `http`, it needs `events.http.url` and the key file. |
-| CHK-16 | `depot.mergeConfidence.enabled: true` needs the key file in the `depot-http` role |
+| CHK-15 | `events.sinks` with `kafka` needs `metadata.broker.list` or its alias `bootstrap.servers`. Each key of the two Kafka maps is in the table of Section 9.2. With `http`, it needs `events.http.url` and the key file. Each bad value of the two Kafka maps gives one problem line that names the key, never the value (design decision, ADR-039): a value outside the accepted values of [Section 7.9](07-api-reporting-events.md) (the enums, the ranges, the booleans, a `host` or `host:port` list for the brokers, port 9092 by default); a key and its alias both set; a `file://` value without an absolute path; a `base64://` value that does not decode; a `file://` or `base64://` value on a `ssl.*.location` key, which takes a plain absolute path; `sasl.password` or `ssl.key.password` not as `file://`; a `sasl_*` protocol without `sasl.mechanisms`, `sasl.username` and `sasl.password`; SASL keys without a `sasl_*` protocol; `ssl.*` keys with `security.protocol: plaintext`; with the protocol `ssl` or `sasl_ssl`, `ssl.certificate.location` without `ssl.key.location` or the reverse, and `ssl.key.password` without `ssl.key.location`; `enable.idempotence: true` with acks other than `-1` (the problem names both keys). The value `none` of `events.sinks` is a problem that says that "none" is the empty list. An `http://` value of `events.http.url` needs `PLUMBLINE_DEV_MODE`. One table of keys serves this check and the sink (Section 7.9). |
+| CHK-16 | `depot.mergeConfidence.enabled: true` needs the key file in the `depot-http` role. These rules apply too (design decision, ADR-039): `depot.mergeConfidence.enabled: true` needs `depot.http.enabled: true`; `datasources` is not empty, has no value twice, and has only values of the `allowedValues` of the pinned CLI (`go`, `maven`, `npm`, `nuget`, `packagist`, `pypi`, `rubygems`; a test compares the list with `options.json` of each pin); `upstream` is an `https://` URL without a query, a fragment or user information, and the loader adds a final `/`, as the CLI does; `upstreamTimeout` is above 0 and below 60 s; `maxQueueWait` and `responseCacheTTL` are 0 or more, and `responseCacheTTL` is at most 60 min; `budget.concurrency` is 1 or more; `placeholderToken` is not empty and has only printable ASCII characters; in the `depot-http` role, the key differs from `placeholderToken` (constant-time comparison). The key file follows Section 9.3: the loader removes one final line break and refuses an empty value, and also refuses a remaining CR, LF or other control character and each byte that is not visible ASCII or a space, because the key becomes an HTTP header value. The problem line names the key path, never the value. |
 | CHK-17 | `PGSSLMODE` is `verify-full` or `verify-ca`. The environment has no `PGPASSWORD`. |
 | CHK-18 | `limits.jobPriorities` keys are job reasons of ADR-021. Each value is from 0 to 1000000. (Design decision: `job.priority` is a PostgreSQL `integer`, and Section 4.6 adds the rule offset and the boost.) |
 | CHK-19 | `assignments` use declared queues, or `main` for a repository |
 | CHK-20 | A repository rule with `schedule` has a `name` that matches `^[a-z][a-z-]{0,30}$` ([Section 4.4](04-discovery-scheduling.md)) |
 | CHK-21 | Controller only. Each tenant secret value for the job Secret key `redact` has 8 characters or more. The values are each host-rule `token`, `password` and `httpsPrivateKey` (`tenants[].hostRulesFile`, `repositoryRules[].hostRulesFiles`) and each value of `renovateSecretsFile` and `jobEnvFile`. The `redact` key has one line for each line of an `httpsPrivateKey`, so CHK-21 checks each of these lines. An `httpsPrivateKey` must be a string. (Design decision.) The wrapper does not redact a shorter value ([Section 5.3.4](05-execution.md), [Section 11.7](11-security.md)). |
 | CHK-22 | `depot.kv.address` is `host:port`: no scheme, a host that is a DNS name or an IP address, and a port of digits only from 1 to 65535. Each `depot.kv.jobCommands` entry matches `^[a-z][a-z-]*(\|[a-z][a-z-]*)?$` and is not `all`. The list is not empty and contains `get` ([Section 6.3](06-depot.md)). (Design decision, ADR-036.) |
-| CHK-23 | Each `depot.http.hosts[].host` and each `redirectTargets` value is a lowercase DNS name without a port, and not an IP address. Each rule `path` compiles as a glob of Section 6.6. With `depot.http.enabled: true`, the `URL_REPLACE_*` pairs keep the order rule of Section 6.8: no `TO` value starts with the `FROM` value of a later pair. With `depot.http.enabled: true`, the allowlist allows the `github.com` path of `OSV_OFFLINE_DATABASE_URL` (Section 6.8). `depot.http.forwardProxy.enabled` is `false` ([Section 6.11](06-depot.md)). The host of `depot.http.adminUrl` has the form `<service>.<namespace>.svc` or `<service>.<namespace>.svc.cluster.local` (Section 6.6). (Design decision, ADR-036.) |
+| CHK-23 | Each `depot.http.hosts[].host` and each `redirectTargets` value is a lowercase DNS name without a port, and not an IP address. Each rule `path` compiles as a glob of Section 6.6. With `depot.http.enabled: true`, the `URL_REPLACE_*` pairs keep the order rule of Section 6.8: no `TO` value starts with the `FROM` value of a later pair. With `depot.http.enabled: true`, the allowlist allows the `github.com` path of `OSV_OFFLINE_DATABASE_URL` (Section 6.8). `depot.http.forwardProxy.enabled` is `false` ([Section 6.11](06-depot.md)). The host of `depot.http.adminUrl` has the form `<service>.<namespace>.svc` or `<service>.<namespace>.svc.cluster.local` (Section 6.6). (Design decision, ADR-036.) When the remediate scheduler is on for any tenant ([Section 4.11.2](04-discovery-scheduling.md)): `depot.http.enabled` is `true`, the allowlist allows the path `/<ECOSYSTEM>/all.zip` of the OSV export host for each ecosystem of Section 4.11.6, `api.enableReporting` and `api.betaPackagesEnabled` are `true` (the index write condition of Section 7.7), and at least one pool has `packageIndex: true`. A scan without these settings cannot read the export, or matches nothing. (Design decision, ADR-039.) |
 | CHK-24 | Each `rateLimits.hostBudgets` entry has a `budget` above 0 and a `matchHost` that names a host. The pair of the host name of `matchHost` and `option` is unique. A `concurrentRequestLimit` entry has an integer `budget` and a bare host name in `matchHost`. A `maxRequestsPerSecond` entry has an integer `budget` while the release constant for fractional values is off ([Section 6.7](06-depot.md)). (Design decision, ADR-036.) |
 | CHK-25 | No pool without `dryRun` serves a queue of a pool with `dryRun: full`. A pool with the queue `all` serves each queue. (Design decision, ADR-036.) |
 | CHK-26 | Role `api` with `logStore.type: s3`. No S3 key file has the value `minioadmin`, the example of the S3 documentation (constant-time comparison; the problem line never shows the value). `logStore.s3.region` is set when `logStore.s3.endpoint` is empty. Each segment of the prefix of `logStore.s3.url` matches `^[A-Za-z0-9._-]+$` and is not `.` or `..`, and no segment is empty, after the removal of a final `/`. An `http://` endpoint needs `PLUMBLINE_DEV_MODE` (the `url` rule of Section 9.3). (Design decision, ADR-037.) |
@@ -1142,12 +1143,12 @@ Warnings that do not stop the start:
 - A pool queue that is not `main`, `all` or a declared queue.
 - A `MEND_RNV_*` variable in the environment (Section 9.1).
 - `server.httpDisabled: true` without `server.httpsConfigFile` in `plumbline config check`. The `webhook` and `api` roles then need `PLUMBLINE_SERVER_HTTPS_CONFIG`.
-- `schedulers.remediate.enabled: true` in a release before M5. The OSV scheduler comes in M5 ([Section 13.4.7](13-testing-milestones.md)). Until then, no OSV scan and no `remediate` job runs. But the `remediate` presets enter the check configuration and the checksum of each pool ([Section 5.16.2](05-execution.md), layer 5). Thus, a preset that the check refuses stops the dispatch of each pool. (Design decision.)
-- `tenants[].remediate.enabled: true` in a release before M5. Until then, the key has no effect. (Design decision.)
-- `depot.mergeConfidence.enabled: true` in a release before M5. Until then, `depot-http` answers `404` for each `/mc/` path ([Section 6.6](06-depot.md)). (Design decision, ADR-036.)
-- `events.sinks` is not empty in a release before M5. All typed event writers come in M5 ([Section 7.9](07-api-reporting-events.md)). Until then, no event reaches a sink. (Design decision, ADR-037.)
-- `api.betaPackagesEnabled: true` in a release before M5. The 5 package operations come in M5. Until then, they have no route and get the `404` of an unknown path, not `api-disabled` ([Section 7.11](07-api-reporting-events.md)). The coderpunch values of [Section 12.10](12-h3xinfra-deployment.md) turn all API switches on, so this warning is expected there. (Design decision, ADR-037.)
+- A pool with `packageIndex: false` while another pool has `packageIndex: true` and the remediate scheduler is on for any tenant. The scan does not see the repositories of that pool ([Section 4.11](04-discovery-scheduling.md)). (Design decision, ADR-039.)
+- A configuration in which no stream reaches a configured sink, for example `events.typed: false` with only `log` or `http` ([Section 7.9](07-api-reporting-events.md)). (Design decision, ADR-039.)
+- `depot.mergeConfidence.enabled: true` while no pair of a tenant and a pool has both Merge Confidence switches on. Also a tenant or pool switch that is on while `depot.mergeConfidence.enabled` is off. The controller then writes no Merge Confidence key ([Section 6.12](06-depot.md)). (Design decision, ADR-039.)
 - A `rateLimits.hostBudgets` entry for `api.github.com` with the scope `installation`, where the sum of `max(1, min(16, floor(B / n)))` for `n` from 1 to the largest tenant cap is above 100. `B` is the budget. The computed limits then do not meet NFR-RATE-002 ([Section 6.7](06-depot.md)). (Design decision, ADR-036.)
+
+The `remediate` presets enter the check configuration and the checksum of each pool when the remediate scheduler is on for any tenant ([Section 5.16.2](05-execution.md), layer 5). Thus, a preset that the check refuses stops the dispatch of each pool. (Design decision.)
 
 ### Report
 
@@ -1168,7 +1169,7 @@ type Problem struct {
 func Load(path string, getenv func(string) string, role Role) (*Config, []Problem)
 ```
 
-Sources: ADR-002; ADR-008; ADR-016; ADR-021; ADR-027; ADR-036; ADR-037, ADR-038; TM-23; r1 §4, EE-243; P1 §3.2; prototype:internal/config/config.go:L221-L235, L394-L424; https://raw.githubusercontent.com/go-yaml/yaml/v3.0.1/README.md (accessed 2026-11-28); Section 4.4; Section 7.9; Section 4.11, Section 13.4.7.
+Sources: ADR-002; ADR-008; ADR-016; ADR-021; ADR-027; ADR-036; ADR-037, ADR-038; ADR-039; TM-23; r1 §4, EE-243; P1 §3.2; prototype:internal/config/config.go:L221-L235, L394-L424; https://raw.githubusercontent.com/go-yaml/yaml/v3.0.1/README.md (accessed 2026-11-28); Section 4.4; Section 7.9; Section 4.11, Section 13.4.7.
 
 ## 9.9 Product defaults for undocumented EE defaults (U-45)
 

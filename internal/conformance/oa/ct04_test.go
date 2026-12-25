@@ -29,26 +29,17 @@ func m3Operations(t *testing.T, d *openapi.Doc) []string {
 	return out
 }
 
-// m3Of returns the operations of list that exist at M3.
-func m3Of(list []string) []string {
-	var out []string
-	for _, op := range list {
-		if !slices.Contains(harness.PackageOperations, op) {
-			out = append(out, op)
-		}
-	}
-	return out
-}
-
-// CT-04, Spec 7.11 steps 1 and 3: the 30 operations of M3 are the OA
-// operations without the 5 package operations; the server has one route
-// for each of them with the OA method and path (restapi.Routes, Design
-// choice: M3 Q-5), and no route for a package operation.
+// CT-04, Spec 7.11 steps 1 and 3, Spec 13.2 CT-04 (M5): OA has 35
+// operations, the 30 operations of M3 and the 5 package operations of M5;
+// the server has one route for each of them with the OA method and path
+// (restapi.Routes, Design choice: M3 Q-5).
 func TestCT04Contract(t *testing.T) {
 	d := harness.OAProfile(t, ctenv.Version).Doc
-	ops := m3Operations(t, d)
-	if len(ops) != 30 {
-		t.Fatalf("%d operations at M3, Spec 7.11 has 30: %v", len(ops), ops)
+	if ops := m3Operations(t, d); len(ops) != 30 {
+		t.Fatalf("%d operations of M3, Spec 7.11 has 30: %v", len(ops), ops)
+	}
+	if n := len(d.Operations()); n != 35 {
+		t.Fatalf("%d OA operations, Spec 13.2 CT-04 has 35", n)
 	}
 	routes := map[string]restapi.RouteInfo{}
 	for _, r := range restapi.Routes() {
@@ -56,12 +47,6 @@ func TestCT04Contract(t *testing.T) {
 	}
 	for _, op := range d.Operations() {
 		r, ok := routes[op.ID]
-		if slices.Contains(harness.PackageOperations, op.ID) {
-			if ok {
-				t.Errorf("%s: a package operation has a route before M5 (Spec 7.11 step 3)", op.ID)
-			}
-			continue
-		}
 		if !ok {
 			t.Errorf("%s: no route (Spec 7.3.1)", op.ID)
 			continue
@@ -75,7 +60,7 @@ func TestCT04Contract(t *testing.T) {
 	}
 }
 
-// specGates is the gate of each route of port 8080 at M3, from the table
+// specGates is the gate of each route of port 8080 at M5, from the table
 // "Necessary switches" of Spec 7.1 and the switch sentence of Spec 7.4:
 // the 14 operations with tag System only and downloadJobLogs (U-43) need
 // System; the 3 operations with tags API and Jobs need Jobs; the 11
@@ -108,15 +93,21 @@ var specGates = map[string]string{
 	"revokeApiKey": "extension", "listAuditLog": "extension",
 	// Spec 7.4: the live log stream of M4 (M4 critic addition C-3).
 	"streamJobLog": "extension",
+	// EE-117, EE-118 (tags System and Packages, beta): master, System,
+	// Reporting and api.betaPackagesEnabled; EE-135 to EE-137 (beta):
+	// master, Reporting and api.betaPackagesEnabled (Spec 7.1, Design
+	// choice: M5 Q-32).
+	"systemPackagesGraphql": "system-packages", "enqueueSystemPackageJobs": "system-packages",
+	"orgPackagesGraphql": "packages", "repoPackagesGraphql": "packages", "enqueueOrgPackageJobs": "packages",
 }
 
 // CT-04, Spec 7.1 "API switches" (each operation group is gated by its own
-// switch) and Spec 7.4: the gate of each of the 45 routes of port 8080 at
-// M4 (30 EE operations, 15 extension operations) is the gate of the table
+// switch) and Spec 7.4: the gate of each of the 50 routes of port 8080 at
+// M5 (35 EE operations, 15 extension operations) is the gate of the table
 // "Necessary switches".
 func TestCT04Gates(t *testing.T) {
-	if len(specGates) != 45 {
-		t.Fatalf("specGates has %d routes, want 30 EE + 15 extension", len(specGates))
+	if len(specGates) != 50 {
+		t.Fatalf("specGates has %d routes, want 35 EE + 15 extension", len(specGates))
 	}
 	seen := map[string]bool{}
 	for _, r := range restapi.Routes() {
@@ -137,12 +128,14 @@ func TestCT04Gates(t *testing.T) {
 	}
 }
 
-// CT-04 (Spec 13.2, Spec 7.11 steps 2 to 5 and 7): each of the 30
-// operations of M3, one time for each documented status code, in the modes
+// CT-04 (Spec 13.2, Spec 7.11 steps 2 to 5 and 7; FR-API-001): each of the
+// 35 operations of OA, one time for each documented status code, in the modes
 // strict and ee, against the seeded database, through the real
 // authentication chain with the fake GitHub; the scheme matrix of Spec 7.11
-// step 3 (Design choice: M3 Q-6); the 404 of an unknown path for the 5
-// package operations; the rows api-disabled and body-too-large of Spec 7.11.
+// step 3 (Design choice: M3 Q-6); the 5 package operations of M5 with
+// their GraphQL transport, trigger and introspection cases (M5 plan PKG-11,
+// cases_packages_test.go); the rows api-disabled and body-too-large of
+// Spec 7.11, all over the 35 operations of OA.
 func TestCT04Conformance(t *testing.T) {
 	e := ctenv.New(t)
 	h := harness.New(harness.OAProfile(t, ctenv.Version))
@@ -161,11 +154,15 @@ func TestCT04Conformance(t *testing.T) {
 			t.Run("package-operations", s.packageCases)
 		})
 	}
-	ops := m3Operations(t, h.P.Doc)
-	h.CheckCoverage(t, ops)
-	h.CheckSchemes(t, m3Of(harness.RBACOperations), []string{harness.SchemeSecret, harness.SchemeSecretPlain,
+	ops := h.P.Doc.Operations()
+	ids := make([]string, 0, len(ops))
+	for _, op := range ops {
+		ids = append(ids, op.ID)
+	}
+	h.CheckCoverage(t, ids)
+	h.CheckSchemes(t, harness.RBACOperations, []string{harness.SchemeSecret, harness.SchemeSecretPlain,
 		harness.SchemeBypass, harness.SchemeRBAC, harness.SchemeGrant})
-	h.CheckSchemes(t, m3Of(harness.SystemOperations), []string{harness.SchemeSecret, harness.SchemeAllowlist, harness.SchemeGrant})
+	h.CheckSchemes(t, harness.SystemOperations, []string{harness.SchemeSecret, harness.SchemeAllowlist, harness.SchemeGrant})
 }
 
 // success returns a request of op that succeeds for a caller with the grant
@@ -173,6 +170,9 @@ func TestCT04Conformance(t *testing.T) {
 // each call.
 func (s *suite) success(t *testing.T, op string) harness.Request {
 	t.Helper()
+	if rq, ok := s.packageSuccess(t, op); ok {
+		return rq
+	}
 	e := s.e
 	rep, cp := p("orgRepo", e.Seed.Reported), p("org", "coderpunch")
 	switch op {
@@ -221,7 +221,7 @@ func (s *suite) success(t *testing.T, op string) harness.Request {
 func (s *suite) schemeCases(t *testing.T) {
 	sec, plain, _, allow, bypass, reader, outsider, gsys, grbac, _ := s.creds()
 	ok, off := s.hs.OK, s.hs.RBACOff
-	for _, op := range m3Of(harness.RBACOperations) {
+	for _, op := range harness.RBACOperations {
 		t.Run(op, func(t *testing.T) {
 			for _, c := range []cred{sec, plain, bypass, reader, grbac} {
 				s.do(t, ok, c, s.success(t, op))
@@ -260,7 +260,7 @@ func (s *suite) schemeCases(t *testing.T) {
 			}
 		})
 	}
-	for _, op := range m3Of(harness.SystemOperations) {
+	for _, op := range harness.SystemOperations {
 		t.Run(op, func(t *testing.T) {
 			for _, c := range []cred{sec, plain, allow, gsys} {
 				s.do(t, ok, c, s.success(t, op))
@@ -391,14 +391,14 @@ func (s *suite) unavailableCases(t *testing.T) {
 			t.Errorf("body %s without rbac-unavailable (Spec 7.2)", w.Body.String())
 		}
 	}
-	for _, op := range m3Of(harness.RBACOperations) {
+	for _, op := range harness.RBACOperations {
 		w := s.do(t, s.hs.Down, reader, withExpect(s.success(t, op), want, false))
 		retry(t, w, "60")
 	}
 	// Each platform token needs the identity lookup on a System operation,
 	// not only one of the allowlist (Spec 7.11 "Allowed differences").
 	for _, c := range []cred{allow, bypass, outsider} {
-		for _, op := range m3Of(harness.SystemOperations) {
+		for _, op := range harness.SystemOperations {
 			w := s.do(t, s.hs.Down, c, withExpect(s.success(t, op), want, false))
 			retry(t, w, "60")
 		}
@@ -440,7 +440,7 @@ func (s *suite) unavailableCases(t *testing.T) {
 // System, not Jobs: U-43).
 func (s *suite) disabledCases(t *testing.T) {
 	sec, _, _, _, _, _, _, _, _, _ := s.creds()
-	ops := m3Operations(t, s.h.P.Doc)
+	ops := allOperations(t, s)
 	disabled := func(t *testing.T, h http.Handler, op string) {
 		t.Helper()
 		w := s.do(t, h, sec, withExpect(s.success(t, op), 404, false))
@@ -456,19 +456,24 @@ func (s *suite) disabledCases(t *testing.T) {
 			disabled(t, h, op)
 		}
 	}
+	// Spec 7.1 "Necessary switches" (Design choice: M5 Q-32): the gate
+	// system-packages needs System, Reporting and Packages; the gate
+	// packages needs Reporting and Packages.
 	for _, sw := range []struct {
-		gate string
-		off  func(*config.Config)
+		name  string
+		gates []string
+		off   func(*config.Config)
 	}{
-		{"system", func(c *config.Config) { c.API.EnableSystem = false }},
-		{"jobs", func(c *config.Config) { c.API.EnableJobs = false }},
-		{"reporting", func(c *config.Config) { c.API.EnableReporting = false }},
-		{"extension", func(c *config.Config) { c.API.EnableExtension = false }},
+		{"system", []string{"system", "system-packages"}, func(c *config.Config) { c.API.EnableSystem = false }},
+		{"jobs", []string{"jobs"}, func(c *config.Config) { c.API.EnableJobs = false }},
+		{"reporting", []string{"reporting", "packages", "system-packages"}, func(c *config.Config) { c.API.EnableReporting = false }},
+		{"packages", []string{"packages", "system-packages"}, func(c *config.Config) { c.API.BetaPackagesEnabled = false }},
+		{"extension", []string{"extension"}, func(c *config.Config) { c.API.EnableExtension = false }},
 	} {
-		t.Run(sw.gate+"-off", func(t *testing.T) {
+		t.Run(sw.name+"-off", func(t *testing.T) {
 			h := s.e.Handler(t, ctenv.Options{Mode: s.mode, Mod: sw.off})
 			for _, op := range ops {
-				if specGates[op] == sw.gate {
+				if slices.Contains(sw.gates, specGates[op]) {
 					disabled(t, h, op)
 				} else {
 					s.do(t, h, sec, s.success(t, op))
@@ -484,36 +489,12 @@ func (s *suite) disabledCases(t *testing.T) {
 func (s *suite) bodyLimitCases(t *testing.T) {
 	sec, _, _, _, _, _, _, _, _, _ := s.creds()
 	big := `{"pad":"` + strings.Repeat("x", int(restapi.BodyLimit)) + `"}`
-	for _, op := range m3Operations(t, s.h.P.Doc) {
+	for _, op := range allOperations(t, s) {
 		rq := withExpect(s.success(t, op), 400, false)
 		rq.Body = big
 		w := s.do(t, s.hs.OK, sec, rq)
 		if !contains(w, `"plumblineCode":"body-too-large"`) {
 			t.Errorf("%s: %s, want body-too-large", op, harness.Truncate(w.Body.String()))
-		}
-	}
-}
-
-// packageCases: Spec 7.11 step 3: until M5 the 5 package operations have no
-// route; each gets the 404 of an unknown path, not api-disabled.
-func (s *suite) packageCases(t *testing.T) {
-	values := map[string]string{"datasource": "npm", "packageName": "lodash", "org": "coderpunch", "orgRepo": "coderpunch/status-new"}
-	for _, id := range harness.PackageOperations {
-		op, err := s.h.P.Doc.Operation(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		path := op.Path
-		for k, v := range values {
-			path = strings.ReplaceAll(path, "{"+k+"}", v)
-		}
-		r := httptest.NewRequest(op.Method, path, strings.NewReader(`{"query":"{ __typename }"}`))
-		r.Header.Set("Authorization", s.e.Creds.Secret)
-		w := httptest.NewRecorder()
-		s.hs.OK.ServeHTTP(w, r)
-		if w.Code != http.StatusNotFound || contains(w, "api-disabled") || contains(w, "plumblineCode") {
-			t.Errorf("%s %s: %d %s; want the 404 of an unknown path without a machine code (Spec 7.11 step 3)",
-				op.Method, path, w.Code, w.Body.String())
 		}
 	}
 }

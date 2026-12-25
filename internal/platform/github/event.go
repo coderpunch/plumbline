@@ -77,6 +77,7 @@ type payload struct {
 		HTMLURL        string  `json:"html_url"`
 		CreatedAt      string  `json:"created_at"`
 		UpdatedAt      string  `json:"updated_at"`
+		MergedAt       *string `json:"merged_at"`
 	} `json:"pull_request"`
 	Label *struct {
 		Name string `json:"name"`
@@ -216,6 +217,10 @@ func (Mapper) Parse(d platform.Delivery, body []byte) (platform.Event, error) {
 			}
 			if !pr.Merged {
 				pr.MergeCommit = "" // Spec 4.5.3: "" if not merged
+			} else if t := timestamp(str(p.PullRequest.MergedAt)); !t.IsZero() {
+				// Spec 7.9 row layout: mergedAt of pr.merged is merged_at of
+				// the payload; nil if not merged or not a valid time.
+				pr.MergedAt = &t
 			}
 			if p.Changes != nil {
 				if p.Changes.Body != nil {

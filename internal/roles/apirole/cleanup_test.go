@@ -9,6 +9,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
+	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/dbtest"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/model"
@@ -27,7 +28,7 @@ func TestCleanupMetrics(t *testing.T) {
 	e := queuetest.New(t)
 	pool := e.Pool(dbtest.RoleAPI)
 	reg := prometheus.NewPedanticRegistry()
-	am, err := metrics.NewAPI(reg, apiSets(nil))
+	am, err := metrics.NewAPI(reg, apiSets(config.Events{}))
 	if err != nil {
 		t.Fatal(err)
 	}

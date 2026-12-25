@@ -8,6 +8,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/events"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/platform/github"
 	"github.com/coderpunch/plumbline/internal/roles/rolebase"
@@ -29,7 +30,8 @@ func TestIngestDatasourceLabels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o, err := ingestOptions(d, nil, nil, links, am)
+	outbox := events.NewOutbox(config.Events{Sinks: []string{events.SinkLog}, Typed: true})
+	o, err := ingestOptions(d, nil, nil, links, am, outbox)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,5 +52,11 @@ func TestIngestDatasourceLabels(t *testing.T) {
 	// configuration and the pull request links of the platform.
 	if o.Reporter == nil || o.Config != d.Config || o.Links == nil {
 		t.Errorf("ingest options without the M3 report writer: reporter %v config %v links %v", o.Reporter, o.Config, o.Links)
+	}
+	// Spec 7.6 steps 8 and 9 (M5, Spec 7.7 "Index writes", Spec 7.9): the
+	// index writer and the event writer of the role, set before the report
+	// writer is made.
+	if o.Packages == nil || o.Events != outbox {
+		t.Errorf("ingest options without the M5 writers: packages %v events %v", o.Packages, o.Events)
 	}
 }

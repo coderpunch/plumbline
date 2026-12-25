@@ -58,7 +58,12 @@ COPY config.schema.json ./
 # web/ui/src has its compiled file in internal/ui/static/js (Spec 8.6). The
 # image has no Node; the CI job ui compiles and compares the output.
 COPY web ./web
-# internal/logstore/s3test reads the S3 test image pin of the CI workflow.
+# internal/logstore/s3test and internal/events/kafkatest read the S3 and the
+# Kafka test image pins of the CI workflow. The generated GraphQL code of
+# internal/pkgapi is committed, so the stages run no go generate; the tool
+# directive of go.mod (gqlgen) is part of go mod download above, and the
+# build, go vet and the test compile need no network after it (checked for
+# M5 with GOPROXY=off on a fresh module cache).
 COPY .github/workflows/ci.yml ./.github/workflows/ci.yml
 RUN test -z "$(gofmt -l api cmd internal charts *.go)" \
     && go vet ./... \

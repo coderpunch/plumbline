@@ -8,12 +8,15 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"sync/atomic"
 	"time"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/depot/httpcache"
+	"github.com/coderpunch/plumbline/internal/depot/mcproxy"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/roles/rolebase"
 	"github.com/coderpunch/plumbline/internal/server"
@@ -32,6 +35,11 @@ type Options struct {
 	// CAs and the resolver; no configuration key and no build tag does
 	// this). The timeouts and the TLS come from the configuration.
 	Upstream httpcache.UpstreamOptions
+	// MergeConfidence gives the test seams of the Mend client of the Merge
+	// Confidence proxy: Dial, Resolver and RootCAs (Spec 6.6, Spec 6.12).
+	// The other fields are not read: the timeouts and the TLS come from the
+	// configuration.
+	MergeConfidence mcproxy.TransportOptions
 	// Load runs the index load of the start (Spec 6.6 "Storage and
 	// eviction"): it calls load and returns its error. Nil calls load. Test
 	// seam: a test holds the load to send calls during it.
@@ -120,10 +128,14 @@ func RunWith(ctx context.Context, d rolebase.Deps, o Options) error {
 		return http.StatusOK, webhook.BodyReady
 	})
 
+	mc, err := mergeConfidence(cfg, d, o.MergeConfidence, m, log)
+	if err != nil {
+		return err
+	}
 	mirror, err := httpcache.NewHandler(httpcache.Options{
 		Allowlist: allow, Store: store, DefaultBudget: h.DefaultBudget, Upstream: up, Metrics: m,
 		MaxObjectBytes: h.MaxObjectBytes.Bytes(), MaxQueueWait: h.MaxQueueWait, RedirectMaxHops: h.RedirectMaxHops,
-		Version: d.Version, Ready: p.Probes.Check, Log: log,
+		Version: d.Version, Ready: p.Probes.Check, Log: log, MergeConfidence: mc,
 	})
 	if err != nil {
 		return err
@@ -182,6 +194,52 @@ func RunWith(ctx context.Context, d rolebase.Deps, o Options) error {
 	case err := <-p.Group.Err():
 		return err
 	}
+}
+
+// mergeConfidence builds the Merge Confidence proxy of Spec 6.12 when
+// depot.mergeConfidence.enabled is true; else it returns nil, and each
+// /mc/ path gets the plain 404 (Spec 6.6). The key comes from
+// Secrets.MergeConfidenceKey, which the configuration load read from
+// PLUMBLINE_MC_KEY_FILE at start (CHK-16; no hot reload, ADR-016). The Mend
+// client uses the client HTTPS options of Spec 11.8 (the system roots plus
+// the CAs of the key ca, reloaded on change) and the reduced address guard
+// of Spec 6.6, and ignores the proxy variables.
+//
+// Design choice: the connect and TLS handshake timeout of the Mend client is
+// depot.http.upstreamConnectTimeout (Spec 6.12 gives none; the
+// upstreamTimeout of the request bounds the whole call).
+func mergeConfidence(cfg *config.Config, d rolebase.Deps, seams mcproxy.TransportOptions, m *metrics.DepotHTTP, log *slog.Logger) (http.Handler, error) {
+	mc := cfg.Depot.MergeConfidence
+	if !mc.Enabled {
+		return nil, nil
+	}
+	up, err := url.Parse(string(mc.Upstream))
+	if err != nil {
+		return nil, fmt.Errorf("depot.mergeConfidence.upstream: %w", err)
+	}
+	to := mcproxy.TransportOptions{ConnectTimeout: cfg.Depot.HTTP.UpstreamConnectTimeout,
+		Dial: seams.Dial, Resolver: seams.Resolver, RootCAs: seams.RootCAs}
+	if seams.RootCAs != nil {
+		// Test seam: fixed roots replace the roots of the options.
+		if to.TLS, err = server.ClientTLS(cfg.Process.ClientHTTPS); err != nil {
+			return nil, fmt.Errorf("the client HTTPS options: %w", err)
+		}
+	} else if to.Wrap, err = server.ReloadingTransport(cfg.Process.ClientHTTPS, d.Log); err != nil {
+		return nil, fmt.Errorf("the client HTTPS options: %w", err)
+	}
+	p, err := mcproxy.New(mcproxy.Options{
+		Upstream: up, Key: cfg.Secrets.MergeConfidenceKey, Datasources: mc.Datasources,
+		UpstreamTimeout: mc.UpstreamTimeout, MaxQueueWait: mc.MaxQueueWait, ResponseCacheTTL: mc.ResponseCacheTTL,
+		Budget: mc.Budget, Version: d.Version, Metrics: m, Log: log,
+		Transport: mcproxy.NewTransport(to),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("the Merge Confidence proxy: %w", err)
+	}
+	// One start line with the upstream host only (never the key).
+	log.Info("merge confidence proxy on", "upstream_host", up.Host, "datasources", mc.Datasources,
+		"response_cache_ttl", mc.ResponseCacheTTL.String())
+	return p, nil
 }
 
 // sweep deletes the entries after their stale-if-error time each

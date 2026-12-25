@@ -16,6 +16,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/apierr"
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/restapi/cursor"
 )
 
 // UT-10, Spec 7.2 "Paths and the orgRepo parameter": the split at the first
@@ -88,8 +89,10 @@ func TestCursor(t *testing.T) {
 	if err != nil || k[1] != "-130" {
 		t.Fatalf("round trip: %v %v", k, err)
 	}
-	other := base64.RawURLEncoding.EncodeToString([]byte(`{"v":2,"op":"getJobQueue","k":["1","2","3","4"],"f":"` + filterHash("") + `"}`))
-	extra := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"op":"getJobQueue","k":["1","2","3","4"],"f":"` + filterHash("") + `","x":1}`))
+	other := base64.RawURLEncoding.EncodeToString([]byte(`{"v":2,"op":"getJobQueue","k":["1","2","3","4"],"f":"` + cursor.Hash("") + `"}`))
+	extra := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"op":"getJobQueue","k":["1","2","3","4"],"f":"` + cursor.Hash("") + `","x":1}`))
+	upper := base64.RawURLEncoding.EncodeToString([]byte(`{"V":1,"OP":"getJobQueue","K":["1","2","3","4"],"F":"` + cursor.Hash("") + `"}`))
+	variant := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"op":"getJobQueue","k":["1","2","3","4"],"f":"` + cursor.Hash("") + `","K":["5","6","7","8"]}`))
 	bad := []struct{ name, cur, op, filter string }{
 		{"garbage", "!!!", "getJobQueue", ""},
 		{"not JSON", base64.RawURLEncoding.EncodeToString([]byte("nope")), "getJobQueue", ""},
@@ -97,6 +100,9 @@ func TestCursor(t *testing.T) {
 		{"other filter", c, "getJobQueue", "state=installed"},
 		{"other version", other, "getJobQueue", ""},
 		{"unknown key", extra, "getJobQueue", ""},
+		// Spec 7.2: the member names of the cursor JSON are exact.
+		{"upper-case keys", upper, "getJobQueue", ""},
+		{"case variant of k", variant, "getJobQueue", ""},
 		{"too long", strings.Repeat("A", 1025), "getJobQueue", ""},
 		{"padding", c + "==", "getJobQueue", ""},
 		// M3 round 3 RPT-02, SEC-02: a keyset value with U+0000 (the

@@ -13,7 +13,7 @@ import (
 var kt05Steps = []string{
 	"sign-in-page", "admin-sign-in-oidc", "screens-admin", "dashboard-create-rebase", "run-job", "live-log",
 	"jobs-and-log-without-js", "dark-mode", "dark-mode-blocked-storage", "docs-link", "rbac-operator",
-	"rbac-viewer", "rbac-linked", "github-sign-in-admin", "github-sign-in-member", "sign-out-oidc",
+	"rbac-viewer", "packages", "rbac-linked", "github-sign-in-admin", "github-sign-in-member", "sign-out-oidc",
 	"gateway-sign-in", "gateway-sign-out", "csp-clean",
 }
 

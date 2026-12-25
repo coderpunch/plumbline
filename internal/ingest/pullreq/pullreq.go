@@ -7,6 +7,7 @@ package pullreq
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 	"unicode"
@@ -124,11 +125,28 @@ ON CONFLICT (repo_id, number) DO UPDATE
    AND (p.title, p.branch, p.state, p.pr_created_at, p.link, p.ignored)
        IS DISTINCT FROM
        (EXCLUDED.title, EXCLUDED.branch, EXCLUDED.state, coalesce(EXCLUDED.pr_created_at, p.pr_created_at),
-        EXCLUDED.link, p.ignored AND NOT $9::boolean)`
+        EXCLUDED.link, p.ignored AND NOT $9::boolean)
+RETURNING old.state IS NULL, old.state, new.state, new.updated_in_db`
 
-// Upsert writes r with the rules of Spec 7.6 "Pull requests". changed
-// reports an insert or an update.
-func Upsert(ctx context.Context, tx Tx, r Row) (changed bool, err error) {
+// Change is the result of Upsert: the facts of the typed events pr.created
+// and pr.merged (Spec 7.9).
+type Change struct {
+	// Changed reports an insert or an update.
+	Changed bool
+	// Inserted reports the first insert of the row (pr.created).
+	Inserted bool
+	// MergedNow reports that the row state changed to merged (pr.merged).
+	// Design choice: a first insert with the state merged also counts, so
+	// that a consumer of pr.created gets the merge too.
+	MergedNow bool
+	// UpdatedInDB is updated_in_db of the written row.
+	UpdatedInDB time.Time
+}
+
+// Upsert writes r with the rules of Spec 7.6 "Pull requests" and returns
+// what changed (PostgreSQL 18 RETURNING old/new). A write that changes no
+// row returns the zero Change.
+func Upsert(ctx context.Context, tx Tx, r Row) (Change, error) {
 	var created, updated *time.Time
 	if !r.CreatedAt.IsZero() {
 		created = &r.CreatedAt
@@ -136,11 +154,22 @@ func Upsert(ctx context.Context, tx Tx, r Row) (changed bool, err error) {
 	if !r.UpdatedAt.IsZero() {
 		updated = &r.UpdatedAt
 	}
-	ct, err := tx.Exec(ctx, upsertSQL, r.RepoID, r.Number, r.Title, r.Branch, r.State, created, r.Link, updated, r.Reopened)
-	if err != nil {
-		return false, err
+	var (
+		c        Change
+		oldState *string
+		newState string
+	)
+	err := tx.QueryRow(ctx, upsertSQL, r.RepoID, r.Number, r.Title, r.Branch, r.State, created, r.Link, updated, r.Reopened).
+		Scan(&c.Inserted, &oldState, &newState, &c.UpdatedInDB)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Change{}, nil
 	}
-	return ct.RowsAffected() > 0, nil
+	if err != nil {
+		return Change{}, err
+	}
+	c.Changed = true
+	c.MergedNow = newState == StateMerged && (oldState == nil || *oldState != StateMerged)
+	return c, nil
 }
 
 // insertOpenSQL is the rule of a report branch with prNo (Spec 7.6): a
@@ -152,10 +181,14 @@ VALUES ($1, $2, $3, $4, 'open', $5)
 ON CONFLICT (repo_id, number) DO NOTHING`
 
 // InsertOpen inserts the pull request of a report branch if the repository
-// has no row with its number.
-func InsertOpen(ctx context.Context, tx Tx, repoID, number int64, title, branch, link string) error {
-	_, err := tx.Exec(ctx, insertOpenSQL, repoID, number, title, branch, link)
-	return err
+// has no row with its number. inserted reports the first insert of the row
+// (pr.created, Spec 7.9).
+func InsertOpen(ctx context.Context, tx Tx, repoID, number int64, title, branch, link string) (inserted bool, err error) {
+	ct, err := tx.Exec(ctx, insertOpenSQL, repoID, number, title, branch, link)
+	if err != nil {
+		return false, err
+	}
+	return ct.RowsAffected() > 0, nil
 }
 
 // ignoredSQL sets ignored for each row with the state closed whose branch

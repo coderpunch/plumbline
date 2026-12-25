@@ -254,7 +254,7 @@ The rules I1 to I10 are those of r2 §8.2. The table gives the Plumbline form of
 | I5 | `cachePrivatePackages: true` in each job (C.6). The job reaches only the prefix of its own domain. Thus private data stays in the domain. |
 | I6 | `depot-http` has one shared scope `pub`. It stores a response only for a request without `Authorization`, `Cookie`, `Proxy-Authorization` or `Private-Token`, for an allowlisted host and path, and without `Cache-Control: private` or `no-store`. |
 | I7 | `depot-http` injects no upstream credentials into mirror requests. The only credential of `depot-http` is the Mend key of the Merge Confidence proxy (Section 6.12). It never goes to a mirror upstream. |
-| I8 | `depot-http` is not an open proxy. It sends upstream requests only for allowlisted hosts, redirect targets and the Mend base URL. It refuses internal and metadata addresses (Section 6.6). |
+| I8 | `depot-http` is not an open proxy. It sends upstream requests only for allowlisted hosts, redirect targets and the Mend base URL. It refuses internal and metadata addresses (Section 6.6). For the Mend base URL, which the administrator fixes, the guard is smaller: it refuses loopback, unspecified, link-local, multicast and metadata addresses, and allows the private ranges (Section 6.6, ADR-039). |
 | I9 | `depot-state` rows are for one repository. Only the job API reads and writes them, with a job token that names one job. Section 6.2 gives the two generations. Section 6.13 gives the rule of U-48. When App Sync moves a repository to another tenant, it deletes the `repo_cache` rows of the repository in the same transaction. That transaction locks the `repo` row of each such repository (`FOR NO KEY UPDATE`) before the DELETE: for a transfer, the upsert of the row; for a move of the organization, a lock of the `repo` rows of the organization in ID order. The write transaction of a repository cache upload reads the `repo` row `FOR SHARE` and then the tenant of the repository. If that tenant is not the tenant of the job token (`job_token.tenant_id`), the API stores nothing ([Section 7.5](07-api-reporting-events.md)). A restore gives a copy only to a job whose token has the current tenant of the repository. Thus a copy of one trust domain never goes to a job of another domain ([Section 4.2](04-discovery-scheduling.md); design decision, ADR-036). |
 | I10 | Network policy: `depot-kv` accepts only `plumbline-jobs` Pods and `plumbline-controller`. `depot-http` port 8443 accepts only `plumbline-jobs` Pods, the controller health check and `plumbline-api`, which reads the OSV data for the `remediate` scan ([Section 4.11](04-discovery-scheduling.md)). Port 8445 accepts only `plumbline-api` ([Section 5.7](05-execution.md), [Section 12.4.5](12-h3xinfra-deployment.md)). |
 
@@ -309,7 +309,7 @@ Rule 2 follows ADR-009 and P1 §6.2. It adds `allowPlugins`, because that option
 
 Code that a job runs can read the Valkey password of the job. Examples are an allowed command, an unsafe execution, or a Python source build during an artifact update. The code runs as the same user as Renovate and can read `/proc/<pid>/environ` (r2 §5). With a read-and-write user, it can write false entries for the other repositories of the domain, for example a false digest. Kata does not stop this (r3 §6). The per-job user limits the password to the life of the job. The owner accepts this risk inside one trust domain (Q6 default, owner-decisions.md). [Section 11.7](11-security.md) records it.
 
-Sources: owner-decisions.md (Q6); ADR-008; ADR-009; ADR-013; ADR-016; ADR-036; r2 §5, §6.a, §8.2; r3 §6; P1 §6.2; P2 §6.2; J §4.4; `renovate/lib/util/cache/package/impl/redis.ts:L24-L26`, `:L64`, `:L138-L167`; `renovate/lib/util/cache/package/impl/base.ts:L75-L77`, `:L111-L119`; `renovate/package.json:L180`; `renovate/lib/config/options/index.ts:L1273-L1279`; `@redis/client` 6.3.1 `dist/lib/client/index.js:L523-L625` (npm tarball, read 2026-11-28); https://valkey.io/topics/acl/ (accessed 2026-11-28).
+Sources: owner-decisions.md (Q6); ADR-008; ADR-009; ADR-013; ADR-016; ADR-036; ADR-039; r2 §5, §6.a, §8.2; r3 §6; P1 §6.2; P2 §6.2; J §4.4; `renovate/lib/util/cache/package/impl/redis.ts:L24-L26`, `:L64`, `:L138-L167`; `renovate/lib/util/cache/package/impl/base.ts:L75-L77`, `:L111-L119`; `renovate/package.json:L180`; `renovate/lib/config/options/index.ts:L1273-L1279`; `@redis/client` 6.3.1 `dist/lib/client/index.js:L523-L625` (npm tarball, read 2026-11-28); https://valkey.io/topics/acl/ (accessed 2026-11-28).
 
 ## 6.4 Key schema
 
@@ -427,7 +427,7 @@ The mirror maps `/m/<host>/<path>?<query>` to `https://<host>/<path>?<query>`. T
 - A host that is not on the allowlist gets `403` with the JSON body `{"error":"host-not-allowed"}`.
 - A mirror request with `Authorization`, `Cookie`, `Proxy-Authorization` or `Private-Token` gets `400` with the JSON body `{"error":"credentials-not-allowed"}`. `depot-http` never sends a credential to a mirror upstream (ADR-030).
 - Methods other than `GET` and `HEAD` get `405` with `{"error":"method-not-allowed"}`.
-- Until milestone M5, each `/mc/` path gets `404`. The Merge Confidence proxy of Section 6.12 comes in M5 ([Section 13.4](13-testing-milestones.md)). The loader gives a warning for `depot.mergeConfidence.enabled: true` before M5 ([Section 9.8](09-configuration.md)). (Design decision, ADR-036.)
+- With `depot.mergeConfidence.enabled: true`, the `/mc/` paths get the answers of the Merge Confidence proxy of Section 6.12. With the switch off, each `/mc/` path gets the plain `404` below. (Design decision, ADR-039.)
 
 Each refusal and each error of a mirror request (`/m/`) and of an admin call has a JSON body `{"error":"<code>"}` with `Content-Type: application/json`. These are all codes (design decision, ADR-036):
 
@@ -447,7 +447,7 @@ Each refusal and each error of a mirror request (`/m/`) and of an admin call has
 | `unauthorized` | `401` | An admin call without a valid token. |
 | `not-ready` | `503` | An admin call with a valid token before the index load of the start ends ("Storage and eviction"). |
 
-On ports 8443 and 8445, a request that is not a mirror request, not an admin call and not a `GET` or `HEAD` of `/readyz` gets `404` with the plain body `404 page not found` and no code. Each `/mc/` path until M5 gets the same answer. On port 8445, the token check and the check of the index load come first. Thus a call to an unknown path on port 8445 gets `401` `unauthorized` or `503` `not-ready` before the `404`. (Design decision, ADR-036.)
+On ports 8443 and 8445, a request that is not a mirror request, not an admin call and not a `GET` or `HEAD` of `/readyz` gets `404` with the plain body `404 page not found` and no code. With `depot.mergeConfidence.enabled: false`, each `/mc/` path gets the same answer. On port 8445, the token check and the check of the index load come first. Thus a call to an unknown path on port 8445 gets `401` `unauthorized` or `503` `not-ready` before the `404`. (Design decision, ADR-036.)
 
 `/readyz` on ports 8443 and 9090 answers `200` only when all of these are true: the store directory is writable, the index of the store is loaded, the TLS certificate is loaded, and the process does not stop. Else it answers `503` with the plain body `not ready`, or `store unavailable` when the store directory is not writable. A full disk does not make the store directory not writable: `depot-http` serves without a store and counts `bypass` (Section 6.9). Only a directory that cannot be created into, such as a read-only mount, a refused permission or a missing directory, is not writable. (Design decision.) It sends no data ([Section 7.10](07-api-reporting-events.md); design decision, ADR-036).
 
@@ -608,6 +608,8 @@ The upstream timeouts are these:
 
 Only test code can replace the dialer, the root CAs and the resolver of the upstream client, with options of the Go code. No configuration key and no build tag does this. The tests of the default guarded dialer use the default dialer (design decision, ADR-036).
 
+The Merge Confidence upstream of Section 6.12 has a smaller guard, because the administrator fixes its one host and the egress policy limits it. The guard refuses loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0/8`, `::`), link-local (`169.254.0.0/16`, `fe80::/10`) and multicast (`224.0.0.0/4`) addresses, and each cloud metadata address of Renovate spec Section 5.8, also the IPv6 addresses inside `fc00::/7` such as `fd00:ec2::254`. It allows `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and the rest of `fc00::/7`, so a stub server in the cluster can serve test ET-14. The same dial step applies it, and a refusal gives `502` with `{"error":"upstream-address-refused"}`. The Merge Confidence client also ignores the proxy variables. (Design decision, ADR-039.)
+
 ### Per-host budgets
 
 - Each host has a token bucket (`requestsPerSecond`, burst equal to the rate) and a concurrency cap (`concurrency`).
@@ -695,7 +697,7 @@ type Budget interface {
 }
 ```
 
-Sources: ADR-002; ADR-009; ADR-010; ADR-019; ADR-021; ADR-027; ADR-030; ADR-034; ADR-036; I-04; SP-05; Section 4.11, Section 7.1, Section 7.4; r2 §2.5, §2.6, §3, §4, §6.d, §7.2, §7.5, §7.6, §8.1 to §8.5, §8.8, §9; P1 §6.5; P2 §6.5; P3 §6.1, §10.6; J §4.3; Renovate spec Section 5.8; `renovate/lib/util/http/rate-limits.ts:L7-L24`; `renovate/lib/util/http/http.ts:L234`; `containerbase/base:docs/custom-registries.md:L32-L41` (accessed 2026-11-28).
+Sources: ADR-002; ADR-009; ADR-010; ADR-019; ADR-021; ADR-027; ADR-030; ADR-034; ADR-036; ADR-039; I-04; SP-05; Section 4.11, Section 7.1, Section 7.4; r2 §2.5, §2.6, §3, §4, §6.d, §7.2, §7.5, §7.6, §8.1 to §8.5, §8.8, §9; P1 §6.5; P2 §6.5; P3 §6.1, §10.6; J §4.3; Renovate spec Section 5.8; `renovate/lib/util/http/rate-limits.ts:L7-L24`; `renovate/lib/util/http/http.ts:L234`; `containerbase/base:docs/custom-registries.md:L32-L41` (accessed 2026-11-28).
 
 ## 6.7 Fleet rate governance
 
@@ -1390,7 +1392,7 @@ On 2026-11-28, the owner decided: Merge Confidence passes through to the Mend Me
 
 ### Paths
 
-The CLI joins the base URL and the path with `url-join` 5.2.0 (`renovate/lib/util/url.ts:L10`, `:L18-L23`; `renovate/package.json:L266`). `url-join` removes only the slashes between the parts and joins them with one `/`. It keeps the path of the first part (`url-join` 5.2.0 `lib/url-join.js`, npm tarball, read 2026-11-28). With the base `https://depot-http.plumbline.svc:8443/mc/`, the CLI thus calls `https://depot-http.plumbline.svc:8443/mc/api/mc/...`. The M5 test still checks the real request of the pinned CLI.
+The CLI joins the base URL and the path with `url-join` 5.2.0 (`renovate/lib/util/url.ts:L10`, `:L18-L23`; `renovate/package.json:L266`). `url-join` removes only the slashes between the parts and joins them with one `/`. It keeps the path of the first part (`url-join` 5.2.0 `lib/url-join.js`, npm tarball, read 2026-11-28). With the base `https://depot-http.plumbline.svc:8443/mc/`, the CLI thus calls `https://depot-http.plumbline.svc:8443/mc/api/mc/...`. Test SP-10 checks the real request of each pinned CLI.
 
 | Request of the job | Upstream request | Rule |
 | --- | --- | --- |
@@ -1400,6 +1402,14 @@ The CLI joins the base URL and the path with `url-join` 5.2.0 (`renovate/lib/uti
 | A method other than `GET` | None | `405` |
 | Any `/mc/` path while the proxy is off | None | `404` |
 
+Refusal rules (design decision, ADR-039):
+
+- While the proxy is on, the method check comes first for each `/mc/` path, also for `HEAD`: `405` with `{"error":"method-not-allowed"}` and `Allow: GET`. A path refusal then gets `404` with the plain body `404 page not found`. While the proxy is off, each `/mc/` path gets the plain `404` of Section 6.6.
+- These paths get `404`: a request with a query string, an empty segment, a final `/`, the exact path `/mc`, and a segment above 512 escaped bytes. The compare of `<ds>` is exact and case-sensitive on the escaped bytes.
+- A segment that is `.` or `..` after the decode of the escapes of unreserved characters, compared without case (`%2e`, `%2E`, `.%2e`, `%2e.` and the other forms), gets `404`. A segment with a raw control character, a backslash or its escape `%5c` also gets `404`. The HTTP server of the listener can refuse a raw control character in the request target with `400` before the proxy reads the path; either way no request goes to Mend. Thus Mend cannot normalize a forwarded path to another API path with the owner's key.
+- The proxy serves only a request target in origin form (the request URI starts with `/`).
+- A path that the HTTP client of the proxy would write in another form gets `404`, so the proxy never forwards a changed path. (Design decision, ADR-039.)
+
 `<upstream>` is `depot.mergeConfidence.upstream`, default `https://developer.mend.io/` (the CLI default).
 
 The proxy must build the upstream path from the escaped path of the request (Go `URL.EscapedPath()`). It must not use the decoded path. A decoded `%2f` becomes `/` and changes the segment count. (Inference.)
@@ -1407,7 +1417,10 @@ The proxy must build the upstream path from the escaped path of the request (Go 
 ### Authentication swap
 
 - The proxy drops all request headers of the job, also the placeholder `Authorization`.
-- It sends only `Authorization: Bearer <Mend key>`, `Accept: application/json` and `User-Agent: plumbline/<version>` (ADR-019). The CLI sends the same `Bearer` form when it calls Mend direct (`auth.ts:L66-L67`).
+- It sends only `Authorization: Bearer <Mend key>`, `Accept: application/json` and `User-Agent: plumbline/<version>` (ADR-019). The CLI sends the same `Bearer` form when it calls Mend direct (`auth.ts:L66-L67`). The client turns off the automatic compression of Go, so no `Accept-Encoding` header goes to Mend: the upstream request has only these three headers and `Host`. (Design decision, ADR-039.)
+- The client verifies the certificate of Mend with the client HTTPS options of the role ([Section 11.8](11-security.md)): the system roots plus the configured `ca`. Thus a stub server with a certificate of the internal CA serves test ET-14. (Design decision, ADR-039.)
+- The client follows no redirect. A `3xx` answer gives `502` `upstream-error`, because a passed `Location` could send the CLI to Mend direct. (Design decision, ADR-039.)
+- The client dials through the reduced address guard of Section 6.6 ("Upstream address guard").
 - The key comes from the file in `PLUMBLINE_MC_KEY_FILE`. `depot-http` reads it only at start, because Plumbline has no hot reload (ADR-016). To change the key, restart `depot-http`.
 - `depot-http` never logs the key, never puts it in a metric, and never sends it to a mirror upstream.
 
@@ -1422,9 +1435,11 @@ The proxy must build the upstream path from the escaped path of the request (Go 
 ### Single flight and the response store
 
 - The single-flight key is `mc:GET:<escaped path>` (Section 6.4). Waiters get a copy of the status, the `Content-Type`, the `Retry-After` header and the body.
+- The upstream request runs on a context that does not end with the client of the first request, bounded by `upstreamTimeout`. Thus the waiters get the answer also when the first client leaves. Only the first request takes a slot of the budget. (Design decision, ADR-039.)
 - `depot.mergeConfidence.responseCacheTTL` is `0s` by default: no store.
-- The owner can set a value after a check of the terms of Mend. The proxy then stores only `200` answers, in memory, for at most 60 min (the CLI TTL, `index.ts:L214`).
+- The owner can set a value after a check of the terms of Mend. The proxy then stores only `200` answers, in memory, for at most 60 min (the CLI TTL, `index.ts:L214`). A value above 60 min is a load problem, not a value that the proxy cuts. The store is an LRU of at most 4096 entries and 32 MiB (initial). (Design decision, ADR-039.)
 - The proxy stores no negative entries.
+- `plumbline_mc_proxy_coalesced_total` counts only the requests that joined a request in flight. A hit in the store counts only in `plumbline_mc_proxy_requests_total`. (Design decision, ADR-039.)
 
 ### Status pass-through
 
@@ -1433,15 +1448,21 @@ The proxy passes the status of Mend. Thus a job sees the same effect as with a d
 | Upstream result | Answer of the proxy | Effect in the CLI |
 | --- | --- | --- |
 | `200` with a JSON body of at most 64 KiB (initial) | `200`, same body | Level in use; stored in L1 for 60 min |
-| `200` with a larger body | `502` | Run stops |
+| `200` with a larger body | `502` `upstream-error` | Run stops |
+| Another status with a body above 64 KiB | Same status, empty body, `Content-Length: 0` (design decision, ADR-039) | As the status |
+| `3xx` | `502` `upstream-error` | Run stops |
 | `401` | `401` | Warning; `neutral`, stored for 60 min. Only `403` stops the run (`renovate/lib/util/http/status.ts:L58-L60`). |
 | `403` | `403` | Run stops (`aborting run`) |
 | `404` | `404` | Warning; `neutral`, stored for 60 min |
 | `429` with `Retry-After` | `429`, same `Retry-After` | At most 2 retries by `wrapWithRetry()` if the delay is at most `maxRetryAfter` (default 60 s); else warning and `neutral` (`renovate/lib/util/http/retry-after.ts:L11`, `:L21-L67`; `renovate/lib/config/options/index.ts:L3922-L3930`; r2 §2.5) |
 | `5xx` | Same status | Run stops |
-| No answer after `upstreamTimeout` (initial 30 s, below the 60 s CLI timeout) | `504` | Run stops |
-| Connection error | `502` | Run stops |
-| Over the budget after `maxQueueWait` | `429` with `Retry-After` | As `429` |
+| Another status, for example `400` or `410` | Same status | As the status |
+| No answer after `upstreamTimeout` (initial 30 s, below the 60 s CLI timeout) | `504` `upstream-timeout` | Run stops |
+| Connection or TLS error | `502` `upstream-error` | Run stops |
+| An address that the guard refuses | `502` `upstream-address-refused` | Run stops |
+| Over the budget after `maxQueueWait` | `429` `budget-exceeded` with `Retry-After` | As `429` |
+
+The answers that the proxy makes itself have the JSON body `{"error":"<code>"}` with the codes of Section 6.6. A status of Mend passes with its status, its `Content-Type`, its `Retry-After` and its body. The proxy reads at most 64 KiB + 1 byte of the body to decide. It does not check the JSON: it never makes up a level. (Design decision, ADR-039.)
 
 The upstream budget of `developer.mend.io` is initial `concurrency: 4`. No source gives a limit of the Mend API. Not measured.
 
@@ -1463,6 +1484,8 @@ tenants:
   - id: coderpunch
     mergeConfidence: false
 ```
+
+The defaults of `upstreamTimeout` and `maxQueueWait` (30 s each) together reach the 60 s request timeout of the CLI. `upstreamTimeout` must be above 0 and below 60 s; a higher value makes the CLI time out and stop the run before the `504` of the proxy ([Section 9.8](09-configuration.md)). (Design decision, ADR-039.)
 
 Section 7.8 and [Section 9.2](09-configuration.md) use the same full key names, for example `depot.mergeConfidence.upstream`. `PLUMBLINE_MC_KEY_FILE` sets `keyFile`. The controller writes `mergeConfidenceEndpoint`, the host rule and `mergeConfidenceDatasources` only if all three switches are on: `depot.mergeConfidence.enabled`, the tenant switch and the pool switch `depot.mergeConfidence`. Else it writes neither the endpoint nor the token, and the CLI sends no Merge Confidence request.
 
@@ -1494,9 +1517,9 @@ The metrics are those of [Section 10.4](10-operations.md):
 | `plumbline_mc_proxy_coalesced_total` | Counter | — | Requests that joined a request in flight |
 | `plumbline_mc_proxy_upstream_duration_seconds` | Histogram | — | Time of Mend requests |
 
-The proxy logs the escaped path, the status and the time of each upstream request. It does not log headers.
+The proxy logs the escaped path, the status and the time of each upstream request. It does not log headers. While the proxy is off, it counts nothing: the request metric of the server with the route `/mc/{path...}` still shows the calls. (Design decision, ADR-039.)
 
-Sources: OD-4; ADR-016; ADR-019; ADR-024; owner-decisions.md; r2 §2.5, §3 (classes TC-14 and TC-19 of Section 6.1); r3 §6; `renovate/lib/util/merge-confidence/index.ts:L74-L87`, `:L111-L113`, `:L119-L133`, `:L169-L214`, `:L233-L243`, `:L252-L276`, `:L284-L300`; `renovate/lib/util/merge-confidence/schema.ts:L3-L5`; `renovate/lib/util/merge-confidence/common.ts:L1-L6`; `renovate/lib/util/http/auth.ts:L26-L69`; `renovate/lib/util/http/http.ts:L234`; `renovate/lib/util/http/status.ts:L58-L60`; `renovate/lib/util/http/retry-after.ts:L11-L67`; `renovate/lib/util/url.ts:L10`, `:L18-L23`; `renovate/package.json:L266`; `url-join` 5.2.0 `lib/url-join.js` (read 2026-11-28); `renovate/lib/workers/global/initialize.ts:L138`; `renovate/lib/config/options/index.ts:L163-L182`; `renovate/lib/config/presets/internal/merge-confidence.preset.ts:L3-L11`.
+Sources: OD-4; ADR-016; ADR-019; ADR-024; ADR-039; owner-decisions.md; r2 §2.5, §3 (classes TC-14 and TC-19 of Section 6.1); r3 §6; `renovate/lib/util/merge-confidence/index.ts:L74-L87`, `:L111-L113`, `:L119-L133`, `:L169-L214`, `:L233-L243`, `:L252-L276`, `:L284-L300`; `renovate/lib/util/merge-confidence/schema.ts:L3-L5`; `renovate/lib/util/merge-confidence/common.ts:L1-L6`; `renovate/lib/util/http/auth.ts:L26-L69`; `renovate/lib/util/http/http.ts:L234`; `renovate/lib/util/http/status.ts:L58-L60`; `renovate/lib/util/http/retry-after.ts:L11-L67`; `renovate/lib/util/url.ts:L10`, `:L18-L23`; `renovate/package.json:L266`; `url-join` 5.2.0 `lib/url-join.js` (read 2026-11-28); `renovate/lib/workers/global/initialize.ts:L138`; `renovate/lib/config/options/index.ts:L163-L182`; `renovate/lib/config/presets/internal/merge-confidence.preset.ts:L3-L11`.
 
 ## 6.13 EE rows, U-items and prototype reuse
 

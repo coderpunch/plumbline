@@ -63,6 +63,10 @@ func init() {
 		{http.MethodGet, "/ui/orgs/{org}", GrantOrgAny, false, (*UI).repos},
 		{http.MethodGet, "/ui/orgs/{org}/-/report", GrantOrgWrite, false, (*UI).orgReport},
 		{http.MethodGet, "/ui/orgs/{org}/-/libyears", GrantOrgWrite, false, (*UI).orgLibYears},
+		{http.MethodGet, "/ui/orgs/{org}/-/packages", GrantOrgWrite, false, (*UI).orgPackages},
+		{http.MethodPost, "/ui/orgs/{org}/-/packages/jobs", GrantOrgWrite, true, (*UI).runOrgPackageJobs},
+		{http.MethodGet, "/ui/packages", GrantSystem, false, (*UI).packages},
+		{http.MethodPost, "/ui/packages/jobs", GrantSystem, true, (*UI).runPackageJobs},
 		{http.MethodGet, "/ui/repos/{orgRepo}/-/libyears", GrantRepoRead, false, (*UI).repoLibYears},
 		{http.MethodGet, "/ui/repos/{orgRepo}/-/pulls", GrantRepoRead, false, (*UI).pulls},
 		{http.MethodGet, "/ui/repos/{orgRepo}/-/jobs", GrantRepoRead, false, (*UI).jobs},
@@ -405,6 +409,11 @@ func (u *UI) systemDenied(r *http.Request, rt *route, ps Params) error {
 		_, err = svc.CreateAPIKey(ctx, p, restapi.APIKeyInput{Name: field("name")})
 	case "/ui/admin/api-keys/{id}/revoke":
 		_, err = svc.RevokeAPIKey(ctx, p, pv("id"))
+	case "/ui/packages/jobs":
+		// Spec 8.3: the denied row package-jobs.enqueue with the decoded
+		// target of the form (M5 Q-34, Q-37).
+		_ = r.ParseForm() // a form that does not parse gives empty fields: a NULL target
+		_, err = svc.EnqueuePackageJobs(ctx, p, "", packageTrigger(r.PostForm), restapi.RequestIDFrom(ctx))
 	case "/ui/admin/sessions/{handle}/delete":
 		if u.o.Auth == nil {
 			return errNoAuth

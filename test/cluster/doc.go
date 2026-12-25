@@ -23,4 +23,12 @@
 // Automated (M4, Spec 13.4.6): ET-10 (et10_parse_test.go has no build tag
 // and tests its parsers in each run) and ST-03 with the UI route. Owner
 // procedure (M4): the ET-10 fallback in a browser.
+//
+// Automated (M5, Spec 13.4.7): SP-12, the M5 part of ST-10 (the event
+// sinks, H3X_ST10_SINK_TARGETS), ET-13, SP-11, MT-11 and ET-14 (the
+// H3X_ET14_* variables). TestRemediateLogParse, TestMT11RecordTable and
+// TestET14Helpers run on fixed data without a cluster; their files
+// (et13_parse_test.go, mt11_parse_test.go, et14_parse_test.go) have no
+// build tag, so they run in each go test ./.... Owner procedure
+// (M5): the ET-14 window with the stub Mend server (Spec 12.6.5).
 package cluster

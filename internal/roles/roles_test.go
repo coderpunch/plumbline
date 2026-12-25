@@ -614,6 +614,11 @@ func TestDepotHTTPRuns(t *testing.T) {
 		!strings.Contains(m, "plumbline_depot_http_") {
 		t.Errorf("metrics of depot-http have no build info or no plumbline_depot_http_* series")
 	}
+	// M5 (Spec 10.4.6): the Merge Confidence proxy series exist from the
+	// start, also with depot.mergeConfidence off.
+	if !strings.Contains(m, "plumbline_mc_proxy_coalesced_total 0") {
+		t.Errorf("metrics of depot-http have no plumbline_mc_proxy_coalesced_total 0:\n%s", seriesOf(m, "plumbline_mc_proxy_coalesced_total"))
+	}
 	for _, name := range []string{"plumbline_db_pool_connections", "plumbline_db_errors_total", "plumbline_schema_version",
 		"plumbline_jobs_enqueued_total", "plumbline_leader"} {
 		if strings.Contains(m, name+"{") || strings.Contains(m, name+" ") {

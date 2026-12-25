@@ -104,8 +104,8 @@ func equalParams(a, b Params) bool {
 // Spec 10.4.2: the label route of plumbline_http_requests_total is the
 // template of the route, the path of an /oauth path, else "other".
 func TestRouteOf(t *testing.T) {
-	if len(Routes()) != 33 {
-		t.Fatalf("%d routes, want 33", len(Routes()))
+	if len(Routes()) != 37 {
+		t.Fatalf("%d routes, want 37 (M5: the 4 Packages routes)", len(Routes()))
 	}
 	for _, rt := range Routes() {
 		r := httptest.NewRequest(rt.Method, sample(rt.Template), nil)

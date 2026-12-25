@@ -3,6 +3,7 @@ package github
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/coderpunch/plumbline/internal/platform"
 )
@@ -56,6 +57,29 @@ func TestParseFields(t *testing.T) {
 		}
 		if e.Account != "acme" {
 			t.Errorf("account %q: installation.account.login first", e.Account)
+		}
+	})
+	// Spec 7.9 row layout (Design choice: M5 Q-44): MergedAt is merged_at of
+	// the payload for a merged pull request, else nil.
+	t.Run("pull_request merged_at", func(t *testing.T) {
+		for _, c := range []struct {
+			name, pr string
+			want     string
+		}{
+			{"merged", `"merged": true, "merged_at": "2026-11-28T10:21:44Z"`, "2026-11-28T10:21:44Z"},
+			{"not merged", `"merged": false, "merged_at": "2026-11-28T10:21:44Z"`, ""},
+			{"null", `"merged": true, "merged_at": null`, ""},
+			{"invalid", `"merged": true, "merged_at": "yesterday"`, ""},
+		} {
+			e := parse(EventPullRequest, `{"action": "closed", `+repoJSON+`,
+				"pull_request": {"number": 2, "head": {"ref": "x"}, "state": "closed", `+c.pr+`}}`)
+			got := ""
+			if m := e.PullRequest.MergedAt; m != nil {
+				got = m.Format(time.RFC3339)
+			}
+			if got != c.want {
+				t.Errorf("%s: MergedAt %q, want %q", c.name, got, c.want)
+			}
 		}
 	})
 	t.Run("pull_request without changes and with a null body", func(t *testing.T) {

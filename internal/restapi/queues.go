@@ -14,6 +14,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/apierr"
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/events"
 )
 
 // The 8 worker queue operations of M3 (Spec 7.3.3, Spec 4.8.1 to 4.8.4,
@@ -22,8 +23,10 @@ import (
 // before its checks. Each successful call of the 7 operations that change
 // state writes one audit row ok, also a call that changes nothing, with only
 // the changed fields in details (Spec 8.3); listWorkerQueues writes none.
-// Until M5 the operations write no event_outbox row (Spec 7.3.3,
-// Spec 7.9).
+// A call that changes a row also writes one queue.changed event in the same
+// transaction (Spec 7.3.3, Spec 7.9). The event is written in the core
+// function that the REST operation and the Queues screen of the Web UI
+// share (Spec 8.6, ADR-038); a call that changes no row writes no event.
 
 // WorkerQueue is the OA schema WorkerQueue (OA:L2404-L2420). description is
 // always a string; an empty description is "" (Spec 7.3.3).
@@ -384,6 +387,9 @@ func (h *Handler) createQueue(c *call, req CreateWorkerQueueRequest) (string, er
 			// A concurrent create won the insert after the lock read.
 			return apierr.New(apierr.CodeQueueExists, MessageQueueExists)
 		}
+		if err := h.queueChanged(ctx, tx, name, events.QueueCreated, nil); err != nil {
+			return err
+		}
 		// Design choice: the fields of a new queue are its changes, as in
 		// the queue.create row of the reconcile of Spec 9.6 (declared stays
 		// false, the default, so it is not a change).
@@ -452,6 +458,9 @@ func (h *Handler) updateQueue(c *call, name string, req UpdateWorkerQueueRequest
 			if _, err := tx.Exec(ctx, queueUpdateSQL, name, desc, locked); err != nil {
 				return err
 			}
+			if err := h.queueChanged(ctx, tx, name, events.QueueUpdated, nil); err != nil {
+				return err
+			}
 		}
 		return h.audit(ctx, tx, c, auditOK, details)
 	})
@@ -506,6 +515,9 @@ func (h *Handler) deleteQueue(c *call, name string) error {
 		if _, err := tx.Exec(ctx, queueDeleteSQL, name); err != nil {
 			return err
 		}
+		if err := h.queueChanged(ctx, tx, name, events.QueueDeleted, nil); err != nil {
+			return err
+		}
 		// Design choice: a delete changes no field of the catalogue
 		// (description, locked, declared), so details is {}.
 		return h.audit(ctx, tx, c, auditOK, nil)
@@ -515,9 +527,9 @@ func (h *Handler) deleteQueue(c *call, name string) error {
 // The statements of the assignments (Spec 3.2.5: target is the lower-case
 // organization name or full repository name).
 const (
-	orgByNameSQL = `SELECT name FROM plumbline.org WHERE name_lower = lower($1)
+	orgByNameSQL = `SELECT name, id FROM plumbline.org WHERE name_lower = lower($1)
  ORDER BY (removed_at IS NOT NULL), id DESC LIMIT 1`
-	repoByNameSQL = `SELECT full_name, removed_at IS NOT NULL FROM plumbline.repo WHERE full_name_lower = lower($1)
+	repoByNameSQL = `SELECT full_name, removed_at IS NOT NULL, id FROM plumbline.repo WHERE full_name_lower = lower($1)
  ORDER BY (removed_at IS NOT NULL), id DESC LIMIT 1`
 	assignmentLockSQL = `SELECT queue_name, declared FROM plumbline.queue_assignment
  WHERE scope = $1 AND target = $2 FOR UPDATE`
@@ -534,6 +546,8 @@ ON CONFLICT (scope, target) DO UPDATE SET queue_name = EXCLUDED.queue_name, upda
 type assignTarget struct {
 	kind   config.AssignmentKind
 	target string // queue_assignment.target: lower case
+	name   string // the stored organization name or full repository name
+	id     int64  // the org or repo row
 }
 
 // assignBody reads the body of an assign operation (Spec 7.3.3 check 1):
@@ -594,8 +608,11 @@ func repoPath(c *call) (string, error) {
 // Design choice: a failed read gives "" (the spelling of the request); the
 // operation reads the row again in its transaction and answers that fault.
 func (h *Handler) storedOrgName(ctx context.Context, org string) string {
-	var stored string
-	if h.pool == nil || !isText(org) || h.pool.QueryRow(ctx, orgByNameSQL, org).Scan(&stored) != nil {
+	var (
+		stored string
+		id     int64
+	)
+	if h.pool == nil || !isText(org) || h.pool.QueryRow(ctx, orgByNameSQL, org).Scan(&stored, &id) != nil {
 		return ""
 	}
 	return stored
@@ -607,8 +624,9 @@ func (h *Handler) storedRepoName(ctx context.Context, full string) string {
 	var (
 		stored  string
 		removed bool
+		id      int64
 	)
-	if h.pool == nil || !isText(full) || h.pool.QueryRow(ctx, repoByNameSQL, full).Scan(&stored, &removed) != nil {
+	if h.pool == nil || !isText(full) || h.pool.QueryRow(ctx, repoByNameSQL, full).Scan(&stored, &removed, &id) != nil {
 		return ""
 	}
 	return stored
@@ -618,8 +636,11 @@ func (h *Handler) storedRepoName(ctx context.Context, full string) string {
 // org-not-found only when no row exists; a removed organization keeps its
 // row and stays assignable (Spec 7.3.3).
 func lookupOrgTarget(ctx context.Context, tx pgx.Tx, c *call, org string) (assignTarget, error) {
-	var stored string
-	err := tx.QueryRow(ctx, orgByNameSQL, org).Scan(&stored)
+	var (
+		stored string
+		id     int64
+	)
+	err := tx.QueryRow(ctx, orgByNameSQL, org).Scan(&stored, &id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return assignTarget{}, apierr.New(apierr.CodeOrgNotFound, MessageQueueOrgNotFound)
 	}
@@ -627,7 +648,7 @@ func lookupOrgTarget(ctx context.Context, tx pgx.Tx, c *call, org string) (assig
 		return assignTarget{}, err
 	}
 	c.target = orgTarget(stored, org)
-	return assignTarget{kind: config.AssignmentOrg, target: strings.ToLower(stored)}, nil
+	return assignTarget{kind: config.AssignmentOrg, target: strings.ToLower(stored), name: stored, id: id}, nil
 }
 
 // lookupRepoTarget finds the repository of a repo assignment: a repository
@@ -637,8 +658,9 @@ func lookupRepoTarget(ctx context.Context, tx pgx.Tx, c *call, full string) (ass
 	var (
 		stored  string
 		removed bool
+		id      int64
 	)
-	err := tx.QueryRow(ctx, repoByNameSQL, full).Scan(&stored, &removed)
+	err := tx.QueryRow(ctx, repoByNameSQL, full).Scan(&stored, &removed, &id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return assignTarget{}, apierr.New(apierr.CodeRepoNotInstalled, MessageRepoNotInstalled)
 	}
@@ -649,7 +671,7 @@ func lookupRepoTarget(ctx context.Context, tx pgx.Tx, c *call, full string) (ass
 	if removed {
 		return assignTarget{}, apierr.New(apierr.CodeRepoNotInstalled, MessageRepoNotInstalled)
 	}
-	return assignTarget{kind: config.AssignmentRepo, target: strings.ToLower(stored)}, nil
+	return assignTarget{kind: config.AssignmentRepo, target: strings.ToLower(stored), name: stored, id: id}, nil
 }
 
 // assign runs the checks 3 to 6 of an assign operation and the upsert
@@ -692,6 +714,9 @@ func (h *Handler) assign(ctx context.Context, tx pgx.Tx, c *call, t assignTarget
 			return apierr.New(apierr.CodeDeclaredInConfig, MessageAssignDeclared)
 		}
 		details["queue"] = queueName
+		if err := h.queueChanged(ctx, tx, queueName, events.QueueAssigned, &t); err != nil {
+			return err
+		}
 	}
 	return h.audit(ctx, tx, c, auditOK, details)
 }
@@ -723,6 +748,9 @@ func (h *Handler) clear(ctx context.Context, tx pgx.Tx, c *call, t assignTarget)
 			return apierr.New(apierr.CodeDeclaredInConfig, MessageAssignDeclared)
 		}
 		details["queue"] = cur
+		if err := h.queueChanged(ctx, tx, cur, events.QueueCleared, &t); err != nil {
+			return err
+		}
 	}
 	return h.audit(ctx, tx, c, auditOK, details)
 }
@@ -827,4 +855,23 @@ func (h *Handler) clearRepo(c *call, full string) error {
 		}
 		return h.clear(ctx, tx, c, t)
 	})
+}
+
+// queueChanged writes the event queue.changed of a worker queue operation
+// that changed a row, in its transaction tx (Spec 7.9 "Writers of the
+// outbox"). For assigned and cleared, t is the organization or repository:
+// event_key, org and repository and data.target come from its row;
+// otherwise event_key is the queue name and the event has no organization
+// and no repository (Spec 7.9 row layout). No event has a jobId.
+func (h *Handler) queueChanged(ctx context.Context, tx pgx.Tx, queueName, action string, t *assignTarget) error {
+	d := events.QueueChanged{Queue: queueName, Action: action}
+	if t == nil {
+		return h.outbox.WriteKeyed(ctx, tx, events.TypeQueueChanged, queueName, d)
+	}
+	name := t.name
+	d.Target = &name
+	if t.kind == config.AssignmentRepo {
+		return h.outbox.WriteForRepo(ctx, tx, events.TypeQueueChanged, t.id, nil, d)
+	}
+	return h.outbox.WriteForOrg(ctx, tx, events.TypeQueueChanged, t.id, d)
 }

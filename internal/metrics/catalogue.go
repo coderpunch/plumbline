@@ -138,7 +138,7 @@ var apiDefs = []def{
 	{name: "plumbline_events_published_total", kind: kindCounter, labels: []string{"stream", "sink"},
 		help: "Published events (raw, typed)"},
 	{name: "plumbline_events_dropped_total", kind: kindCounter, labels: []string{"stream", "sink"},
-		help: "Lost events of the raw stream: chunks with raw_pending that the publisher skips after the 7-day bound (stream=\"raw\"). The controller counts the typed stream (Section 10.4.5)."},
+		help: "Lost events that the publisher drops: chunks with raw_pending that it skips after the 7-day bound (stream=\"raw\"), poison items, and the items of a sink that is no longer configured. The controller counts the rows and chunks that the cleanup deletes (Section 10.4.5)."},
 	{name: "plumbline_events_sink_errors_total", kind: kindCounter, labels: []string{"sink", "code"},
 		help: "Failed deliveries to a sink"},
 	{name: "plumbline_remediate_scans_total", kind: kindCounter, labels: []string{"result"},
@@ -246,7 +246,7 @@ var controllerDefs = []def{
 	{name: "plumbline_task_duration_seconds", kind: kindHistogram, labels: []string{"type", "action"},
 		help: "Run time of the tasks of the executor controller, as in Section 10.4.4"},
 	{name: "plumbline_events_dropped_total", kind: kindCounter, labels: []string{"stream", "sink"},
-		help: "Lost events of the typed stream: event_outbox rows that the history cleanup deleted while they still named the sink in pending_sinks (stream=\"typed\", Section 3.6)"},
+		help: "Lost events that the history cleanup deletes: event_outbox rows that still named the sink in pending_sinks (stream=\"typed\"), and chunks with raw_pending that the publisher never reached (stream=\"raw\", sink=\"kafka\", Section 3.6)"},
 	{name: "plumbline_db_table_bytes", kind: kindGauge, labels: []string{"table"},
 		help: "pg_total_relation_size of each table of the schema plumbline, read each 10 min (initial) with the query of Section 3.9.2"},
 }

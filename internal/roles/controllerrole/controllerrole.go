@@ -27,6 +27,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/declared"
 	"github.com/coderpunch/plumbline/internal/dispatch"
+	"github.com/coderpunch/plumbline/internal/events"
 	"github.com/coderpunch/plumbline/internal/gauges"
 	"github.com/coderpunch/plumbline/internal/governance"
 	"github.com/coderpunch/plumbline/internal/jobconfig"
@@ -129,6 +130,7 @@ type controller struct {
 	started time.Time
 
 	fencer    leader.PoolFencer
+	outbox    *events.Outbox
 	queue     *queue.PG
 	tasks     *queue.PGTasks
 	elector   *leader.LeaseElector
@@ -171,7 +173,10 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 		return nil, err
 	}
 	c.fencer = leader.PoolFencer{Pool: pool, LockTimeout: leader.DefaultLockTimeout}
-	c.queue = queue.New(pool, c.fencer)
+	// One event writer for the role (Spec 7.9 "Writers of the outbox"): the
+	// queue writes the job events, App Sync the org events.
+	c.outbox = events.NewOutbox(cfg.Events)
+	c.queue = queue.New(pool, c.fencer).WithOutbox(c.outbox)
 	c.tasks = queue.NewTasks(pool, c.fencer)
 
 	creds := rolebase.ControllerCredentials(cfg)
@@ -233,6 +238,7 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 	c.syncer, err = appsync.New(appsync.Options{
 		Config: cfg, Discoverer: c.disc, Redeliverer: redeliverer, Fencer: c.fencer,
 		Queue: c.queue, Tasks: c.tasks, Metrics: m, JobsEnqueued: p.Common.JobsEnqueued, Log: d.Log, OnBot: c.onBot,
+		Outbox: c.outbox,
 	})
 	if err != nil {
 		return nil, err
@@ -299,7 +305,13 @@ func schedulerEntries(cfg *config.Config) ([]scheduler.Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append(entries, repair), nil
+	// Spec 4.11.3: the cron of the remediate scan, off while the remediate
+	// scheduler is off for all tenants (the handler runs in plumbline-api).
+	remediate, err := scheduler.RemediateScanEntry(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return append(entries, repair, remediate), nil
 }
 
 // newTaskRunner registers the controller actions of M3 (Spec 4.10.2):
@@ -366,7 +378,12 @@ func (c *controller) retention(ctx context.Context, r tasks.Run) error {
 		c.m.RetentionDeleted.WithLabelValues(target).Add(float64(n))
 	}
 	for sink, n := range res.LostTyped {
-		c.m.EventsDropped.WithLabelValues("typed", sink).Add(float64(n))
+		c.m.EventsDropped.WithLabelValues(events.StreamTyped, sink).Add(float64(n))
+	}
+	// Spec 3.6, Spec 10.4.5 (M5 Q-40): the deleted chunks with raw_pending
+	// that the publisher never reached.
+	if res.LostRaw > 0 {
+		c.m.EventsDropped.WithLabelValues(events.StreamRaw, events.SinkKafka).Add(float64(res.LostRaw))
 	}
 	if err == nil {
 		c.m.RetentionLastSuccess.WithLabelValues(retentionTask).Set(float64(c.d.Now().Unix()))
@@ -384,8 +401,8 @@ func (c *controller) onTake(t leader.Term) {
 		pools = append(pools, p.Name)
 	}
 	c.m.TakeLease(t.Fence.Epoch, metrics.LeaderSets{
-		Pools: pools, Schedulers: c.scheduler.Names(), Sinks: c.cfg.Events.Sinks,
-		RetentionTargets: retention.ControllerTargets,
+		Pools: pools, Schedulers: c.scheduler.Names(), Sinks: events.TypedSinks(c.cfg.Events),
+		RawStream: events.RawStreamOn(c.cfg.Events), RetentionTargets: retention.ControllerTargets,
 	})
 }
 

@@ -33,14 +33,16 @@ type StructureChecker func(layer Layer, path string, cfg RenovateConfig) []strin
 
 // FixedKeys are the keys of config.json that the controller writes. No
 // layer can set them (Spec 5.4.1). toolSettings.nodeMaxMemory is the one
-// nested fixed key.
+// nested fixed key. mergeConfidenceDatasources is the list that the
+// controller writes with mergeConfidenceEndpoint while Merge Confidence is
+// on (Spec 7.8; the CLI marks it globalOnly). Design choice: M5 Q-95.
 var FixedKeys = []string{
 	"platform", "endpoint", "token", "username", "gitAuthor", "repositories",
 	"autodiscover", "forkProcessing", "checkedBranches", "baseDir", "cacheDir",
 	"binarySource", "internalHostAccess", "exitCodeForErrors", "reportType",
 	"reportPath", "repositoryCache", "repositoryCacheType", "redisPrefix",
 	"cachePrivatePackages", "cacheHardTtlMinutes", "prFooter", "dryRun",
-	"mergeConfidenceEndpoint",
+	"mergeConfidenceEndpoint", "mergeConfidenceDatasources",
 }
 
 // refusedEverywhere are the options that no layer may hold (Spec 9.5,

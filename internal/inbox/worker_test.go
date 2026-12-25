@@ -394,24 +394,40 @@ func TestActionKinds(t *testing.T) {
 	}
 }
 
-// TestSecurityAdvisoryM1: row 43 of Spec 4.5.4 with the 12.10 file
-// (schedulers.remediate.enabled: true) gives no remediate-scan task in M1,
-// because no executor has a handler for that action before M5 (Spec 13.4.3,
-// Spec 13.4.7, Spec 4.10.2). The delivery is ignored with the rule of the
-// scheduler that is off.
-func TestSecurityAdvisoryM1(t *testing.T) {
-	cfg := &config.Config{Tenants: []config.Tenant{{ID: "core", Orgs: []string{"coderpunch"}}}}
-	cfg.Schedulers.Remediate.Enabled = true
-	e := newTEnv(t, func(o *Options) { o.Settings = SettingsFrom(cfg) })
-	e.deliver("d", "security_advisory", payload(t, map[string]any{"action": "published",
-		"installation": installationJSON(instKnown, "coderpunch"), "sender": human}), time.Second)
-	e.process()
-	s := e.state("d")
-	if str(s.result) != string(model.InboxIgnored) || str(s.errText) != github.RuleSecurityAdvisoryOff {
-		t.Errorf("row: result %s, error %s; want ignored, %s", str(s.result), str(s.errText), github.RuleSecurityAdvisoryOff)
-	}
-	if len(e.tasks.tasks)+len(e.jobs.reqs) != 0 {
-		t.Errorf("work for a security_advisory delivery in M1: tasks %+v, jobs %+v", e.tasks.tasks, e.jobs.reqs)
+// TestSecurityAdvisoryRemediate: row 43 of Spec 4.5.4 (UT-04 row 43) with
+// the settings of the configuration: with schedulers.remediate.enabled
+// true (the 12.10 file), a security_advisory delivery inserts the
+// remediate-scan task with the webhook reason (Spec 4.10.2, Spec 4.11.2);
+// with the scheduler off, the delivery is ignored with the rule of the
+// scheduler that is off and inserts nothing.
+func TestSecurityAdvisoryRemediate(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		t.Run(fmt.Sprintf("remediate %v", on), func(t *testing.T) {
+			cfg := &config.Config{Tenants: []config.Tenant{{ID: "core", Orgs: []string{"coderpunch"}}}}
+			cfg.Schedulers.Remediate.Enabled = on
+			e := newTEnv(t, func(o *Options) { o.Settings = SettingsFrom(cfg) })
+			e.deliver("d", "security_advisory", payload(t, map[string]any{"action": "published",
+				"installation": installationJSON(instKnown, "coderpunch"), "sender": human}), time.Second)
+			e.process()
+			s := e.state("d")
+			if !on {
+				if str(s.result) != string(model.InboxIgnored) || str(s.errText) != github.RuleSecurityAdvisoryOff {
+					t.Errorf("row: result %s, error %s; want ignored, %s", str(s.result), str(s.errText), github.RuleSecurityAdvisoryOff)
+				}
+				if len(e.tasks.tasks)+len(e.jobs.reqs) != 0 {
+					t.Errorf("work with the remediate scheduler off: tasks %+v, jobs %+v", e.tasks.tasks, e.jobs.reqs)
+				}
+				return
+			}
+			if str(s.result) != string(model.InboxMapped) {
+				t.Errorf("row: result %s, error %s; want mapped", str(s.result), str(s.errText))
+			}
+			want := queue.NewTask{Executor: model.ExecutorAPI, Type: model.TaskInternal, Action: model.TaskRemediateScan,
+				Reason: "webhook", Priority: 50, DedupKey: "remediate-scan"}
+			if len(e.tasks.tasks) != 1 || fmt.Sprint(e.tasks.tasks[0]) != fmt.Sprint(want) || len(e.jobs.reqs) != 0 {
+				t.Errorf("tasks %+v, jobs %+v; want %+v", e.tasks.tasks, e.jobs.reqs, want)
+			}
+		})
 	}
 }
 

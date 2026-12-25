@@ -26,9 +26,11 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/appsync/rules"
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/events"
 	"github.com/coderpunch/plumbline/internal/leader"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/pkgindex"
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/platform/github"
 	"github.com/coderpunch/plumbline/internal/queue"
@@ -57,6 +59,10 @@ type Options struct {
 	// platform row (Spec 4.1.2 step 3). The controller computes the pool
 	// checksums again in the same epoch (Spec 5.16.2, D-5). nil: no call.
 	OnBot func(platform.Bot)
+	// Outbox writes the typed events of App Sync (org.installed,
+	// org.uninstalled, job.queued, job.finished; Spec 7.9) in the
+	// transaction of the change. nil writes none.
+	Outbox *events.Outbox
 	// Now and Jitter are the clock and the random start spread; tests set
 	// them. Jitter returns a uniform random duration in [0, max].
 	Now    func() time.Time
@@ -375,6 +381,9 @@ func (r *syncRun) do() error {
 	if err := r.cancelRemovedOrgs(); err != nil {
 		return err
 	}
+	if err := r.packageDeleteFailed(r.deleteLeftoverPackages(), "appsync: leftover package index rows not deleted; a later sync deletes them"); err != nil {
+		return err
+	}
 	if !r.req.scoped() && r.req.FireAt != nil && cfg.Sync.Mode == "batch" {
 		if err := r.batchChildren(ids, orgIDs); err != nil {
 			return err
@@ -503,7 +512,7 @@ func (r *syncRun) upsertOrg(in platform.Installation, tenant string, cur *orgRow
 				}
 				o.suspended = suspended
 				isNew = true
-				return nil
+				return r.orgEvent(tx, events.TypeOrgInstalled, o.id)
 			case err != nil:
 				return err
 			}
@@ -519,8 +528,13 @@ func (r *syncRun) upsertOrg(in platform.Installation, tenant string, cur *orgRow
 		if _, err := tx.Exec(r.ctx, orgCacheTenantSQL, o.id, tenant); err != nil {
 			return err
 		}
-		_, err := tx.Exec(r.ctx, orgUpdateSQL, o.id, tenant, key, in.Ref.Account, in.Ref.ID, sel)
-		return err
+		tag, err := tx.Exec(r.ctx, orgUpdateSQL, o.id, tenant, key, in.Ref.Account, in.Ref.ID, sel)
+		if err != nil || !isNew || tag.RowsAffected() == 0 {
+			return err
+		}
+		// Spec 7.9: a reinstall (a new installation_id) or the return of a
+		// removed row writes org.installed (Design choice: M5 Q-46).
+		return r.orgEvent(tx, events.TypeOrgInstalled, o.id)
 	})
 	if err != nil {
 		return nil, false, fmt.Errorf("appsync: org of installation %d (%s): %w", in.Ref.ID, in.Ref.Account, err)
@@ -536,28 +550,43 @@ func (r *syncRun) upsertOrg(in platform.Installation, tenant string, cur *orgRow
 // now, and each repository of the organization gets the removal effect.
 // The system stop of the active jobs follows in cancelRemovedOrgs.
 func (r *syncRun) removeOrg(o *orgRow) error {
-	var removed int
+	var removed []int64
 	err := r.orgChange(o, func(tx pgx.Tx) error {
-		ct, err := tx.Exec(r.ctx, repoRemoveAllSQL, o.id)
+		removed = removed[:0]
+		rows, err := tx.Query(r.ctx, repoRemoveAllSQL, o.id)
 		if err != nil {
 			return err
 		}
-		removed = int(ct.RowsAffected())
+		var id int64
+		if _, err := pgx.ForEachRow(rows, []any{&id}, func() error {
+			removed = append(removed, id)
+			return nil
+		}); err != nil {
+			return err
+		}
 		if err := r.lockPending(tx, o.id, true); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(r.ctx, orgRemoveSQL, o.id); err != nil {
+		ct, err := tx.Exec(r.ctx, orgRemoveSQL, o.id)
+		if err != nil {
 			return err
+		}
+		if ct.RowsAffected() > 0 {
+			// Spec 7.9: org.uninstalled when the removal changed the row.
+			if err := r.orgEvent(tx, events.TypeOrgUninstalled, o.id); err != nil {
+				return err
+			}
 		}
 		return r.purge(tx, o.id)
 	})
 	if err != nil {
 		return fmt.Errorf("appsync: removal of org %s: %w", o.name, err)
 	}
-	r.res.RemovedRepos += removed
+	r.res.RemovedRepos += len(removed)
 	r.res.RemovedOrgs++
 	r.log.Info("appsync: installation removed", "installation", o.installationID, "org", o.name)
-	return nil
+	return r.packageDeleteFailed(r.deletePackages(removed), "appsync: package index rows of the removed installation not deleted; a later sync deletes them",
+		"installation", o.installationID, "org", o.name)
 }
 
 // cancelRemovedOrgs requests the system stop with the reason removed for
@@ -675,11 +704,14 @@ func (r *syncRun) enqueueAllowed() bool {
 // enqueue adds one App Sync entry with not_before = now + random(0,
 // schedulers.spread) (Spec 4.2.4, Spec 4.7.2). tx is the transaction of
 // withFence, which counts the result after the commit.
-func (r *syncRun) enqueue(ctx context.Context, tx pgx.Tx, repoID int64, fullName string, reason model.Reason) error {
+//
+// vulnerable is repo.vulnerable_at IS NOT NULL: the remediate boost of
+// Spec 4.6 for a schedule-* reason (Design choice: M5 Q-85).
+func (r *syncRun) enqueue(ctx context.Context, tx pgx.Tx, repoID int64, fullName string, reason model.Reason, vulnerable bool) error {
 	res := r.s.resolver.Resolve(fullName)
 	er, err := r.s.o.Queue.Enqueue(ctx, tx, queue.EnqueueRequest{
 		RepoID: repoID, Reason: string(reason),
-		Priority:    rules.Priority(r.s.o.Config, reason, res.PriorityOffset, false),
+		Priority:    rules.Priority(r.s.o.Config, reason, rules.OrgOf(fullName), res.PriorityOffset, vulnerable),
 		Delay:       r.s.o.Jitter(r.s.o.Config.Schedulers.Spread),
 		RequestedBy: model.SystemAppSync,
 	})
@@ -792,11 +824,12 @@ func (r *syncRun) installation(in platform.Installation, o *orgRow, isNew bool) 
 	// fenced transactions, and the sync that retries a failed request
 	// (Spec 4.10.3) finds the row already removed (see cancelRemovedOrgs).
 	var (
-		removed []string
-		cancel  []int64
+		removed    []string
+		removedIDs []int64
+		cancel     []int64
 	)
 	err = r.orgChange(o, func(tx pgx.Tx) error {
-		removed, cancel = removed[:0], cancel[:0]
+		removed, removedIDs, cancel = removed[:0], removedIDs[:0], cancel[:0]
 		rows, err := tx.Query(r.ctx, repoRemoveSQL, o.id, seen)
 		if err != nil {
 			return err
@@ -806,7 +839,7 @@ func (r *syncRun) installation(in platform.Installation, o *orgRow, isNew bool) 
 			name string
 		)
 		if _, err := pgx.ForEachRow(rows, []any{&id, &name}, func() error {
-			removed = append(removed, name)
+			removed, removedIDs = append(removed, name), append(removedIDs, id)
 			return nil
 		}); err != nil {
 			return err
@@ -847,7 +880,8 @@ func (r *syncRun) installation(in platform.Installation, o *orgRow, isNew bool) 
 			return err
 		}
 	}
-	return nil
+	return r.packageDeleteFailed(r.deletePackages(removedIDs), "appsync: package index rows of removed repositories not deleted; a later sync deletes them",
+		"installation", in.Ref.ID, "org", in.Ref.Account)
 }
 
 // disabled returns the disabled_reason of a repository, or "" if it is
@@ -923,7 +957,9 @@ func (r *syncRun) upsertRepo(tx pgx.Tx, o *orgRow, repo platform.Repository, rea
 	if dr != "" || o.suspended || !r.enqueueAllowed() {
 		return nil
 	}
-	return r.enqueue(r.ctx, tx, id, repo.FullName, reason)
+	// A repository of step 7 gets a reason that is not schedule-*: the
+	// remediate boost of Spec 4.6 does not apply.
+	return r.enqueue(r.ctx, tx, id, repo.FullName, reason, false)
 }
 
 // enqueueAll enqueues each enabled repository of the organization orgID,
@@ -936,8 +972,9 @@ func (r *syncRun) upsertRepo(tx pgx.Tx, o *orgRow, repo platform.Repository, rea
 // batches before it stay committed.
 func (r *syncRun) enqueueAll(orgID *int64, reason model.Reason) error {
 	type rr struct {
-		id   int64
-		name string
+		id         int64
+		name       string
+		vulnerable bool
 	}
 	var list []rr
 	if err := r.fencedTimeout(queue.WriteTimeout, func(ctx context.Context, tx pgx.Tx) error {
@@ -947,7 +984,7 @@ func (r *syncRun) enqueueAll(orgID *int64, reason model.Reason) error {
 			return err
 		}
 		var x rr
-		_, err = pgx.ForEachRow(rows, []any{&x.id, &x.name}, func() error {
+		_, err = pgx.ForEachRow(rows, []any{&x.id, &x.name, &x.vulnerable}, func() error {
 			list = append(list, x)
 			return nil
 		})
@@ -959,7 +996,7 @@ func (r *syncRun) enqueueAll(orgID *int64, reason model.Reason) error {
 		batch := list[start:min(start+scheduler.BatchSize, len(list))]
 		err := r.fencedTimeout(queue.EnqueueTimeout, func(ctx context.Context, tx pgx.Tx) error {
 			for _, x := range batch {
-				if err := r.enqueue(ctx, tx, x.id, x.name, reason); err != nil {
+				if err := r.enqueue(ctx, tx, x.id, x.name, reason, x.vulnerable); err != nil {
 					return err
 				}
 			}
@@ -999,4 +1036,91 @@ func (r *syncRun) batchChildren(ids, orgIDs []int64) error {
 		}
 		return nil
 	})
+}
+
+// orgEvent writes the event typ (org.installed or org.uninstalled) of the
+// organization orgID in tx, with the fields of the org row (Spec 7.9
+// "Writers of the outbox"; Design choice: M5 Q-46). It reads the row only
+// when the outbox takes typed events.
+func (r *syncRun) orgEvent(tx pgx.Tx, typ string, orgID int64) error {
+	if !r.s.o.Outbox.Enabled() {
+		return nil
+	}
+	var d events.OrgInstallation
+	if err := tx.QueryRow(r.ctx, orgEventSQL, orgID).Scan(&d.InstallationID, &d.RepositorySelection); err != nil {
+		return err
+	}
+	return r.s.o.Outbox.WriteForOrg(r.ctx, tx, typ, orgID, d)
+}
+
+// leftoverBatches is the largest number of batches of
+// pkgindex.DeleteBatch usages that deleteLeftoverPackages deletes in one
+// sync (Spec 3.6.2). Design choice: M5 Q-20: 100 batches are 100000 usages,
+// the cap of one repository (Spec 7.7), so one sync deletes at least the
+// rows of one repository and its run stays bounded.
+const leftoverBatches = 100
+
+// deletePackages deletes the package index rows of the removed
+// repositories ids after the removal committed, in batches of
+// pkgindex.DeleteBatch usages, each in its own fenced transaction, until a
+// batch deletes no row (Spec 7.7 "Index writes", ADR-039, Spec 3.4.3;
+// Design choice: M5 Q-20). A failed batch leaves rows that
+// deleteLeftoverPackages of a later sync deletes.
+func (r *syncRun) deletePackages(ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	for {
+		var n int64
+		if err := r.fenced(func(tx pgx.Tx) error {
+			var err error
+			n, err = pkgindex.DeleteRepos(r.ctx, tx, ids)
+			return err
+		}); err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+	}
+}
+
+// deleteLeftoverPackages deletes, at each sync, the package index rows of
+// removed repositories: the rows of a deletePackages call that failed, so
+// a retried sync needs no list of the removal (Spec 3.6.2; Design choice:
+// M5 Q-20). It runs batches of pkgindex.DeleteBatch usages, each in its own
+// fenced transaction, at most leftoverBatches in one sync.
+func (r *syncRun) deleteLeftoverPackages() error {
+	for range leftoverBatches {
+		var n int64
+		if err := r.fenced(func(tx pgx.Tx) error {
+			ct, err := tx.Exec(r.ctx, removedPackagesSQL, pkgindex.DeleteBatch)
+			n = ct.RowsAffected()
+			return err
+		}); err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+	}
+	return nil
+}
+
+// packageDeleteFailed handles the error of a package delete after a
+// removal committed: a lost fence or an ended run stops the sync; any
+// other error is a warning and the sync goes on, because
+// deleteLeftoverPackages of a later sync deletes the rows and the package
+// reads skip them until then (Spec 3.6.2 "a failed run is repaired by a
+// later one", Spec 7.7; Design choice: M5 Q-20). The removal, its counts
+// and the system stop of Spec 4.3.5 do not depend on it.
+func (r *syncRun) packageDeleteFailed(err error, msg string, args ...any) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, leader.ErrNotLeader) || r.ctx.Err() != nil {
+		return err
+	}
+	r.log.Warn(msg, append(args, "error", err)...)
+	return nil
 }

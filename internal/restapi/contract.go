@@ -1,9 +1,7 @@
 package restapi
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
@@ -17,6 +15,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/apierr"
 	"github.com/coderpunch/plumbline/internal/restapi/auth"
+	"github.com/coderpunch/plumbline/internal/restapi/cursor"
 )
 
 // TimeFormat is the wire form of every timestamp (Spec 7.2 "Timestamps and
@@ -106,20 +105,35 @@ func invalidOrgRepo() *apierr.Error {
 	return apierr.New(apierr.CodeInvalidOrgRepo, "orgRepo must have two or more segments, and no segment may be empty or -")
 }
 
-// Cursor limits and format (Spec 7.2 "Pagination").
+// Cursor messages and headers (Spec 7.2 "Pagination"). The codec is the
+// leaf package restapi/cursor (Design choice: M5 Q-12), which the GraphQL
+// Package API and the UI share.
 const (
-	cursorVersion  = 1
-	maxCursorBytes = 1024
 	// MessageInvalidCursor is the message of each refused cursor (Spec 7.2).
 	MessageInvalidCursor = "Invalid cursor"
 	// HeaderNextCursor is the extension header of the next page (Spec 7.2).
 	HeaderNextCursor = "x-next-cursor"
 )
 
-// cursorBody is the JSON of a cursor (Spec 7.2): v the format version, op
-// the operationId of the first page, k the keyset values of the last row of
-// the page, f the first 16 hex digits of the SHA-256 of the canonical
-// filter string.
+// EncodeCursor returns the opaque cursor of the page after the row with the
+// keyset values k, for the operation op and the canonical filter string
+// filter (Spec 7.2): base64url without padding of the JSON, through
+// cursor.Encode. A keyset that cursor.Encode refuses (above 1024 bytes, or
+// a value that is not text) keeps the form of the release before: the
+// cursor is written, and DecodeCursor refuses it with 400 invalid-cursor.
+func EncodeCursor(op, filter string, k []string) string {
+	f := cursor.Hash(filter)
+	c, err := cursor.Encode(op, f, k)
+	if err == nil {
+		return c
+	}
+	b, _ := json.Marshal(cursorBody{V: cursor.Version, Op: op, K: k, F: f})
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// cursorBody is the JSON of a cursor (Spec 7.2), the form of the package
+// cursor: v the format version, op the operationId of the first page, k the
+// keyset values of the last row of the page, f the filter hash.
 type cursorBody struct {
 	V  int      `json:"v"`
 	Op string   `json:"op"`
@@ -127,46 +141,16 @@ type cursorBody struct {
 	F  string   `json:"f"`
 }
 
-// filterHash is the field f of a cursor (Spec 7.2).
-func filterHash(filter string) string {
-	sum := sha256.Sum256([]byte(filter))
-	return hex.EncodeToString(sum[:])[:16]
-}
-
-// EncodeCursor returns the opaque cursor of the page after the row with the
-// keyset values k, for the operation op and the canonical filter string
-// filter (Spec 7.2): base64url without padding of the JSON.
-func EncodeCursor(op, filter string, k []string) string {
-	b, _ := json.Marshal(cursorBody{V: cursorVersion, Op: op, K: k, F: filterHash(filter)})
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
 // DecodeCursor returns the keyset values of a cursor of op with filter. A
 // cursor that is longer than 1024 bytes, that does not decode, that has
 // another version, another op, another f or not want keyset values gets
 // 400 invalid-cursor with the message "Invalid cursor" (Spec 7.2).
-func DecodeCursor(cursor, op, filter string, want int) ([]string, error) {
-	bad := apierr.New(apierr.CodeInvalidCursor, MessageInvalidCursor)
-	if cursor == "" || len(cursor) > maxCursorBytes {
-		return nil, bad
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+func DecodeCursor(c, op, filter string, want int) ([]string, error) {
+	k, err := cursor.Decode(c, op, cursor.Hash(filter), want)
 	if err != nil {
-		return nil, bad
+		return nil, apierr.New(apierr.CodeInvalidCursor, MessageInvalidCursor)
 	}
-	var c cursorBody
-	if apierr.DecodeStrictBytes(raw, &c) != nil {
-		return nil, bad
-	}
-	if c.V != cursorVersion || c.Op != op || c.F != filterHash(filter) || len(c.K) != want {
-		return nil, bad
-	}
-	// The cursor is not signed: a keyset value with U+0000 does not decode
-	// to a keyset of a row (M3 round 3 RPT-02, SEC-02).
-	if slices.ContainsFunc(c.K, func(k string) bool { return !isText(k) }) {
-		return nil, bad
-	}
-	return c.K, nil
+	return k, nil
 }
 
 // SetNextPage sets the two headers of a next page (Spec 7.2): Link with

@@ -119,3 +119,65 @@ func TestDecode(t *testing.T) {
 		t.Errorf("empty payload: %v", err)
 	}
 }
+
+// TestPackageFanout is Spec 4.10.2 for the package-fanout task (Design
+// choice: M5 Q-35, Q-36): type internal without an organization and
+// external with its org_id, executor api, reason api-request, the key
+// package-fanout:<request ID>, priority 40, payload {repoIds, requestedBy}
+// with an empty repositories column; the strict decode reads the
+// checkpoint done.
+func TestPackageFanout(t *testing.T) {
+	org := int64(7)
+	for _, tc := range []struct {
+		orgID   *int64
+		typ     model.TaskType
+		wantOrg bool
+	}{{nil, model.TaskInternal, false}, {&org, model.TaskExternal, true}} {
+		n, err := PackageFanout(tc.orgID, []int64{3, 1}, "req-1", "user:octo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n.Type != tc.typ || n.Executor != model.ExecutorAPI || n.Action != model.TaskPackageFanout ||
+			n.Reason != model.TaskReasonAPIRequest || n.DedupKey != "package-fanout:req-1" || n.Priority != 40 ||
+			len(n.Repositories) != 0 || (n.OrgID != nil) != tc.wantOrg {
+			t.Errorf("PackageFanout = %+v", n)
+		}
+		if string(n.Payload) != `{"repoIds":[3,1],"requestedBy":"user:octo"}` {
+			t.Errorf("payload = %s", n.Payload)
+		}
+	}
+	var p PackageFanoutPayload
+	if err := Decode(json.RawMessage(`{"repoIds":[3,1],"requestedBy":"user:octo","done":1}`), &p); err != nil || p.Done != 1 || len(p.RepoIDs) != 2 {
+		t.Fatalf("Decode = %+v, %v", p, err)
+	}
+	for name, call := range map[string]func() error{
+		"no request ID": func() error { _, err := PackageFanout(nil, []int64{1}, "", "u"); return err },
+		"no repository": func() error { _, err := PackageFanout(nil, nil, "r", "u"); return err },
+		"bad ID":        func() error { _, err := PackageFanout(nil, []int64{0}, "r", "u"); return err },
+	} {
+		if call() == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}
+
+// TestAPIActionsM5 is Spec 4.10.2 and I-07: APIActionsM5 holds exactly the
+// actions of the executor api, package-fanout and remediate-scan included.
+func TestAPIActionsM5(t *testing.T) {
+	want := map[model.TaskAction]bool{}
+	for _, a := range model.TaskActions {
+		if a.Executor() == model.ExecutorAPI {
+			want[a] = true
+		}
+	}
+	got := map[model.TaskAction]bool{}
+	for _, a := range APIActionsM5 {
+		if a.Executor() != model.ExecutorAPI || got[a] {
+			t.Errorf("%s: executor %s or listed twice", a, a.Executor())
+		}
+		got[a] = true
+	}
+	if len(got) != len(want) || !got[model.TaskPackageFanout] || !got[model.TaskRemediateScan] {
+		t.Errorf("APIActionsM5 = %v, want the api actions %v", APIActionsM5, want)
+	}
+}

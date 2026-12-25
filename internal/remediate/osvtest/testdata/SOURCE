@@ -1,0 +1,20 @@
+OSV export fixture of Spec 13.1.3 ("OSV fixture") for UT-18, the scan tests and IT-24.
+
+Each directory is one OSV ecosystem. Each *.json file is one record in the OSV schema
+(https://ossf.github.io/osv-schema/, version 1.6), as one entry of the export
+<ECOSYSTEM>/all.zip of https://osv-vulnerabilities.storage.googleapis.com (Spec 4.11.3).
+package osvtest zips a directory into that export format, one record per entry.
+
+The records are hand-written on 2026-12-25 for the tests. They are not real advisories:
+each ID ends in FIXTURE, and the package names are common names of the test seeds.
+Cases (Plan M5 RM-10, Q-81):
+  npm/GHSA-crit-v4-FIXTURE.json     CVSS_V4 vector, CRITICAL            lodash
+  npm/OSV-2026-medium-FIXTURE.json  CVSS_V3 vector, MEDIUM              minimist
+  npm/GHSA-mode-rate-FIXTURE.json   GHSA database_specific MODERATE     express
+  npm/GHSA-high-ghsa-FIXTURE.json   GHSA database_specific HIGH         axios
+  npm/OSV-2026-unknown-FIXTURE.json no severity: UNKNOWN                left-pad
+  npm/GHSA-with-drawn-FIXTURE.json  HIGH, withdrawn                     qs
+  npm/OSV-2020-old-FIXTURE.json     CRITICAL, modified 2020 (older than any watermark) underscore
+  npm/broken-FIXTURE.json           not JSON: counted as broken
+  PyPI/PYSEC-2026-1-FIXTURE.json    CVSS_V3 HIGH, name Foo_Bar (PEP 503: foo-bar)
+  crates.io/RUSTSEC-2026-0001-FIXTURE.json  affected database_specific.cvss HIGH  smallvec

@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/coderpunch/plumbline/internal/events"
 	"github.com/coderpunch/plumbline/internal/ingest/dashboard"
 	"github.com/coderpunch/plumbline/internal/ingest/pullreq"
 	"github.com/coderpunch/plumbline/internal/jobconfig"
+	"github.com/coderpunch/plumbline/internal/pkgindex"
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/report/aggregate"
 )
@@ -20,23 +23,25 @@ import (
 // ReportWriter implements Reporter: steps 5 to 9 of Spec 7.6 in the
 // transaction of step 4. Step 5 writes the pull_request rows, step 6 the
 // repo columns of the report and the repo_report row, step 7 the aggregate
-// of the organization. Step 8 is the seam of M5 (PackageIndexer); until
-// then the ingest writes no package index rows, and it writes no
-// event_outbox rows (step 9, Spec 7.9: the EventWriter of M5).
+// of the organization. Step 8 is the package index writer (PackageIndexer,
+// Options.Packages) and step 9 the event writer (Options.Events, Spec
+// 7.9); without them the ingest writes no package index rows and no
+// event_outbox rows.
 type ReportWriter struct {
 	jobs     *jobconfig.Builder // the pool value of the branch prefix; nil without a configuration
 	links    platform.LinkBuilder
 	log      *slog.Logger
 	packages PackageIndexer
+	events   *events.Outbox
 }
 
 // NewReporter returns the Reporter of steps 5 to 9 with the configuration
 // (Options.Config: the pools, the tenants and the repository rules of the
-// branch prefix rule 3), the link builder (Options.Links) and the M5 seam
-// of step 8 (Options.Packages) of o. The api role passes it as
-// Options.Reporter.
+// branch prefix rule 3), the link builder (Options.Links), the index
+// writer of step 8 (Options.Packages) and the event writer of step 9
+// (Options.Events) of o. The api role passes it as Options.Reporter.
 func NewReporter(o Options) (*ReportWriter, error) {
-	w := &ReportWriter{links: o.Links, log: o.Log, packages: o.Packages}
+	w := &ReportWriter{links: o.Links, log: o.Log, packages: o.Packages, events: o.Events}
 	if w.log == nil {
 		w.log = slog.Default()
 	}
@@ -134,28 +139,94 @@ func (w *ReportWriter) Report(ctx context.Context, tx pgx.Tx, in Input) error {
 	items := newItemCap()
 	brs, allBranches := branches(listOf(in.Report, "branches", warn), items, warn)
 
-	// Step 5 (skipped for a dry run, Spec 7.6).
+	// Step 5 (skipped for a dry run, Spec 7.6). It collects the pull
+	// request events of step 9.
+	var prEvents []prEvent
 	if !in.DryRun {
-		if err := w.pullRequests(ctx, tx, in, brs, allBranches, warn); err != nil {
+		if prEvents, err = w.pullRequests(ctx, tx, in, brs, allBranches, warn); err != nil {
 			return fmt.Errorf("step 5: %w", err)
 		}
 	}
 	// Step 6.
-	if err := w.repository(ctx, tx, in, m, brs, items, warn); err != nil {
+	base, err := w.repository(ctx, tx, in, m, brs, items, warn)
+	if err != nil {
 		return fmt.Errorf("step 6: %w", err)
 	}
 	// Step 7.
 	if err := aggregate.RecomputeOrg(ctx, tx, m.orgID); err != nil {
 		return fmt.Errorf("step 7: %w", err)
 	}
-	// Step 8 (M5).
+	// Step 8 (Spec 7.7 "Index writes").
 	if w.packages != nil {
-		if err := w.packages.Index(ctx, tx, in); err != nil {
+		idx := indexInput(in, m, base, brs, warn)
+		if err := w.packages.Index(ctx, tx, idx); err != nil {
 			return fmt.Errorf("step 8: %w", err)
+		}
+	}
+	// Step 9 (Spec 7.9 "Writers of the outbox": pr.created and pr.merged
+	// of the ingest, with the jobId of the job).
+	for _, e := range prEvents {
+		if err := w.events.WriteForRepo(ctx, tx, e.typ, in.RepoID, &in.JobID, e.data); err != nil {
+			return fmt.Errorf("step 9: %w", err)
 		}
 	}
 	return nil
 }
+
+// prEvent is one typed event of step 9 that step 5 collected.
+type prEvent struct {
+	typ  string
+	data any
+}
+
+// indexInput builds the input of the index writer (step 8) from the facts
+// of the attempt (meta), the base branch of step 6 ("" without one), the
+// checked report branches and the report packageFiles.
+func indexInput(in Input, m meta, base string, brs []branch, warn warnf) pkgindex.IndexInput {
+	idx := pkgindex.IndexInput{
+		RepoID:     in.RepoID,
+		JobID:      in.JobID,
+		Attempt:    in.Attempt,
+		Pool:       m.pool,
+		ExitCode:   m.exitCode,
+		CLIResult:  m.cliResult,
+		DryRun:     in.DryRun,
+		BaseBranch: base,
+		Branches:   make(map[string]pkgindex.BranchState, len(brs)),
+		Now:        time.Now().UTC(),
+	}
+	// A branch name that is absent or fails its check is "" (branches);
+	// the first branch of a name wins.
+	for _, b := range brs {
+		if b.name == "" {
+			continue
+		}
+		if _, dup := idx.Branches[b.name]; dup {
+			continue
+		}
+		st := pkgindex.BranchState{Result: b.result}
+		if b.prNo > 0 {
+			n := b.prNo
+			st.PRNumber = &n
+		}
+		idx.Branches[b.name] = st
+	}
+	// The writer maps the decoded report entry, which the ingest holds
+	// under its budget, without a copy of it (Spec 10.2.3, ADR-037).
+	if v, ok := in.Report.Get("packageFiles"); ok && v != nil {
+		if obj, isObj := v.(Object); isObj {
+			idx.PackageFiles = make([]pkgindex.ManagerFiles, 0, len(obj))
+			for _, mf := range obj {
+				idx.PackageFiles = append(idx.PackageFiles, pkgindex.ManagerFiles{Manager: mf.Key, Files: mf.Value})
+			}
+		} else {
+			warn("packageFiles of the report is not a JSON object; the package index is not written")
+		}
+	}
+	return idx
+}
+
+var _ pkgindex.Object = Object(nil)
 
 // listOf returns the member key of o as a list; another type is a warning
 // and gives nil.
@@ -184,13 +255,32 @@ func (w *ReportWriter) link(fullName string, n int64) string {
 // already-existed in this report. When the cap of the list elements left
 // out branches (allBranches false), the ignored flags stay: the names of
 // the other branches are not known (Spec 7.6 "Ingest steps").
+//
+// It returns the events of step 9 (Spec 7.9): pr.created for the first
+// insert of a row, pr.merged when the state of a row changed to merged,
+// with mergedAt = updated_in_db of the row (Spec 7.9 row layout). Without
+// an event writer it collects none.
 func (w *ReportWriter) pullRequests(ctx context.Context, tx pgx.Tx, in Input, brs []branch, allBranches bool,
-	warn warnf) error {
+	warn warnf) ([]prEvent, error) {
+	var evs []prEvent
+	add := func(typ string, data any) {
+		if w.events.Enabled() {
+			evs = append(evs, prEvent{typ, data})
+		}
+	}
 	for _, p := range cachePullRequests(in.Cache, warn) {
-		if _, err := pullreq.Upsert(ctx, tx, pullreq.Row{RepoID: in.RepoID, Number: p.number, Title: p.title,
-			Branch: p.branch, State: p.state, CreatedAt: p.created, Link: w.link(in.FullName, p.number),
-			UpdatedAt: p.updated}); err != nil {
-			return err
+		link := w.link(in.FullName, p.number)
+		c, err := pullreq.Upsert(ctx, tx, pullreq.Row{RepoID: in.RepoID, Number: p.number, Title: p.title,
+			Branch: p.branch, State: p.state, CreatedAt: p.created, Link: link, UpdatedAt: p.updated})
+		if err != nil {
+			return nil, err
+		}
+		if c.Inserted {
+			add(events.TypePRCreated, events.PRCreated{PRNumber: int(p.number), PRTitle: p.title, BranchName: p.branch, Link: link})
+		}
+		if c.MergedNow {
+			add(events.TypePRMerged, events.PRMerged{PRNumber: int(p.number), BranchName: p.branch, Link: link,
+				MergedAt: events.Timestamp(c.UpdatedInDB)})
 		}
 	}
 	byNumber := slices.Clone(brs)
@@ -207,16 +297,21 @@ func (w *ReportWriter) pullRequests(ctx context.Context, tx pgx.Tx, in Input, br
 			warn("a report branch with a pull request has no valid name or title; no row inserted")
 			continue
 		}
-		if err := pullreq.InsertOpen(ctx, tx, in.RepoID, b.prNo, b.title, b.name, w.link(in.FullName, b.prNo)); err != nil {
-			return err
+		link := w.link(in.FullName, b.prNo)
+		inserted, err := pullreq.InsertOpen(ctx, tx, in.RepoID, b.prNo, b.title, b.name, link)
+		if err != nil {
+			return nil, err
+		}
+		if inserted {
+			add(events.TypePRCreated, events.PRCreated{PRNumber: int(b.prNo), PRTitle: b.title, BranchName: b.name, Link: link})
 		}
 	}
 	if !allBranches {
 		warn(fmt.Sprintf("the report has more than %d branches; the other branches are ignored, "+
 			"the ignored flags of the pull requests stay", MaxReportItems))
-		return nil
+		return evs, nil
 	}
-	return pullreq.SetIgnored(ctx, tx, in.RepoID, existed)
+	return evs, pullreq.SetIgnored(ctx, tx, in.RepoID, existed)
 }
 
 // The stored values of the repository that a failed check keeps (Spec 7.6
@@ -270,13 +365,14 @@ type stored struct {
 // row (Spec 7.6 "Repository report"), with the value checks of Spec 7.6. A
 // value that fails its check keeps the stored value of the repository, or
 // becomes NULL (a nullable repo_report column), with a warning; it never
-// stops the transaction.
+// stops the transaction. It returns the base branch of the report ("" without
+// one), the input of step 8.
 func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m meta, brs []branch, items *itemCap,
-	warn warnf) error {
+	warn warnf) (string, error) {
 	var s stored
 	if err := tx.QueryRow(ctx, storedSQL, in.RepoID).Scan(&s.defaultBranch, &s.baseBranches, &s.prefix, &s.configFile,
 		&s.dashboardIssue, &s.packageFiles, &s.problems, &s.automerge); err != nil {
-		return fmt.Errorf("reading the repository: %w", err)
+		return "", fmt.Errorf("reading the repository: %w", err)
 	}
 	rep := in.Report
 
@@ -374,7 +470,7 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 
 	if _, err := tx.Exec(ctx, repoSQL, in.RepoID, defaultBranch, baseBranches, prefix, configFile, issue,
 		pkgNames, clearVulnerable); err != nil {
-		return fmt.Errorf("writing the repository: %w", err)
+		return "", fmt.Errorf("writing the repository: %w", err)
 	}
 
 	// repo_report.problems.
@@ -393,7 +489,7 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 		b, fits, err := MarshalLimit(list, MaxStoredJSONBytes)
 		switch {
 		case err != nil:
-			return err
+			return "", err
 		case !fits:
 			// Design choice: the limit of the JSON text is a check of the
 			// stored value only. The notes of the dashboard read the
@@ -424,7 +520,7 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 		}
 		b, fits, err := dashboard.MarshalLimit(d, MaxDashboardBytes)
 		if err != nil {
-			return err
+			return "", err
 		}
 		dashboardJSON = b
 		if !fits {
@@ -450,7 +546,7 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 		b, fits, err := MarshalLimit(v, MaxStoredJSONBytes)
 		switch {
 		case err != nil:
-			return err
+			return "", err
 		case !fits:
 			warn("libYearsWithStatus is above 4 MiB as JSON and fails its check; stored as NULL")
 		case !checkLibYears(v):
@@ -463,7 +559,7 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 	// repo_report.pr_summary: PostRunPullRequestSummary of the rows.
 	sum, err := pullreq.ReadSummary(ctx, tx, in.RepoID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	sumJSON, _ := json.Marshal(sum)
 
@@ -480,9 +576,9 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 
 	if _, err := tx.Exec(ctx, reportSQL, in.RepoID, in.JobID, m.cliStatus, m.cliResult, problemsJSON,
 		dashboardJSON, libyearsJSON, sumJSON, automerge); err != nil {
-		return fmt.Errorf("writing repo_report: %w", err)
+		return "", fmt.Errorf("writing repo_report: %w", err)
 	}
-	return nil
+	return base, nil
 }
 
 func dashboardBranches(brs []branch) []dashboard.Branch {

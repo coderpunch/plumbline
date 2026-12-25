@@ -290,8 +290,8 @@ func TestCHK09(t *testing.T) {
 		{"exec option in tenant", nil, tenant("      allowScripts: true\n"), "tenants[0].renovateConfig.allowScripts", "only the pool layer"},
 		{"exec option in force", nil, tenant("      force: {allowedCommands: [\"^x$\"]}\n"), "tenants[0].renovateConfig.force.allowedCommands", "only the pool layer"},
 		{"host rule token", tenant("      hostRules: [{matchHost: ghcr.io, enableHttp2: true}]\n"), tenant("      hostRules: [{matchHost: ghcr.io, token: x}]\n"), "tenants[0].renovateConfig.hostRules[0].token", "credentials come from the tenant files"},
-		{"remediate preset", newFixture(RoleController, minimalYAML+"schedulers: {remediate: {orgs: {o: {preset: {vulnerabilityAlerts: {labels: [security]}}}}}}\n"),
-			newFixture(RoleController, minimalYAML+"schedulers: {remediate: {orgs: {o: {preset: {exposeAllEnv: true}}}}}\n"), "schedulers.remediate.orgs.o.preset.exposeAllEnv", "only the pool layer"},
+		{"remediate preset", newFixture(RoleController, minimalYAML+"tenants: [{id: t, orgs: [o]}]\nschedulers: {remediate: {orgs: {o: {preset: {vulnerabilityAlerts: {labels: [security]}}}}}}\n"),
+			newFixture(RoleController, minimalYAML+"tenants: [{id: t, orgs: [o]}]\nschedulers: {remediate: {orgs: {o: {preset: {exposeAllEnv: true}}}}}\n"), "schedulers.remediate.orgs.o.preset.exposeAllEnv", "only the pool layer"},
 		{"rule layer", nil, newFixture(RoleController, minimalYAML+"repositoryRules: [{match: [a/b], renovateConfig: {customEnvVariables: {A: b}}}]\n"), "repositoryRules[0].renovateConfig.customEnvVariables", "only the pool layer"},
 		// CT-07 review of the CLI 45.3.2: processEnv is an exec option and
 		// inheritConfigTrusted is refused in every layer (Spec 5.4.5, Spec 9.5).
@@ -516,6 +516,7 @@ func TestCHK14(t *testing.T) {
 // TestCHK15: the event sinks.
 func TestCHK15(t *testing.T) {
 	kafka := "events:\n  sinks: [kafka]\n  kafka:\n    producerGlobalConfig:\n"
+	saslKeys := "      security.protocol: sasl_ssl\n      sasl.mechanisms: SCRAM-SHA-512\n      sasl.username: plumbline\n"
 	api := func(yaml string) *fixture {
 		return with(newFixture(RoleAPI, minimalYAML+yaml), func(f *fixture) {
 			f.files["/etc/plumbline/secrets/events/http-hmac"] = secret40
@@ -523,9 +524,9 @@ func TestCHK15(t *testing.T) {
 		})
 	}
 	runChk(t, "CHK-15", []chkCase{
-		{"broker list", api(kafka + "      bootstrap.servers: kafka:9092\n      sasl.password: file:///run/kafka/password\n"), api(kafka + "      client.id: plumbline\n"), "events.kafka.producerGlobalConfig", "metadata.broker.list or bootstrap.servers"},
+		{"broker list", api(kafka + "      bootstrap.servers: kafka:9092\n" + saslKeys + "      sasl.password: file:///run/kafka/password\n"), api(kafka + "      client.id: plumbline\n"), "events.kafka.producerGlobalConfig", "metadata.broker.list or bootstrap.servers"},
 		{"unknown key", nil, api(kafka + "      metadata.broker.list: k:9092\n      socket.timeout.ms: \"10\"\n"), "events.kafka.producerGlobalConfig.socket.timeout.ms", "not a mapped librdkafka key"},
-		{"password literal", nil, api(kafka + "      metadata.broker.list: k:9092\n      sasl.password: secret\n"), "events.kafka.producerGlobalConfig.sasl.password", "file://"},
+		{"password literal", nil, api(kafka + "      metadata.broker.list: k:9092\n" + saslKeys + "      sasl.password: secret\n"), "events.kafka.producerGlobalConfig.sasl.password", "file://"},
 		{"topic key", nil, api("events:\n  kafka:\n    topicConfig: {retention.ms: \"1\"}\n"), "events.kafka.topicConfig.retention.ms", "not a mapped"},
 		{"http url", api("events: {sinks: [http], http: {url: \"https://hooks.example.com/\"}}\n"), api("events: {sinks: [http]}\n"), "events.http.url", "needs a URL"},
 		{"http key length", nil, with(api("events: {sinks: [http], http: {url: \"https://hooks.example.com/\"}}\n"), func(f *fixture) {
@@ -900,8 +901,8 @@ func TestClientHTTPSKeyFromEnv(t *testing.T) {
 
 // TestChecksWarnings is UT-01 (Spec 13.2.5): each warning of Section 9.8
 // gives a warning and no stop: rateLimits.github.holdEnabled: true with
-// monitoringEnabled: false, remediate.enabled: true before M5, and a pool
-// queue that is not main, all or a declared queue. main, all and a declared queue give no warning.
+// monitoringEnabled: false, and a pool queue that is not main, all or a
+// declared queue. The five pre-M5 warnings are gone (TestNoPreM5Warnings). main, all and a declared queue give no warning.
 func TestChecksWarnings(t *testing.T) {
 	one := func(t *testing.T, f *fixture, path, text string) {
 		t.Helper()
@@ -931,27 +932,6 @@ func TestChecksWarnings(t *testing.T) {
 		if strings.Contains(msg, "the hold has no data") {
 			t.Errorf("warning %q says the whole hold has no data, but the secondary hold stays (Spec 6.7)", msg)
 		}
-	})
-	// Spec 9.8, Spec 4.11: the remediate scheduler comes in M5. Spec 5.16.2
-	// layer 5: the remediate presets still enter the configuration check and
-	// the checksum of each pool, so the warning must not say "no effect".
-	t.Run("remediate enabled before M5", func(t *testing.T) {
-		f := newFixture(RoleController, minimalYAML+"schedulers: {remediate: {enabled: true}}\n")
-		one(t, f, "schedulers.remediate.enabled", "milestone M5")
-		_, problems := f.load()
-		msg := Warnings(problems)[0].Message
-		for _, want := range []string{"no OSV scan and no remediate job", "configuration check", "checksum", "stops the dispatch"} {
-			if !strings.Contains(msg, want) {
-				t.Errorf("warning %q does not contain %q (Spec 9.8, Spec 5.16.2)", msg, want)
-			}
-		}
-		if strings.Contains(msg, "no effect") {
-			t.Errorf("warning %q says the key has no effect, but the presets enter the check (Spec 5.16.2)", msg)
-		}
-	})
-	t.Run("tenant remediate enabled before M5", func(t *testing.T) {
-		one(t, newFixture(RoleController, minimalYAML+"tenants:\n  - id: t1\n    orgs: [o1]\n    remediate: {enabled: true}\n"),
-			"tenants[0].remediate.enabled", "milestone M5")
 	})
 	t.Run("undeclared pool queue", func(t *testing.T) {
 		one(t, newFixture(RoleController, minimalYAML+poolYAML("    queues: [later]\n")),

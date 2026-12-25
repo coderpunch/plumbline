@@ -236,22 +236,63 @@ func TestResolverRunAndJobValues(t *testing.T) {
 	}
 }
 
-// TestPriority: Spec 4.6 effective priority with limits.jobPriorities, the
-// rule offset and the remediate boost.
+// TestPriority is UT-02 for FR-SUB-006 and Spec 4.6 (C-4; Design choice:
+// M5 Q-66): the effective priority with limits.jobPriorities, the rule
+// offset and the remediate boost of 5, which applies to a schedule-* reason
+// of a vulnerable repository while the remediate scheduler is on for the
+// tenant of the organization; never below 0.
 func TestPriority(t *testing.T) {
-	cfg := config.Defaults()
-	cfg.Limits.JobPriorities = map[string]int{"installed": 70}
-	if p := Priority(cfg, model.ReasonInstalled, 0, false); p != 70 {
-		t.Errorf("override: %d", p)
+	on, off := true, false
+	base := func() *config.Config {
+		cfg := config.Defaults()
+		cfg.Tenants = []config.Tenant{
+			{ID: "inherit", Orgs: []string{"acme"}},
+			{ID: "optout", Orgs: []string{"beta"}, Remediate: &config.TenantRemediate{Enabled: &off}},
+			{ID: "optin", Orgs: []string{"gamma"}, Remediate: &config.TenantRemediate{Enabled: &on}},
+		}
+		return cfg
 	}
-	if p := Priority(cfg, model.ReasonScheduleCold, -3, true); p != 7 {
-		t.Errorf("no boost while remediate is off: %d", p)
+	tests := []struct {
+		name       string
+		globalOn   bool
+		prios      map[string]int
+		reason     model.Reason
+		org        string
+		offset     int
+		vulnerable bool
+		want       int
+	}{
+		{"global on: boost", true, nil, model.ReasonScheduleCold, "acme", 0, true, 15},
+		{"global on, org compared without case", true, nil, model.ReasonScheduleHot, "ACME", 0, true, model.ReasonScheduleHot.BasePriority() + 5},
+		{"global on, tenant enabled false: no boost", true, nil, model.ReasonScheduleCold, "beta", 0, true, 10},
+		{"global off, tenant-only on: boost", false, nil, model.ReasonScheduleCold, "gamma", 0, true, 15},
+		{"global off, tenant without value: no boost", false, nil, model.ReasonScheduleCold, "acme", 0, true, 10},
+		{"org in no tenant: no boost", true, nil, model.ReasonScheduleCold, "stranger", 0, true, 10},
+		{"reason not schedule-*: no boost", true, nil, model.ReasonInstalled, "acme", 0, true, model.ReasonInstalled.BasePriority()},
+		{"vulnerable_at NULL: no boost", true, nil, model.ReasonScheduleCold, "acme", 0, false, 10},
+		{"limits.jobPriorities override", false, map[string]int{"installed": 70}, model.ReasonInstalled, "acme", 0, false, 70},
+		{"override with boost", true, map[string]int{"schedule-cold": 30}, model.ReasonScheduleCold, "acme", 0, true, 35},
+		{"offset without boost", false, nil, model.ReasonScheduleCold, "acme", -3, true, 7},
+		{"floor 0", true, nil, model.ReasonScheduleAll, "acme", -50, false, 0},
+		{"floor 0 with boost", true, nil, model.ReasonScheduleAll, "acme", -50, true, 0},
 	}
-	cfg.Schedulers.Remediate.Enabled = true
-	if p := Priority(cfg, model.ReasonScheduleCold, 0, true); p != 15 {
-		t.Errorf("boost: %d", p)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			cfg.Schedulers.Remediate.Enabled = tc.globalOn
+			cfg.Limits.JobPriorities = tc.prios
+			if p := Priority(cfg, tc.reason, tc.org, tc.offset, tc.vulnerable); p != tc.want {
+				t.Errorf("Priority = %d, want %d", p, tc.want)
+			}
+		})
 	}
-	if p := Priority(cfg, model.ReasonScheduleAll, -50, false); p != 0 {
-		t.Errorf("floor: %d", p)
+}
+
+// TestOrgOf: the organization of a full name.
+func TestOrgOf(t *testing.T) {
+	for in, want := range map[string]string{"acme/app": "acme", "acme": "acme", "": "", "a/b/c": "a"} {
+		if got := OrgOf(in); got != want {
+			t.Errorf("OrgOf(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

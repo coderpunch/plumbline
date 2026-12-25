@@ -31,8 +31,8 @@ var (
 	rbacCaches       = []string{"identity", "scope"}
 	graphqlEndpoints = []string{"system", "org", "repo"}
 	graphqlResults   = []string{"ok", "error", "rejected-depth", "rejected-cost"}
-	streamRaw        = "raw"
-	streamTyped      = "typed"
+	streamRaw        = StreamRaw
+	streamTyped      = StreamTyped
 
 	// Spec 10.4.5.
 	leaseController   = "controller" // leader.LeaseController; not imported, the package leader pulls in pgx
@@ -53,6 +53,23 @@ var (
 	// Spec 10.4.6.
 	purgeScopes = []string{"url", "host"}
 )
+
+// The values of the labels stream and sink of the event metrics (Spec
+// 10.4.4, Spec 7.9). The package events has the same names (a test checks
+// it); the package metrics does not import it, because events pulls in pgx.
+const (
+	StreamRaw   = "raw"
+	StreamTyped = "typed"
+	SinkLog     = "log"
+	SinkHTTP    = "http"
+	SinkKafka   = "kafka"
+)
+
+// RemediateScanResults are the values of the label result of
+// plumbline_remediate_scans_total (Spec 10.4.4). Design choice: M5 Q-79:
+// success, first-scan (every ecosystem of the run had its first scan, so
+// nothing could be enqueued) and failed (each failed attempt).
+var RemediateScanResults = []string{"success", "first-scan", "failed"}
 
 // taskActions are the values of the label action of plumbline_tasks_total
 // for one executor: the actions of model.TaskActions that the executor runs

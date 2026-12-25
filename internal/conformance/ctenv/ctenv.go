@@ -167,6 +167,7 @@ func (e *Env) Config(mode harness.Mode) *config.Config {
 	cfg.API.EnableJobs = true
 	cfg.API.EnableReporting = true
 	cfg.API.EnableExtension = true
+	cfg.API.BetaPackagesEnabled = true // Spec 7.1, Spec 7.7: the 5 package operations (M5)
 	cfg.API.EnablePrometheusMetrics = true
 	cfg.API.CompatMode = string(mode)
 	cfg.Secrets.APIServerSecret = config.NewSecret(Secret)

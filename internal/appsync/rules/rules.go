@@ -3,6 +3,7 @@ package rules
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/model"
@@ -257,12 +258,21 @@ type RuleScheduler struct {
 // Priority is the effective priority of Spec 4.6 for a job of reason:
 // the base of the reason table or limits.jobPriorities, plus the
 // priorityOffset of the repository rule, plus the remediate boost of 5 for
-// a schedule-* reason of a vulnerable repository while the remediate
-// scheduler is on; never below 0.
-func Priority(cfg *config.Config, reason model.Reason, offset int, vulnerable bool) int {
+// a schedule-* reason of a vulnerable repository (repo.vulnerable_at set)
+// while the remediate scheduler is on for the tenant of the organization
+// org (cfg.RemediateFor(org).Enabled; Design choice: M5 Q-66); never below
+// 0. A caller without a vulnerable flag passes vulnerable false.
+func Priority(cfg *config.Config, reason model.Reason, org string, offset int, vulnerable bool) int {
 	base := reason.BasePriority()
 	if v, ok := cfg.Limits.JobPriorities[string(reason)]; ok {
 		base = v
 	}
-	return model.EffectivePriority(reason, base, offset, vulnerable && cfg.Schedulers.Remediate.Enabled)
+	return model.EffectivePriority(reason, base, offset, vulnerable && cfg.RemediateFor(org).Enabled)
+}
+
+// OrgOf returns the organization of a repository full name <org>/<repo>:
+// the text before the first '/', or the whole name without one.
+func OrgOf(fullName string) string {
+	org, _, _ := strings.Cut(fullName, "/")
+	return org
 }

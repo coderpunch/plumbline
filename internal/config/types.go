@@ -173,12 +173,14 @@ type RemediateOrg struct {
 // TenantRemediate is `tenants[].remediate`: the keys of schedulers.remediate,
 // which win for the tenant (Spec 9.2, Spec 4.11.2). A nil field is not set.
 //
-// Design choice: the tenant form has no `orgs` key, because the organization
-// values already win over the tenant values (Spec 4.11.2).
+// Design choice: M5 Q-65. The tenant form has no `orgs` key, because the
+// organization values already win over the tenant values, and no `cron`
+// key, because one remediate-scan task serves all tenants (one scheduler
+// row). Both are unknown keys, so the load refuses them. The tenant spread
+// is the enqueue spread of the matches of the tenant.
 type TenantRemediate struct {
 	Enabled     *bool          `yaml:"enabled"`
 	MinSeverity string         `yaml:"minSeverity" enum:"LOW|MODERATE|HIGH|CRITICAL" optional:"true"`
-	Cron        Cron           `yaml:"cron" optional:"true"`
 	Spread      *time.Duration `yaml:"spread" min:"0s"`
 	Preset      RenovateConfig `yaml:"preset"`
 }
@@ -641,7 +643,7 @@ type UIGitHub struct {
 
 // Events is the section `events` (Spec 9.2, Spec 7.9).
 type Events struct {
-	Sinks     []string    `yaml:"sinks" env:"PLUMBLINE_EVENTS_SINKS" enum:"log|http|kafka"`
+	Sinks     []string    `yaml:"sinks" env:"PLUMBLINE_EVENTS_SINKS" enum:"log|http|kafka" enumcheck:"CHK-15"`
 	RawStream bool        `yaml:"rawStream"`
 	Typed     bool        `yaml:"typed"`
 	HTTP      EventsHTTP  `yaml:"http"`

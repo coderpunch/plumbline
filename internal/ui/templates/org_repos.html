@@ -1,7 +1,8 @@
 {{define "main"}}<h1>{{with .Data.Avatar.URL}}<img class="avatar" src="{{.}}" alt="" data-testid="avatar">{{else}}<span class="initials" data-testid="initials">{{.Data.Avatar.Initials}}</span>{{end}} {{.Data.Org}}</h1>
 <p class="pager" data-testid="org-links">{{with .Data.OrgLink}}<a href="{{.}}" rel="noreferrer" data-testid="platform-link">Open on the platform</a>{{end}}
 {{if .Data.OrgWrite}}<a href="{{.Data.Path}}/-/report" data-testid="org-report-link">Organization report</a>
-<a href="{{.Data.Path}}/-/libyears" data-testid="org-libyears-link">LibYears</a>{{end}}</p>
+<a href="{{.Data.Path}}/-/libyears" data-testid="org-libyears-link">LibYears</a>
+<a href="{{.Data.Path}}/-/packages" data-testid="org-packages-link">Packages</a>{{end}}</p>
 <p class="pager" data-testid="repo-status-filter">Status:
 {{range .Data.Statuses}}<a href="{{.Href}}" data-testid="repo-status-{{.Label}}"{{if .Active}} aria-current="true"{{end}}>{{.Label}}</a>
 {{end}}</p>

@@ -24,6 +24,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/coderpunch/plumbline/internal/events"
 	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/queue"
@@ -120,7 +121,11 @@ type Options struct {
 	// Links builds pull_request.link for the pull request writes of the bot
 	// webhooks (Spec 7.6 "Pull requests", Spec 4.1.2); nil writes no pull
 	// request row (the M2 behaviour).
-	Links  platform.LinkBuilder
+	Links platform.LinkBuilder
+	// Outbox writes the typed events of the inbox mapping (pr.created,
+	// pr.merged, org.installed, org.uninstalled, job.queued; Spec 7.9) in
+	// the transaction of the row. nil writes none.
+	Outbox *events.Outbox
 	Timing Timing
 	Log    *slog.Logger
 }
@@ -478,9 +483,8 @@ func (w *Worker) apply(ctx context.Context, tx pgx.Tx, r row, ev platform.Event,
 		return true, "", nil
 
 	case platform.ActionRemediateScan:
-		// Spec 13.4.3 / M5 seam: SettingsFrom keeps RemediateEnabled false in
-		// M1, so the map gives this action only from M5, when the api has the
-		// remediate-scan handler.
+		// Spec 4.5.4 row 43: the map gives this action only when the
+		// remediate scheduler is on for a tenant (SettingsFrom).
 		n, _ := tasks.Fixed(model.TaskRemediateScan, model.TaskReasonWebhook) // Spec 4.10.2
 		if _, _, err := w.o.Tasks.Add(ctx, tx, n); err != nil {
 			return false, "", fmt.Errorf("remediate-scan task: %w", err)

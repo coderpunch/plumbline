@@ -400,6 +400,13 @@ func SecretPaths(cfg *config.Config, role config.Role) []string {
 	add(!s.S3SecretAccessKey.IsZero(), cfg.LogStore.S3.SecretAccessKeyFile)
 	add(!s.EventsHTTPHMACSecret.IsZero(), cfg.Events.HTTP.HMACSecretFile)
 	add(!s.GitHubComToken.IsZero(), cfg.GitHub.GitHubComTokenFile)
+	// Spec 7.9, Spec 9.3 "Kafka files": the api role read the file:// values
+	// and the ssl.*.location files of the two Kafka maps (M5 CFG-3).
+	if role == config.RoleAPI && s.Kafka.Global != nil {
+		for _, p := range cfg.Events.Kafka.KafkaFilePaths() {
+			add(true, p)
+		}
+	}
 	if role == config.RoleController {
 		for _, t := range cfg.Tenants {
 			for _, f := range []config.Path{t.HostRulesFile, t.RenovateSecretsFile, t.PrivateKeyFile, t.NpmrcFile, t.JobEnvFile} {

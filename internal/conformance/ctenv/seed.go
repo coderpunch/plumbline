@@ -2,6 +2,7 @@ package ctenv
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/logstore/logstoretest"
 	"github.com/coderpunch/plumbline/internal/report/aggregate"
+	"github.com/coderpunch/plumbline/internal/tasks"
 )
 
 // Seed holds the objects of Spec 7.11 step 2 that the cases name.
@@ -33,7 +35,20 @@ type Seed struct {
 	// OrgNoSnapshot is an installed organization without a rate-limit
 	// snapshot (the 204 of getOrgRateLimitSnapshot).
 	OrgNoSnapshot string
+	// PackageRepos are the enabled repositories of enabled organizations
+	// with a usage of PackageDatasource/PackageName (Spec 7.7; M5 plan
+	// M5API-06); the first has two base branches.
+	PackageRepos []string
+	// PackageFanoutTask is the ID of the seeded external package-fanout
+	// task of coderpunch (Spec 4.10.4, Spec 7.7).
+	PackageFanoutTask string
 }
+
+// The package of the package index seed (Spec 7.7).
+const (
+	PackageDatasource = "npm"
+	PackageName       = "lodash"
+)
 
 // PagePlus is more than one page of 100 (Spec 7.3.2, OA:L332-L337, L351).
 const PagePlus = 104
@@ -60,8 +75,8 @@ const (
 // queues that are locked, assigned and declared (the declared objects
 // through the reconcile of Spec 9.6); reports, LibYears, dashboards and
 // pull requests, and the organization aggregates of Spec 7.6; rate-limit
-// snapshots; pool rows; more than one page of audit rows. Until M5 it has no
-// package usages.
+// snapshots; pool rows; more than one page of audit rows; the package
+// index rows of Spec 7.7 and an external package-fanout task (M5, seedPackages).
 func (e *Env) seed(t *testing.T, cfg *config.Config) {
 	t.Helper()
 	statuses := []string{"new", "activated", "disabled", "onboarded", "onboarding", "unknown", "failed",
@@ -235,6 +250,8 @@ SELECT now() - make_interval(secs => $1::int + 1 - g), CASE WHEN g % 2 = 0 THEN 
        CASE WHEN g % 10 = 1 THEN '{"code":"internal"}'::jsonb ELSE '{}'::jsonb END
   FROM generate_series(1, $1::int) g`, PagePlus)
 
+	e.seedPackages(t)
+
 	// The organization aggregates with the query of Spec 7.6.
 	ids, err := aggregate.OrgIDs(context.Background(), e.Admin)
 	if err != nil {
@@ -244,6 +261,77 @@ SELECT now() - make_interval(secs => $1::int + 1 - g), CASE WHEN g % 2 = 0 THEN 
 		if err := aggregate.RecomputeOrg(context.Background(), e.Admin, id); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// seedPackages writes the package index rows of Spec 7.7 (Spec 3.2
+// package_usage, package_update_target; M5 plan M5API-06): lodash in two
+// coderpunch repositories, one of them with two base branches; usages with
+// the registry __unknown__ and with a registry URL; a deprecated, an
+// abandoned and a replacement usage;
+// update targets with and without a pull request number; one lodash usage
+// each in a disabled repository, a repository of a disabled organization
+// and a removed repository, which the queries leave out. Then one external
+// package-fanout task of coderpunch (Spec 4.10.4: payload repoIds and
+// requestedBy, repositories empty).
+func (e *Env) seedPackages(t *testing.T) {
+	t.Helper()
+	usage := func(repo, base, file, manager, name, datasource, registry string, extra string) int64 {
+		t.Helper()
+		var id int64
+		if err := e.Admin.QueryRow(context.Background(), `INSERT INTO plumbline.package_usage
+       (repo_id, job_id, base_branch, package_file, manager, dep_type, dep_name, package_name, datasource, registry_url,
+        current_value, locked_version, source_url, indexed_at)
+SELECT r.id, gen_random_uuid(), $2, $3, $4, 'dependencies', $5, $5, $6, $7, '^4.17.20', '4.17.20',
+       'https://github.com/lodash/lodash', now() - interval '1 hour'
+  FROM plumbline.repo r WHERE r.full_name = $1
+RETURNING id`, repo, base, file, manager, name, datasource, registry).Scan(&id); err != nil {
+			t.Fatalf("package usage %s %s: %v", repo, name, err)
+		}
+		if extra != "" {
+			e.Exec(t, `UPDATE plumbline.package_usage SET `+extra+` WHERE id = $1`, id)
+		}
+		return id
+	}
+	target := func(usageID int64, ordinal int, updateType, branch, state string, pr *int) {
+		t.Helper()
+		e.Exec(t, `INSERT INTO plumbline.package_update_target
+       (usage_id, ordinal, update_type, to_version, to_value, branch_name, pr_number, branch_state, indexed_at)
+VALUES ($1, $2, $3, '4.17.21', '^4.17.21', $4, $5, $6, now() - interval '1 hour')`, usageID, ordinal, updateType, branch, pr, state)
+	}
+	pr := 12
+	first, second := e.Seed.Reported, "coderpunch/status-activated"
+	e.Seed.PackageRepos = []string{first, second}
+	const unknown = "__unknown__"
+	main := usage(first, "main", "package.json", "npm", PackageName, PackageDatasource, unknown, "")
+	target(main, 0, "patch", "renovate/lodash-4.x", "pr-edited", &pr)
+	target(main, 1, "major", "renovate/major-lodash", "pending", nil)
+	usage(first, "develop", "package.json", "npm", PackageName, PackageDatasource, unknown, "")
+	usage(second, "main", "web/package.json", "npm", PackageName, PackageDatasource, "https://registry.npmjs.org", "")
+	usage(first, "main", "package.json", "npm", "request", PackageDatasource, unknown,
+		"deprecated = true, deprecation_message = 'request has been deprecated'")
+	usage(second, "main", "web/package.json", "npm", "left-pad", PackageDatasource, unknown, "abandoned = true")
+	usage(first, "main", "package.json", "npm", "node-sass", PackageDatasource, unknown, "replacement_name = 'sass'")
+	usage(second, "main", "Dockerfile", "dockerfile", "nginx", "docker", unknown, "")
+	// Left out by the filter of the queries (Spec 7.7 "Filter semantics").
+	for _, repo := range []string{"coderpunch/archived", "disabled-org/repo", "gone/repo"} {
+		usage(repo, "main", "package.json", "npm", PackageName, PackageDatasource, unknown, "")
+	}
+
+	orgID := e.Int(t, `SELECT id FROM plumbline.org WHERE name = 'coderpunch'`)
+	var repoIDs []int64
+	for _, r := range e.Seed.PackageRepos {
+		repoIDs = append(repoIDs, e.Int(t, `SELECT id FROM plumbline.repo WHERE full_name = $1`, r))
+	}
+	payload, err := json.Marshal(tasks.PackageFanoutPayload{RepoIDs: repoIDs, RequestedBy: "server-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Admin.QueryRow(context.Background(), `INSERT INTO plumbline.task
+       (executor, type, action, reason, priority, org_id, payload, dedup_key)
+VALUES ('api', 'external', 'package-fanout', 'api-request', 40, $1, $2::jsonb, $3)
+RETURNING id`, orgID, string(payload), tasks.PackageFanoutKey("ct-seed-request")).Scan(&e.Seed.PackageFanoutTask); err != nil {
+		t.Fatal(err)
 	}
 }
 

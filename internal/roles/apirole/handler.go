@@ -14,8 +14,11 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/apikey"
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/events"
 	"github.com/coderpunch/plumbline/internal/livelog"
 	"github.com/coderpunch/plumbline/internal/logstore"
+	"github.com/coderpunch/plumbline/internal/metrics"
+	"github.com/coderpunch/plumbline/internal/pkgindex"
 	"github.com/coderpunch/plumbline/internal/queue"
 	"github.com/coderpunch/plumbline/internal/rbac"
 	"github.com/coderpunch/plumbline/internal/restapi"
@@ -65,7 +68,14 @@ type APIOptions struct {
 	// LiveLog is the live log Streamer of the replica (Spec 7.4); nil: a
 	// new Streamer on Pool. The REST stream and the UI stream share it, so
 	// the cap of Spec 10.2.3 counts both.
-	LiveLog  *livelog.Streamer
+	LiveLog *livelog.Streamer
+	// Outbox writes the typed events of the worker queue operations and of
+	// the job queue (Spec 7.9); nil: events.NewOutbox of the configuration.
+	// The role passes its one Outbox.
+	Outbox *events.Outbox
+	// Packages is the package index store of the package operations and the
+	// Packages screen (Spec 7.7, Spec 8.6); nil: pkgindex.New().
+	Packages pkgindex.Store
 	Log      *slog.Logger
 	Version  string
 	Revision string
@@ -92,7 +102,11 @@ type API struct {
 	// UIAuth is the UI authentication (Spec 8.5); nil without a sign-in
 	// mode.
 	UIAuth *uiauth.Service
-	warm   []func(context.Context)
+	// Packages is the package index store and Outbox the event writer of
+	// the handler; the task runner and the remediate scan use the same.
+	Packages pkgindex.Store
+	Outbox   *events.Outbox
+	warm     []func(context.Context)
 }
 
 // WarmUI starts the background discovery of the issuers of the modes oidc
@@ -185,16 +199,34 @@ func BuildAPI(o APIOptions) (*API, error) {
 		live = livelog.New(livelog.Options{DB: o.Pool, Now: now, Log: log.With("component", "livelog")})
 	}
 	chain := &auth.Chain{Secret: secret, Keys: keys, Platform: gh, RBAC: cfg.RBAC}
+	outbox := o.Outbox
+	if outbox == nil {
+		outbox = events.NewOutbox(cfg.Events)
+	}
+	packages := o.Packages
+	if packages == nil {
+		packages = pkgindex.New()
+	}
+	var am *metrics.API
+	if o.Metrics != nil {
+		am = o.Metrics.API
+	}
+	gql, err := packageEngine(cfg, o.Pool, packages, am, log)
+	if err != nil {
+		return nil, err
+	}
 	ropts := restapi.Options{
-		Pool: o.Pool, Queue: queue.New(o.Pool, nil), Tasks: queue.NewTasks(o.Pool, nil), Logs: reader, Config: cfg,
+		Pool: o.Pool, Queue: queue.New(o.Pool, nil).WithOutbox(outbox), Tasks: queue.NewTasks(o.Pool, nil), Logs: reader, Config: cfg,
 		Metrics: o.Metrics, Log: log.With("component", "restapi"), Version: o.Version, Revision: o.Revision,
 		BootTime: o.BootTime, Depot: o.Depot, KnownDomains: o.KnownDomains,
 		Authenticator: chain, Authorizer: authz, Keys: keys, LiveLog: live,
+		Packages: packages, PackageGraphQL: gql, Outbox: outbox,
 		// Design choice: no Now. The handler uses its clock for the auth
 		// deadline and the write deadline of the connection, both wall time.
 	}
 	rest := restapi.NewHandler(ropts)
-	a := &API{Stores: stores, Reader: reader, Keys: keys, GitHub: gh, Service: rest.Service(), LiveLog: live}
+	a := &API{Stores: stores, Reader: reader, Keys: keys, GitHub: gh, Service: rest.Service(), LiveLog: live,
+		Packages: packages, Outbox: outbox}
 	u, err := buildUI(uiParts{o: o, log: log, now: now, client: client, gh: gh, authz: authz, rest: rest,
 		reader: reader, live: live})
 	if err != nil {

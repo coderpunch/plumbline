@@ -275,7 +275,7 @@ Rules for the columns:
 | `sync.request` | `requestAppSync` | `NULL` | — |
 | `jobs.purge` | The purge task, in the transaction that deletes the entries. The `actor` is the `requestedBy` of the task payload. The `actor_kind` follows from the form of the actor in the caller table: `server-secret`, `api-key` for `api-key:<id>`, `github` for `github:<user id>`, else `system`. The payload holds only `requestedBy`, so that a plumbline-api replica of the release before can run the task (Section 3.7.5, Section 10.7.2). The API writes only `denied` and `failed` rows. A request that the API merges with a waiting task has no own row. The task writes a `failed` row only at its final failure. (Design decision.) | `NULL` | `deleted`, the number of entries |
 | `job.enqueue` | `enqueueRepoJob` (System API) | `repo:<org>/<repo>` | `jobId`, `enqueueResult` |
-| `package-jobs.enqueue` | `enqueueSystemPackageJobs` | `package:<datasource>/<packageName>` | `repositories`, the number of repositories |
+| `package-jobs.enqueue` | `enqueueSystemPackageJobs`, in the transaction of the task insert, also for 0 matches; the System scope action of the Packages screen (`POST /ui/packages/jobs`). The organization trigger (REST or UI) writes no row. A `denied` row has the decoded target, or `NULL` for a path that does not decode. (Design decision, ADR-039.) | `package:<datasource>/<packageName>` | `repositories`, the number of repositories |
 | `depot.purge` | `POST /plumbline/v1/depot/purge`; the Rate limits and depot screen | `depot-http:<host>` | `url` without its query, or `host`; `deleted` |
 | `depot.kv-purge` | `POST /plumbline/v1/depot/kv/purge` | `depot-kv:<domainId>` | `taskId` |
 | `repo-cache.rollback`, `repo-cache.delete` | The two repository cache operations of Section 7.4 | `repo:<org>/<repo>` | `deletedGeneration`, or `deleted` |
@@ -312,7 +312,7 @@ Rules for the columns:
 - For `queue.create` and `job.enqueue` the target is in the request body. For a denied row, Plumbline reads the body after the authorization refused the request, up to the body limit of Section 7.1. A body above the limit, or one that does not decode, gives the target NULL. (Design decision.)
 - The reconcile of Section 9.6 writes a row only for an object that it changes.
 
-Sources: ADR-011; ADR-012; ADR-032; ADR-036; ADR-037, ADR-038; P2 §7.4; P3 §7.6; design.md Part B, C.2 (E-04); TM-12 ([Section 11.5](11-security.md)); Section 3.2; Section 7.3; Section 7.4; Section 9.6.
+Sources: ADR-011; ADR-012; ADR-032; ADR-036; ADR-037, ADR-038; ADR-039; P2 §7.4; P3 §7.6; design.md Part B, C.2 (E-04); TM-12 ([Section 11.5](11-security.md)); Section 3.2; Section 7.3; Section 7.4; Section 9.6.
 
 ## 8.4 RBAC model
 
@@ -681,7 +681,7 @@ All screens show only what the principal can access (EE-191). The server checks 
 | Pull requests | `/ui/repos/{orgRepo}/-/pulls` | Pull request report | — | EE-145, EE-153 |
 | LibYears | `/ui/repos/{orgRepo}/-/libyears`, `/ui/orgs/{org}/-/libyears` | Repository and organization LibYears | — | EE-138, EE-141 |
 | Organization report | `/ui/orgs/{org}/-/report` | Status counts and pull request counts (`org:write`) | — | EE-144, EE-151 |
-| Packages (M5) | `/ui/packages` | `searchPackages` and `searchUsages` | Run for the repositories that use a package (System, or `org:write` for one organization) | EE-158, EE-159, EE-165 |
+| Packages | `/ui/packages` (all organizations, System), `/ui/orgs/{org}/-/packages` (one organization, `org:write`) | `searchPackages` and `searchUsages` | Run for the repositories that use a package (System on `/ui/packages`; `org:write` on the organization path) | EE-158, EE-159, EE-165 |
 | Queues and pools | `/ui/admin/queues` | Worker queues, counts, assignments, pools, caps, the `declared` flag, the configuration check state of each pool ([Section 5.16](05-execution.md)) | Queue create, change and delete; queue assignment and clear (System; not for declared objects, [Section 9.6](09-configuration.md)) | EE-050 to EE-054, EE-123 to EE-130 |
 | Rate limits and depot | `/ui/admin/limits` | GitHub snapshots and dispatch holds; depot hit ratios | Depot `purge` (System) | EE-139, EE-140 |
 | API keys | `/ui/admin/api-keys` | Keys without secrets | Create (shows the key one time), revoke (System) | — |
@@ -690,7 +690,7 @@ All screens show only what the principal can access (EE-191). The server checks 
 | Account | `/ui/account` | Subject, role, groups, GitHub account link | Link, unlink, sign out | — |
 | About | `/ui/about` | Plumbline version, CLI version and job image digest of each pool, license notices (MIT; AGPL-3.0 of the CLI, ADR-018), CLI documentation links | — | EE-190 |
 
-The Packages, Queues, Rate limits, API keys, Sessions and Audit screens need the `system` grant, except the per-organization rows that the grant column names.
+The Queues, Rate limits, API keys, Sessions and Audit screens need the `system` grant, except the per-organization rows that the grant column names. The Packages screen needs the `system` grant on `/ui/packages` and `org:write` on `/ui/orgs/{org}/-/packages`.
 
 These rules apply to the screens (design decision, ADR-038):
 
@@ -716,6 +716,9 @@ The actions use these paths. Each action is a `POST` with the CSRF token (Sectio
 | API key create, revoke | `POST /ui/admin/api-keys`, `POST /ui/admin/api-keys/{id}/revoke` |
 | Session delete | `POST /ui/admin/sessions/{handle}/delete`. The handle is the base64url form of `id_hash`, never the cookie value. |
 | Sign-out, unlink | `POST /ui/sign-out`, `POST /ui/account/unlink` (Section 8.5) |
+| Packages run | `POST /ui/packages/jobs` (System) and `POST /ui/orgs/{org}/-/packages/jobs` (`org:write`). The form fields are `datasource`, `packageName` and the optional `registryUrl`, `currentValue`, `currentDigest` and `lockedVersion`. The form has no organization field: the path fixes the scope. An empty optional field is no filter (the REST trigger keeps an exact empty string). The result values are `result=queued&matched=<n>` (an integer), `result=none` (no match) and the fixed error value `result=invalid` (a refused value). The query of the usage view of the screen is `datasource`, `packageName` and `registryUrl`. (Design decision, ADR-039.) |
+
+The Packages screen calls the service layer of the package operations of [Section 7.7](07-api-reporting-events.md), so it ignores the API switches, as each screen does (ADR-038). The navigation shows the Packages entry for the `system` grant. A user with `org:write` gets a link to `/ui/orgs/{org}/-/packages` from the Repositories screen `/ui/orgs/{org}`. (Design decision, ADR-039.)
 
 ### Settings (EE-192)
 
@@ -785,7 +788,7 @@ Active job:
 - Plumbline does not embed the CLI documentation. The documentation is in the AGPL-3.0 repository (ADR-018). Thus, EE-190 is partial.
 - The release tags of the CLI are the plain version, for example `45.3.2`, without a `v` prefix. Only tags up to `v11.35.4` have the prefix. The URL `https://github.com/renovatebot/renovate/tree/45.3.2/docs/usage` answers `200`, and the `v45.3.2` form answers `404` (`git ls-remote --tags` and `curl`, 2026-11-28). Thus `{version}` is the value of the label `plumbline.h3x.cat/renovate-version` of the job image ([Section 5.3](05-execution.md)). Plumbline reads it from `pool_state.renovate_version` and escapes it as one path segment before it puts it into the template. The start check CHK-12 refuses a template that does not start with `https://` or has no `{version}` ([Section 9.8](09-configuration.md)). (Design decision, ADR-038.)
 
-Sources: ADR-038; ADR-012; ADR-014; ADR-018; ADR-023; ADR-025; ADR-034; r1 EE-045, EE-047, EE-132, EE-178 to EE-193, U-27, U-45; r4 §2.9; P1 §7.7; P2 §7.9, §7.10; P3 §7.7; renovate-ce-ee/docs/web-ui.md:L1-L191; Renovate spec Section 7.9; `git ls-remote --tags https://github.com/renovatebot/renovate` (2026-11-28).
+Sources: ADR-038; ADR-012; ADR-014; ADR-018; ADR-023; ADR-025; ADR-034; ADR-039; r1 EE-045, EE-047, EE-132, EE-178 to EE-193, U-27, U-45; r4 §2.9; P1 §7.7; P2 §7.9, §7.10; P3 §7.7; renovate-ce-ee/docs/web-ui.md:L1-L191; Renovate spec Section 7.9; `git ls-remote --tags https://github.com/renovatebot/renovate` (2026-11-28).
 
 ## 8.7 UI security: CSP, CSRF and cookies
 

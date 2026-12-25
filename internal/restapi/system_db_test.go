@@ -163,6 +163,12 @@ func TestBodyLimitAllRoutes(t *testing.T) {
 		{opListAudit, "GET", "/plumbline/v1/audit", true},
 		// The M4 route (Spec 7.4 streamJobLog).
 		{opStreamJobLog, "GET", "/plumbline/v1/jobs/" + run.ID.String() + "/log/stream", true},
+		// The M5 package routes (Spec 7.3.1 rows 5, 6, 23 to 25; Spec 7.7).
+		{"systemPackagesGraphql", "POST", "/system/v1beta1/packages/graphql", false},
+		{"enqueueSystemPackageJobs", "POST", "/system/v1beta1/packages/npm/lodash/jobs", false},
+		{"orgPackagesGraphql", "POST", "/api/v1beta1/orgs/coderpunch/-/packages/graphql", false},
+		{"repoPackagesGraphql", "POST", "/api/v1beta1/repos/coderpunch/pending/-/packages/graphql", false},
+		{"enqueueOrgPackageJobs", "POST", "/api/v1beta1/orgs/coderpunch/-/packages/npm/lodash/jobs", false},
 	}
 	covered := map[string]bool{}
 	for _, tc := range cases {

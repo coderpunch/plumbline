@@ -159,7 +159,7 @@ var SystemOperations = []string{"requestAppSync", "purgeFailedJobs", "enqueueRep
 	"assignRepoQueue", "clearRepoQueue"}
 
 // PackageOperations are the 5 package operations of M5 (rows 5, 6, 23, 24
-// and 25 of Spec 7.3.1). Until M5 they have no route (Spec 7.11 step 3).
+// and 25 of Spec 7.3.1; Spec 7.11 step 3).
 var PackageOperations = []string{"systemPackagesGraphql", "enqueueSystemPackageJobs", "orgPackagesGraphql",
 	"repoPackagesGraphql", "enqueueOrgPackageJobs"}
 
@@ -572,14 +572,16 @@ func (h *Harness) Check(t Reporter, op *openapi.Operation, rq Request, r *http.R
 		return
 	}
 	want := map[string]string{"application/json": "application/json; charset=utf-8", "text/plain": "text/plain; charset=utf-8",
-		"text/event-stream": "text/event-stream"}[mt]
+		"text/event-stream": "text/event-stream",
+		// Spec 7.2 header table, Spec 7.7 (Design choice: M5 Q-30).
+		MediaTypeGraphQLResponse: MediaTypeGraphQLResponse + "; charset=utf-8"}[mt]
 	if want != "" && ct != want && !strings.HasPrefix(ct, "text/plain; version=") {
 		t.Errorf("%s %s: Content-Type %q, want %q (Spec 7.2)", RuleContentType, name, ct, want)
 	}
 	schema, _ := resp.Schema(mt)
 	var res openapi.Result
 	switch {
-	case mt == "application/json":
+	case IsJSONMediaType(mt):
 		res = h.P.Doc.ValidateJSON(schema, w.Body.Bytes())
 	case schema != nil:
 		res = h.P.Doc.Validate(schema, w.Body.String())
@@ -605,6 +607,18 @@ func (h *Harness) Check(t Reporter, op *openapi.Operation, rq Request, r *http.R
 	if isErr {
 		h.checkErrorBody(t, name, rq, mode, w.Code, eb)
 	}
+}
+
+// MediaTypeGraphQLResponse is the GraphQL response media type of OA
+// (OA:L2119-L2141, Spec 7.7).
+const MediaTypeGraphQLResponse = "application/graphql-response+json"
+
+// IsJSONMediaType reports whether the body of the media type mt is JSON:
+// application/json and each structured syntax suffix +json (RFC 6839), for
+// example application/graphql-response+json. The harness validates such a
+// body as JSON against the schema of the file (M5 plan Section 2.12).
+func IsJSONMediaType(mt string) bool {
+	return mt == "application/json" || (strings.HasPrefix(mt, "application/") && strings.HasSuffix(mt, "+json"))
 }
 
 // codedRow reports whether a row of Spec 7.11 of the kind

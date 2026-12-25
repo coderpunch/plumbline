@@ -35,6 +35,24 @@ const (
 "activeJobs":[],"configCheck":{"state":"pending","configChecksum":"","message":null,"finishedAt":null}}`
 )
 
+// gqlOK is a GraphqlResponse of a search (OA:L2243-L2262), gqlCT its
+// media type (Spec 7.2 header table).
+const gqlOK = `{"data":{"searchPackages":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}`
+
+var gqlCT = map[string]string{"Content-Type": "application/graphql-response+json; charset=utf-8"}
+
+// Spec 7.7, M5 plan Section 2.12: the media types whose body the harness
+// validates as JSON.
+func TestIsJSONMediaType(t *testing.T) {
+	for mt, want := range map[string]bool{"application/json": true, "application/graphql-response+json": true,
+		"application/problem+json": true, "text/plain": false, "text/event-stream": false, "application/jsonx": false,
+		"text/x+json": false} {
+		if IsJSONMediaType(mt) != want {
+			t.Errorf("%s: %v", mt, !want)
+		}
+	}
+}
+
 func conflict(reason, code string) string {
 	return `{"reason":"` + reason + `","message":"m","url":"u","plumblineCode":"` + code + `"}`
 }
@@ -188,6 +206,24 @@ func TestHarnessFindsMismatches(t *testing.T) {
 			body: conflict("queue-exists", "queue-exists"), headers: ee, want: RuleErrorBody},
 		{name: "R11 extension 409 is strict in ee", op: "cancelJob", target: "/plumbline/v1/jobs/x/cancel", ext: true,
 			mode: ModeEE, status: 409, body: conflict("Conflict", "job-finished"), want: RuleErrorBody},
+		// R8 to R10 for the GraphQL media type application/graphql-response+json
+		// (Spec 7.7; Design choice: M5 Q-30; M5 plan Section 2.12): the
+		// body is validated as JSON against GraphqlResponse.
+		{name: "R8 graphql media type", op: "systemPackagesGraphql", target: "/system/v1beta1/packages/graphql", status: 200,
+			body: gqlOK, headers: gqlCT},
+		{name: "R8 graphql legacy json", op: "systemPackagesGraphql", target: "/system/v1beta1/packages/graphql", status: 200,
+			body: gqlOK},
+		{name: "R8 graphql charset", op: "systemPackagesGraphql", target: "/system/v1beta1/packages/graphql", status: 200,
+			body: gqlOK, headers: map[string]string{"Content-Type": "application/graphql-response+json"}, want: RuleContentType},
+		{name: "R9 graphql schema", op: "systemPackagesGraphql", target: "/system/v1beta1/packages/graphql", status: 200,
+			body: `{"errors":[]}`, headers: gqlCT, want: RuleBody},
+		{name: "R9 graphql not JSON", op: "systemPackagesGraphql", target: "/system/v1beta1/packages/graphql", status: 200,
+			body: `{"data":`, headers: gqlCT, want: RuleBody},
+		{name: "R10 graphql member outside the closed schema", op: "systemPackagesGraphql",
+			target: "/system/v1beta1/packages/graphql", status: 200, body: `{"data":{},"plumblineCode":"x"}`, headers: gqlCT,
+			want: RuleBody},
+		{name: "R8 graphql 400", op: "orgPackagesGraphql", target: "/api/v1beta1/orgs/a/-/packages/graphql", status: 400,
+			body: `{"errors":[{"message":"m","extensions":{"code":"BAD_REQUEST"}}]}`, headers: gqlCT},
 		// R12: Retry-After.
 		{name: "R12 503 without Retry-After", op: "getOrgs", target: "/api/v1/orgs", scheme: SchemeRBAC, status: 503,
 			body: rbacStrict, want: RuleRetryAfter},

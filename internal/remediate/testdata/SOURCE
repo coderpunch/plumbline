@@ -1,0 +1,12 @@
+cvss_golden.jsonl: golden CVSS vectors of UT-18 (Spec 4.11.5, "golden vectors check it
+against the pinned CLI"). Each line is [vector, baseScore, baseSeverity] as the pinned
+Renovate CLI 45.3.2 computes them: vulnerabilities.ts evaluateCvssVector, which calls
+fromVector(vector).createJsonSchema() of ae-cvss-calculator 1.0.13 and upper-cases
+baseSeverity (default UNKNOWN; an exception gives UNKNOWN).
+
+Made on 2026-12-25 with:
+  python3 cvss_vectors.py > vectors.txt     (seeded random 3.0, 3.1, 4.0 vectors and edge cases)
+  node cvss_golden.cjs <renovate>/node_modules/.pnpm/ae-cvss-calculator@1.0.13/node_modules/ae-cvss-calculator/dist/ae-cvss-calculator.js < vectors.txt > cvss_golden.jsonl
+where <renovate> is /usr/local/renovate of the pinned CLI image ghcr.io/renovatebot/renovate:45.3.2 (Section 5.3).
+
+Make the file again when the pinned CLI changes ae-cvss-calculator.

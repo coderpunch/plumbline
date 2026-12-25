@@ -43,8 +43,18 @@ func apiPolicyFQDNs(t *testing.T, docs []object) map[string]string {
 // api policy of Spec 12.4.5 (ADR-037): an extra toFQDNs rule on the port of
 // the endpoint (default 443); with logStore.type s3 and networkPolicies the
 // render fails when the list is empty or misses the S3 host of the inline
-// configuration.
+// configuration. The S3 host is covered like the hosts of the event sinks
+// (ADR-039): an api.egressHosts entry, or an api.egressEndpoints entry for a
+// <service>.<namespace>.svc host. An IPv4 endpoint host can be covered by
+// neither (toFQDNs needs a DNS answer), so the render fails and names
+// config.logStore.s3.endpoint.
 func TestS3EgressHosts(t *testing.T) {
+	const (
+		ipEndpoint  = "config.logStore.s3.url=s3://logs/p,config.logStore.s3.endpoint=https://10.0.0.5:9000,config.logStore.s3.forcePathStyle=true"
+		svcEndpoint = "config.logStore.s3.url=s3://logs/p,config.logStore.s3.endpoint=https://minio.storage.svc:9000,config.logStore.s3.forcePathStyle=true"
+		minioPeer   = "api.egressEndpoints[0].namespace=storage,api.egressEndpoints[0].matchLabels.app=minio,api.egressEndpoints[0].ports[0]=9000"
+		ipRefused   = "config.logStore.s3.endpoint https://10.0.0.5:9000 has an IP address as host"
+	)
 	refused := []struct {
 		name string
 		args []string
@@ -57,6 +67,14 @@ func TestS3EgressHosts(t *testing.T) {
 			"has no entry logs.s3.example"},
 		{"aws host missing", []string{"--set", "config.logStore.s3.url=s3://logs/p,config.logStore.s3.region=eu-central-1,api.egressHosts[0]=s3.amazonaws.com"},
 			"has no entry logs.s3.eu-central-1.amazonaws.com"},
+		{"IPv4 endpoint, IP entry", []string{"--set", ipEndpoint + ",api.egressHosts={10.0.0.5:9000}"}, ipRefused},
+		{"IPv4 endpoint, egressEndpoints", []string{"--set", ipEndpoint + "," + minioPeer}, ipRefused},
+		{"svc endpoint without cover", []string{"--set", svcEndpoint + ",api.egressHosts={other.example}"},
+			"has no entry minio.storage.svc, the S3 host of config.logStore.s3, on the port 9000 of the endpoint, and no api.egressEndpoints entry covers it"},
+		{"svc endpoint, peer in another namespace", []string{"--set", svcEndpoint + "," + strings.ReplaceAll(minioPeer, "=storage", "=other")},
+			"has no entry minio.storage.svc"},
+		{"svc endpoint, peer on another port", []string{"--set", svcEndpoint + "," + strings.ReplaceAll(minioPeer, "=9000", "=9001")},
+			"has no entry minio.storage.svc"},
 	}
 	for _, c := range refused {
 		t.Run(c.name, func(t *testing.T) {
@@ -90,6 +108,26 @@ func TestS3EgressHosts(t *testing.T) {
 				t.Errorf("the GitHub rule changed: %v", got)
 			}
 		})
+	}
+	// An S3 store in the cluster: an api.egressEndpoints entry alone covers
+	// the svc host, and the policy gets its toEndpoints rule on port 9000.
+	// Without a known S3 host an api.egressEndpoints entry also meets the
+	// rule that the lists must not both be empty.
+	for _, set := range []string{svcEndpoint + "," + minioPeer, minioPeer} {
+		docs := mustRender(t, mainChart, append(append([]string{}, s3Base...), "--set", set)...)
+		pol := find(t, docs, "CiliumNetworkPolicy", "plumbline-api")
+		found := false
+		for _, e := range get(pol, "spec", "egress").([]any) {
+			eps, ok := get(e, "toEndpoints").([]any)
+			if !ok || get(eps[0], "matchLabels", "app") != "minio" {
+				continue
+			}
+			found = get(eps[0], "matchLabels", "k8s:io.kubernetes.pod.namespace") == "storage" &&
+				get(get(get(e, "toPorts").([]any)[0], "ports").([]any)[0], "port") == "9000"
+		}
+		if !found {
+			t.Errorf("%s: no toEndpoints rule for the S3 peer on port 9000", set)
+		}
 	}
 	// Without network policies the list is not needed.
 	mustRender(t, mainChart, append(append([]string{}, s3Base...), "--set", "networkPolicies.enabled=false")...)

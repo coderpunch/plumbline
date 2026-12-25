@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/coderpunch/plumbline/internal/config"
@@ -48,6 +49,40 @@ func (q *endlessTasks) Complete(context.Context, string, string, string, string)
 
 func (q *endlessTasks) Fenced(queue.Fence) queue.Tasks { return q }
 
+// lazyPool is a pool that never connects: pgxpool.New opens no connection
+// before the first query, and the tests here run no query.
+func lazyPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	p, err := pgxpool.New(context.Background(), "postgres://nobody@127.0.0.1:1/none?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	return p
+}
+
+// TestTaskRunnerM5Actions: Spec 4.10.2, I-07, tasks.APIActionsM5. The api
+// task runner has a handler for each api action of M5, package-fanout
+// (Spec 7.7) and remediate-scan (Spec 4.11.3) included.
+func TestTaskRunnerM5Actions(t *testing.T) {
+	am, err := metrics.NewAPI(prometheus.NewRegistry(), metrics.APISets{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, depot := range []bool{true, false} {
+		cfg := config.Defaults()
+		cfg.Depot.HTTP.Enabled = depot
+		d := &rolebase.Deps{Config: cfg, Log: slog.New(slog.DiscardHandler), Replica: "plumbline-api-0"}
+		r, err := newTaskRunner(d, runnerParts{pool: lazyPool(t), am: am})
+		if err != nil {
+			t.Fatalf("depot.http.enabled %v: %v", depot, err)
+		}
+		if m := r.Missing(); len(m) > 0 {
+			t.Errorf("depot.http.enabled %v: the api runner has no handler for %v", depot, m)
+		}
+	}
+}
+
 // TestTaskRunnerWorkers: Spec 10.2.3 ("Task workers in each API replica |
 // 4 (initial)"). The task runner of plumbline-api runs 4 tasks at the same
 // time, and not more.
@@ -57,7 +92,7 @@ func TestTaskRunnerWorkers(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := &rolebase.Deps{Config: config.Defaults(), Log: slog.New(slog.DiscardHandler), Replica: "plumbline-api-0"}
-	r, err := newTaskRunner(d, nil, nil, nil, nil, am)
+	r, err := newTaskRunner(d, runnerParts{pool: lazyPool(t), am: am})
 	if err != nil {
 		t.Fatal(err)
 	}

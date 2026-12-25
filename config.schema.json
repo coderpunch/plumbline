@@ -1679,9 +1679,6 @@
           "remediate": {
             "additionalProperties": false,
             "properties": {
-              "cron": {
-                "type": "string"
-              },
               "enabled": {
                 "type": "boolean"
               },

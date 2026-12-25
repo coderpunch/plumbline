@@ -50,8 +50,35 @@
       datasourceTemplate: 'docker',
       versioningTemplate: 'docker',
     },
+    {
+      // The pinned Kafka image of the event sink tests (Section 13.1.2, M5
+      // Q-4): the env line of the CI workflow and kafkatest.Image must stay
+      // equal (TestImageMatchesCI), so one manager finds both pins and the
+      // package rule below moves them in one pull request. The digest is the
+      // multi-arch index digest.
+      customType: 'regex',
+      description: 'Pinned Kafka test image (Spec 13.1.2)',
+      managerFilePatterns: [
+        '/^\\.github/workflows/ci\\.yml$/',
+        '/^internal/events/kafkatest/kafkatest\\.go$/',
+      ],
+      matchStrings: [
+        '(?<depName>docker\\.io/apache/kafka):(?<currentValue>\\d+\\.\\d+\\.\\d+)@(?<currentDigest>sha256:[0-9a-f]{64})',
+      ],
+      datasourceTemplate: 'docker',
+      versioningTemplate: 'docker',
+    },
   ],
   packageRules: [
+    {
+      // The two Kafka test image pins move together and are never automerged:
+      // a new broker can change the IT-21 and ST-10 results.
+      description: 'Pinned Kafka test image: one pull request, no automerge (Spec 13.1.2)',
+      matchDepNames: ['docker.io/apache/kafka'],
+      groupName: 'Kafka test image',
+      automerge: false,
+      pinDigests: true,
+    },
     {
       // Spec 5.3.6: one pull request for each CLI version, never automerged.
       // This rule comes after the rules of an inherited preset, so it wins

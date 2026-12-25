@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"math"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"sort"
@@ -26,7 +27,9 @@ type Check struct {
 }
 
 // checkInput is what a check reads. files holds the content of the secret
-// files of the role that CHK-03 read, by path.
+// files of the role that CHK-03 read, by path. failed holds the key paths
+// that already have a problem from the decoder or the type checks, so a
+// check can give no second line for the same fault (UT-01).
 type checkInput struct {
 	cfg       *Config
 	role      Role
@@ -35,6 +38,7 @@ type checkInput struct {
 	skipFiles bool
 	schema    StructureChecker
 	files     map[string]string
+	failed    map[string]bool
 }
 
 func (in *checkInput) devMode() bool { return in.cfg.Process.DevMode }
@@ -80,6 +84,12 @@ func (l *loader) runChecks() {
 		skipFiles: l.opts.SkipSecretFiles,
 		schema:    l.opts.RenovateSchema,
 		files:     map[string]string{},
+		failed:    map[string]bool{},
+	}
+	for _, p := range l.problems {
+		if !p.Warning && p.Path != "" {
+			in.failed[p.Path] = true
+		}
 	}
 	l.loadHTTPSConfigs()
 	for _, c := range Checks {
@@ -192,13 +202,21 @@ func roleSecretFiles(c *Config, role Role) []secretFile {
 			add("events.http.hmacSecretFile", c.Events.HTTP.HMACSecretFile)
 		}
 		if contains(c.Events.Sinks, "kafka") {
-			for _, m := range []struct {
-				key string
-				m   map[string]string
-			}{{"events.kafka.producerGlobalConfig", c.Events.Kafka.ProducerGlobalConfig}, {"events.kafka.topicConfig", c.Events.Kafka.TopicConfig}} {
-				for _, k := range sortedKeys(m.m) {
-					if v := m.m[k]; strings.HasPrefix(v, "file://") {
-						add(m.key+"."+k, Path(strings.TrimPrefix(v, "file://")))
+			// Spec 7.9, Spec 9.3 "Kafka files": each file:// value is read
+			// once at start; CHK-03 checks that each ssl.*.location path is
+			// readable (M5 Q-48). A value of a bad form is CHK-15's.
+			for _, km := range kafkaMaps(c.Events.Kafka) {
+				for _, name := range sortedKeys(km.m) {
+					key, ok := LookupKafkaKey(km.topic, name)
+					if !ok {
+						continue
+					}
+					v := km.m[name]
+					switch {
+					case key.Location && path.IsAbs(v):
+						add(km.path+"."+name, Path(v))
+					case !key.Location && strings.HasPrefix(v, kafkaFilePrefix) && path.IsAbs(strings.TrimPrefix(v, kafkaFilePrefix)):
+						add(km.path+"."+name, Path(strings.TrimPrefix(v, kafkaFilePrefix)))
 					}
 				}
 			}
@@ -268,6 +286,9 @@ func chk03(in *checkInput) []Problem {
 		sec.S3AccessKeyID = get(c.LogStore.S3.AccessKeyIDFile)
 		sec.S3SecretAccessKey = get(c.LogStore.S3.SecretAccessKeyFile)
 		sec.EventsHTTPHMACSecret = get(c.Events.HTTP.HMACSecretFile)
+		if contains(c.Events.Sinks, "kafka") {
+			sec.Kafka = resolveKafkaMaps(c.Events.Kafka, in.files, in.failed)
+		}
 	case RoleDepotHTTP:
 		sec.DepotHTTPAdminToken = get(c.Depot.HTTP.AdminTokenFile)
 	}
@@ -413,7 +434,8 @@ func chk06(in *checkInput) []Problem {
 }
 
 // CHK-07: each organization in one tenant only. Each tenant, pool and rule
-// name unique. Each tenants[].presetRepositories list has at most 5 values
+// name unique. Each key of schedulers.remediate.orgs is an organization of
+// some tenants[].orgs (ADR-039). Each tenants[].presetRepositories list has at most 5 values
 // of the form <owner>/<repo>, and each <owner> is in orgs of the same
 // tenant (Spec 5.5.8).
 //
@@ -467,7 +489,7 @@ func chk07(in *checkInput) []Problem {
 		}
 		rules[r.Name] = true
 	}
-	return out
+	return append(out, remediateOrgsProblems(c)...)
 }
 
 func containsFold(list []string, v string) bool {
@@ -527,6 +549,7 @@ func hasLineBreak(s string) bool { return strings.ContainsAny(s, "\r\n") }
 
 // CHK-09: each renovateConfig and each preset passes the checks of
 // Spec 9.5: the structure check (when the schema is given) and the policy.
+// No remediate preset has force.osvVulnerabilityAlerts: false (ADR-039).
 func chk09(in *checkInput) []Problem {
 	var out []Problem
 	for _, l := range in.cfg.renovateLayers() {
@@ -537,7 +560,7 @@ func chk09(in *checkInput) []Problem {
 			}
 		}
 	}
-	return out
+	return append(out, remediatePresetProblems(in.cfg)...)
 }
 
 // CHK-10: an exec pool does not have depot.kv: rw. Its queues list has only
@@ -799,93 +822,6 @@ func chk14(in *checkInput) []Problem {
 		return nil
 	}
 	return []Problem{problem("server.httpDisabled", "true needs an HTTPS configuration: server.httpsConfigFile or %s (EE-207)", EnvServerHTTPSConfig)}
-}
-
-// kafkaKeys are the librdkafka keys and aliases that the two Kafka maps
-// accept (Spec 9.2, events).
-var kafkaKeys = map[string][]string{
-	"producerGlobalConfig": {
-		"metadata.broker.list", "bootstrap.servers", "client.id", "security.protocol",
-		"sasl.mechanisms", "sasl.mechanism", "sasl.username", "sasl.password",
-		"ssl.ca.location", "ssl.certificate.location", "ssl.key.location", "ssl.key.password",
-		"compression.codec", "compression.type", "enable.idempotence",
-		"queue.buffering.max.ms", "linger.ms",
-	},
-	"topicConfig": {
-		"request.required.acks", "acks", "message.timeout.ms", "delivery.timeout.ms",
-		"compression.codec", "compression.type",
-	},
-}
-
-// CHK-15: events.sinks with kafka needs metadata.broker.list or its alias
-// bootstrap.servers. Each key of the two Kafka maps is in the table of
-// Spec 9.2. With http, it needs events.http.url and the key file.
-func chk15(in *checkInput) []Problem {
-	var out []Problem
-	e := in.cfg.Events
-	seen := map[string]bool{}
-	for i, s := range e.Sinks {
-		if seen[s] {
-			out = append(out, problem(fmt.Sprintf("events.sinks[%d]", i), "duplicate sink %q", s))
-		}
-		seen[s] = true
-	}
-	for _, m := range []struct {
-		name string
-		m    map[string]string
-	}{{"producerGlobalConfig", e.Kafka.ProducerGlobalConfig}, {"topicConfig", e.Kafka.TopicConfig}} {
-		for _, k := range sortedKeys(m.m) {
-			p := "events.kafka." + m.name + "." + k
-			if !contains(kafkaKeys[m.name], k) {
-				out = append(out, problem(p, "the key is not a mapped librdkafka key (EE-194)"))
-			}
-			if (k == "sasl.password" || k == "ssl.key.password") && !strings.HasPrefix(m.m[k], "file://") {
-				out = append(out, problem(p, "must be a file:// value, because the ConfigMap is not secret"))
-			}
-		}
-	}
-	if seen["kafka"] {
-		pg := e.Kafka.ProducerGlobalConfig
-		if pg["metadata.broker.list"] == "" && pg["bootstrap.servers"] == "" {
-			out = append(out, problem("events.kafka.producerGlobalConfig", "the sink kafka needs metadata.broker.list or bootstrap.servers"))
-		}
-	}
-	if seen["http"] {
-		// The url type check of Spec 9.2 refuses a URL without https://
-		// (with the same dev-mode exception); no second line here (UT-01).
-		if e.HTTP.URL == "" {
-			out = append(out, problem("events.http.url", "the sink http needs a URL"))
-		}
-		if e.HTTP.HMACSecretFile == "" {
-			out = append(out, problem("events.http.hmacSecretFile", "the sink http needs the key file"))
-		} else if s, ok := in.files[string(e.HTTP.HMACSecretFile)]; ok {
-			if len(s) < 32 {
-				out = append(out, problem("events.http.hmacSecretFile", "has %d bytes; the key needs 32 bytes or more (Spec 9.3)", len(s)))
-			}
-		}
-	}
-	return out
-}
-
-// CHK-16: depot.mergeConfidence.enabled: true needs the key file in the
-// depot-http role.
-func chk16(in *checkInput) []Problem {
-	mc := in.cfg.Depot.MergeConfidence
-	if !mc.Enabled {
-		return nil
-	}
-	if mc.KeyFile == "" {
-		return []Problem{problem("depot.mergeConfidence.keyFile", "depot.mergeConfidence.enabled: true needs the key file (OD-4)")}
-	}
-	if in.role != RoleDepotHTTP || in.skipFiles {
-		return nil
-	}
-	s, err := readSecretFile(in.readFile, string(mc.KeyFile))
-	if err != nil {
-		return []Problem{problem("depot.mergeConfidence.keyFile", "depot.mergeConfidence.enabled: true needs the key file: %v", err)}
-	}
-	in.cfg.Secrets.MergeConfidenceKey = NewSecret(s)
-	return nil
 }
 
 // CHK-17: PGSSLMODE is verify-full or verify-ca (other values only with

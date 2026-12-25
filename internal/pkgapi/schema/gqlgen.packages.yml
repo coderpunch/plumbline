@@ -1,0 +1,37 @@
+# gqlgen configuration of the exec package packagesgql (Spec 7.7 "Schema summary",
+# Design choice: M5 Q-1). The generator reads only the MIT copy
+# third_party/mend/packages.graphql (Section 7.3.1, ADR-028) and binds every type
+# to the hand-written package internal/pkgapi/model. Resolvers are
+# hand-written in internal/pkgapi; gqlgen generates none. Run the generate
+# step of internal/pkgapi/generate.go, never this file alone: tools/gqlnotice
+# writes the source notice of Spec 11.10.3 after gqlgen. gqlgen reads the
+# paths of this file relative to the working directory: internal/pkgapi.
+schema:
+  - ../../third_party/mend/packages.graphql
+exec:
+  filename: packagesgql/exec.go
+  package: packagesgql
+models:
+  PackageConnection:
+    model: github.com/coderpunch/plumbline/internal/pkgapi/model.PackageConnection
+  PackageSummary:
+    model: github.com/coderpunch/plumbline/internal/pkgapi/model.PackageSummary
+  PageInfo:
+    model: github.com/coderpunch/plumbline/internal/pkgapi/model.PageInfo
+  UsageConnection:
+    model: github.com/coderpunch/plumbline/internal/pkgapi/model.UsageConnection
+  Usage:
+    model: github.com/coderpunch/plumbline/internal/pkgapi/model.Usage
+  Repository:
+    model: github.com/coderpunch/plumbline/internal/pkgapi/model.Repository
+  Replacement:
+    model: github.com/coderpunch/plumbline/internal/pkgapi/model.Replacement
+  UpdateTarget:
+    model: github.com/coderpunch/plumbline/internal/pkgapi/model.UpdateTarget
+  UpdateState:
+    model: github.com/coderpunch/plumbline/internal/pkgapi/model.UpdateState
+  Int:
+    model: github.com/99designs/gqlgen/graphql.Int
+skip_mod_tidy: true
+omit_root_models: true
+omit_gqlgen_version_in_file_notice: true

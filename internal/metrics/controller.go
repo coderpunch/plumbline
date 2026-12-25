@@ -68,7 +68,7 @@ type Controller struct {
 	DepotKVACLOperations *prometheus.CounterVec   // op, result
 	RetentionDeleted     *prometheus.CounterVec   // target
 	RetentionLastSuccess *prometheus.GaugeVec     // task
-	EventsDropped        *prometheus.CounterVec   // stream (always "typed" here), sink
+	EventsDropped        *prometheus.CounterVec   // stream, sink: typed rows; raw chunks with the raw stream on (M5 Q-40)
 	DBTableBytes         *prometheus.GaugeVec     // table
 	Tasks                *prometheus.CounterVec   // type, action, result (D-2, D-12: the labels of Spec 10.4.4)
 	TaskDuration         *prometheus.HistogramVec // type, action
@@ -85,7 +85,8 @@ type Controller struct {
 type LeaderSets struct {
 	Pools            []string // the pool names of the YAML file
 	Schedulers       []string // the scheduler_state names: the global schedulers and the rule schedulers (Spec 3.2.8, Spec 4.4.7)
-	Sinks            []string // the configured event sinks
+	Sinks            []string // the configured sinks that take typed events (events.TypedSinks)
+	RawStream        bool     // events.RawStreamOn: the controller also counts the raw chunks that the history cleanup deleted with raw_pending (M5 Q-40, C-16)
 	RetentionTargets []string // the targets of the cleanups (Spec 3.6)
 }
 
@@ -195,6 +196,9 @@ func (m *Controller) TakeLease(epoch int64, sets LeaderSets) {
 	}
 	ZeroInit(m.RetentionDeleted, sets.RetentionTargets)
 	ZeroInit(m.EventsDropped, []string{streamTyped}, sets.Sinks)
+	if sets.RawStream {
+		ZeroInit(m.EventsDropped, []string{streamRaw}, []string{SinkKafka})
+	}
 	ZeroInit(m.Tasks, strs(model.TaskTypes), taskActions(model.ExecutorController), append(strs(model.TaskResults), taskRetried))
 	ZeroInit(m.WrapperInputRefused, pools)
 	m.LeaderEpoch.WithLabelValues(leaseController).Set(float64(epoch))

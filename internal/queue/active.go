@@ -86,8 +86,11 @@ func (q *PG) MarkRunning(ctx context.Context, f Fence, id uuid.UUID, attempt int
 		if ct.RowsAffected() == 0 {
 			return ErrStateChanged
 		}
-		_, err = tx.Exec(ctx, runningAttemptSQL, id, at, nullText(node), attempt)
-		return err
+		if _, err := tx.Exec(ctx, runningAttemptSQL, id, at, nullText(node), attempt); err != nil {
+			return err
+		}
+		// Spec 7.9: job.started in the transaction of the running write.
+		return q.writeStarted(ctx, tx, id, attempt)
 	})
 }
 

@@ -56,6 +56,41 @@ modes; the role refuses the start (CHK-03, CHK-11). */}}
 {{- fail "config.ui.github.clientId (the GitHub account link) needs api.secretMounts.githubOauth: the Secret with the key client-secret (Spec 8.5, Spec 9.2, Spec 10.9.4)" }}
 {{- end }}
 {{- end }}
+{{- /* Spec 10.9.4 (ADR-039): render rules for the Secret mounts of the
+event sinks, inline configuration only, whatever networkPolicies.enabled
+says. With config.existingConfigMap the role checks CHK-03 and CHK-15. The
+sink http with the default events.http.hmacSecretFile needs
+api.secretMounts.eventsHttp or an extraSecretMounts entry at its directory;
+each file:// value and each plain ssl.*.location path of the two Kafka maps
+lies under the mountPath of an api.extraSecretMounts entry, after path
+cleaning (a path with .. that leaves the mount is refused). A message names
+the configuration key and its path, never a secret value: a value that is
+not an absolute path without whitespace is not printed (it can be a secret
+put there by mistake). */}}
+{{- if not (.Values.config).existingConfigMap }}
+{{- $events := ((.Values.config).events) | default dict }}
+{{- $sinks := $events.sinks | default list }}
+{{- $extraDirs := list }}
+{{- range $vals.extraSecretMounts }}{{ $extraDirs = append $extraDirs (trimSuffix "/" (toString .mountPath)) }}{{ end }}
+{{- $hmacDefault := "/etc/plumbline/secrets/events/http-hmac" }}
+{{- if and (has "http" $sinks) (eq (toString (($events.http).hmacSecretFile | default $hmacDefault)) $hmacDefault) (not $vals.secretMounts.eventsHttp) (not (has "/etc/plumbline/secrets/events" $extraDirs)) }}
+{{- fail "the sink http in config.events.sinks with the default config.events.http.hmacSecretFile needs api.secretMounts.eventsHttp (the Secret with the key http-hmac) or an api.extraSecretMounts entry at /etc/plumbline/secrets/events (Spec 10.9.4)" }}
+{{- end }}
+{{- if has "kafka" $sinks }}
+{{- range (include "plumbline.kafkaFiles" $ | fromJsonArray) }}
+{{- $file := .path }}
+{{- if or (not (hasPrefix "/" $file)) (regexMatch "\\s" $file) }}
+{{- fail (printf "%s must be file://<absolute path> or, for ssl.*.location, a plain absolute path, without whitespace; the chart does not print the value (Spec 10.9.4)" .key) }}
+{{- end }}
+{{- $clean := clean $file }}
+{{- $mounted := false }}
+{{- range $extraDirs }}{{ if hasPrefix (printf "%s/" (clean .)) $clean }}{{ $mounted = true }}{{ end }}{{ end }}
+{{- if not $mounted }}
+{{- fail (printf "%s reads the file %s, which is not under the mountPath of an api.extraSecretMounts entry (Spec 10.9.4)" .key $file) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- /* With config.existingConfigMap the chart cannot read logStore: a given
 api.logStoreClaim mounts at the default directory, and the operator keeps the
 replica rule of Spec 3.5. The api role checks at start that the directory of
@@ -103,6 +138,9 @@ spec:
           volumeMounts:
             {{- include "plumbline.commonMounts" . | nindent 12 }}
             {{- with (include "plumbline.secretMounts" (list $ $comp) | trim) }}{{ . | nindent 12 }}{{ end }}
+            # The OSV scan spools one export here (Spec 10.2.3, ADR-039).
+            - name: remediate-spool
+              mountPath: /var/lib/plumbline/remediate-spool
             {{- if $logMount }}
             - name: log-store
               mountPath: {{ (($logStore.filesystem).dir) | default "/var/lib/plumbline/logs" }}
@@ -110,6 +148,9 @@ spec:
       volumes:
         {{- include "plumbline.commonVolumes" (list $ $comp) | nindent 8 }}
         {{- with (include "plumbline.secretVolumes" (list $ $comp) | trim) }}{{ . | nindent 8 }}{{ end }}
+        - name: remediate-spool
+          emptyDir:
+            sizeLimit: 512Mi
         {{- if $logMount }}
         - name: log-store
           persistentVolumeClaim:

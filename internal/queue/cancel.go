@@ -11,7 +11,9 @@ import (
 	"github.com/coderpunch/plumbline/internal/model"
 )
 
-// The SQL of Spec 3.3.9, verbatim.
+// The SQL of Spec 3.3.9, verbatim. The history inserts run through
+// writeHistory, which writes job.finished for each moved row when a sink
+// takes typed events (Spec 7.9).
 const (
 	cancelPendingSQL = `WITH c AS (
     DELETE FROM plumbline.job WHERE id = $1 AND state = 'pending' RETURNING *
@@ -124,11 +126,11 @@ func (q *PG) ResolvePendingCancels(ctx context.Context, f Fence) (int, error) {
 			return err
 		}
 		for _, r := range reqs {
-			ct, err := tx.Exec(ctx, cancelPendingSQL, r.id, r.actor)
+			moved, err := q.writeHistory(ctx, tx, cancelPendingSQL, r.id, r.actor)
 			if err != nil {
 				return err
 			}
-			if ct.RowsAffected() == 0 {
+			if moved == 0 {
 				continue
 			}
 			if _, err := tx.Exec(ctx, deleteCancelSQL, r.id); err != nil {
@@ -152,8 +154,8 @@ func (q *PG) CancelPending(ctx context.Context, id uuid.UUID, actor string) (boo
 	}
 	var n int64
 	err := inTx(ctx, q.pool, WriteTimeout, func(ctx context.Context, tx pgx.Tx) error {
-		ct, err := tx.Exec(ctx, cancelPendingSQL, id, actor)
-		n = ct.RowsAffected()
+		var err error
+		n, err = q.writeHistory(ctx, tx, cancelPendingSQL, id, actor)
 		return err
 	})
 	return n > 0, err
@@ -260,11 +262,7 @@ func (q *PG) PurgePendingTx(ctx context.Context, tx pgx.Tx, actor string) (int64
 	if tx == nil {
 		return 0, fmt.Errorf("%w: purge without a transaction", ErrInvalid)
 	}
-	ct, err := tx.Exec(ctx, purgeSQL, actor)
-	if err != nil {
-		return 0, err
-	}
-	return ct.RowsAffected(), nil
+	return q.writeHistory(ctx, tx, purgeSQL, actor)
 }
 
 // OrgPurger is the purge of one organization (Spec 4.3.1, Spec 4.3.4,
@@ -297,8 +295,8 @@ func (q *PG) PurgeOrg(ctx context.Context, f Fence, tx pgx.Tx, orgID int64, acto
 	}
 	var n int64
 	run := func(ctx context.Context, tx pgx.Tx) error {
-		ct, err := tx.Exec(ctx, purgeOrgSQL, actor, orgID)
-		n = ct.RowsAffected()
+		var err error
+		n, err = q.writeHistory(ctx, tx, purgeOrgSQL, actor, orgID)
 		return err
 	}
 	var err error

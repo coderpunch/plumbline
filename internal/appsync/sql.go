@@ -144,10 +144,31 @@ RETURNING r.id, old.id IS NULL AS inserted, coalesce(old.state, ''), coalesce(ol
 RETURNING id, full_name`
 
 	// repoRemoveAllSQL removes each repository of a removed organization.
+	// RETURNING id gives the repositories whose package index rows App Sync
+	// deletes after the removal (Spec 7.7 "Index writes"; Design choice: M5
+	// Q-20).
 	repoRemoveAllSQL = `UPDATE plumbline.repo
    SET state = 'removed', removed_at = now(), enabled = false,
        disabled_reason = coalesce(disabled_reason, 'platform-disabled'), updated_at = now()
- WHERE org_id = $1 AND state = 'installed'`
+ WHERE org_id = $1 AND state = 'installed'
+RETURNING id`
+
+	// removedPackagesSQL deletes one batch of at most $1 package_usage
+	// rows (and, by cascade, their package_update_target rows) of
+	// repositories with state = 'removed': the leftovers of a package
+	// delete that failed after its removal committed (Spec 3.6.2; Design
+	// choice: M5 Q-20). Until the delete, the package reads filter on
+	// repo.state (Spec 7.7). The plumbline-controller role reads only id
+	// and repo_id of package_usage (Spec 3.5).
+	removedPackagesSQL = `DELETE FROM plumbline.package_usage
+ WHERE id IN (SELECT u.id FROM plumbline.package_usage u
+                JOIN plumbline.repo r ON r.id = u.repo_id
+               WHERE r.state = 'removed'
+               LIMIT $1)`
+
+	// orgEventSQL reads the fields of org.installed and org.uninstalled
+	// (Spec 7.9 "Writers of the outbox").
+	orgEventSQL = `SELECT installation_id, repository_selection FROM plumbline.org WHERE id = $1`
 
 	// pendingLockSQL locks the pending job rows of one organization ($1)
 	// in the order of their IDs, before App Sync changes the org row (see
@@ -189,8 +210,9 @@ RETURNING id, full_name`
 	// ($1), or of all organizations that are not suspended and not removed
 	// ($1 NULL). The list of one organization ignores org.suspended: the
 	// unsuspend of step 5 enqueues before it clears the flag (see
-	// installation).
-	enabledReposSQL = `SELECT r.id, r.full_name
+	// installation). The third column is the vulnerable flag of the
+	// remediate boost of Spec 4.6 (Design choice: M5 Q-85).
+	enabledReposSQL = `SELECT r.id, r.full_name, r.vulnerable_at IS NOT NULL
   FROM plumbline.repo r
   JOIN plumbline.org o ON o.id = r.org_id
  WHERE r.enabled AND r.state = 'installed' AND o.removed_at IS NULL

@@ -31,15 +31,15 @@ The counts for each class and treatment are:
 
 | Treatment | Class A | Class B | Class C | All |
 | --- | --- | --- | --- | --- |
-| covered | 193 | 0 | 0 | 193 |
-| partial | 13 | 0 | 0 | 13 |
+| covered | 192 | 0 | 0 | 192 |
+| partial | 14 | 0 | 0 | 14 |
 | substitute | 25 | 6 | 0 | 31 |
 | pass-through | 0 | 5 | 0 | 5 |
 | not covered | 4 | 0 | 0 | 4 |
 | not applicable | 0 | 0 | 8 | 8 |
 | **All** | **235** | **11** | **8** | **254** |
 
-OD-4 changed the counts of design.md Part D.1. The rows EE-223, EE-224, EE-225 and EE-227 moved from substitute to pass-through. EE-226 moved from covered to pass-through. ADR-033 changed the counts again after the review of 2026-11-28. EE-003, EE-071, EE-208, EE-238 and EE-241 moved from covered to partial. EE-201 to EE-205 moved from covered to substitute. ADR-031 moved the first milestone of EE-206, EE-207 and EE-208 from M6 to M4.
+OD-4 changed the counts of design.md Part D.1. The rows EE-223, EE-224, EE-225 and EE-227 moved from substitute to pass-through. EE-226 moved from covered to pass-through. ADR-033 changed the counts again after the review of 2026-11-28. EE-003, EE-071, EE-208, EE-238 and EE-241 moved from covered to partial. EE-201 to EE-205 moved from covered to substitute. ADR-031 moved the first milestone of EE-206, EE-207 and EE-208 from M6 to M4. ADR-039 moved EE-197 from covered to partial.
 
 The first milestone of each row is:
 
@@ -54,7 +54,7 @@ Each section owns these rows:
 | EE rows | 10 | 60 | 35 | 4 | 76 | 26 | 0 | 24 | 10 | 1 | 8 | 254 |
 | U-items | 4 | 18 | 9 | 1 | 14 | 6 | 1 | 1 | 0 | 0 | 0 | 54 |
 
-The partial rows are EE-003, EE-029, EE-064, EE-071, EE-093, EE-098, EE-101, EE-190, EE-194, EE-206, EE-208, EE-238 and EE-241. 4 class A rows are not in Plumbline: EE-066, EE-091, EE-235, EE-246.
+The partial rows are EE-003, EE-029, EE-064, EE-071, EE-093, EE-098, EE-101, EE-190, EE-194, EE-197, EE-206, EE-208, EE-238 and EE-241. 4 class A rows are not in Plumbline: EE-066, EE-091, EE-235, EE-246.
 
 The script made these checks:
 
@@ -66,7 +66,7 @@ The script made these checks:
 
 A second check on 2026-11-28 compared the owner sections with the headings and the parity tables of the owner files. Each owner section exists. The owner file of each row lists the row in its own parity table. Three owner sections changed to the subsection that gives the rule: EE-213 to Section 11.4, U-45 to Section 9.9 and U-48 to Section 6.13.
 
-Sources: r1 §0.1, §1, §2, §3; design.md Part D.0 to Part D.3, Part E; OD-4; Section 1.3; the parity tables of Section 3 to Section 12 (Section 10.11, Section 11.15, Section 12.11 and the others); scripts `scratchpad/plumbline/reconcile/F6/parity.py`, `uitems2.py` and `trace.py` (read the files as text with `python3 -I`).
+Sources: r1 §0.1, §1, §2, §3; design.md Part D.0 to Part D.3, Part E; OD-4; ADR-039; Section 1.3; the parity tables of Section 3 to Section 12 (Section 10.11, Section 11.15, Section 12.11 and the others); scripts `scratchpad/plumbline/reconcile/F6/parity.py`, `uitems2.py` and `trace.py` (read the files as text with `python3 -I`).
 
 ## A.2 All rows
 
@@ -267,10 +267,10 @@ The table has one row for each EE feature of r1 §1.
 | EE-191 | Access by RBAC | A | covered | `plumbline-api` | Section 8.6 | M4 | FR-UI-012 | — |
 | EE-192 | Web UI settings | A | covered | `plumbline-api` | Section 8.6 | M4 | FR-UI-013 | `PLUMBLINE_UI_*` names |
 | EE-193 | Web UI probes and Service | A | covered | `plumbline-api`, chart, Terraform | Section 8.6 | M4 | FR-UI-014 | `/readyz`, `/livez` |
-| EE-194 | Enable events | A | partial | `plumbline-api` (event publisher) | [Section 7.9](07-api-reporting-events.md) | M5 | FR-EVT-002, FR-EVT-003, FR-EVT-009 | franz-go. Plumbline accepts only the mapped librdkafka keys. |
+| EE-194 | Enable events | A | partial | `plumbline-api` (event publisher) | [Section 7.9](07-api-reporting-events.md) | M5 | FR-EVT-002, FR-EVT-003, FR-EVT-009 | franz-go. Plumbline accepts only the mapped librdkafka keys. `ssl.key.password` decrypts a client key in the legacy PEM form or in PKCS#8 (ADR-039). |
 | EE-195 | Topic | A | covered | `plumbline-api` (event publisher) | Section 7.9 | M5 | FR-EVT-003, FR-EVT-004 | Default `plumbline-events`. A topic that does not exist does not stop jobs. |
 | EE-196 | Record content and key | A | covered | `plumbline-api` (event publisher), `plumbline-controller` (log stream) | Section 7.9 | M5 | FR-EVT-005 | Same JSON log line value, with the field `org` as in EE (ADR-033); key candidates |
-| EE-197 | `file://` and `base64://` values | A | covered | `plumbline-api` (event publisher) | Section 7.9 | M5 | FR-EVT-006 | — |
+| EE-197 | `file://` and `base64://` values | A | partial | `plumbline-api` (event publisher) | Section 7.9 | M5 | FR-EVT-006 | The `ssl.*.location` keys take a plain absolute path, and a whole map as one string with a JSON object is not accepted (ADR-039). The owner confirms this reduction in the record of M5. |
 | EE-198 | Metrics switch | A | covered | all roles | [Section 10.4](10-operations.md) | M1 | FR-OPS-010 | Plus ServiceMonitor |
 | EE-199 | Server Node.js runtime metrics | A | substitute | all roles | Section 10.4 | M1 | FR-OPS-010 | Go runtime metrics. |
 | EE-200 | Worker Node.js runtime metrics | A | substitute | `plumbline-controller` | Section 10.4 | M1 | FR-EXEC-012, FR-OPS-012 | Resource metrics for each job. CPU and memory come from the kubelet series of the Pod sandbox through recording rules (ADR-031). `job_history.peak_memory_bytes` stays `NULL` in v1. Test T8 confirms the series for Kata Pods. FR-EXEC-012 is in M1. FR-OPS-012 with these rules is in M2. |
@@ -329,7 +329,7 @@ The table has one row for each EE feature of r1 §1.
 | EE-253 | Purchase and price | C | not applicable | — | Section A.4 | — | — | Not applicable. |
 | EE-254 | Retired Mend product names | C | not applicable | — | Section A.4 | — | — | Plumbline never reads `RENOVATE_TOKEN` or `RENOVATE_PLATFORM` from its own environment. |
 
-Sources: r1 §1; design.md Part D.2; OD-4; [Section 1.3](01-requirements.md); ADR-037, ADR-038.
+Sources: r1 §1; design.md Part D.2; OD-4; [Section 1.3](01-requirements.md); ADR-037, ADR-038, ADR-039.
 
 ## A.3 Rules for the undocumented EE behaviors
 

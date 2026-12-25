@@ -26,8 +26,10 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/events"
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/metrics"
+	"github.com/coderpunch/plumbline/internal/pkgindex"
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/queue"
 	"github.com/coderpunch/plumbline/internal/store"
@@ -63,16 +65,13 @@ type Input struct {
 	LogBranchPrefix string
 }
 
-// PackageIndexer writes step 8 of Spec 7.6, the package index (Spec 7.7).
-// It is milestone M5; nil until then.
+// PackageIndexer writes step 8 of Spec 7.6, the package index (Spec 7.7
+// "Index writes"), in the transaction of step 4. The ReportWriter calls it
+// after step 7, with the gate of steps 5 to 7 passed and the report entry
+// of the repository present; the writer checks the switches, the result
+// and the pool itself (package pkgindex).
 type PackageIndexer interface {
-	Index(ctx context.Context, tx pgx.Tx, in Input) error
-}
-
-// EventWriter writes step 9 of Spec 7.6, the typed events of the outbox
-// (Spec 7.9). It is milestone M5; nil until then.
-type EventWriter interface {
-	Write(ctx context.Context, tx pgx.Tx, typ string, data any) error
+	Index(ctx context.Context, tx pgx.Tx, in pkgindex.IndexInput) error
 }
 
 // Reporter writes steps 5 to 9 of Spec 7.6 in the transaction of step 4.
@@ -113,10 +112,12 @@ type Options struct {
 	// Links builds the pull request URLs of the platform (Design choice:
 	// M3 Q-61); nil in M1.
 	Links platform.LinkBuilder
-	// Packages and Events are the seams of steps 8 and 9 (M5); nil until
-	// then.
+	// Packages is the package index writer of step 8 (Spec 7.7); nil
+	// writes no index rows.
 	Packages PackageIndexer
-	Events   EventWriter
+	// Events is the writer of step 9 (Spec 7.9: pr.created and pr.merged
+	// of the ingest); nil writes no event_outbox rows.
+	Events *events.Outbox
 }
 
 // Ingester runs the task ingest.

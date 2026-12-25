@@ -1,0 +1,3 @@
+{"schema_version": "1.6.0", "id": "GHSA-mode-rate-FIXTURE", "modified": "2026-12-20T00:00:00Z", "published": "2026-12-19T00:00:00Z",
+ "affected": [{"package": {"ecosystem": "npm", "name": "express"}, "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "4.20.0"}]}]}],
+ "database_specific": {"severity": "MODERATE", "github_reviewed": true}}

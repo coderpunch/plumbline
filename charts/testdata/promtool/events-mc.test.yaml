@@ -1,0 +1,194 @@
+# promtool unit tests of the M5 alerts of the group plumbline.rules of the
+# chart plumbline (Spec 13.1, Spec 10.5; M5 EV-14, CHART-4, M5T-18):
+# PlumblineEventsBacklog, PlumblineEventsDropped (Spec 7.9, 10.10.11),
+# PlumblineMergeConfidenceErrors (Spec 6.12, 10.10.13) and
+# PlumblineRemediateScanFailed (Spec 4.11, 10.10.23; M5 Q-86). The rule file
+# is the rendered PrometheusRule plumbline (charts/promtool_test.go writes
+# it). DT-08 in h3xinfra-private stays the test of record.
+rule_files:
+  - plumbline.rules.yml
+evaluation_interval: 1m
+tests:
+  # PlumblineEventsBacklog: the oldest undelivered event of a sink waits
+  # more than 1 hour, for 15 min. A sink below the bound does not fire.
+  - interval: 1m
+    input_series:
+      - series: 'plumbline_events_oldest_undelivered_seconds{pod="plumbline-api-0", sink="http"}'
+        values: '4000x40'
+      - series: 'plumbline_events_oldest_undelivered_seconds{pod="plumbline-api-0", sink="kafka"}'
+        values: '120x40'
+    alert_rule_test:
+      - alertname: PlumblineEventsBacklog
+        eval_time: 10m
+        exp_alerts: []
+      - alertname: PlumblineEventsBacklog
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {severity: warning, sink: http}
+            exp_annotations:
+              summary: Plumbline events for sink http wait more than 1 hour
+              description: 'Runbook: Section 10.10.11.'
+
+  # PlumblineEventsDropped: a series of a valid pair exists with 0 from the
+  # start (Spec 10.4.1, C-16), so the first drop is an increase and fires at once.
+  - interval: 1m
+    input_series:
+      - series: 'plumbline_events_dropped_total{pod="plumbline-controller-0", stream="typed", sink="http"}'
+        values: '0 0 0 1x20'
+      - series: 'plumbline_events_dropped_total{pod="plumbline-controller-0", stream="raw", sink="kafka"}'
+        values: '0x23'
+    alert_rule_test:
+      - alertname: PlumblineEventsDropped
+        eval_time: 2m
+        exp_alerts: []
+      - alertname: PlumblineEventsDropped
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {severity: warning, stream: typed, sink: http}
+            exp_annotations:
+              summary: Plumbline deleted typed events for sink http without delivery
+              description: 'The events were older than 7 days, could not be delivered (poison items), or belonged to a sink or stream that the configuration no longer has. Runbook: Section 10.10.11.'
+
+  # PlumblineEventsDropped, first-event form (Spec 10.5.2, 7.9): the
+  # cleanup after the sink http was removed creates {typed,http} at 5, and
+  # the raw stream turned off creates {raw,kafka} at 2. Both fire at once,
+  # with no 0 sample before. A series that stays at its first value stops
+  # firing one window later; a series of 0 never fires.
+  - interval: 1m
+    input_series:
+      - series: 'plumbline_events_dropped_total{pod="plumbline-api-1", stream="typed", sink="http"}'
+        values: '_x10 5x80'
+      - series: 'plumbline_events_dropped_total{pod="plumbline-api-1", stream="raw", sink="kafka"}'
+        values: '_x10 2x80'
+      - series: 'plumbline_events_dropped_total{pod="plumbline-api-1", stream="typed", sink="kafka"}'
+        values: '0x90'
+    alert_rule_test:
+      - alertname: PlumblineEventsDropped
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: PlumblineEventsDropped
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels: {severity: warning, stream: typed, sink: http}
+            exp_annotations:
+              summary: Plumbline deleted typed events for sink http without delivery
+              description: 'The events were older than 7 days, could not be delivered (poison items), or belonged to a sink or stream that the configuration no longer has. Runbook: Section 10.10.11.'
+          - exp_labels: {severity: warning, stream: raw, sink: kafka}
+            exp_annotations:
+              summary: Plumbline deleted raw events for sink kafka without delivery
+              description: 'The events were older than 7 days, could not be delivered (poison items), or belonged to a sink or stream that the configuration no longer has. Runbook: Section 10.10.11.'
+      - alertname: PlumblineEventsDropped
+        eval_time: 85m
+        exp_alerts: []
+
+  # PlumblineMergeConfidenceErrors, first-event form: the label code is an
+  # open set, so a series that starts at 1 with code 403 fires at once.
+  # 401 and 404 pass through to the CLI as warnings and do not fire.
+  - interval: 1m
+    input_series:
+      - series: 'plumbline_mc_proxy_requests_total{pod="depot-http-0", path="api/mc/json", code="403"}'
+        values: '1x30'
+      - series: 'plumbline_mc_proxy_requests_total{pod="depot-http-0", path="api/mc/json", code="401"}'
+        values: '1x30'
+      - series: 'plumbline_mc_proxy_requests_total{pod="depot-http-0", path="api/mc/json", code="404"}'
+        values: '1+1x30'
+    alert_rule_test:
+      - alertname: PlumblineMergeConfidenceErrors
+        eval_time: 1m
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: The Mend Merge Confidence API returned errors
+              description: 'The CLI aborts each run that gets such an answer. Runbook: Section 10.10.13.'
+      # The 403 series stays at 1: no increase after the first event.
+      - alertname: PlumblineMergeConfidenceErrors
+        eval_time: 20m
+        exp_alerts: []
+
+  # PlumblineMergeConfidenceErrors: an increase of a 5xx series fires; its
+  # first sample of 0 does not.
+  - interval: 1m
+    input_series:
+      - series: 'plumbline_mc_proxy_requests_total{pod="depot-http-1", path="api/mc/availability", code="503"}'
+        values: '0x5 3x20'
+      - series: 'plumbline_mc_proxy_requests_total{pod="depot-http-1", path="api/mc/availability", code="401"}'
+        values: '0x5 7x20'
+    alert_rule_test:
+      - alertname: PlumblineMergeConfidenceErrors
+        eval_time: 3m
+        exp_alerts: []
+      - alertname: PlumblineMergeConfidenceErrors
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: The Mend Merge Confidence API returned errors
+              description: 'The CLI aborts each run that gets such an answer. Runbook: Section 10.10.13.'
+
+  # Only 401 and 404 answers: no alert.
+  - interval: 1m
+    input_series:
+      - series: 'plumbline_mc_proxy_requests_total{pod="depot-http-0", path="api/mc/json", code="401"}'
+        values: '0 1 2 3 4 5 6 7 8 9 10'
+      - series: 'plumbline_mc_proxy_requests_total{pod="depot-http-0", path="api/mc/json", code="404"}'
+        values: '2 3 4 5 6 7 8 9 10 11 12'
+    alert_rule_test:
+      - alertname: PlumblineMergeConfidenceErrors
+        eval_time: 1m
+        exp_alerts: []
+      - alertname: PlumblineMergeConfidenceErrors
+        eval_time: 10m
+        exp_alerts: []
+
+  # PlumblineRemediateScanFailed (M5 Q-86): 3 failed scans in 3 h and no
+  # completed scan fires. The three results exist with 0 from the start of
+  # each api replica (Q-79).
+  - interval: 10m
+    input_series:
+      - series: 'plumbline_remediate_scans_total{pod="plumbline-api-0", result="failed"}'
+        values: '0 1 2 3x20'
+      - series: 'plumbline_remediate_scans_total{pod="plumbline-api-0", result="success"}'
+        values: '0x23'
+      - series: 'plumbline_remediate_scans_total{pod="plumbline-api-0", result="first-scan"}'
+        values: '0x23'
+    alert_rule_test:
+      - alertname: PlumblineRemediateScanFailed
+        eval_time: 20m
+        exp_alerts: []
+      - alertname: PlumblineRemediateScanFailed
+        eval_time: 30m
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: The OSV scan of Plumbline failed 3 times in 3 h
+              description: 'No remediate job starts for new advisories. Runbook: Section 10.10.23.'
+
+  # One completed scan in the same 3 h keeps the alert silent; a first scan
+  # counts as completed.
+  - interval: 10m
+    input_series:
+      - series: 'plumbline_remediate_scans_total{pod="plumbline-api-0", result="failed"}'
+        values: '0 1 2 3 4x20'
+      - series: 'plumbline_remediate_scans_total{pod="plumbline-api-0", result="success"}'
+        values: '0x24'
+      - series: 'plumbline_remediate_scans_total{pod="plumbline-api-1", result="first-scan"}'
+        values: '0 0 1x22'
+    alert_rule_test:
+      - alertname: PlumblineRemediateScanFailed
+        eval_time: 40m
+        exp_alerts: []
+
+  # Remediate off: the scan never runs, so no result grows and the alert is
+  # silent (PlumblineSchedulerLate covers a scan that never fires).
+  - interval: 10m
+    input_series:
+      - series: 'plumbline_remediate_scans_total{pod="plumbline-api-0", result="failed"}'
+        values: '0x30'
+      - series: 'plumbline_remediate_scans_total{pod="plumbline-api-0", result="success"}'
+        values: '0x30'
+      - series: 'plumbline_remediate_scans_total{pod="plumbline-api-0", result="first-scan"}'
+        values: '0x30'
+    alert_rule_test:
+      - alertname: PlumblineRemediateScanFailed
+        eval_time: 4h
+        exp_alerts: []

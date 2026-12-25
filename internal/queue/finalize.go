@@ -39,9 +39,13 @@ const (
 	finalizeAttemptSQL = `UPDATE plumbline.job_attempt
    SET ended_at = now(), outcome = $2, exit_code = $3, k8s_reason = $4, flags = $5::text[]
  WHERE job_id = $1 AND attempt = $6`
+	//
+	// finalizeRepoSQL returns the status before and after the update
+	// (PostgreSQL 18 RETURNING old/new) for repo.status_changed (Spec 7.9).
 	finalizeRepoSQL = `UPDATE plumbline.repo
    SET status = coalesce($2, status), last_job_id = $1, last_completed_at = now(), updated_at = now()
- WHERE id = $3`
+ WHERE id = $3
+RETURNING old.status, new.status`
 	finalizeOrderSQL  = `UPDATE plumbline.job SET order_at = now() WHERE repo_id = $1 AND state = 'pending'`
 	finalizeTokenSQL  = `UPDATE plumbline.job_token SET revoked_at = now() WHERE job_id = $1 AND revoked_at IS NULL`
 	finalizeCancelSQL = `DELETE FROM plumbline.job_cancel WHERE job_id = $1`
@@ -59,8 +63,9 @@ const (
 // are final. If an attempt committed but its answer was lost, the next
 // attempt finds the history row of the job and Finalize returns nil.
 //
-// The event_outbox insert of a configured sink ('job.finished') is M2
-// (Section 7.8); this method has no sink yet.
+// With an outbox, the transaction also writes job.finished and
+// repo.status_changed (Spec 7.9 "Writers of the outbox"; the last line of
+// the transaction of Spec 3.3.7).
 func (q *PG) Finalize(ctx context.Context, f Fence, r Final) error {
 	if err := checkFinal(r); err != nil {
 		return err
@@ -77,7 +82,7 @@ func (q *PG) Finalize(ctx context.Context, f Fence, r Final) error {
 			if err := LockJob(ctx, tx, r.JobID); err != nil {
 				return err
 			}
-			return finalize(ctx, tx, r)
+			return q.finalize(ctx, tx, r)
 		})
 		if errors.Is(err, ErrStateChanged) && attempt > 1 {
 			var done bool
@@ -113,7 +118,7 @@ func checkFinal(r Final) error {
 	return nil
 }
 
-func finalize(ctx context.Context, tx pgx.Tx, r Final) error {
+func (q *PG) finalize(ctx context.Context, tx pgx.Tx, r Final) error {
 	var (
 		repoID   int64
 		attempts int
@@ -133,7 +138,8 @@ func finalize(ctx context.Context, tx pgx.Tx, r Final) error {
 		textArray(r.Flags), attempts); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, finalizeRepoSQL, r.JobID, nullText(string(r.RepoStatus)), repoID); err != nil {
+	var from, to model.RepoStatus
+	if err := tx.QueryRow(ctx, finalizeRepoSQL, r.JobID, nullText(string(r.RepoStatus)), repoID).Scan(&from, &to); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, finalizeOrderSQL, repoID); err != nil {
@@ -156,7 +162,13 @@ func finalize(ctx context.Context, tx pgx.Tx, r Final) error {
 	if err := tx.QueryRow(ctx, finalizeOrgSQL, repoID).Scan(&orgID); err != nil {
 		return err
 	}
-	return aggregate.RecomputeOrg(ctx, tx, orgID)
+	if err := aggregate.RecomputeOrg(ctx, tx, orgID); err != nil {
+		return err
+	}
+	// Spec 3.3.7, last line: "If a sink is configured: INSERT INTO
+	// plumbline.event_outbox". The event rows take no row lock, so the lock
+	// order above stays.
+	return q.writeFinalized(ctx, tx, r, repoID, from, to)
 }
 
 // retryASQL is case A of Spec 3.3.8, verbatim: $1 id, $2 delay in seconds,
@@ -314,7 +326,7 @@ func (q *PG) retryCaseB(ctx context.Context, f Fence, r RetryRequest) (*uuid.UUI
 		}
 		fin := r.Final
 		fin.RetriedInto = &follow
-		return finalize(ctx, tx, fin)
+		return q.finalize(ctx, tx, fin)
 	})
 	if err != nil {
 		return nil, err

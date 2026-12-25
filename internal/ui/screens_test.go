@@ -77,9 +77,12 @@ func TestReposScreen(t *testing.T) {
 			`<time datetime="2026-12-01T09:31:00Z">`, `href="https://github.com/acme/web"`, `<span class="badge">removed</span>`,
 			`name="q" value="x y"`, `<input type="hidden" name="status" value="failed">`, `method="get" action="/ui/orgs/acme"`,
 			`href="/ui/orgs/acme?q=x&#43;y" data-testid="repo-status-all"`, `data-testid="repo-status-failed" aria-current="true"`,
-		}, []string{"org-report-link", "org-libyears-link"}},
+		}, []string{"org-report-link", "org-libyears-link", "org-packages-link"}},
+		// Spec 8.6 (M5 Q-37): org:write users reach the Packages screen of
+		// the organization from the Repositories screen.
 		{"operator", uiPrincipal(auth.RoleOperator), []string{
 			`href="/ui/orgs/acme/-/report" data-testid="org-report-link"`, `href="/ui/orgs/acme/-/libyears" data-testid="org-libyears-link"`,
+			`href="/ui/orgs/acme/-/packages" data-testid="org-packages-link"`,
 		}, nil},
 	} {
 		h, _ := screenUI(t, tc.p, svc, nil, true)

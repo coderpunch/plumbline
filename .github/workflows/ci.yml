@@ -45,6 +45,10 @@ env:
   # The pinned versitygw image of the s3 log store tests: equal to
   # s3test.Image (Section 13.1.2, ADR-037; internal/logstore/s3test checks it).
   PLUMBLINE_TEST_S3_IMAGE: docker.io/versity/versitygw:v1.11.0@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
+  # The pinned Kafka image of the event sink tests (IT-21, ST-10): the
+  # multi-arch index digest of apache/kafka:4.4.0, equal to kafkatest.Image
+  # (Section 13.1.2, M5 Q-4; internal/events/kafkatest checks it).
+  PLUMBLINE_TEST_KAFKA_IMAGE: docker.io/apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
   # Node.js of the job ui (the TypeScript compiler of the Web UI) and of the
   # browser tests KT-05 and ST-06 in the job kind: an exact release, at least
   # two weeks old (v22.23.5 of 2026-11-11; Section 11.10.2, M4 Q-11/Q-12;
@@ -128,6 +132,10 @@ jobs:
       # fail without Docker (Section 13.1.2, ADR-037).
       - name: Pull the pinned S3 test image
         run: docker pull -q "$PLUMBLINE_TEST_S3_IMAGE"
+      # The Kafka sink tests start the pinned broker image; in CI they fail
+      # without Docker (Section 13.1.2, M5 Q-4).
+      - name: Pull the pinned Kafka test image
+        run: docker pull -q "$PLUMBLINE_TEST_KAFKA_IMAGE"
       - name: gofmt
         run: |
           set -euo pipefail
@@ -135,6 +143,20 @@ jobs:
           if [ -n "$unformatted" ]; then
             echo "gofmt -l lists files:"
             echo "$unformatted"
+            exit 1
+          fi
+      # The GraphQL code of internal/pkgapi is generated (gqlgen through the
+      # tool directive of go.mod, and tools/gqlnotice) and committed: the
+      # generated files must equal the tree (Section 2.7, Section 7.7; M5 PKG-13).
+      - name: The gqlgen output equals internal/pkgapi
+        run: |
+          set -euo pipefail
+          go generate ./internal/pkgapi/...
+          git diff --exit-code -- internal/pkgapi
+          untracked="$(git ls-files --others --exclude-standard -- internal/pkgapi)"
+          if [ -n "$untracked" ]; then
+            echo "go generate adds files that are not in the tree:"
+            echo "$untracked"
             exit 1
           fi
       - name: go vet
@@ -396,6 +418,20 @@ jobs:
             fi
             echo "::warning::SP-19 fails for the pinned CLI: the release constant stays false (Section 6.7)"
           fi
+      # SP-10 (Section 13.2, Section 6.12, FR-SUB-010; M5 Q-98) for each CLI
+      # pin: the base path /mc/ of mergeConfidenceEndpoint, and the record of
+      # the CLI error kind and outcome for a closed port. The last line is the
+      # result to record; it goes into the job summary. A FAIL (base path
+      # lost, or no run for the closed port) stops the merge.
+      - name: SP-10 Merge Confidence base path (images/test/sp10_mc_basepath.sh)
+        env:
+          RENOVATE: ${{ steps.v.outputs.renovate }}
+        run: |
+          set -uo pipefail
+          rc=0
+          images/test/sp10_mc_basepath.sh "localhost/plumbline-job:$RENOVATE" | tee "$RUNNER_TEMP/sp10.log" || rc=$?
+          tail -n 1 "$RUNNER_TEMP/sp10.log" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
       # The release guard test exports OCI layouts, which the docker driver
       # without the containerd image store cannot do. The builder is not the
       # default, so the steps above keep loading their images into Docker.

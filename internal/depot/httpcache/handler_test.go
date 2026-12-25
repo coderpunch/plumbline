@@ -673,16 +673,73 @@ func TestHeadMiss(t *testing.T) {
 	}
 }
 
-// TestMergeConfidenceSeam is Spec 6.6: until M5 each /mc/ path gets 404.
-func TestMergeConfidenceSeam(t *testing.T) {
+// TestMergeConfidenceOff is Spec 6.6 "Listeners and paths": with
+// depot.mergeConfidence.enabled: false (Options.MergeConfidence nil), each
+// /mc/ path gets the plain 404 and sends no upstream request.
+func TestMergeConfidenceOff(t *testing.T) {
 	f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {})
-	for _, p := range []string{"/mc/api/mc/availability", "/mc/api/mc/json/npm/x/1/2", "/mc", "/other"} {
-		if resp, _ := f.get(p); resp.StatusCode != 404 {
-			t.Errorf("%s: %d", p, resp.StatusCode)
+	for _, p := range []string{"/mc/api/mc/availability", "/mc/api/mc/json/npm/x/1/2", "/mc", "/mc/", "/other"} {
+		resp, body := f.get(p)
+		if resp.StatusCode != 404 || body != "404 page not found\n" {
+			t.Errorf("%s: %d %q", p, resp.StatusCode, body)
 		}
 	}
 	if f.up.count.Load() != 0 {
 		t.Error("upstream request")
+	}
+}
+
+// TestMergeConfidenceSeam is Spec 6.6 and Spec 6.12: with the switch on,
+// each /mc/ path (also /mc, a query and any method) goes to the proxy with
+// the raw request target and the route /mc/{path...}; other paths do not.
+func TestMergeConfidenceSeam(t *testing.T) {
+	type seen struct{ method, uri, pattern string }
+	var mu sync.Mutex
+	var got []seen
+	mc := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, seen{r.Method, r.RequestURI, r.Pattern})
+		mu.Unlock()
+		w.WriteHeader(http.StatusTeapot)
+	})
+	f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {}, func(o *Options, _ *UpstreamOptions) {
+		o.MergeConfidence = mc
+	})
+	targets := []string{"/mc/api/mc/availability", "/mc/api/mc/json/npm/@a%2fb/1/2", "/mc", "/mc/x?y=1"}
+	for _, p := range targets {
+		if resp, _ := f.get(p); resp.StatusCode != http.StatusTeapot {
+			t.Errorf("%s: %d", p, resp.StatusCode)
+		}
+	}
+	req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/mc/api/mc/availability", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTeapot {
+		t.Errorf("POST: %d", resp.StatusCode)
+	}
+	for _, p := range []string{"/mcx", "/other", "/m"} {
+		if resp, _ := f.get(p); resp.StatusCode != 404 {
+			t.Errorf("%s: %d", p, resp.StatusCode)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != len(targets)+1 {
+		t.Fatalf("proxy calls %v", got)
+	}
+	for i, p := range targets {
+		if got[i].uri != p || got[i].pattern != RouteMC || got[i].method != http.MethodGet {
+			t.Errorf("call %d: %+v", i, got[i])
+		}
+	}
+	if got[len(targets)].method != http.MethodPost {
+		t.Errorf("POST call: %+v", got[len(targets)])
+	}
+	if f.up.count.Load() != 0 {
+		t.Error("mirror upstream request")
 	}
 }
 

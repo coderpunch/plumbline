@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/coderpunch/plumbline/internal/events"
 	"github.com/coderpunch/plumbline/internal/leader"
 )
 
@@ -31,6 +32,10 @@ type PG struct {
 	// finalizeBackoff is the first wait of the finalize retry; zero means
 	// FinalizeFirstBackoff. Tests shorten it.
 	finalizeBackoff time.Duration
+	// outbox writes the typed events of the queue changes (job.queued,
+	// job.started, job.finished; Spec 7.9) in the transaction of the
+	// change; nil writes none (group G4 writes the calls).
+	outbox *events.Outbox
 }
 
 var (
@@ -43,6 +48,16 @@ var (
 func New(pool *pgxpool.Pool, fencer leader.Fencer) *PG {
 	return &PG{pool: pool, fencer: fencer}
 }
+
+// WithOutbox sets the event writer of the queue (Spec 7.9 "Writers of the
+// outbox") and returns q. A nil o writes no event.
+func (q *PG) WithOutbox(o *events.Outbox) *PG {
+	q.outbox = o
+	return q
+}
+
+// Outbox returns the event writer of the queue, or nil.
+func (q *PG) Outbox() *events.Outbox { return q.outbox }
 
 // fenced runs fn in one fenced transaction with the call timeout d
 // (Spec 3.3.12, Spec 3.4.3). fn gets the context of the call: its

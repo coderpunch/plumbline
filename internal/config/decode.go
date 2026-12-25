@@ -90,6 +90,12 @@ func lastLine(n *yaml.Node) int {
 	return line
 }
 
+// isKafkaMapPath reports whether path is an entry of one of the two Kafka
+// maps of Spec 7.9 (events.kafka.producerGlobalConfig, topicConfig).
+func isKafkaMapPath(path string) bool {
+	return strings.HasPrefix(path, kafkaGlobalPath+".") || strings.HasPrefix(path, kafkaTopicPath+".")
+}
+
 func joinPath(base, key string) string {
 	if base == "" {
 		return key
@@ -178,6 +184,12 @@ func (d *decoder) decode(n *yaml.Node, v reflect.Value, path string) {
 		v.SetFloat(f)
 	case reflect.String:
 		if n.Kind != yaml.ScalarNode || n.Tag != "!!str" {
+			if isKafkaMapPath(path) {
+				// Spec 9.8 CHK-15: a line about a value of the two Kafka
+				// maps names the key, never the value (it can be a secret).
+				d.fail(path, n, "must be a string; quote the value")
+				return
+			}
 			d.fail(path, n, "must be a string, got %q; quote the value", n.Value)
 			return
 		}

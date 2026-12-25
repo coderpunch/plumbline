@@ -1,0 +1,48 @@
+{{define "main"}}{{with .Data}}<h1 data-testid="packages-title">{{if .Org}}{{.Org}} packages{{else}}Packages{{end}}</h1>
+{{if .Usage}}<p><a href="{{.Path}}" data-testid="packages-back">All packages</a></p>
+<h2 data-testid="usages-title"><code>{{.Datasource}}</code> {{.PackageName}}{{with .RegistryURL}} <span class="muted">{{.}}</span>{{end}}</h2>
+<table data-testid="usages-table">
+<thead><tr><th>Repository</th><th>File</th><th>Manager</th><th>Current value</th><th>Targets</th><th>Indexed</th></tr></thead>
+<tbody>
+{{range .Usages}}<tr data-testid="usage-row">
+<td><a href="{{.RepoPath}}" data-testid="usage-repo">{{.Repository}}</a>{{with .BaseBranch}} <span class="muted">{{.}}</span>{{end}}</td>
+<td><code>{{.PackageFilePath}}</code></td>
+<td>{{.Manager}}</td>
+<td>{{with .CurrentValue}}<code>{{.}}</code>{{else}}—{{end}}{{with .LockedVersion}} <span class="muted">locked {{.}}</span>{{end}}</td>
+<td>{{range .Targets}}<span class="badge" data-testid="usage-target">{{with .UpdateType}}{{.}}{{end}}{{with .To}} {{.}}{{end}}</span> {{if .PRLink}}<a href="{{.PRLink}}" rel="noreferrer" data-testid="usage-pr">#{{.PR}}</a>{{else if .PR}}#{{.PR}}{{end}} <span class="muted">{{.State}}</span><br>
+{{else}}—{{end}}</td>
+<td>{{with utc .IndexedAt}}<time datetime="{{.}}">{{.}}</time>{{end}}</td>
+</tr>
+{{else}}<tr><td colspan="6" class="muted" data-testid="empty">No usage.</td></tr>
+{{end}}</tbody>
+</table>
+{{else}}<form method="get" action="{{.Path}}" data-testid="packages-search">
+<label for="pkg-name">Package name contains</label> <input id="pkg-name" name="name" value="{{.Name}}" maxlength="256">
+<label><input type="checkbox" name="abandoned" value="1"{{if .Abandoned}} checked{{end}}> Abandoned</label>
+<label><input type="checkbox" name="deprecated" value="1"{{if .Deprecated}} checked{{end}}> Deprecated</label>
+<label><input type="checkbox" name="replacement" value="1"{{if .Replaceable}} checked{{end}}> Replacement available</label>
+<button type="submit" class="secondary" data-testid="packages-search-submit">Search</button>
+</form>
+<table data-testid="packages-table">
+<thead><tr><th>Datasource</th><th>Package</th><th>Registry</th></tr></thead>
+<tbody>
+{{range .Packages}}<tr data-testid="package-row">
+<td><code>{{.Datasource}}</code></td>
+<td><a href="{{.UsagesPath}}" data-testid="package-link">{{.PackageName}}</a></td>
+<td>{{.RegistryURL}}</td>
+</tr>
+{{else}}<tr><td colspan="3" class="muted" data-testid="empty">No package.</td></tr>
+{{end}}</tbody>
+</table>
+{{end}}<p class="pager" data-testid="pager">{{with .Pager.First}}<a href="{{.}}" data-testid="page-first">First</a>{{end}}{{with .Pager.Next}}<a href="{{.}}" data-testid="page-next">Next</a>{{end}}</p>
+<h2>Run for the repositories that use a package</h2>
+<form method="post" action="{{.RunPath}}" data-testid="packages-run-form">
+<input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
+<label for="run-datasource">Datasource</label> <input id="run-datasource" name="datasource" value="{{.Datasource}}" required maxlength="256">
+<label for="run-package">Package name</label> <input id="run-package" name="packageName" value="{{.PackageName}}" required maxlength="1024">
+<label for="run-registry">Registry URL (optional)</label> <input id="run-registry" name="registryUrl" value="{{.RegistryURL}}" maxlength="2048">
+<label for="run-value">Current value (optional)</label> <input id="run-value" name="currentValue" maxlength="1024">
+<label for="run-digest">Current digest (optional)</label> <input id="run-digest" name="currentDigest" maxlength="1024">
+<label for="run-locked">Locked version (optional)</label> <input id="run-locked" name="lockedVersion" maxlength="1024">
+<button type="submit" data-testid="packages-run">Run</button>
+</form>{{end}}{{end}}

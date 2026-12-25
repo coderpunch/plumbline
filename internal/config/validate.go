@@ -119,7 +119,10 @@ func (w *tagWalker) walkValue(v reflect.Value, tag reflect.StructTag, p string) 
 }
 
 func (w *tagWalker) checkString(p string, tag reflect.StructTag, s string) {
-	if enum := tag.Get("enum"); enum != "" {
+	// The named check reports a value outside the enum with its own message
+	// (CHK-15 says that "none" is the empty list, Spec 7.9); one fault gives
+	// one problem line (UT-01).
+	if enum := tag.Get("enum"); enum != "" && tag.Get("enumcheck") == "" {
 		values := strings.Split(enum, "|")
 		if !contains(values, s) {
 			w.fail(p, "must be one of %s, got %q", strings.Join(values, ", "), s)
@@ -234,6 +237,24 @@ func (l *loader) applyDerived() {
 	// (UT-01, Spec 13.2.5).
 	if !c.IsSet("ui.github.redirectUri") && c.UI.PublicURL != "" && c.UI.PublicURL.check(c.Process.DevMode) == nil {
 		c.UI.GitHub.RedirectURI = URL(strings.TrimRight(string(c.UI.PublicURL), "/") + "/oauth/github/callback")
+	}
+	// Spec 7.9: the publisher removes spaces around a key of
+	// events.kafka.partitionKeyCandidates; the loader does it once for the
+	// YAML form too (the environment form is already trimmed). An empty
+	// item is dropped. Design choice: M5 CFG-2.
+	if pk := c.Events.Kafka.PartitionKeyCandidates; pk != nil {
+		out := make([]string, 0, len(pk))
+		for _, k := range pk {
+			if k = strings.TrimSpace(k); k != "" {
+				out = append(out, k)
+			}
+		}
+		c.Events.Kafka.PartitionKeyCandidates = out
+	}
+	// Spec 9.8 CHK-16: the loader adds a final / to
+	// depot.mergeConfidence.upstream, as the CLI does.
+	if u := string(c.Depot.MergeConfidence.Upstream); u != "" && !strings.HasSuffix(u, "/") && !strings.ContainsAny(u, "?#") {
+		c.Depot.MergeConfidence.Upstream = URL(u + "/")
 	}
 	loc, err := time.LoadLocation(c.TimeZone)
 	if err != nil || c.TimeZone == "" || c.TimeZone == "Local" {
@@ -351,35 +372,10 @@ func (l *loader) validateKeys() {
 	if gh := c.RateLimits.GitHub; gh.HoldEnabled && !gh.MonitoringEnabled {
 		l.warn("rateLimits.github.holdEnabled", "true with monitoringEnabled: false; the low hold has no data, the secondary hold stays")
 	}
-	// Design choice (Spec 9.8, Spec 4.11, Spec 13.4.7): the OSV remediate
-	// scheduler comes in M5. Until then, remediate.enabled: true starts no
-	// scan and no remediate job, so the start says so. The scheduler switch
-	// still puts the remediate presets into the configuration check of each
-	// pool (Spec 5.16.2 layer 5), and the warning says that too.
-	if c.Schedulers.Remediate.Enabled {
-		l.warn("schedulers.remediate.enabled", remediateSchedulerBeforeM5)
-	}
-	for i, t := range c.Tenants {
-		if t.Remediate != nil && t.Remediate.Enabled != nil && *t.Remediate.Enabled {
-			l.warn(fmt.Sprintf("tenants[%d].remediate.enabled", i), remediateTenantBeforeM5)
-		}
-	}
 	l.warnRateBudgets()
-	// Spec 6.6: until M5, each /mc/ path of depot-http gets 404; the loader
-	// warns for depot.mergeConfidence.enabled: true (design choice: M2 Q-24).
-	if c.Depot.MergeConfidence.Enabled {
-		l.warn("depot.mergeConfidence.enabled", "true in a release before milestone M5: the Merge Confidence proxy comes in M5, and until then each /mc/ path of depot-http gets 404 (Spec 6.6, Spec 13.4.7)")
-	}
-	// Design choice: M3 Q-32. The typed event writers come together in M5;
-	// until then no outbox row is written, so a configured sink gets no event.
-	if len(c.Events.Sinks) > 0 {
-		l.warn("events.sinks", "is not empty in a release before milestone M5: the event writers come in M5, and until then no event reaches a sink (Section 7.9, Section 13.4.7)")
-	}
-	// Design choice: M3 Q-12. The 5 package operations come in M5; until then
-	// they have no route and get a plain 404.
-	if c.API.BetaPackagesEnabled {
-		l.warn("api.betaPackagesEnabled", "true in a release before milestone M5: the package operations come in M5, and until then they get 404 (Section 7.3.6, Section 13.4.7)")
-	}
+	l.warnEventStreams()
+	l.warnRemediate()
+	l.warnMergeConfidence()
 	declared := map[string]bool{}
 	for _, q := range c.Queues {
 		declared[q.Name] = true
@@ -589,14 +585,3 @@ func checkFilterPattern(p string) error {
 	_, err := glob.Compile(p)
 	return err
 }
-
-// remediateSchedulerBeforeM5 is the warning text for
-// schedulers.remediate.enabled: true before M5 (Spec 9.8, Spec 5.16.2).
-const remediateSchedulerBeforeM5 = "true starts no OSV scan and no remediate job in this release: the OSV remediate scheduler comes in milestone M5 (Section 4.11). " +
-	"The remediate presets still enter the configuration check and the checksum of each pool (Section 5.16.2), so a preset that the check refuses stops the dispatch of each pool"
-
-// remediateTenantBeforeM5 is the warning text for
-// tenants[].remediate.enabled: true before M5 (Spec 9.8). The tenant switch
-// changes no check configuration: the tenant preset enters the check through
-// the scheduler switch only (Spec 5.16.2).
-const remediateTenantBeforeM5 = "true has no effect in this release: the OSV remediate scheduler comes in milestone M5 (Section 4.11)"

@@ -312,7 +312,13 @@ func TestNav(t *testing.T) {
 		path   string
 		want   string
 	}{
-		{uiPrincipal(auth.RoleAdmin), true, "/ui/admin/queues", "orgs *queues limits api-keys sessions audit account about"},
+		{uiPrincipal(auth.RoleAdmin), true, "/ui/admin/queues", "orgs packages *queues limits api-keys sessions audit account about"},
+		// Spec 8.6 (M5 Q-37): the Packages entry for the system grant; the
+		// organization path keeps Organizations active; org:write alone
+		// has no entry (the link is on the Repositories screen).
+		{uiPrincipal(auth.RoleAdmin), true, "/ui/packages", "orgs *packages queues limits api-keys sessions audit account about"},
+		{uiPrincipal(auth.RoleAdmin), true, "/ui/orgs/acme/-/packages", "*orgs packages queues limits api-keys sessions audit account about"},
+		{scoped(false, auth.Grant{Scope: auth.ScopeOrgWrite, Org: "acme"}), true, "/ui/orgs/acme/-/packages", "*orgs account about"},
 		{uiPrincipal(auth.RoleViewer), true, "/ui/repos/acme/web/-/jobs", "*orgs account about"},
 		{uiPrincipal(auth.RoleOperator), true, "/ui/", "*orgs account about"},
 		// Spec 8.6 rules: a user without a role and without a GitHub scope

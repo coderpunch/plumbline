@@ -3,7 +3,7 @@
 // with the harness of internal/conformance/harness and the seeded
 // environment of internal/conformance/ctenv. CT-08 is the subset of the M1
 // System operations and enqueueRepoJobPublic (Spec 7.3.1 row 19); CT-04 is
-// the full run of the 30 operations that exist at M3.
+// the full run of all 35 operations of OA at M5 (FR-API-001).
 package oa
 
 import (

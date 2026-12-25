@@ -432,9 +432,18 @@ func TestZeroInitFromRoleStart(t *testing.T) {
 			{"plumbline_auth_requests_total", map[string]string{"scheme": "job-token"}, 3, 0},
 			{"plumbline_auth_requests_total", nil, 5 * 3, 0},
 			{"plumbline_suspect_push_total", nil, 1, 0},
+			// M5 Q-54: only the valid (stream, sink) pairs: typed x the
+			// typed sinks, raw x kafka with the raw stream on (Spec
+			// 10.4.7). Spec 10.5.2: the api counts typed poison drops, so
+			// typed x each configured sink exists with 0 too (m5s1).
 			{"plumbline_events_dropped_total", map[string]string{"stream": "raw", "sink": "kafka"}, 1, 0},
-			{"plumbline_events_dropped_total", map[string]string{"stream": "typed"}, 0, 0},
-			{"plumbline_events_published_total", nil, 2 * 2, 0},
+			{"plumbline_events_dropped_total", map[string]string{"stream": "typed", "sink": "kafka"}, 1, 0},
+			{"plumbline_events_dropped_total", map[string]string{"stream": "typed", "sink": "webhook"}, 1, 0},
+			{"plumbline_events_dropped_total", map[string]string{"stream": "raw", "sink": "webhook"}, 0, 0},
+			{"plumbline_events_dropped_total", nil, 3, 0},
+			{"plumbline_events_published_total", map[string]string{"stream": "typed"}, 2, 0},
+			{"plumbline_events_published_total", map[string]string{"stream": "raw", "sink": "kafka"}, 1, 0},
+			{"plumbline_events_published_total", map[string]string{"stream": "raw", "sink": "webhook"}, 0, 0},
 			// D-12: type x action of the executor api x result.
 			{"plumbline_tasks_total", map[string]string{"result": "retried"}, 2 * 6, 0},
 			{"plumbline_tasks_total", map[string]string{"type": "internal", "action": "ingest", "result": "failed"}, 1, 0},
@@ -446,7 +455,10 @@ func TestZeroInitFromRoleStart(t *testing.T) {
 			{"plumbline_job_disk_warnings_total", nil, 3, 0},
 			{"plumbline_rbac_cache_requests_total", nil, 4, 0},
 			{"plumbline_graphql_requests_total", nil, 12, 0},
+			// M5 Q-79: success, first-scan and failed in each api replica.
 			{"plumbline_remediate_scans_total", map[string]string{"result": "success"}, 1, 0},
+			{"plumbline_remediate_scans_total", map[string]string{"result": "first-scan"}, 1, 0},
+			{"plumbline_remediate_scans_total", nil, 3, 0},
 			// D-14 (Spec 10.4.4): the targets of the cleanups of plumbline-api.
 			{"plumbline_retention_deleted_total", nil, 4, 0},
 			{"plumbline_retention_deleted_total", map[string]string{"target": "log"}, 1, 0},
@@ -468,7 +480,7 @@ func TestZeroInitFromRoleStart(t *testing.T) {
 			case "webhook":
 				_, err = NewWebhook(reg, []string{"github"}, []string{"push", "installation"})
 			case "api":
-				_, err = NewAPI(reg, APISets{Sinks: []string{"kafka", "webhook"}, RemediateScanResults: []string{"success"},
+				_, err = NewAPI(reg, APISets{Sinks: []string{"kafka", "webhook"}, RawStream: true,
 					RetentionTargets: []string{"ui_session", "api_key", "webhook_inbox", "log"}})
 			case "depot-http":
 				_, err = NewDepotHTTP(reg)
@@ -526,6 +538,7 @@ func TestControllerLease(t *testing.T) {
 		Pools:            []string{"default", "untrusted"},
 		Schedulers:       strs(model.SchedulerNames),
 		Sinks:            []string{"kafka"},
+		RawStream:        true,
 		RetentionTargets: []string{"job_history", "log"},
 	}
 	ctl.TakeLease(7, sets)
@@ -543,6 +556,9 @@ func TestControllerLease(t *testing.T) {
 		{"plumbline_token_operations_total", map[string]string{"op": "revoke", "result": "error"}, 1, 0},
 		{"plumbline_token_operations_total", nil, 6, 0},
 		{"plumbline_events_dropped_total", map[string]string{"stream": "typed", "sink": "kafka"}, 1, 0},
+		// M5 Q-40, C-16: the raw chunks with raw_pending that the cleanup
+		// deletes count for raw x kafka while the raw stream is on.
+		{"plumbline_events_dropped_total", map[string]string{"stream": "raw", "sink": "kafka"}, 1, 0},
 		{"plumbline_jobs_total", nil, nPools * len(model.Reasons) * len(model.Outcomes), 0},
 		{"plumbline_job_flags_total", nil, 4, 0},
 		{"plumbline_job_retries_total", nil, nPools * 2, 0},
@@ -828,5 +844,35 @@ func TestM3ZeroInit(t *testing.T) {
 	checkZero(t, gather(t, reg), []zeroCase{
 		{"plumbline_tasks_total", map[string]string{"type": "internal", "action": "rollup-repair", "result": "success"}, 1, 0},
 		{"plumbline_scheduler_fires_total", map[string]string{"scheduler": "rollup-repair"}, len(schedulerResults), 0},
+	})
+}
+
+// TestEventsZeroInitWithoutRawStream is M5 Q-54: without the raw stream no
+// raw series exists in the api role or in the controller; the typed series
+// follow the sinks that take typed events.
+func TestEventsZeroInitWithoutRawStream(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	if _, err := NewAPI(reg, APISets{Sinks: []string{"log", "http"}}); err != nil {
+		t.Fatal(err)
+	}
+	checkZero(t, gather(t, reg), []zeroCase{
+		{"plumbline_events_published_total", map[string]string{"stream": "typed"}, 2, 0},
+		{"plumbline_events_published_total", map[string]string{"stream": "raw"}, 0, 0},
+		// Spec 10.5.2, 10.4.7: typed x each configured sink with 0, so
+		// the first poison drop of the api fires PlumblineEventsDropped.
+		{"plumbline_events_dropped_total", map[string]string{"stream": "typed", "sink": "log"}, 1, 0},
+		{"plumbline_events_dropped_total", map[string]string{"stream": "typed", "sink": "http"}, 1, 0},
+		{"plumbline_events_dropped_total", map[string]string{"stream": "raw"}, 0, 0},
+		{"plumbline_events_dropped_total", nil, 2, 0},
+	})
+	reg = prometheus.NewPedanticRegistry()
+	ctl, err := NewController(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl.TakeLease(1, LeaderSets{Sinks: []string{"http"}})
+	checkZero(t, gather(t, reg), []zeroCase{
+		{"plumbline_events_dropped_total", map[string]string{"stream": "typed", "sink": "http"}, 1, 0},
+		{"plumbline_events_dropped_total", map[string]string{"stream": "raw"}, 0, 0},
 	})
 }

@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/coderpunch/plumbline/internal/apierr"
+	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/restapi/auth"
 )
 
@@ -349,10 +350,10 @@ func TestRouteMatchM3(t *testing.T) {
 	}
 }
 
-// Spec 7.3.1 and Spec 7.4 (Design choice: M3 Q-5, Q-12): Routes lists the
-// 30 EE operations of M3 (the 35 of OA without the 5 package operations of
+// Spec 7.3.1 and Spec 7.4 (Design choice: M3 Q-5; M5 plan F item 9):
+// Routes lists the 35 EE operations of OA (with the 5 package operations of
 // M5) and the 15 extension operations of M4 (streamJobLog, M4 Q-41), each
-// once, with its gate.
+// once, with its gate (Spec 7.1 "API switches").
 func TestRoutes(t *testing.T) {
 	ee := []string{
 		"getPrometheusMetrics", "requestAppSync", "purgeFailedJobs", "enqueueRepoJob", "getStatus", "getTaskQueue",
@@ -361,6 +362,8 @@ func TestRoutes(t *testing.T) {
 		"enqueueRepoJobPublic", "downloadJobLogsPublic", "getRepoJobs", "systemLibYears", "orgLibYears",
 		"getOrgRateLimitSnapshots", "getOrgRateLimitSnapshot", "repoLibYears", "getOrgs", "getOrgRepos",
 		"getOrgStats", "getPullRequests", "getRepositoryStats", "getRepositoryDashboard",
+		"systemPackagesGraphql", "enqueueSystemPackageJobs", "orgPackagesGraphql", "repoPackagesGraphql",
+		"enqueueOrgPackageJobs",
 	}
 	ext := []string{
 		"getPlumblineOpenAPI", "getJobDetail", "cancelJob", "getPostRunRepositoryInfo", "listPools", "getDepotStats",
@@ -397,6 +400,8 @@ func TestRoutes(t *testing.T) {
 		"getOrgs": "reporting", "getRepositoryStats": "reporting", "systemLibYears": "reporting",
 		"getRepoJobs": "jobs", "downloadJobLogsPublic": "jobs", "purgeFailedJobs": "system", "clearRepoQueue": "system",
 		"listAuditLog": "extension", "streamJobLog": "extension", "getPlumblineOpenAPI": "none", "getPrometheusMetrics": "metrics",
+		"systemPackagesGraphql": "system-packages", "enqueueSystemPackageJobs": "system-packages",
+		"orgPackagesGraphql": "packages", "repoPackagesGraphql": "packages", "enqueueOrgPackageJobs": "packages",
 	} {
 		if gates[op] != want {
 			t.Fatalf("%s: gate %q, want %q", op, gates[op], want)
@@ -408,6 +413,9 @@ func TestRoutes(t *testing.T) {
 		"deleteWorkerQueue": "queue.delete", "assignOrgQueue": "assignment.set", "clearOrgQueue": "assignment.clear",
 		"assignRepoQueue": "assignment.set", "clearRepoQueue": "assignment.clear", "createApiKey": "api-key.create",
 		"revokeApiKey": "api-key.revoke", "listWorkerQueues": "", "listAuditLog": "", "getOrgs": "",
+		// Spec 8.3: only the System package trigger writes a row.
+		"enqueueSystemPackageJobs": "package-jobs.enqueue", "systemPackagesGraphql": "", "orgPackagesGraphql": "",
+		"repoPackagesGraphql": "", "enqueueOrgPackageJobs": "",
 	} {
 		i := slices.IndexFunc(routes, func(rt *route) bool { return rt.op == op })
 		if i < 0 || routes[i].audit != action {
@@ -675,5 +683,150 @@ func TestContractOACopies(t *testing.T) {
 		if !reflect.DeepEqual(copied, oa[name]) {
 			t.Fatalf("%s differs from OA:\n%v\n%v", name, copied, oa[name])
 		}
+	}
+}
+
+// Spec 7.2 (paths), Spec 7.3.1 rows 5, 6, 23 to 25 (M5 plan F item 9):
+// the router finds the package operations; an org with %2F or the literal
+// form, an escaped packageName (%40, %2F), a datasource named graphql and
+// an empty segment (the handler answers 400) match.
+func TestRouteMatchM5(t *testing.T) {
+	for _, tc := range []struct {
+		path, op string
+		params   []string
+	}{
+		{"/system/v1beta1/packages/graphql", "systemPackagesGraphql", nil},
+		{"/system/v1beta1/packages/npm/lodash/jobs", "enqueueSystemPackageJobs", []string{"npm", "lodash"}},
+		{"/system/v1beta1/packages/npm/%40angular%2Fcore/jobs", "enqueueSystemPackageJobs", []string{"npm", "%40angular%2Fcore"}},
+		{"/system/v1beta1/packages/graphql/x/jobs", "enqueueSystemPackageJobs", []string{"graphql", "x"}},
+		{"/system/v1beta1/packages//lodash/jobs", "enqueueSystemPackageJobs", []string{"", "lodash"}},
+		{"/system/v1beta1/packages/npm//jobs", "enqueueSystemPackageJobs", []string{"npm", ""}},
+		{"/api/v1beta1/orgs/coderpunch/-/packages/graphql", "orgPackagesGraphql", []string{"/api/v1beta1/orgs/coderpunch/-/packages/graphql"}},
+		{"/api/v1beta1/orgs/group%2Fsub/-/packages/graphql", "orgPackagesGraphql", []string{"/api/v1beta1/orgs/group%2Fsub/-/packages/graphql"}},
+		{"/api/v1beta1/orgs/group/sub/-/packages/graphql", "orgPackagesGraphql", []string{"/api/v1beta1/orgs/group/sub/-/packages/graphql"}},
+		{"/api/v1beta1/repos/coderpunch/h3xinfra/-/packages/graphql", "repoPackagesGraphql", []string{"/api/v1beta1/repos/coderpunch/h3xinfra/-/packages/graphql"}},
+		{"/api/v1beta1/orgs/coderpunch/-/packages/npm/%40angular%2Fcore/jobs", "enqueueOrgPackageJobs",
+			[]string{"/api/v1beta1/orgs/coderpunch/-/packages/npm/%40angular%2Fcore/jobs", "npm", "%40angular%2Fcore"}},
+		{"/api/v1beta1/orgs/group/sub/-/packages/graphql/x/jobs", "enqueueOrgPackageJobs",
+			[]string{"/api/v1beta1/orgs/group/sub/-/packages/graphql/x/jobs", "graphql", "x"}},
+		{"/api/v1beta1/orgs/coderpunch/-/packages//lodash/jobs", "enqueueOrgPackageJobs",
+			[]string{"/api/v1beta1/orgs/coderpunch/-/packages//lodash/jobs", "", "lodash"}},
+	} {
+		rt, params, _ := find(tc.path, http.MethodPost)
+		if rt == nil || rt.op != tc.op || !slices.Equal(params, tc.params) {
+			t.Errorf("POST %s: %v %q, want %s %q", tc.path, rt, params, tc.op, tc.params)
+		}
+		// Spec 7.7: POST only; another method gets 405 with Allow: POST.
+		if rt, _, allow := find(tc.path, http.MethodGet); rt != nil || !slices.Equal(allow, []string{"POST"}) {
+			t.Errorf("GET %s: %v allow %v", tc.path, rt, allow)
+		}
+	}
+	for _, p := range []string{
+		"/system/v1beta1/packages/npm/@angular/core/jobs", // packageName is one segment
+		"/system/v1beta1/packages/npm/lodash",
+		"/system/v1beta1/packages/npm/lodash/jobs/x",
+		"/system/v1beta1/packages/graphql/x",
+		"/system/v1/packages/graphql",
+		"/api/v1beta1/orgs/-/packages/graphql",
+		"/api/v1beta1/orgs/coderpunch/-/packages/npm/lodash",
+		"/api/v1beta1/orgs/coderpunch/-/libyears",
+		"/api/v1/orgs/coderpunch/-/packages/graphql",
+		"/api/v1/repos/coderpunch/h3xinfra/-/packages/graphql",
+		"/api/v1beta1/repos/coderpunch/h3xinfra",
+	} {
+		if rt, _, allow := find(p, http.MethodPost); rt != nil || len(allow) != 0 {
+			t.Errorf("POST %s: %v allow %v, want no route", p, rt, allow)
+		}
+	}
+}
+
+// Spec 7.1 "API switches" and Spec 7.7 "Transport and limits" (Design
+// choices: M5 Q-25, Q-32): the package operations need master, Reporting
+// and Packages, the System ones also System; a switch that is off gives
+// 404 api-disabled before the authentication; another method gets 405 with
+// Allow: POST before the switch check; without Packages or PackageGraphQL
+// in Options an operation answers 500 internal.
+func TestPackageSwitches(t *testing.T) {
+	system := []string{"/system/v1beta1/packages/graphql", "/system/v1beta1/packages/npm/lodash/jobs"}
+	scoped := []string{"/api/v1beta1/orgs/coderpunch/-/packages/graphql",
+		"/api/v1beta1/repos/coderpunch/h3xinfra/-/packages/graphql",
+		"/api/v1beta1/orgs/coderpunch/-/packages/npm/lodash/jobs"}
+	on := func(mode string) *config.Config {
+		cfg := testConfig(mode)
+		cfg.API.BetaPackagesEnabled = true
+		return cfg
+	}
+	for _, mode := range []string{"strict", "ee"} {
+		for _, tc := range []struct {
+			name          string
+			off           func(*config.Config)
+			system, other bool // the operations stay on
+		}{
+			{"all on", func(*config.Config) {}, true, true},
+			{"master off", func(c *config.Config) { c.API.Enabled = false }, false, false},
+			{"reporting off", func(c *config.Config) { c.API.EnableReporting = false }, false, false},
+			{"packages off", func(c *config.Config) { c.API.BetaPackagesEnabled = false }, false, false},
+			{"system off", func(c *config.Config) { c.API.EnableSystem = false }, false, true},
+			{"jobs and extension off", func(c *config.Config) { c.API.EnableJobs, c.API.EnableExtension = false, false }, true, true},
+		} {
+			cfg := on(mode)
+			tc.off(cfg)
+			h := noDBHandler(t, cfg)
+			check := func(p string, open bool) {
+				t.Helper()
+				if open {
+					// No credential: the switch passed, the authentication refuses.
+					if w := do(h, "POST", p, "{}", ""); w.Code != http.StatusUnauthorized {
+						t.Errorf("%s %s %s: %d, want 401", mode, tc.name, p, w.Code)
+					}
+					wantError(t, do(h, "POST", p, `{"query":"{__typename}"}`, authBearer), http.StatusInternalServerError, "internal")
+				} else {
+					wantError(t, do(h, "POST", p, "{}", authBearer), http.StatusNotFound, "api-disabled")
+				}
+				w := do(h, "GET", p, "", "")
+				if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != "POST" {
+					t.Errorf("%s %s GET %s: %d Allow %q", mode, tc.name, p, w.Code, w.Header().Get("Allow"))
+				}
+			}
+			for _, p := range system {
+				check(p, tc.system)
+			}
+			for _, p := range scoped {
+				check(p, tc.other)
+			}
+		}
+	}
+	// The default configuration has the Packages switch off.
+	if config.Defaults().API.BetaPackagesEnabled {
+		t.Fatal("api.betaPackagesEnabled defaults to true")
+	}
+}
+
+// Spec 8.3 (package-jobs.enqueue): the target is package:<datasource>/<packageName>
+// with the decoded values, or NULL for a path that does not decode.
+func TestTargetPackage(t *testing.T) {
+	for _, tc := range []struct {
+		ds, pn, want string
+	}{
+		{"npm", "lodash", "package:npm/lodash"},
+		{"npm", "%40angular%2Fcore", "package:npm/@angular/core"},
+		{"", "lodash", ""},
+		{"npm", "", ""},
+		{"npm", "%zz", ""},
+		{"npm", "a%00b", ""},
+		{"%ff", "x", ""},
+	} {
+		c := &call{params: []string{tc.ds, tc.pn}}
+		targetPackage(nil, c)
+		if c.target != tc.want {
+			t.Errorf("%q %q: target %q, want %q", tc.ds, tc.pn, c.target, tc.want)
+		}
+	}
+	if _, err := decodePackageSegment("%40scope%2Fname", "packageName"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := decodePackageSegment("", "datasource")
+	if e, ok := asAPIError(err); !ok || e.Code != apierr.CodeInvalidParameter {
+		t.Fatalf("empty segment: %v", err)
 	}
 }

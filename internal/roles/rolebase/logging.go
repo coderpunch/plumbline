@@ -211,6 +211,9 @@ func SecretValues(s config.Secrets) []string {
 		s.GitHubOAuthClientSecret, s.ValkeyAdminPassword, s.DepotHTTPAdminToken, s.MergeConfidenceKey,
 		s.S3AccessKeyID, s.S3SecretAccessKey, s.EventsHTTPHMACSecret, s.GitHubComToken, s.GitLabPAT,
 		s.BitbucketPAT, s.WebhookAdminToken)
+	// Spec 7.9 and Spec 10.6 rule 5 (M5 CFG-3): each Kafka value given as
+	// file:// or base64:// and each secret Kafka key of the api role.
+	add(s.Kafka.SecretValues()...)
 	addText := func(vs ...string) {
 		for _, v := range vs {
 			if v == "" {

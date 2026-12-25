@@ -93,12 +93,17 @@ type Options struct {
 	// Ready is the readiness check of GET /readyz on port 8443 (Spec 6.6);
 	// nil answers 503 not ready.
 	Ready func(ctx context.Context) (int, string)
-	Now   func() time.Time
-	Log   *slog.Logger
+	// MergeConfidence serves the /mc/ paths while
+	// depot.mergeConfidence.enabled is true (the proxy of Spec 6.12,
+	// mcproxy.Proxy). Nil: each /mc/ path gets the plain 404 of Spec 6.6.
+	MergeConfidence http.Handler
+	Now             func() time.Time
+	Log             *slog.Logger
 }
 
 // Handler serves port 8443 of depot-http: GET and HEAD /m/<host>/<path>,
-// /mc/ (404 until M5) and GET /readyz (Spec 6.6 "Listeners and paths").
+// /mc/ (the Merge Confidence proxy of Spec 6.12 while it is on, else 404)
+// and GET /readyz (Spec 6.6 "Listeners and paths").
 type Handler struct {
 	o      Options
 	budget Budget
@@ -165,9 +170,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Pattern = RouteMirror
 		h.mirror(w, r)
 	case path == "/mc" || strings.HasPrefix(path, "/mc/"):
-		// Until milestone M5, each /mc/ path gets 404 (Spec 6.6; Section
-		// 6.12 adds the Merge Confidence proxy here).
+		// Spec 6.6: with depot.mergeConfidence.enabled: true, the /mc/
+		// paths get the answers of the proxy of Spec 6.12 (it checks the
+		// method, the path and the query itself); with the switch off,
+		// each /mc/ path gets the plain 404.
 		r.Pattern = RouteMC
+		if h.o.MergeConfidence != nil {
+			h.o.MergeConfidence.ServeHTTP(w, r)
+			return
+		}
 		http.NotFound(w, r)
 	default:
 		http.NotFound(w, r)

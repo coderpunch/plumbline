@@ -13,10 +13,9 @@ Plumbline is not an official Renovate product. It is not a Mend product.
 
 ## Status
 
-The repository contains only the specification, Draft 0.2 of 2026-11-28.
-It contains no code yet. Draft 0.2 has the resolutions of a review of
-Draft 0.1. ADR-025 to ADR-034 record them. The owner did not confirm
-them yet.
+Milestone M5 (package index, events, `remediate` and Merge Confidence) is
+in progress. The milestone records are in [docs/milestones](docs/milestones):
+M2 to M5. ADR-039 records the M5 implementation decisions of 2026-12-25.
 
 ## Specification
 

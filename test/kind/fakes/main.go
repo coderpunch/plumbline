@@ -31,6 +31,9 @@
 // installation of such a repository is 404, and a mint for it is 422 (the
 // answers of GitHub for a repository that the installation does not have).
 // POST /_fake/reveal?repo=<owner/name> adds one to the installation.
+//
+// M5 (ET-14, M5 Q-102): `fakes mend [flags]` runs only the fake Mend server
+// of internal/testfake/mend on a TLS listener (mend.go).
 package main
 
 import (
@@ -69,6 +72,10 @@ func (tb) Fatalf(format string, a ...any)  { log.Fatalf(format, a...) }
 func (tb) Logf(format string, args ...any) { log.Printf(format, args...) }
 
 func main() {
+	// M5 (ET-14): the mode mend serves only the fake Mend server (mend.go).
+	if len(os.Args) > 1 && os.Args[1] == "mend" {
+		log.Fatal(runMend(os.Args[2:]))
+	}
 	cfgFile := flag.String("config", "/etc/fakes/github/config.json", "installations (JSON of testfake/github.Config)")
 	keyFile := flag.String("key", "/etc/fakes/app/private-key.pem", "App private key (PEM)")
 	certFile := flag.String("cert", "/etc/fakes/tls/tls.crt", "TLS certificate for both listeners")

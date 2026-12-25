@@ -40,7 +40,7 @@ type API struct {
 	EventsBacklog           *prometheus.GaugeVec   // stream, sink
 	EventsOldestUndelivered *prometheus.GaugeVec   // stream, sink
 	EventsPublished         *prometheus.CounterVec // stream, sink
-	EventsDropped           *prometheus.CounterVec // stream (always "raw" here), sink
+	EventsDropped           *prometheus.CounterVec // stream, sink: raw chunks and lines, typed poison and cleanup drops (M5 Q-56)
 	EventsSinkErrors        *prometheus.CounterVec // sink, code
 	RemediateScans          *prometheus.CounterVec // result
 	SuspectPush             prometheus.Counter
@@ -49,9 +49,12 @@ type API struct {
 // APISets are the fixed label sets of plumbline-api that the YAML file or
 // the code gives (Spec 10.4.1).
 type APISets struct {
-	Sinks                []string // the configured event sinks
-	RemediateScanResults []string // the results of the remediate-scan task
-	RetentionTargets     []string // the targets of the cleanups of plumbline-api (Spec 10.4.4): retention.APITargets
+	// Sinks are the configured sinks that take typed events:
+	// events.TypedSinks of the events section (empty with typed: false).
+	Sinks []string
+	// RawStream is events.RawStreamOn: kafka is a sink and rawStream is on.
+	RawStream        bool
+	RetentionTargets []string // the targets of the cleanups of plumbline-api (Spec 10.4.4): retention.APITargets
 }
 
 // NewAPI registers the metrics of plumbline-api on reg and makes the series
@@ -106,8 +109,19 @@ func NewAPI(reg prometheus.Registerer, sets APISets) (*API, error) {
 	ZeroInit(m.AuthRequests, authSchemes, authResults)
 	ZeroInit(m.RBACCacheRequests, rbacCaches, hitMiss)
 	ZeroInit(m.GraphQLRequests, graphqlEndpoints, graphqlResults)
-	ZeroInit(m.EventsPublished, []string{streamRaw, streamTyped}, sets.Sinks)
-	ZeroInit(m.EventsDropped, []string{streamRaw}, sets.Sinks)
-	ZeroInit(m.RemediateScans, sets.RemediateScanResults)
+	// Design choice: M5 Q-54. The event series exist only for the valid
+	// (stream, sink) pairs: typed x each sink that takes typed events, and
+	// raw x kafka while the raw stream is on (only kafka takes raw lines).
+	// The api counts typed poison drops, so the typed dropped series exist
+	// with 0 too and the first drop fires PlumblineEventsDropped (Spec
+	// 10.5.2). The cleanup drops of a sink that is no longer configured get
+	// no 0 sample here; the first-event form of the alert covers them.
+	ZeroInit(m.EventsPublished, []string{streamTyped}, sets.Sinks)
+	ZeroInit(m.EventsDropped, []string{streamTyped}, sets.Sinks)
+	if sets.RawStream {
+		ZeroInit(m.EventsPublished, []string{streamRaw}, []string{SinkKafka})
+		ZeroInit(m.EventsDropped, []string{streamRaw}, []string{SinkKafka})
+	}
+	ZeroInit(m.RemediateScans, RemediateScanResults)
 	return m, nil
 }

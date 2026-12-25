@@ -152,11 +152,17 @@
         summary: Plumbline events for sink {{ $labels.sink }} wait more than 1 hour
         description: 'Runbook: Section 10.10.11.'
     - alert: PlumblineEventsDropped
-      expr: sum by (stream, sink) (increase(plumbline_events_dropped_total[1h])) > 0
+      # First-event form: the cleanup of a removed sink starts a series with its count.
+      expr: |
+        sum by (stream, sink) (
+          (plumbline_events_dropped_total unless plumbline_events_dropped_total offset 1h)
+          or
+          increase(plumbline_events_dropped_total[1h])
+        ) > 0
       labels: {severity: warning}
       annotations:
         summary: Plumbline deleted {{ $labels.stream }} events for sink {{ $labels.sink }} without delivery
-        description: 'The events were older than 7 days. Runbook: Section 10.10.11.'
+        description: 'The events were older than 7 days, could not be delivered (poison items), or belonged to a sink or stream that the configuration no longer has. Runbook: Section 10.10.11.'
     - alert: PlumblineConfigMismatch
       expr: count(count by (config_sha256) (plumbline_config_info)) > 1
       for: 1h
@@ -203,3 +209,11 @@
       annotations:
         summary: The job wrapper of pool {{ $labels.pool }} refused its input
         description: 'The controller and the job image have different job protocols, or someone changed a job Secret. Runbook: Section 10.10.19.'
+    - alert: PlumblineRemediateScanFailed
+      expr: |
+        sum(increase(plumbline_remediate_scans_total{result="failed"}[3h])) >= 3
+        unless sum(increase(plumbline_remediate_scans_total{result=~"success|first-scan"}[3h])) > 0
+      labels: {severity: warning}
+      annotations:
+        summary: The OSV scan of Plumbline failed 3 times in 3 h
+        description: 'No remediate job starts for new advisories. Runbook: Section 10.10.23.'

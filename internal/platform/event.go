@@ -143,6 +143,10 @@ type PullRequestEvent struct {
 	URL          string    // pull_request.html_url
 	CreatedAt    time.Time // pull_request.created_at
 	UpdatedAt    time.Time // pull_request.updated_at; orders two deliveries (Design choice: M3 Q-63)
+	// MergedAt is pull_request.merged_at, the mergedAt of the event
+	// pr.merged (Spec 7.9 row layout; Design choice: M5 Q-44); nil if not
+	// merged. The GitHub mapper (group G5) sets it.
+	MergedAt *time.Time
 }
 
 type IssueEvent struct {

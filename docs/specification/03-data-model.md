@@ -142,7 +142,9 @@ Writers and readers: C = `plumbline_controller`, A = `plumbline_api`, W = `plumb
 | `pull_request` | Pull requests of the bot | A | A | `PullRequestStats` | With the repository | Yes |
 | `package_usage` | Package index: dependency occurrences | A; C (delete at removal) | A | GraphQL `Usage` | Replaced at each indexed job | Yes |
 | `package_update_target` | Package index: update targets | A | A | GraphQL `UpdateTarget`, `UpdateState` | With the usage | Yes |
-| `remediate_state` | State of the OSV scan of the `remediate-scan` task | A | A | None | Not time-limited | Yes |
+| `remediate_state` | Removed by migration 0003 (Section 3.2.15). No release wrote it. | — | — | None | Not applicable | Not applicable |
+| `remediate_ecosystem` | Watermark of the OSV scan for each ecosystem (migration 0003) | A | A | None | Not time-limited | Yes |
+| `remediate_advisory_seen` | Advisories that the OSV scan handled inside the lookback window (migration 0003) | A | A | None | Lookback plus 1 day | Yes |
 | `api_key` | Plumbline API keys (hashes) | A | A | None | 90 days after the revoke or the expiry | Yes |
 | `ui_session` | Web UI sessions | A | A | None | Until `expires_at` | Yes |
 | `audit_log` | Admin actions | A, C | A | None | 365 days | Yes |
@@ -876,6 +878,8 @@ CREATE INDEX event_outbox_created ON event_outbox (created_at);
 ```
 
 - The package index columns follow the GraphQL types `Usage`, `UpdateTarget` and `UpdateState` (`renovate-ce-ee/docs/graphql/packages.graphql:L128-L232`). `registryUrl` is not null and uses the sentinel `__unknown__`. The ingest writes `depName` into `package_name` if Renovate gives no `packageName`. Thus, the `packageNameContains` filter, "packageName, falling back to depName", reads one column.
+- `package_usage.replacement_name` `''` (an empty text) means: the dependency has an update with `updateType` `replacement`, but no valid `newName`. Renovate never reports an empty `newName`, so `''` is no real value. The filter `replacement_name IS NOT NULL` of [Section 7.7](07-api-reporting-events.md) then still matches the dependency, and the read gives `{"newName": null}`. (Design decision, ADR-039.)
+- `remediate_state` stays in this DDL as history: the file `0001_initial.sql` never changes. Migration 0003 replaces it (Section 3.2.15).
 - `package_usage_name` serves equal and prefix searches. A substring search over `package_name_lower` scans the rows of the scope. The P2 §8.2 target is 1 million usage rows. If the M5 measurement shows a slow search, a later migration can add a trigram index. (Design decision; not measured.)
 - [Section 8.3](08-auth-rbac-ui.md) defines the hash of `api_key.secret_hash` and of `ui_session.id_hash`. [Section 8.5](08-auth-rbac-ui.md) defines the session lifetime and the role names.
 - `ui_session.mode` is the sign-in mode that made the session: `oidc`, `github` or `gateway` (`ui.signInModes`, [Section 8.5](08-auth-rbac-ui.md)). An API key never makes a session. Thus, the list has no API key value.
@@ -962,6 +966,7 @@ GRANT SELECT, UPDATE ON leader_lease TO plumbline_api;
 GRANT UPDATE (raw_pending) ON job_log_chunk TO plumbline_api;
 ```
 
+- Migration 0003 drops `remediate_state` and grants the two tables of the OSV scan to `plumbline_api` (Section 3.2.15). The grant block above stays as the text of `0001_initial.sql`.
 - The PostgreSQL documentation does not say if an insert into an identity column checks a right on its sequence. The sequence grants make this question moot.
 - `plumbline_controller` has no `SELECT` on `webhook_inbox.body`, `job_result.artifact_errors`, `job_artifact_part`, `repo_cache.data`, `api_key` or `ui_session`. Thus, the role that holds the GitHub App key cannot read uploaded logs, caches or webhook payloads (ADR-013).
 - `plumbline_controller` and `plumbline_webhook` have `SELECT` only on `webhook_inbox.delivery_id`. A `DELETE` needs `SELECT` on the columns that its condition reads (PostgreSQL DELETE documentation). Thus, the inbox worker of `plumbline-api` runs the 7-day retention of the inbox (Section 3.6.2), not the controller.
@@ -1019,7 +1024,40 @@ GRANT SELECT ON plumbline.pool_state TO plumbline_api;
 - A pool whose checksum the controller cannot compute gets `config_checksum` `''`; a row that the image check writes before the first checksum also has `''`. The API then answers `configCheck.state` `pending` and `configChecksum` `""`.
 - The file is forward-only. Its SHA-256 is in `schema_migrations.checksum` (Section 3.7.1). The owner reviews it before the release (IN-16).
 
-Sources: ADR-003, ADR-004, ADR-008, ADR-012, ADR-013, ADR-015, ADR-016, ADR-021, ADR-025, ADR-026, ADR-029, ADR-031, ADR-032, ADR-034, ADR-037, ADR-038; P2 §3.2, §4.7, §8.2; P1 §3.4; P3 §3.2; r1 EE-095, EE-096, U-07, U-09, U-14, U-21 to U-24, U-28, U-51; r2 §8.3; OA (openapi-enterprise.yaml:L2344-L2390, L2512-L2831, L2976-L3157, L3249-L3260, L3612-L3614); renovate-ce-ee/docs/graphql/packages.graphql:L1-L232; renovate-ce-ee/docs/configuration-options.md:L270-L273, L392-L393; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-delete.html, https://www.postgresql.org/docs/18/sql-createtable.html (accessed 2026-11-28); prototype:docs/components/queue-and-persistence.md; renovate/lib/workers/repository/index.ts:L204-L210; Section 5.9, Section 5.16, Section 6.7, Section 6.10, Section 8.4, Section 8.5, Section 10.4 of this specification.
+### 3.2.15 Migration 0003 (M5)
+
+M5 adds the file `0003_m5.sql` for the OSV scan of [Section 4.11.3](04-discovery-scheduling.md). The scan keeps one watermark for each OSV ecosystem, and the advisories that it handled inside the lookback window, so that the overlap never enqueues twice. The file is an expand step of Section 3.7.4 with one exception: it drops `remediate_state`. No binary of schema 1 or 2 reads or writes that table, because no scan ran before M5. Thus the drop is allowed, and the header has `min-binary-schema 1`: the `api` and `webhook` binaries of the release before keep running on schema 3. The controller of M5 has the schema version 3 and needs it. The `requiredSchema` of `plumbline-api` stays 1, below the value 2 of the release before, which Section 3.7.3 allows: each API code path that reads an object of the file 0002 or 0003 checks the schema version and has a fallback (Section 3.2.14). Thus the `remediate-scan` task checks the schema version first. Below schema 3, it ends with a warning and the result `failed`: no enqueue and no watermark write ([Section 4.11.3](04-discovery-scheduling.md)). IT-01 runs the binary set of M4 against schema 3. (Design decision, ADR-039.)
+
+```sql
+-- plumbline:min-binary-schema 1
+-- plumbline:transaction on
+
+CREATE TABLE plumbline.remediate_ecosystem (
+    ecosystem          text        PRIMARY KEY CHECK (octet_length(ecosystem) BETWEEN 1 AND 64),
+    last_modified_seen timestamptz NOT NULL,  -- newest OSV "modified" time read for this ecosystem
+    last_scan_at       timestamptz NOT NULL
+);
+
+CREATE TABLE plumbline.remediate_advisory_seen (
+    ecosystem   text        NOT NULL REFERENCES plumbline.remediate_ecosystem (ecosystem) ON DELETE CASCADE,
+    advisory_id text        NOT NULL CHECK (octet_length(advisory_id) BETWEEN 1 AND 256),
+    modified    timestamptz NOT NULL,
+    seen_at     timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (ecosystem, advisory_id)
+);
+
+DROP TABLE plumbline.remediate_state;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON plumbline.remediate_ecosystem, plumbline.remediate_advisory_seen TO plumbline_api;
+```
+
+- `remediate_ecosystem.ecosystem` is an OSV ecosystem name of the right column of [Section 4.11.6](04-discovery-scheduling.md). The column has no list of values, so the map can grow without a migration.
+- The first scan of an ecosystem inserts its row with the current time as the watermark (Section 4.11.3). Each later run writes the watermark with `GREATEST` of the stored and the new value, in the transaction of the last enqueue.
+- The scan deletes the rows of `remediate_advisory_seen` that are older than the lookback plus 1 day (Section 3.6.2).
+- The `remediate-scan` task runs in `plumbline-api` ([Section 4.10.2](04-discovery-scheduling.md)). Thus only `plumbline_api` gets grants on the two tables.
+- The file is forward-only. Its SHA-256 is in `schema_migrations.checksum` (Section 3.7.1). The owner reviews it before the release (IN-16).
+
+Sources: ADR-003, ADR-004, ADR-008, ADR-012, ADR-013, ADR-015, ADR-016, ADR-021, ADR-025, ADR-026, ADR-029, ADR-031, ADR-032, ADR-034, ADR-037, ADR-038; ADR-039; P2 §3.2, §4.7, §8.2; P1 §3.4; P3 §3.2; r1 EE-095, EE-096, U-07, U-09, U-14, U-21 to U-24, U-28, U-51; r2 §8.3; OA (openapi-enterprise.yaml:L2344-L2390, L2512-L2831, L2976-L3157, L3249-L3260, L3612-L3614); renovate-ce-ee/docs/graphql/packages.graphql:L1-L232; renovate-ce-ee/docs/configuration-options.md:L270-L273, L392-L393; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-delete.html, https://www.postgresql.org/docs/18/sql-createtable.html (accessed 2026-11-28); prototype:docs/components/queue-and-persistence.md; renovate/lib/workers/repository/index.ts:L204-L210; Section 5.9, Section 5.16, Section 6.7, Section 6.10, Section 8.4, Section 8.5, Section 10.4 of this specification.
 
 ## 3.3 Queue SQL
 
@@ -1294,17 +1332,20 @@ UPDATE plumbline.job_attempt
  WHERE job_id = $1 AND attempt = $attempts;
 UPDATE plumbline.repo
    SET status = coalesce($6, status), last_job_id = $1, last_completed_at = now(), updated_at = now()
- WHERE id = $repo_id;
+ WHERE id = $repo_id
+RETURNING old.status, new.status;
 UPDATE plumbline.job SET order_at = now() WHERE repo_id = $repo_id AND state = 'pending';
 UPDATE plumbline.job_token SET revoked_at = now() WHERE job_id = $1 AND revoked_at IS NULL;
 DELETE FROM plumbline.job_cancel WHERE job_id = $1;
 -- The recompute of org_aggregate for the organization of $repo_id (Section 7.6).
 -- If a sink is configured: INSERT INTO plumbline.event_outbox (...) VALUES (... 'job.finished' ...);
+-- and, when the EE values of old.status and new.status differ, 'repo.status_changed'.
 COMMIT;
 ```
 
 - `$2` to `$9` come from the status map of [Section 5.9](05-execution.md). Its input is the Pod status and the scalar columns of `job_result`. `$10` is `NULL` in version 1. `$11` is `job_result.disk_used_bytes` (Section 3.2.6).
 - `$6` is `NULL` for an outcome that does not change the repository status, for example `cancelled`.
+- The update of `repo` ends with `RETURNING old.status, new.status` (PostgreSQL 18). The finalize transaction writes `job.finished` and, when the EE values of the two differ, `repo.status_changed` ([Section 7.9](07-api-reporting-events.md)). (Design decision, ADR-039.)
 - `$12` is the list of the outcome flags of [Section 5.9](05-execution.md), or an empty array (ADR-026). `$13` is `NULL`, except in case B of a retry (Section 3.3.8).
 - The finalize runs the recompute query of `org_aggregate` of [Section 7.6](07-api-reporting-events.md) for the organization of the repository, after the update of `repo.status`. The ingest computes the aggregate before the finalize writes the status. Thus the status counts would else lag one job (U-49). (Design decision, ADR-037.)
 - The update of `order_at` puts the follow-up entry behind the other entries of the same priority. The prototype does the same with its `enqueued_at` (`prototype:internal/store/store.go:L248-L277`). Plumbline uses a separate column, so EE `addedAt` stays the real time of the enqueue.
@@ -1796,7 +1837,9 @@ ON CONFLICT (name) DO UPDATE
 
 The event publisher of `plumbline-api` uses the row `events` with the same SQL. Its writes to `event_outbox.pending_sinks` and `job_log_chunk.raw_pending` run behind the fence with the lease name `events` (ADR-015). All other work of `plumbline-api` uses `SKIP LOCKED` tasks and needs no lease (ADR-005, U-19).
 
-Sources: ADR-005, ADR-015, ADR-016, ADR-025, ADR-026; P2 §3.4, §4.2, §4.3; P1 §8.1; J §3.4; r1 EE-016, EE-019, EE-032, EE-086, EE-087, U-04, U-18, U-19; Section 13.2 (MT-07), Section 13.6 (RISK-24); https://www.postgresql.org/docs/18/explicit-locking.html, https://www.postgresql.org/docs/18/transaction-iso.html (accessed 2026-11-28).
+With `events.sinks: []`, a replica of `plumbline-api` takes the lease `events` once at start, runs the cleanup of the sinks that the configuration no longer has ([Section 7.9](07-api-reporting-events.md)), and releases the lease. Its `plumbline_leader{lease="events"}` value is then 0. Thus no pending item waits for a sink that no role serves. (Design decision, ADR-039.)
+
+Sources: ADR-005, ADR-015, ADR-016, ADR-025, ADR-026, ADR-039; P2 §3.4, §4.2, §4.3; P1 §8.1; J §3.4; r1 EE-016, EE-019, EE-032, EE-086, EE-087, U-04, U-18, U-19; Section 13.2 (MT-07), Section 13.6 (RISK-24); https://www.postgresql.org/docs/18/explicit-locking.html, https://www.postgresql.org/docs/18/transaction-iso.html (accessed 2026-11-28).
 
 ## 3.5 Log stores and key layout
 
@@ -1944,16 +1987,17 @@ The names follow the EE suffix rule (ADR-016). The defaults are the EE defaults 
 | `scheduler_fire` | Delete rows older than 7 days. Keep the newest row of each scheduler. | 7 days | `history-cleanup`, controller |
 | `pool_check` | Keep the newest 10 rows of each pool. Never delete a row in the state `pending` or `running`, or the row of a checksum that a pool uses now. The configuration check runner deletes the rows of old checksums and of removed pools before this cleanup ([Section 5.16](05-execution.md)). | 10 rows (ADR-025) | `history-cleanup`, controller |
 | `event_outbox` | Delete rows older than 7 days. Add the rows with `pending_sinks` not empty to the counter of lost events. | 7 days (ADR-015) | `history-cleanup`, controller |
-| `job_log_chunk.raw_pending` | The publisher skips rows older than 7 days. It adds them to the counter of lost events, `plumbline_events_dropped_total` ([Section 10.4](10-operations.md)). | 7 days | Event publisher, `plumbline-api` |
+| `job_log_chunk.raw_pending` | The publisher skips rows older than 7 days. In a fenced transaction, it sets `raw_pending` to `false` and adds them to the counter of lost events, `plumbline_events_dropped_total{stream="raw",sink="kafka"}` ([Section 10.4](10-operations.md)). A chunk that the publisher never reached, and that the cleanup deletes with `raw_pending`, counts in the counter of the controller with the same labels. Thus each lost chunk counts once. (Design decision, ADR-039.) | 7 days | Event publisher, `plumbline-api` |
 | `audit_log` | Delete rows older than 365 days | 365 days (P2 §3.5; owner choice) | `history-cleanup`, controller |
 | `ui_session` | Not valid after `expires_at`. Delete daily. | Session lifetime 12 h (U-35) | Task `session-expire`, `plumbline-api` |
 | `api_key` | A key that is not revoked and not expired stays. The revoke of the extension API keeps the row and sets `revoked_at`. The cleanup deletes a revoked or expired row 90 days after `revoked_at` or `expires_at`, the earlier of the two. | 90 days (initial, fixed in version 1) | Task `session-expire`, `plumbline-api` |
 | `repo_cache` | Keep two generations. Delete all 30 days after the repository removal. | 2 generations; 30 days (P2 §3.5) | Upload (generations), `history-cleanup` (removal) |
-| `package_usage`, `package_update_target` | Replaced at each indexed job. App Sync deletes them at the removal of the repository (U-30). | Not time-limited | Ingest; App Sync |
+| `package_usage`, `package_update_target` | Replaced at each indexed job. At the removal of a repository (U-30), App Sync deletes the rows (and, by cascade, the `package_update_target` rows) in batches of 1000 usages, each batch in its own short fenced transaction, right after the removal commits, until a batch deletes no row. Each App Sync run also deletes the remaining rows of repositories with `state = 'removed'`, in at most 100 batches of 1000 usages, so a failed run is repaired by a later one. A failed delete does not fail the App Sync run. Until then, the reads skip these rows, because they join only repositories that are not removed ([Section 7.7](07-api-reporting-events.md)). (Design decision, ADR-039.) | Not time-limited | Ingest; App Sync |
 | `repo_report`, `pull_request` | Kept while the `repo` row exists | Not time-limited | Cascade |
 | `repo` rows with `state = 'removed'`, and `org` rows with `removed_at` | Delete after the history TTL from `removed_at`. A row stays while a history row, a job row or a repository row of an organization refers to it. | 120 days (P1 §3.5) | `history-cleanup`, controller |
 | `rate_limit_snapshot`, `org_aggregate` | Kept while the organization exists | Not time-limited | Cascade |
-| `platform`, `tenant`, `worker_queue`, `queue_assignment`, `leader_lease`, `scheduler_state`, `remediate_state`, `schema_migrations` | Not time-limited | Not applicable | Not applicable |
+| `remediate_advisory_seen` | The scan deletes rows with `seen_at` older than the lookback plus 1 day (Section 3.2.15) | 48 hours (the lookback of 24 h, a release constant, plus 1 day) | Task `remediate-scan`, `plumbline-api` |
+| `platform`, `tenant`, `worker_queue`, `queue_assignment`, `leader_lease`, `scheduler_state`, `remediate_ecosystem`, `schema_migrations` | Not time-limited | Not applicable | Not applicable |
 | `depot-kv` keys | Renovate TTLs and `allkeys-lru` (ADR-009) | Not applicable | Valkey |
 | `depot-http` disk | TTL classes of [Section 6.5](06-depot.md) | Not applicable | `depot-http` |
 | Job Pod and Secret | Deleted at the job end ([Section 5.10](05-execution.md)) | Not applicable | Controller |
@@ -1987,7 +2031,7 @@ WITH gone AS (
             LIMIT 1000)
     RETURNING raw_pending
 )
-SELECT count(*) FILTER (WHERE raw_pending) AS lost FROM gone;  -- adds to plumbline_events_dropped_total
+SELECT count(*) FILTER (WHERE raw_pending) AS lost FROM gone;  -- adds to plumbline_events_dropped_total{stream="raw",sink="kafka"} (ADR-039)
 
 -- Fire records: keep the newest row of each scheduler.
 DELETE FROM plumbline.scheduler_fire f
@@ -2079,7 +2123,7 @@ The task deletes each object through the `job_artifact` row. Thus, it needs no l
 
 The leader runs all schedulers (U-19). The cleanup never uses `TRUNCATE` and never deletes a `pending` or active job row.
 
-Sources: ADR-005, ADR-009, ADR-013, ADR-015, ADR-016, ADR-023, ADR-025, ADR-037; P2 §3.5; P1 §3.5; P3 §3.4; r1 EE-102, EE-103, U-19, U-26, U-27, U-30, U-35, U-49; Renovate spec Section 6.4, Section 6.14, Section 7.7; renovate-ce-ee/docs/configuration-options.md:L385-L395; prototype:internal/store/store.go:L341-L360.
+Sources: ADR-005, ADR-009, ADR-013, ADR-015, ADR-016, ADR-023, ADR-025, ADR-037; ADR-039; P2 §3.5; P1 §3.5; P3 §3.4; r1 EE-102, EE-103, U-19, U-26, U-27, U-30, U-35, U-49; Renovate spec Section 6.4, Section 6.14, Section 7.7; renovate-ce-ee/docs/configuration-options.md:L385-L395; prototype:internal/store/store.go:L341-L360.
 
 ## 3.7 Migrations, versions and upgrade order
 
@@ -2125,7 +2169,7 @@ Each binary has two constants: `schemaVersion`, the newest file that it embeds, 
 | Role | `requiredSchema` |
 | --- | --- |
 | `plumbline-controller` | Its `schemaVersion`. It applies the files itself. |
-| `plumbline-api`, `plumbline-webhook` | The `schemaVersion` of the release before. A feature that needs a newer table stays off until the database has it. The role checks the version at start and each 60 s (initial). |
+| `plumbline-api`, `plumbline-webhook` | At most the `schemaVersion` of the release before, and at least 1. A feature that needs a newer table stays off until the database has it. The role checks the version at start and each 60 s (initial). |
 
 A binary starts only if both conditions are true:
 
@@ -2164,9 +2208,10 @@ ADR-020 sets this order on h3xinfra:
 3. Wait until the new controller is ready.
 4. Deploy the Argo CD application `apps/plumbline`: `plumbline-api`, `plumbline-webhook` and `depot-http`.
 
-- If step 4 comes first by mistake, the new API runs on the old schema, because its `requiredSchema` is one release back.
+- If step 4 comes first by mistake, the new API runs on the old schema, because its `requiredSchema` is at most one release back.
 - If the old controller is still the leader during step 2, it works on the new schema because of the expand rule.
 - A Plumbline update that skips a release must deploy each release in turn, unless the release notes allow the skip.
+- Between step 2 and step 4, the new controller can create a task of an action that the old `plumbline-api` does not know, for example `remediate-scan` (cron or `security_advisory` webhook, Section 4.11) on the update to the M5 release. An old API replica claims it, has no handler, and fails it as a retryable error. After 3 attempts the task moves to `task_history` with the result `failed` (Section 4.10.3), and `plumbline_tasks_total{result="failed"}` counts it. This is harmless. The task wrote no watermark, so the next scan reads the advisories that the lost run would have read (Section 4.11.3). `PlumblineRemediateScanFailed` does not fire, because the old API does not count `plumbline_remediate_scans_total`.
 
 ### 3.7.6 Downgrade
 
@@ -2211,7 +2256,7 @@ The prototype tests are the start of the queue test set. [Section 13.1](13-testi
 | `TestRecoverStaleRequeuesManagedJobs`, `TestHeartbeatCountsOwnedRows` | Removed (no heartbeat). New: adoption at the lease take. | IT-05, KT-01 |
 | `TestStopWaitsForInFlightClaim` | The leader releases the lease only after a claim in flight | IT-05 |
 
-Sources: ADR-005, ADR-013, ADR-020, OD-1; P2 §3.6; P1 §3.4, §10.5; P3 §3.2; r1 EE-094, U-39, U-44; Renovate spec Section 6.4, Section 7.7; prototype:internal/store/store.go:L47-L138; prototype:internal/dbtest/dbtest.go:L1-L83; prototype:internal/store/store_test.go:L61-L404; prototype:internal/pgqueue/pgqueue_test.go:L70-L327; https://www.postgresql.org/docs/18/explicit-locking.html (accessed 2026-11-28).
+Sources: ADR-005, ADR-013, ADR-020, OD-1; ADR-039; Section 4.10.3, Section 4.11.3; P2 §3.6; P1 §3.4, §10.5; P3 §3.2; r1 EE-094, U-39, U-44; Renovate spec Section 6.4, Section 7.7; prototype:internal/store/store.go:L47-L138; prototype:internal/dbtest/dbtest.go:L1-L83; prototype:internal/store/store_test.go:L61-L404; prototype:internal/pgqueue/pgqueue_test.go:L70-L327; https://www.postgresql.org/docs/18/explicit-locking.html (accessed 2026-11-28).
 
 ## 3.8 Backup, restore test and data-safety rules
 

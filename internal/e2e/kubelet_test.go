@@ -50,6 +50,14 @@ type script struct {
 	Hold chan struct{}
 	// NoUploads skips the wrapper calls.
 	NoUploads bool
+	// PackageFiles is the packageFiles object of the report (JSON); ""
+	// gives {} (the package index of Spec 7.7 then has no rows).
+	PackageFiles string
+	// Branches is the branches array of the report (JSON); "" leaves it
+	// out. A branch with prNo, prTitle and branchName makes the ingest
+	// write the pull request row and its event pr.created (Spec 7.6 step
+	// 5, Spec 7.9).
+	Branches string
 }
 
 // upload is the answer of one job API call of the wrapper.
@@ -625,7 +633,15 @@ func (k *kubelet) wrapperUploads(ctx context.Context, r *simRun, sec *jobSecret,
 	c, _ = w.call(ctx, http.MethodPut, "/job/v1/log", log.Bytes(), true, true)
 	r.addUpload(c)
 	repo := r.repo(k)
-	report := fmt.Sprintf(`{"repositories":{%q:{"status":%q,"defaultBranch":"main","problems":[],"packageFiles":{}}}}`, repo, status)
+	pkgs := s.PackageFiles
+	if pkgs == "" {
+		pkgs = "{}"
+	}
+	branches := ""
+	if s.Branches != "" {
+		branches = `,"branches":` + s.Branches
+	}
+	report := fmt.Sprintf(`{"repositories":{%q:{"status":%q,"defaultBranch":"main","problems":[],"packageFiles":%s%s}}}`, repo, status, pkgs, branches)
 	c, _ = w.call(ctx, http.MethodPut, "/job/v1/report", []byte(sec.redact(report)), true, true)
 	r.addUpload(c)
 	if code == 0 || sigterm {

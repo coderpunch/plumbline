@@ -1,0 +1,2 @@
+{"schema_version": "1.6.0", "id": "OSV-2026-unknown-FIXTURE", "modified": "2026-12-20T00:00:00Z", "published": "2026-12-19T00:00:00Z",
+ "affected": [{"package": {"ecosystem": "npm", "name": "left-pad"}, "versions": ["1.0.0"]}]}

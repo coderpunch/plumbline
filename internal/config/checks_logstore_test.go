@@ -82,24 +82,27 @@ func TestCHK03S3KeyFiles(t *testing.T) {
 	}
 }
 
-// TestM3Warnings is UT-01 for the M3 load warnings of Spec 9.8 (Design
-// choice: M3 Q-32, Q-12): events.sinks and api.betaPackagesEnabled before
-// milestone M5 warn and do not stop the start.
-func TestM3Warnings(t *testing.T) {
+// TestNoPreM5Warnings is UT-01 (Spec 9.8, M5 Q-104, M5T-16): the five
+// warnings of the releases before M5 are gone. schedulers.remediate.enabled,
+// tenants[].remediate.enabled, depot.mergeConfidence.enabled, events.sinks
+// and api.betaPackagesEnabled give no warning at their path and no warning
+// names milestone M5. The checks of their values (CHK-15, CHK-16, CHK-23,
+// Spec 9.8) are separate cases.
+func TestNoPreM5Warnings(t *testing.T) {
 	for _, tc := range []struct{ yaml, path string }{
+		{"schedulers: {remediate: {enabled: true}}\n", "schedulers.remediate.enabled"},
+		{"tenants:\n  - id: t1\n    orgs: [o1]\n    remediate: {enabled: true}\n", "tenants[0].remediate.enabled"},
+		// The M5 warning of Spec 9.8 for a global switch without a tenant
+		// and pool pair is a separate case (TestMergeConfidenceWarnings).
+		{"depot: {mergeConfidence: {enabled: true}}\ntenants: [{id: t, orgs: [o], mergeConfidence: true}]\n" + poolYAML("    depot: {mergeConfidence: true}\n"), "depot.mergeConfidence.enabled"},
 		{"events: {sinks: [log]}\n", "events.sinks"},
 		{"api: {betaPackagesEnabled: true}\n", "api.betaPackagesEnabled"},
 	} {
-		cfg, problems := newFixture(RoleCheck, minimalYAML+tc.yaml).load()
-		if cfg == nil {
-			t.Fatalf("%s: a warning stopped the load: %v", tc.path, problems)
-		}
-		found := false
+		_, problems := newFixture(RoleCheck, minimalYAML+tc.yaml).load()
 		for _, w := range Warnings(problems) {
-			found = found || (w.Path == tc.path && strings.Contains(w.Message, "milestone M5"))
-		}
-		if !found {
-			t.Errorf("no warning at %s: %v", tc.path, problems)
+			if w.Path == tc.path || strings.Contains(w.Message, "milestone M5") {
+				t.Errorf("%s: pre-M5 warning %v", tc.path, w)
+			}
 		}
 	}
 	if _, problems := newFixture(RoleCheck, minimalYAML).load(); len(Warnings(problems)) != 0 {

@@ -71,13 +71,38 @@ func Checksum(pool string, canonicalJSON []byte, image string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// checkRemediateLayers returns item 4 of Spec 5.16.2: the release default
+// of Spec 4.11.4 (merged under every remediate preset, M5 Q-77), then
+// schedulers.remediate.preset, each tenants[].remediate.preset in the order
+// of the file (also of a tenant with remediate.enabled: false), and each
+// schedulers.remediate.orgs.<org>.preset in byte order of the org name
+// (M5 C-7).
+func checkRemediateLayers(cfg *config.Config) []map[string]any {
+	out := []map[string]any{config.DefaultRemediatePreset(), cfg.Schedulers.Remediate.Preset}
+	for _, t := range cfg.Tenants {
+		if t.Remediate != nil {
+			out = append(out, t.Remediate.Preset)
+		}
+	}
+	orgs := make([]string, 0, len(cfg.Schedulers.Remediate.Orgs))
+	for org := range cfg.Schedulers.Remediate.Orgs {
+		orgs = append(orgs, org)
+	}
+	sort.Strings(orgs)
+	for _, org := range orgs {
+		out = append(out, cfg.Schedulers.Remediate.Orgs[org].Preset)
+	}
+	return out
+}
+
 // checkConfig builds the check configuration with the layers of
 // Spec 5.16.2:
 //
 //  1. the release defaults and pools[].renovateConfig of the pool;
 //  2. each tenants[].renovateConfig in the order of the file;
 //  3. each repositoryRules[].renovateConfig in the rule order of Spec 5.4.2;
-//  4. the remediate overlays, if the remediate scheduler is on;
+//  4. the remediate overlays, if the remediate scheduler is on for any
+//     tenant (checkRemediateLayers);
 //  5. the computed keys with the numbers of one active job;
 //  6. the fixed keys with repositories ["plumbline/config-check"].
 //
@@ -101,21 +126,8 @@ func (b *Builder) checkConfig(poolName string, plat platform.JobPlatformConfig, 
 	for _, r := range b.rules.All() { // the weakest first
 		user = append(user, r.RenovateConfig)
 	}
-	if b.cfg.Schedulers.Remediate.Enabled {
-		user = append(user, b.cfg.Schedulers.Remediate.Preset)
-		for _, t := range b.cfg.Tenants {
-			if t.Remediate != nil {
-				user = append(user, t.Remediate.Preset)
-			}
-		}
-		orgs := make([]string, 0, len(b.cfg.Schedulers.Remediate.Orgs))
-		for org := range b.cfg.Schedulers.Remediate.Orgs {
-			orgs = append(orgs, org)
-		}
-		sort.Strings(orgs)
-		for _, org := range orgs {
-			user = append(user, b.cfg.Schedulers.Remediate.Orgs[org].Preset)
-		}
+	if b.cfg.RemediateOn() {
+		user = append(user, checkRemediateLayers(b.cfg)...)
 	}
 
 	static := credprovider.Static{ReadFile: b.readFile}

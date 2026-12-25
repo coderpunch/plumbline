@@ -123,6 +123,10 @@ platform:
   endpoint: https://api.github.com/
 github:
   appId: 123456
+# Spec 4.11.3 prerequisites of the remediate scheduler (CHK-23, M5 Q-68).
+api:
+  enableReporting: true
+  betaPackagesEnabled: true
 schedulers:
   remediate:
     enabled: true
@@ -148,6 +152,7 @@ pools:
   - name: default
     class: m
     image: ` + testImage + `
+    packageIndex: true
     renovateConfig:
       prHourlyLimit: 1
       prConcurrentLimit: 1

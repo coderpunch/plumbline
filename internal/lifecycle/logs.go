@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/coderpunch/plumbline/internal/events"
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/queue"
 )
@@ -103,6 +104,9 @@ func (c *Controller) runCapture(ctx context.Context, t *term, js *jobState, cp *
 	js.mu.Unlock()
 	w, err := logstore.NewChunkWriter(logstore.ChunkWriterConfig{
 		JobID: js.id, Attempt: js.job.Attempt, Secrets: secrets, NextSeq: next, After: last,
+		// Spec 7.9 "Streams": the rows wait for the raw event stream only
+		// when the sink kafka and events.rawStream are configured.
+		RawPending: events.RawStreamOn(c.o.Config.Events),
 	})
 	if err != nil {
 		log.Warn("lifecycle: chunk writer", "error", err.Error())

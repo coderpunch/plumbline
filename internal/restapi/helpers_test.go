@@ -38,6 +38,8 @@ func testConfig(mode string) *config.Config {
 	cfg.API.EnableReporting = true
 	cfg.API.EnableExtension = true
 	cfg.API.EnablePrometheusMetrics = true
+	// Spec 7.1: the Packages switch of the M5 package operations (Spec 7.7).
+	cfg.API.BetaPackagesEnabled = true
 	cfg.API.CompatMode = mode
 	cfg.Secrets.APIServerSecret = config.NewSecret(testSecret)
 	cfg.Pools = []config.Pool{

@@ -92,21 +92,18 @@ type HostRuleValue struct {
 }
 
 // remediateLayers returns layer 5 for a job of the organization org
-// (Spec 4.11.2, Spec 9.5): schedulers.remediate.preset, then
-// tenants[].remediate.preset, then schedulers.remediate.orgs.<org>.preset.
-// The organization values win over the tenant and the global values.
-//
-// Design choice: the three presets merge with the rules of Spec 5.4.2, so a
-// tenant can add keys to the global preset (Spec 4.11.4).
-func remediateLayers(cfg *config.Config, t *config.Tenant, org string) []map[string]any {
-	out := []map[string]any{cfg.Schedulers.Remediate.Preset}
-	if t != nil && t.Remediate != nil {
-		out = append(out, t.Remediate.Preset)
-	}
-	for name, o := range cfg.Schedulers.Remediate.Orgs {
-		if strings.EqualFold(name, org) {
-			out = append(out, o.Preset)
-		}
+// (Spec 4.11.2, Spec 4.11.4, Spec 9.5): config.RemediateFor(org).Presets,
+// lowest first: the release default of Spec 4.11.4, then
+// schedulers.remediate.preset, then tenants[].remediate.preset of the
+// tenant of org, then schedulers.remediate.orgs.<org>.preset. They merge
+// with the rules of Spec 5.4.2, so a more specific preset wins key by key
+// and a preset that names other keys keeps force.osvVulnerabilityAlerts:
+// true (ADR-039; M5 Q-77, C-7).
+func remediateLayers(cfg *config.Config, org string) []map[string]any {
+	presets := cfg.RemediateFor(org).Presets
+	out := make([]map[string]any, len(presets))
+	for i, p := range presets {
+		out[i] = p
 	}
 	return out
 }

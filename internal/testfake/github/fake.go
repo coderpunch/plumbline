@@ -341,6 +341,18 @@ func (s *Server) AddInstallation(in Installation) {
 	s.cfg.Installations = append(s.cfg.Installations, in)
 }
 
+// SetRepos replaces the repositories of an installation while the fake
+// runs, for example to remove a repository before an App Sync (Spec 4.2).
+func (s *Server) SetRepos(id int64, repos []Repo) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.cfg.Installations {
+		if s.cfg.Installations[i].ID == id {
+			s.cfg.Installations[i].Repos = append([]Repo(nil), repos...)
+		}
+	}
+}
+
 // SetSuspended changes the suspend state of an installation.
 func (s *Server) SetSuspended(id int64, at *time.Time) {
 	s.mu.Lock()

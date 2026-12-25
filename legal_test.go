@@ -1,6 +1,8 @@
 package plumbline
 
 import (
+	"bytes"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -44,5 +46,76 @@ func TestNoticeContractVersion(t *testing.T) {
 		if m[1] != contract.Info.Version {
 			t.Errorf("THIRD_PARTY_NOTICES.md names the contract file version %s, api/plumbline-v1.yaml has %s", m[1], contract.Info.Version)
 		}
+	}
+}
+
+// Spec 2.8.6 and Spec 11.10.3: the table "Modules that milestone M5 adds" of
+// THIRD_PARTY_NOTICES.md lists the modules that the binary links, at the
+// version of go.mod, and the build tools that the notice names after it are
+// not in the binary. The check uses the module list of `go list -deps` over
+// ./cmd/..., which go-licenses of the CI job also reads.
+func TestNoticeM5Modules(t *testing.T) {
+	cmd := exec.Command("go", "list", "-deps", "-f", "{{with .Module}}{{.Path}} {{.Version}}{{end}}", "./cmd/...")
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("go list: %v: %s", err, errOut.String())
+	}
+	linked := map[string]string{}
+	for _, line := range strings.Split(out.String(), "\n") {
+		if f := strings.Fields(line); len(f) == 2 {
+			linked[f[0]] = f[1]
+		}
+	}
+	if len(linked) < 20 {
+		t.Fatalf("go list gave %d modules", len(linked))
+	}
+
+	const head = "Modules that milestone M5 adds"
+	i := strings.Index(ThirdPartyNotices, head)
+	if i < 0 {
+		t.Fatalf("THIRD_PARTY_NOTICES.md has no paragraph %q", head)
+	}
+	section := ThirdPartyNotices[i:]
+	start := strings.Index(section, "\n|")
+	end := -1
+	if start >= 0 {
+		end = strings.Index(section[start:], "\n\n")
+	}
+	if end < 0 {
+		t.Fatal("THIRD_PARTY_NOTICES.md has no M5 module table")
+	}
+	table, rest := section[start:start+end], section[start+end:]
+	listed := map[string]bool{}
+	for _, m := range regexp.MustCompile("(?m)^\\| `([^`]+)` \\| (\\S+) \\|").FindAllStringSubmatch(table, -1) {
+		listed[m[1]] = true
+		v, ok := linked[m[1]]
+		switch {
+		case !ok:
+			t.Errorf("the M5 table lists %s, but the binary does not link it", m[1])
+		case v != m[2]:
+			t.Errorf("the M5 table lists %s %s, but the binary links %s", m[1], m[2], v)
+		}
+	}
+	if len(listed) == 0 {
+		t.Fatal("the M5 module table has no rows")
+	}
+
+	// The paragraph after the table names the build tools.
+	tools := strings.Join(strings.Fields(rest), " ")
+	j := strings.Index(tools, "are build tools")
+	if j < 0 {
+		t.Fatal("THIRD_PARTY_NOTICES.md names no build tools after the M5 table")
+	}
+	for _, m := range regexp.MustCompile("`([a-z0-9.\\-]+/[^`]+)`").FindAllStringSubmatch(tools[:j], -1) {
+		for path := range linked {
+			if path == m[1] || strings.HasSuffix(path, "/"+m[1]) {
+				t.Errorf("THIRD_PARTY_NOTICES.md names %s as a build tool, but the binary links %s", m[1], path)
+			}
+		}
+	}
+	// The module that gqlgen/graphql/handler/extension links (M5 review).
+	if ms := "github.com/go-viper/mapstructure/v2"; linked[ms] != "" && !listed[ms] {
+		t.Errorf("the binary links %s, but the M5 table has no row for it", ms)
 	}
 }

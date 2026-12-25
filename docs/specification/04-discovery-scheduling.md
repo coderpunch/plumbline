@@ -1328,15 +1328,18 @@ The effective priority of an entry has three parts:
 effective = base(reason)                       -- table above, or limits.jobPriorities
           + priorityOffset of the repository rule (Section 4.3.2)
           + 5 if the reason is schedule-* and repo.vulnerable_at has a
-              value and the remediate scheduler is on (Section 4.11)
+              value and the remediate scheduler is on for the tenant of
+              the organization of the repository (Section 4.11.2)
 effective = max(effective, 0)
 ```
+
+Each enqueue path computes the boost with the value of `repo.vulnerable_at`, also the start-up run of the scheduler ALL after App Sync. (Design decision, ADR-039.)
 
 | Setting | Environment variable | Form | Rule |
 | --- | --- | --- | --- |
 | `limits.jobPriorities` | `PLUMBLINE_JOB_PRIORITY_OVERRIDES` | Map from reason to integer, for example `{"automerge": 95}` | An unknown reason stops the start. |
 
-Sources: ADR-021; r1 EE-033 to EE-035, EE-219, U-01, U-02; P2 §4.5; P1 §4.4; P3 §4.5; Renovate spec Section 6.7, Renovate spec Section 7.4; OA:L2528-L2553.
+Sources: ADR-021; ADR-039; r1 EE-033 to EE-035, EE-219, U-01, U-02; P2 §4.5; P1 §4.4; P3 §4.5; Renovate spec Section 6.7, Renovate spec Section 7.4; OA:L2528-L2553.
 
 ## 4.7 Job queue semantics
 
@@ -1390,7 +1393,7 @@ Enqueue is one upsert on the `pending` entry of the repository (EE-044; ADR-004)
 | Scheduler fire | `fire_at + random(0, schedulers.spread)` (Section 4.4.5) |
 | App Sync (`installed`, `repositories-added`, `repositories-added-sync`, `unsuspend`) | `now + random(0, schedulers.spread)` |
 | `always` | `max(now, started_at + schedulers.alwaysMinInterval)` (Section 4.4.2) |
-| `remediate` | `now + random(0, schedulers.remediate.spread)` (Section 4.11) |
+| `remediate` | `now + random(0, spread)`, with the `spread` of the tenant of the repository, else `schedulers.remediate.spread` (Section 4.11.2) |
 | `package-api-request` | `now` |
 
 The result follows EE (EE-045; OA:L165-L197):
@@ -1734,7 +1737,7 @@ Each task insert sends `NOTIFY plumbline_tasks` in its transaction (I-06).
 | `session-expire` | `internal` | api | The `retention` task inserts it (reason `parent-task`), because the controller role cannot read `ui_session` or `api_key`. It deletes old sessions and old API key rows (Section 3.6). | `session-expire` | 10 | Section 3.6 |
 | `ingest` | `external` | api | Job upload | `ingest:<job ID>` | 90 | Section 7.6 |
 | `remediate-scan` | `internal` | api | Cron, `security_advisory` | `remediate-scan` | 50 | Section 4.11 |
-| `package-fanout` | `internal` for the system path; `external` for one organization | api | Package job trigger | `package-fanout:<request ID>` | 40 | Section 7.7 |
+| `package-fanout` | `internal` for the system path; `external` for one organization | api | Package job trigger; `payload` is `{"repoIds": [...], "requestedBy": "<actor>"}`, and a finished batch adds `done` (design decision, ADR-039) | `package-fanout:<request ID>` | 40 | Section 7.7 |
 | `depot-kv-purge` | `internal` | controller | `POST /plumbline/v1/depot/kv/purge`; `payload` is `{"domain": "<domainId>"}` | `depot-kv-purge:<domainId>` | 70 | [Section 7.4](07-api-reporting-events.md), [Section 6.5](06-depot.md) |
 
 The `type` values and the priorities of `log-expire`, `session-expire` and `depot-kv-purge` are design decisions of this section. [Section 3.6](03-data-model.md) gives the work of `retention`, `log-expire` and `session-expire`. `depot-kv-purge` runs in the controller, because only the controller holds the Valkey admin password ([Section 2.3.3](02-architecture.md)).
@@ -1768,11 +1771,11 @@ An insert does nothing if an open task with the same `dedup_key` waits (Section 
 | `priority`, `reason`, `addedAt`, `attempts` | The task fields |
 | `type` | `task.type`; see the rule below the table |
 | `organizationName`, `installationId`, `suspended`, `repositorySelection` | The `org` row, for `external` |
-| `repositories` | The repositories of the scope; empty for a whole installation |
+| `repositories` | The repositories of the scope; empty for a whole installation. Empty for a `package-fanout` task: its repository IDs are in the payload, because a fan-out can name 10000 repositories (design decision, ADR-039). |
 
 An `external` task whose `org` row does not exist yet (the `app-sync` task of a new installation, Section 4.2.2) shows `type` `internal` and no organization fields. The reason: OA `TaskExternal` requires `organizationName` (OA:L2596-L2604, OA:L2795-L2808). (Design decision.)
 
-Sources: ADR-004, ADR-005, ADR-013; r1 EE-032, EE-048, EE-096, EE-120, U-19, U-49; P2 §4.9; P3 §4.8; [Section 2.5](02-architecture.md) (I-06, I-07); OA:L315-L344, OA:L2596-L2604, OA:L2770-L2831, OA:L2795-L2808.
+Sources: ADR-004, ADR-005, ADR-013; ADR-039; r1 EE-032, EE-048, EE-096, EE-120, U-19, U-49; P2 §4.9; P3 §4.8; [Section 2.5](02-architecture.md) (I-06, I-07); OA:L315-L344, OA:L2596-L2604, OA:L2770-L2831, OA:L2795-L2808.
 
 ## 4.11 OSV remediate scheduler (class B substitute)
 
@@ -1795,8 +1798,16 @@ The CLI features are `osvVulnerabilityAlerts` (default `false`) and `vulnerabili
 | `schedulers.remediate.cron` | `PLUMBLINE_CRON_REMEDIATE_SCAN` | `15 * * * *` (initial) | default | Cron of Section 4.4.3 |
 | `schedulers.remediate.spread` | `PLUMBLINE_REMEDIATE_SPREAD` | `10m` (initial) | default | As `schedulers.spread` |
 | `schedulers.remediate.preset` | none | Section 4.11.4 | default | JSON object |
-| `tenants[].remediate` | none | not set | not set | Same keys as `schedulers.remediate`; they override for the tenant (EE-217) |
-| `schedulers.remediate.orgs.<organization>` | none | not set | not set | `minSeverity` and `preset` for one organization; they override the tenant and global values (EE-216, EE-217) |
+| `tenants[].remediate` | none | not set | not set | The keys `enabled`, `minSeverity`, `spread` and `preset` of `schedulers.remediate`; they override for the tenant (EE-217). `cron` and `orgs` are refused there, because one scan task and one scheduler row serve all tenants. (Design decision, ADR-039.) |
+| `schedulers.remediate.orgs.<organization>` | none | not set | not set | `minSeverity` and `preset` for one organization; they override the tenant and global values (EE-216, EE-217). The key must be an organization of some `tenants[].orgs`, compared without case. Two keys that are equal without case are refused. Each refusal is a start problem, because a typo would turn a security setting off without a sign. (Design decision, ADR-039.) |
+
+Effective settings of one organization (design decision, ADR-039):
+
+- The order is `schedulers.remediate.orgs.<organization>`, then `tenants[].remediate` of the tenant of the organization, then `schedulers.remediate`. The first value that is set applies, key by key. The organization name is compared without case.
+- `enabled` of a tenant overrides the global switch for that tenant: with the global switch on, each tenant is on unless it sets `enabled: false`; with the global switch off, a tenant with `enabled: true` is on alone. An organization that is in no tenant is off.
+- "The remediate scheduler is on" means: on for at least one tenant. Then the scheduler entry `remediate-scan` runs, row 43 of the event map inserts the scan task (Section 4.5.4), and the check configuration of [Section 5.16](05-execution.md) includes the presets. The match, the enqueue and the boost of Section 4.11.7 follow the effective switch of the tenant of each repository.
+- The `spread` of a tenant replaces the global `spread` as the enqueue delay of the repositories of that tenant.
+- The presets merge key by key with the rules of Section 5.4.2, in this order: the release default of Section 4.11.4, `schedulers.remediate.preset`, `tenants[].remediate.preset` of the tenant, `schedulers.remediate.orgs.<organization>.preset`; a later preset wins. Thus a preset never loses `force.osvVulnerabilityAlerts: true` of the release default unless it sets that key (Section 4.11.4). (Design decision, ADR-039.)
 
 Q5 is a default ([Section B.3](appendix-b-decisions.md)). It applies because the owner did not change it on 2026-11-28 (owner decisions). The owner can change it. The EE settings `MEND_RNV_REMEDIATE_CONTROLLER_URL`, `MEND_RNV_REMEDIATE_SERVER_SECRET`, `MEND_RNV_REMEDIATE_SKIP_DATASOURCE_REDIRECT` and the activation key have no Plumbline form, because no controller exists (EE-218, EE-251).
 
@@ -1804,12 +1815,21 @@ Q5 is a default ([Section B.3](appendix-b-decisions.md)). It applies because the
 
 The `remediate-scan` task runs in `plumbline-api`, because OSV data is untrusted input (ADR-013). The cron and a `security_advisory` webhook (row 43) insert it. The task does these steps:
 
-1. For each OSV ecosystem that the package index uses ([Section 7.7](07-api-reporting-events.md)), get `GET /m/osv-vulnerabilities.storage.googleapis.com/<ECOSYSTEM>/all.zip` from port 8443 of `depot-http` ([Section 6.6](06-depot.md)). The URL is a candidate; SP-05 confirms it in M0. The paragraph "Data source" below gives the record layout.
-2. Read each advisory whose `modified` time is after the watermark `remediate_state.last_modified_seen`. Skip `withdrawn` advisories.
-3. Compute the severity of the advisory with the CLI rule (Section 4.11.5). Skip an advisory below the minimum severity of the organization of each match.
-4. Match `affected[].package.ecosystem` and `affected[].package.name` against the package index of the enabled repositories (Section 4.11.6).
-5. Enqueue each matched repository with reason `remediate` (85). Set its `repo.vulnerable_at` (Section 4.11.7).
-6. Write the newest `modified` time that the task read into the watermark, in the transaction of the last enqueue.
+1. Check the schema version. Below schema 3 (migration 0003, [Section 3.2.15](03-data-model.md)), end the task with a warning and the result `failed`: no enqueue and no watermark write. The task ends as a permanent task failure (no retry). Then take a session advisory lock of PostgreSQL and wait for it. A second scan, for example the task of a webhook during a cron scan, waits and then runs on the new state. A run that finds the scheduler off for all tenants ends without a count. (Design decision, ADR-039.)
+2. For each OSV ecosystem that the package index uses ([Section 7.7](07-api-reporting-events.md)), get `GET /m/osv-vulnerabilities.storage.googleapis.com/<ECOSYSTEM>/all.zip` from port 8443 of `depot-http` ([Section 6.6](06-depot.md)). The URL is a candidate; SP-05 confirms it in M0. The paragraph "Data source" below gives the record layout.
+3. Read each advisory whose `modified` time is after the watermark of its ecosystem (`remediate_ecosystem.last_modified_seen`) minus the lookback of 24 h (a release constant). Skip an advisory whose ID and `modified` time are in `remediate_advisory_seen`. Skip `withdrawn` advisories.
+4. Compute the severity of the advisory with the CLI rule (Section 4.11.5). Skip an advisory below the minimum severity of the organization of each match.
+5. Match `affected[].package.ecosystem` and `affected[].package.name` against the package index of the enabled repositories (Section 4.11.6). Skip a repository whose organization is in no tenant, or whose tenant has the scheduler off: it gets no job and no `vulnerable_at`. Skip a repository of a suspended or removed organization (Section 7.7).
+6. Enqueue each matched repository with reason `remediate` (85). Set its `repo.vulnerable_at` (Section 4.11.7). Each repository is marked and enqueued in its own short transaction with `lock_timeout` 2 s; a lock timeout is retried with backoff, then the ecosystem fails (design decision).
+7. Write the advisories of the step into `remediate_advisory_seen`, and the newest `modified` time that the task read into the watermark of the ecosystem, with `GREATEST` of the stored and the new value, in the transaction of the last enqueue. Delete the rows of `remediate_advisory_seen` that are older than the lookback plus 1 day. The watermark is at most the current time. Each advisory of the window gets a new seen time, so the delete never removes a row that a later run reads.
+
+A run with no ecosystem in use counts as `success`. A first scan does not fetch the export. A failed ecosystem does not stop the others; the run counts `failed`. (Design decision, ADR-039.)
+
+Each ecosystem has its own watermark, because the export is made again for each ecosystem with its own delay, and an import can carry an older `modified` time. With one watermark, an advisory could appear after the watermark passed it, which is an under-trigger. The lookback catches such an advisory, and the seen set keeps the overlap from a second enqueue. (Design decision, ADR-039.)
+
+Fields of the enqueue (design decision, ADR-039): `requested_by` is `system:remediate-scan`, `trigger_ref` is the ID of the first matching advisory (cut to the limit of the column), and the match sets `vulnerable_at = now()` at each match. The newest match wins. A race with the clear of Section 4.11.7 still leaves the follow-up `remediate` entry. The jobs count in `plumbline_jobs_enqueued_total{reason="remediate"}`, and each run counts in `plumbline_remediate_scans_total{result}` ([Section 10.4](10-operations.md)). The task log gets the counts of the read, skipped and matched advisories.
+
+Prerequisites: the scheduler needs `depot.http.enabled: true` with an allowlist rule for the OSV export host, and the index writes of Section 7.7 (`api.enableReporting`, `api.betaPackagesEnabled` and a pool with `packageIndex: true`). Without them, the scan cannot read the export or matches nothing, so the configuration check refuses them ([Section 9.8](09-configuration.md)). (Design decision, ADR-039.)
 
 Data source (ADR-021):
 
@@ -1818,10 +1838,14 @@ Data source (ADR-021):
 - The file is a zip archive with one JSON file for each advisory. Each file is one record in the OSV schema.
 - The scan reads only these fields of a record: `id`, `modified`, `withdrawn`, `affected[].package.ecosystem`, `affected[].package.name`, `affected[].ranges`, `affected[].database_specific`, `severity` and `database_specific.severity`.
 - The scan does not use `affected[].ranges` for the match. It stores no range. The CLI compares the versions in the job.
-- The scan reads the archive as a stream. It skips a record that it cannot parse and counts it in the task log. A file that is not a zip archive fails the task (Section 4.10.3).
+- The scan copies the archive to a size-capped file in the emptyDir `remediate-spool`, mounted at `/var/lib/plumbline/remediate-spool`, and reads it with the zip reader of the Go standard library, one record at a time. It skips a record that it cannot parse and counts it in the task log. A file that is not a zip archive fails the task (Section 4.10.3).
+- The caps of the untrusted archive are release constants (design decision, ADR-039): the archive has at most `remediateArchiveMaxBytes` (512 MiB), checked on `Content-Length` before the copy and again during the copy ([Section 10.2.3](10-operations.md)); an entry has at most 4 MiB decompressed (a larger entry is skipped and counted in the task log); all entries together have at most min(4 × archive size, 4 GiB) decompressed (beyond, the task fails); the central directory has at most `remediateArchiveMaxEntries` (2,000,000) records (beyond, the task fails; npm had 234,863 on 2026-12-25). The reader reads at most 2,000,000 × 46 bytes (the smallest record) of the directory, because the zip reader of the Go standard library builds one entry for each record before any other cap applies and checks only the low 16 bits of the record count of the end record. The task removes the file on each path. On 2026-12-25, the largest npm entry had 1,148,610 bytes, and the decompressed size was 2.0 to 2.8 times the archive for npm, PyPI, Go and Maven.
+- The match queries the index in batches (for example 1000 names for each query), so a large window never drops a name.
 - This export is not the file `osv-offline.zip` that the CLI downloads in a job ([Section 6.8](06-depot.md)). The two files have different layouts.
 
-The first scan sets the watermark to the current time and enqueues nothing. Old advisories are the work of the normal runs of the CLI. A first scan against all old advisories can enqueue most repositories, because the scan does not compare versions. (Design decision.)
+The first scan of an ecosystem (no `remediate_ecosystem` row) sets its watermark to the current time and enqueues nothing. Old advisories are the work of the normal runs of the CLI. A first scan against all old advisories can enqueue most repositories, because the scan does not compare versions. (Design decision.)
+
+An ecosystem with a row always resumes from its stored watermark minus the lookback, also after a long time with the scheduler off. A resume after more than 7 days writes one warning that names the ecosystem and the length of the window. The queue keeps at most one pending entry for each repository (Section 4.7), and the spread spreads the entries. Thus the worst case is one `remediate` job for each repository, as one run of the scheduler ALL. (Design decision, ADR-039.)
 
 The CLI compares the versions in the job (P2 §7.7.4). An over-trigger costs one job. A name match cannot give an under-trigger. (Design decision.)
 
@@ -1837,19 +1861,23 @@ For a job with reason `remediate`, the controller merges the preset as the top l
 }
 ```
 
-The CLI option `force` is global-only. "Any configuration set in this object will force override existing settings" (renovate/lib/config/options/index.ts:L671-L679). Thus, a repository with `osvVulnerabilityAlerts: false` also gets OSV alerts in a `remediate` job. (Inference; the M5 test of [Section 13.2](13-testing-milestones.md) must verify it.) EE sends its Remediate layer in `RENOVATE_CONFIG`, and that layer overrides the user value (Renovate spec Section 7.14).
+The CLI option `force` is global-only. "Any configuration set in this object will force override existing settings" (renovate/lib/config/options/index.ts:L671-L679). Thus, a repository with `osvVulnerabilityAlerts: false` also gets OSV alerts in a `remediate` job. (Inference; test SP-11 of [Section 13.2](13-testing-milestones.md) must verify it.) EE sends its Remediate layer in `RENOVATE_CONFIG`, and that layer overrides the user value (Renovate spec Section 7.14).
 
 A tenant can add keys to the preset, for example `vulnerabilityAlerts` options. The preset must not contain an option of the ADR-016 list that allows commands or scripts. The loader refuses such a key.
+
+The controller always merges this default under each configured preset (global, tenant or organization), so a preset that names other keys keeps `force.osvVulnerabilityAlerts: true`. The loader refuses `force.osvVulnerabilityAlerts: false` in each remediate preset. (Design decision, ADR-039.)
 
 ### 4.11.5 Severity
 
 The scan uses the rule of the CLI (renovate/lib/workers/repository/process/vulnerabilities.ts:L764-L796):
 
-1. If the advisory has a `CVSS_V4` vector, use its base severity.
+1. If the advisory has a `CVSS_V4` vector, use the severity of its score with all metrics of the vector (base, threat and environmental), as the CLI does: a vector with `E:U` gets a lower score.
 2. Else, if it has a `CVSS_V3` vector, use its base severity.
 3. Else, if the affected entry has `database_specific.cvss` (RUSTSEC), use that vector.
 4. Else, if the ID starts with `GHSA-` and `database_specific.severity` has a value, use that value.
 5. Else the severity is `UNKNOWN`.
+
+The first vector that is present decides, as in the CLI (`cvssVector = V4 ?? V3 ?? database_specific.cvss`). If its parse fails, or it gives no severity, the severity is `UNKNOWN`. A present vector never falls through to the next vector or to rule 4. Thus an unparsable `CVSS_V4` vector with a valid `CVSS_V3` vector gives `UNKNOWN`, and an unparsable vector on a `GHSA-` advisory with `database_specific.severity` `LOW` also gives `UNKNOWN`. The score of a CVSS 3.0, 3.1 or 4.0 vector comes from the module `github.com/pandatix/go-cvss` ([Section 2.7](02-architecture.md)); golden vectors check it against the pinned CLI. (Design decision, ADR-039.)
 
 The CLI changes the result to upper case. A CVSS vector gives `NONE`, `LOW`, `MEDIUM`, `HIGH` or `CRITICAL`. A GitHub advisory gives `LOW`, `MODERATE`, `HIGH` or `CRITICAL`. The CLI gives `MEDIUM` and `MODERATE` the same rank, and `UNKNOWN` the highest rank (renovate/lib/util/vulnerability/utils.ts:L51-L58). Plumbline uses the same ranks. Thus the setting uses the GitHub names, and `MEDIUM` counts as `MODERATE`:
 
@@ -1881,7 +1909,13 @@ The scan uses the map of the CLI from datasource to OSV ecosystem (renovate/lib/
 | `pypi` | `PyPI` |
 | `rubygems` | `RubyGems` |
 
-The name match ignores the case for each ecosystem. For `PyPI`, it also treats `-`, `_` and `.` as the same character. This can over-trigger, which is safe. EE 15.12.0 fixed a case problem for NuGet and Packagist (Renovate spec Section 7.14). (Design decision.)
+The name match ignores the case for each ecosystem. For `PyPI`, it also treats `-`, `_` and `.` as the same character: both the index name and the OSV name collapse each run of these characters to one `-` (PEP 503; `regexp_replace(lower(name), '[-_.]+', '-', 'g')`). This can over-trigger, which is safe. EE 15.12.0 fixed a case problem for NuGet and Packagist (Renovate spec Section 7.14). (Design decision; PEP 503 form: ADR-039.)
+
+Name rules of the CLI (renovate/lib/workers/repository/process/vulnerabilities.ts:L207-L213, L438-L449; design decision, ADR-039):
+
+- For the ecosystem `Go`, an index row with the package name `go` (datasource `go` or `golang-version`) matches the OSV name `stdlib` only if its `dep_type` is `toolchain`. A row of the `go` directive (another `dep_type`) never matches. The OSV name `toolchain` has no map.
+- The match accepts the OSV sub-ecosystems: `affected[].package.ecosystem` is `<ECOSYSTEM>` or starts with `<ECOSYSTEM>:`.
+- The match takes pairs of datasource and name, not each datasource with each name.
 
 The supported managers are those of the CLI. EE lists Maven, Gradle, Go Modules, npm, Yarn, NuGet, pip, pipenv, poetry, setuptools and Composer, with transitive fixes for some (EE-215). No source gives the transitive coverage of the CLI (not measured). Measure it with one test repository for each manager (Section 13.2).
 
@@ -1892,7 +1926,8 @@ The supported managers are those of the CLI. EE lists Maven, Gradle, Go Modules,
 | Priority of `remediate` | 85: above every reason that no user starts, below user actions | ADR-021; EE-220 |
 | Boost for scheduled jobs | +5 while `repo.vulnerable_at` has a value | ADR-021; EE-219 |
 | `vulnerable_at` set | At a scan match (step 5) | [Section 3.2](03-data-model.md) |
-| `vulnerable_at` clear | After the next `remediate` job of the repository with outcome `success`. `plumbline-api` writes the column (Section 3.2). | Design decision |
+| `vulnerable_at` clear | The ingest rule of [Section 7.6](07-api-reporting-events.md): after the next job of the repository with reason `remediate`, exit code 0 and `cli_result` `done` or `automerged`, not in a dry run. `plumbline-api` writes the column (Section 3.2). | Design decision; rule text: ADR-039 |
+| Tenant of the boost | The boost applies only if the scheduler is on for the tenant of the repository (Section 4.11.2) | ADR-039 |
 
 EE states that "vulnerability-driven updates are prioritized over routine ones" with Mend SCA (EE-219). The EE sources do not document the data flow (Renovate spec Section 7.14). The priority and the boost are the Plumbline substitute.
 
@@ -1916,9 +1951,11 @@ The substitute does not do these items of Mend Remediate (ADR-021):
 - It does not close and replace an open pull request. It does only what the CLI does with `vulnerabilityFixStrategy: lowest` and its normal update rules.
 - It has no fix on demand for one advisory. The nearest operation is the EE job enqueue for the repository: `POST /api/v1/repos/{orgRepo}/-/jobs/run`, or `POST /system/v1/jobs/add` ([Section 7.3](07-api-reporting-events.md)). That job has the reason `api-request`, so it has no `remediate` overlay.
 - It finds no advisory that the OSV export does not hold.
+- A `security_advisory` webhook starts the scan at once (FR-SUB-007), but the export goes through `depot-http` with the class `osv` (fresh for 1 h, [Section 6.5](06-depot.md)). Thus the data can be up to 1 h old. (Design decision, ADR-039.)
+- The boost of Section 4.11.7 has no time bound: it stays until a `remediate` job clears `vulnerable_at`.
 - The transitive coverage is that of the CLI (Section 4.11.6, not measured).
 
-Sources: ADR-013, ADR-016, ADR-021; Q5 (owner decisions); r1 EE-214 to EE-220, EE-251, U-40; P2 §7.7.4; P1 §4.4; Renovate spec Section 7.14; r2 §10 Q4; renovate/lib/config/options/index.ts:L671-L679, L2769-L2808; renovate/lib/workers/repository/process/vulnerabilities.ts:L674-L690, L764-L796; renovate/lib/util/vulnerability/utils.ts:L51-L58; renovate/lib/util/vulnerability/ecosystem.ts:L22-L40; https://api.osv.dev/v1/query (GHSA records with `database_specific.severity` `MODERATE`, `HIGH` and `CRITICAL`, accessed 2026-11-28).
+Sources: ADR-013, ADR-016, ADR-021, ADR-039; Q5 (owner decisions); r1 EE-214 to EE-220, EE-251, U-40; https://peps.python.org/pep-0503/ (accessed 2026-12-25); P2 §7.7.4; P1 §4.4; Renovate spec Section 7.14; r2 §10 Q4; renovate/lib/config/options/index.ts:L671-L679, L2769-L2808; renovate/lib/workers/repository/process/vulnerabilities.ts:L674-L690, L764-L796; renovate/lib/util/vulnerability/utils.ts:L51-L58; renovate/lib/util/vulnerability/ecosystem.ts:L22-L40; https://api.osv.dev/v1/query (GHSA records with `database_specific.severity` `MODERATE`, `HIGH` and `CRITICAL`, accessed 2026-11-28).
 
 ## 4.12 Traceability of the EE rows and U-items
 

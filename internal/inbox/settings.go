@@ -47,14 +47,11 @@ func SettingsFrom(cfg *config.Config) Settings {
 		PushExtraPatterns:     append([]string(nil), w.PushExtraPatterns...),
 		CheckTrigger:          w.CheckTrigger,
 		DisabledReposHandling: w.DisabledReposHandling,
-		// Spec 13.4.3 / M5 seam: the OSV remediate scheduler is an M5
-		// deliverable (Spec 13.4.7), and in M1 no executor has a handler for
-		// the action remediate-scan (Spec 4.10.2). Thus RemediateEnabled stays
-		// false in M1, whatever schedulers.remediate.enabled and the tenant
-		// remediate.enabled values are: row 43 of Spec 4.5.4 then maps to
-		// security-advisory-off and inserts no task that cannot run. M5 sets
-		// it from schedulers.remediate.enabled or any tenant remediate.enabled.
-		RemediateEnabled: false,
+		// Spec 4.5.4 row 43, Spec 4.11.2: the remediate scheduler is on when
+		// schedulers.remediate.enabled or the remediate.enabled of any tenant
+		// is on (Design choice: M5 Q-66, cfg.RemediateOn); else row 43 maps
+		// to security-advisory-off and inserts no task.
+		RemediateEnabled: cfg.RemediateOn(),
 	}
 	for _, t := range cfg.Tenants {
 		m.TenantOrgs = append(m.TenantOrgs, t.Orgs...)
@@ -106,7 +103,7 @@ func PriorityFrom(cfg *config.Config) (func(model.Reason, string) int, error) {
 		return nil, err
 	}
 	return func(r model.Reason, repoFullName string) int {
-		return rules.Priority(cfg, r, res.Resolve(repoFullName).PriorityOffset, false)
+		return rules.Priority(cfg, r, rules.OrgOf(repoFullName), res.Resolve(repoFullName).PriorityOffset, false)
 	}, nil
 }
 

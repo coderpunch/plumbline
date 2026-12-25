@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/jobconfig"
 	"github.com/coderpunch/plumbline/internal/jobpod"
 	"github.com/coderpunch/plumbline/internal/logstore"
@@ -571,4 +572,39 @@ func TestCaptureRetryObservesStartup(t *testing.T) {
 		t.Fatalf("seq %d, want 5", c.Rows[0].Seq)
 	}
 	h.eventually("the startup observation", func() bool { return h.histogramCount("plumbline_job_startup_seconds") == 1 })
+}
+
+// TestCaptureRawPending: Spec 7.9 "Streams" (EV-10): the captured chunks
+// get raw_pending only when the sink kafka and events.rawStream are both
+// configured (events.RawStreamOn).
+func TestCaptureRawPending(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ev   config.Events
+		want bool
+	}{
+		{"no sink", config.Events{}, false},
+		{"kafka without rawStream", config.Events{Sinks: []string{"kafka"}, Typed: true}, false},
+		{"rawStream without kafka", config.Events{Sinks: []string{"http", "log"}, RawStream: true}, false},
+		{"kafka and rawStream", config.Events{Sinks: []string{"log", "kafka"}, RawStream: true}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, func(o *Options) { o.Config.Events = tc.ev })
+			h.run()
+			cl := h.claim("app", 1)
+			w := h.logs.pipe(podName(cl.JobID))
+			h.start(cl)
+			h.setStatus(cl.JobID, running)
+			if _, err := w.Write([]byte(stamp(time.Now(), "line one"))); err != nil {
+				t.Fatal(err)
+			}
+			h.eventually("the first chunk", func() bool { return len(h.q.snapshot().chunks) > 0 })
+			if got := h.q.snapshot().chunks[0].c.Rows[0].RawPending; got != tc.want {
+				t.Fatalf("raw_pending %v, want %v", got, tc.want)
+			}
+			_ = w.Close()
+			h.setStatus(cl.JobID, ended(corev1.PodSucceeded, 0, "Completed"))
+			h.waitEnd(cl.JobID)
+		})
+	}
 }

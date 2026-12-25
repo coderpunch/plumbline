@@ -74,9 +74,9 @@ func TaskEntry(name model.SchedulerName, action model.TaskAction, value string, 
 // Entries returns the schedulers of milestone M1 from the configuration:
 // the four job schedulers (Spec 4.4.1), the rule values (Spec 4.4.7), App
 // Sync (sync.cron, Spec 4.2.1), history-cleanup and log-cleanup (Spec
-// 3.6.4). rollup-repair (M3, RollupRepairEntry) and remediate-scan (M5)
-// need their task handler; the wiring adds their entry together with the
-// handler.
+// 3.6.4). rollup-repair (M3, RollupRepairEntry) and remediate-scan (M5,
+// RemediateScanEntry) need their task handler; the wiring adds their entry
+// together with the handler.
 func Entries(cfg *config.Config) ([]Entry, error) {
 	loc := Location(cfg)
 	var out []Entry
@@ -136,6 +136,22 @@ func Entries(cfg *config.Config) ([]Entry, error) {
 // together with the handler of the task (M3 plan Section 2.8).
 func RollupRepairEntry(cfg *config.Config) (Entry, error) {
 	return TaskEntry(model.SchedulerRollupRepair, model.TaskRollupRepair, string(cfg.Schedulers.LibyearsRepair), Location(cfg))
+}
+
+// RemediateScanEntry is the scheduler remediate-scan of milestone M5 (Spec
+// 4.11.2, Spec 4.11.3, Spec 4.10.2): its fire inserts the task
+// remediate-scan of the api executor with priority 50 and the fixed dedup
+// key remediate-scan, so a fire and a pending task of a security_advisory
+// webhook (row 43 of Spec 4.5.4) give one task. The value is
+// schedulers.remediate.cron while the remediate scheduler is on for at
+// least one tenant (config.RemediateOn, Spec 4.11.2), else off. The
+// controller wiring adds it to Entries; the api registers the handler.
+func RemediateScanEntry(cfg *config.Config) (Entry, error) {
+	value := model.CronOff
+	if cfg.RemediateOn() {
+		value = string(cfg.Schedulers.Remediate.Cron)
+	}
+	return TaskEntry(model.SchedulerRemediateScan, model.TaskRemediateScan, value, Location(cfg))
 }
 
 // Location is the zone of timeZone (Spec 4.4.4); UTC if not set.

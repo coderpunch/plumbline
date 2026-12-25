@@ -200,9 +200,9 @@ func TestMigrateEmptyDatabaseAndRerun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Schema 2 (M3): 0001 and the expand-only 0002, both min-binary-schema 1.
-	if len(res.Applied) != 2 || res.Applied[0] != 1 || res.Applied[1] != 2 || res.DatabaseAhead {
-		t.Fatalf("first run = %+v, want Applied [1 2]", res)
+	// Schema 3 (M5): 0001, the expand-only 0002 and 0003, all min-binary-schema 1.
+	if len(res.Applied) != 3 || res.Applied[0] != 1 || res.Applied[1] != 2 || res.Applied[2] != 3 || res.DatabaseAhead {
+		t.Fatalf("first run = %+v, want Applied [1 2 3]", res)
 	}
 	if res.State != (store.SchemaState{Version: store.SchemaVersion, MinBinarySchema: 1}) {
 		t.Fatalf("state = %+v", res.State)
@@ -214,9 +214,10 @@ func TestMigrateEmptyDatabaseAndRerun(t *testing.T) {
 		FROM pg_tables WHERE schemaname = 'plumbline'`).Scan(&tables, &notOwned); err != nil {
 		t.Fatal(err)
 	}
-	// 35 tables of 0001 (34 and schema_migrations) and pool_state of 0002.
-	if tables != 36 || notOwned != 0 {
-		t.Fatalf("tables = %d (want 36), not owned by plumbline_migrate = %d", tables, notOwned)
+	// 35 tables of 0001 (34 and schema_migrations), pool_state of 0002, and
+	// 0003: remediate_ecosystem and remediate_advisory_seen in, remediate_state out.
+	if tables != 37 || notOwned != 0 {
+		t.Fatalf("tables = %d (want 37), not owned by plumbline_migrate = %d", tables, notOwned)
 	}
 	var schemaOwner string
 	if err := admin.QueryRow(ctx, `SELECT nspowner::regrole::text FROM pg_namespace WHERE nspname = 'plumbline'`).Scan(&schemaOwner); err != nil {
@@ -259,7 +260,7 @@ func TestMigrateEmptyDatabaseAndRerun(t *testing.T) {
 	if err := admin.QueryRow(ctx, `SELECT count(*), max(applied_at) FROM plumbline.schema_migrations`).Scan(&count, &lastAppliedAt2); err != nil {
 		t.Fatal(err)
 	}
-	if count != 2 || !lastAppliedAt2.Equal(lastAppliedAt) {
+	if count != store.SchemaVersion || !lastAppliedAt2.Equal(lastAppliedAt) {
 		t.Fatalf("after the second run: %d rows, max applied_at %v (was %v)", count, lastAppliedAt2, lastAppliedAt)
 	}
 	var appliedAt2 time.Time
@@ -521,8 +522,8 @@ func TestMigration0002Objects(t *testing.T) {
 	if len(migs) < 2 || migs[1].Name != "m3" || migs[1].MinBinarySchema != 1 || !migs[1].Transaction {
 		t.Fatalf("0002 = %+v", migs[1])
 	}
-	if store.RequiredSchemaController != 2 || store.RequiredSchemaAPI != 1 {
-		t.Fatalf("required schemas = %d / %d, want 2 / 1", store.RequiredSchemaController, store.RequiredSchemaAPI)
+	if store.RequiredSchemaController != store.SchemaVersion || store.RequiredSchemaAPI != 1 {
+		t.Fatalf("required schemas = %d / %d, want %d / 1", store.RequiredSchemaController, store.RequiredSchemaAPI, store.SchemaVersion)
 	}
 	for _, bad := range []string{"DROP ", "RENAME ", "ALTER COLUMN", "DELETE FROM", "UPDATE plumbline"} {
 		if strings.Contains(sqlCommentRE.ReplaceAllString(migs[1].SQL, ""), bad) {
@@ -556,5 +557,89 @@ func TestMigration0002Objects(t *testing.T) {
 	}
 	if _, err := admin.Exec(ctx, `UPDATE plumbline.pool_state SET image_state = 'broken'`); err == nil {
 		t.Error("image_state CHECK accepts 'broken'")
+	}
+}
+
+// Migration 0003 (Design choice: M5 Q-69, C-1; Spec 3.7.3, 3.7.4): the
+// remediate scan state. The file keeps min-binary-schema 1, uses
+// schema-qualified names, and drops only remediate_state, which no binary
+// reads. The new tables exist with their keys, CHECK and cascade, and
+// remediate_state is gone.
+func TestMigration0003Objects(t *testing.T) {
+	migs, err := store.Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(migs) < 3 || migs[2].Name != "m5" || migs[2].MinBinarySchema != 1 || !migs[2].Transaction {
+		t.Fatalf("0003 = %+v", migs[2])
+	}
+	body := sqlCommentRE.ReplaceAllString(migs[2].SQL, "")
+	for _, want := range []string{"CREATE TABLE plumbline.remediate_ecosystem", "CREATE TABLE plumbline.remediate_advisory_seen",
+		"DROP TABLE plumbline.remediate_state;"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("0003 lacks %q", want)
+		}
+	}
+	// The only destructive statement is the DROP of the unread table.
+	if n := strings.Count(body, "DROP "); n != 1 {
+		t.Errorf("0003 has %d DROP statements, want 1", n)
+	}
+	for _, bad := range []string{"RENAME ", "ALTER COLUMN", "DELETE FROM", "UPDATE plumbline"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("0003 contains %q (Spec 3.7.4)", bad)
+		}
+	}
+
+	ctx := ctxT(t)
+	db := dbtest.New(t)
+	admin := dbtest.Conn(t, db)
+	var gone *string
+	if err := admin.QueryRow(ctx, `SELECT to_regclass('plumbline.remediate_state')::text`).Scan(&gone); err != nil || gone != nil {
+		t.Fatalf("remediate_state still exists (%v, %v)", gone, err)
+	}
+	if _, err := admin.Exec(ctx, `INSERT INTO plumbline.remediate_ecosystem (ecosystem, last_modified_seen, last_scan_at)
+		VALUES ('npm', now(), now());
+		INSERT INTO plumbline.remediate_advisory_seen (ecosystem, advisory_id, modified) VALUES ('npm', 'GHSA-1', now())`); err != nil {
+		t.Fatal(err)
+	}
+	for name, sql := range map[string]string{
+		"empty ecosystem":   `INSERT INTO plumbline.remediate_ecosystem VALUES ('', now(), now())`,
+		"long ecosystem":    `INSERT INTO plumbline.remediate_ecosystem VALUES (repeat('x', 65), now(), now())`,
+		"empty advisory":    `INSERT INTO plumbline.remediate_advisory_seen (ecosystem, advisory_id, modified) VALUES ('npm', '', now())`,
+		"unknown ecosystem": `INSERT INTO plumbline.remediate_advisory_seen (ecosystem, advisory_id, modified) VALUES ('PyPI', 'x', now())`,
+		"duplicate seen":    `INSERT INTO plumbline.remediate_advisory_seen (ecosystem, advisory_id, modified) VALUES ('npm', 'GHSA-1', now())`,
+	} {
+		if _, err := admin.Exec(ctx, sql); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	var seen int
+	if _, err := admin.Exec(ctx, `DELETE FROM plumbline.remediate_ecosystem WHERE ecosystem = 'npm'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM plumbline.remediate_advisory_seen`).Scan(&seen); err != nil || seen != 0 {
+		t.Fatalf("seen rows after the ecosystem delete = %d (%v), want 0 (ON DELETE CASCADE)", seen, err)
+	}
+}
+
+// IT-01, Spec 3.7.3 (C-1): "binary N-1 against schema N". The api and
+// webhook of M4 (schemaVersion 2, requiredSchema 1) and those of M5 start
+// on schema 3, because 0003 keeps min-binary-schema 1.
+func TestReleaseBeforeRunsOnSchema3(t *testing.T) {
+	ctx := ctxT(t)
+	db := dbtest.New(t)
+	for _, role := range []string{dbtest.RoleAPI, dbtest.RoleWebhook} {
+		state, err := store.ReadSchemaState(ctx, dbtest.ConnAs(t, db, role))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state != (store.SchemaState{Version: 3, MinBinarySchema: 1}) {
+			t.Fatalf("%s: state = %+v", role, state)
+		}
+		for _, binary := range []int{2, store.SchemaVersion} {
+			if err := state.Compatible(store.RequiredSchemaAPI, binary); err != nil {
+				t.Errorf("%s: binary schema %d on schema 3: %v", role, binary, err)
+			}
+		}
 	}
 }

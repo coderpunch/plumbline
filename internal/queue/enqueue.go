@@ -63,15 +63,15 @@ func (q *PG) Enqueue(ctx context.Context, tx pgx.Tx, r EnqueueRequest) (EnqueueR
 		var res EnqueueResult
 		err := inTx(ctx, q.pool, EnqueueTimeout, func(ctx context.Context, tx pgx.Tx) error {
 			var err error
-			res, err = enqueue(ctx, tx, r)
+			res, err = q.enqueue(ctx, tx, r)
 			return err
 		})
 		return res, err
 	}
-	return enqueue(ctx, tx, r)
+	return q.enqueue(ctx, tx, r)
 }
 
-func enqueue(ctx context.Context, tx pgx.Tx, r EnqueueRequest) (EnqueueResult, error) {
+func (q *PG) enqueue(ctx context.Context, tx pgx.Tx, r EnqueueRequest) (EnqueueResult, error) {
 	var (
 		res               EnqueueResult
 		inserted, changed bool
@@ -93,6 +93,11 @@ func enqueue(ctx context.Context, tx pgx.Tx, r EnqueueRequest) (EnqueueResult, e
 		res.Change = ChangeUpdated
 	default:
 		res.Change = ChangeUnchanged
+	}
+	// Spec 7.9: job.queued in the transaction of the upsert, for the
+	// results inserted and updated.
+	if err := q.writeQueued(ctx, tx, r.RepoID, res); err != nil {
+		return EnqueueResult{}, err
 	}
 	// Spec 3.3.2: one wake-up at commit; equal payloads of one transaction
 	// give one notification.

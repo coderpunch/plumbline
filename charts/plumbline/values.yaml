@@ -136,7 +136,9 @@ api:
   replicas: 2
   resources:
     requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 64Mi}
-    limits: {cpu: "1", memory: 1536Mi, ephemeral-storage: 512Mi}
+    # ephemeral-storage 1Gi: the emptyDir remediate-spool (512Mi, the OSV
+    # scan) and /tmp (64Mi) with room for the logs (Spec 10.2.3, ADR-039).
+    limits: {cpu: "1", memory: 1536Mi, ephemeral-storage: 1Gi}
   nodeSelector: {}
   affinity: {}
   priorityClassName: ""
@@ -153,6 +155,12 @@ api:
     # The Secret of the S3 keys (access-key-id, secret-access-key); required
     # with config.logStore.type: s3 (Spec 10.9.4). Only the api role mounts it.
     s3: ""
+    # http-hmac at /etc/plumbline/secrets/events/; with the sink http and the
+    # default events.http.hmacSecretFile the render of an inline config fails
+    # without it or an extraSecretMounts entry at that directory. The Kafka
+    # sink has no secretMounts key: each file:// value and each plain
+    # ssl.*.location path of the two Kafka maps must lie under the mountPath
+    # of an extraSecretMounts entry (Spec 10.9.4, ADR-039).
     eventsHttp: ""
     # tls.crt, tls.key and the optional ca.crt of the HTTPS listener, at
     # /etc/plumbline/tls/https/ (Spec 11.8.4); the server HTTPS options name
@@ -163,13 +171,33 @@ api:
   # entries host or host:port, one toFQDNs rule for each port. A host without
   # a port takes the port of config.logStore.s3.endpoint with the log store
   # s3, else 443. With config.logStore.type: s3 and networkPolicies.enabled
-  # the render fails when the list is empty, or when it misses the S3 host of
-  # the inline config on the port of the endpoint (the endpoint host, or
-  # s3.<region>.amazonaws.com, with the bucket in front for the virtual host
-  # style). An OIDC issuer outside the cluster also belongs here (discovery
+  # the render fails when neither this list nor egressEndpoints covers the
+  # S3 host of the inline config on the port of the endpoint (the endpoint
+  # host, or s3.<region>.amazonaws.com, with the bucket in front for the
+  # virtual host style), or, without such a host, when both lists are empty.
+  # An endpoint with an IPv4 host fails the render: use a
+  # <service>.<namespace>.svc host with an egressEndpoints entry, or an
+  # external host name here (ADR-037, ADR-039). An OIDC issuer outside the cluster also belongs here (discovery
   # and JWKS of the Web UI); one behind the in-cluster Gateway does not. The
-  # event sinks of M5 use the same list (Spec 10.9.4).
+  # event sinks use the same list: the host and port of events.http.url
+  # (default 443) and each plain Kafka broker (a broker without a port is
+  # host:9092 and matches only an entry host:9092); with an inline config
+  # and networkPolicies.enabled the render fails for a sink that this list
+  # and egressEndpoints do not cover (Spec 10.9.4, ADR-039).
   egressHosts: []
+  # Egress to peers in the cluster: entries {namespace, matchLabels, ports}
+  # (namespace required; matchLabels and ports required and not empty; ports
+  # 1 to 65535). One toEndpoints rule for each entry, with the label
+  # k8s:io.kubernetes.pod.namespace set to namespace, the given labels and
+  # the ports on TCP. toFQDNs does not match a Service of the cluster, so an
+  # in-cluster event sink or S3 store needs an entry here; a host
+  # <service>.<namespace>.svc[.cluster.local] counts as covered by an entry
+  # with that namespace and the port of the URL in ports. ports are the Pod
+  # (container) ports: Cilium enforces them after the Service translation.
+  # When a Service maps a port to another targetPort, list both: the render
+  # check needs the Service port of the URL, the policy needs the targetPort
+  # (Spec 10.9.4, ADR-039).
+  egressEndpoints: []
   # terminationGracePeriodSeconds of the Pods; 0 derives it from
   # config.server.shutdownGrace (ceil + 10 s, at least 30). Set it with
   # config.existingConfigMap and a shutdownGrace above 20s (Spec 9.2).
@@ -249,7 +277,10 @@ depotHttp:
   secretMounts:
     tls: ""
     adminToken: ""
-    # Empty: no mount (OD-4).
+    # The key key at /etc/plumbline/mc/key. Empty: no mount (OD-4). With
+    # config.depot.mergeConfidence.enabled: true and the default keyFile the
+    # render of an inline config fails without it or an extraSecretMounts
+    # entry at /etc/plumbline/mc (Spec 10.9.4, ADR-039).
     mergeConfidenceKey: ""
   extraSecretMounts: []
   storage:
@@ -262,7 +293,16 @@ depotHttp:
   # must cover depot.http.hosts and the Merge Confidence upstream. With an
   # inline config, the render fails when a host or a redirect target of
   # config.depot.http.hosts (else the host list of the release) is missing.
+  # The rule is on port 443. With config.depot.mergeConfidence.enabled: true
+  # the render also fails when neither this list (port 443) nor
+  # egressEndpoints covers the host and port of depot.mergeConfidence.upstream
+  # (default https://developer.mend.io/, port 443) (Spec 10.9.4, ADR-039).
   egressHosts: []
+  # Egress to peers in the cluster, as api.egressEndpoints: the stub Mend
+  # server of ET-14 needs an entry here. ports are the Pod (container)
+  # ports; when the Service of the upstream maps a port to another
+  # targetPort, list both (Spec 10.9.4, Spec 12.4.5, ADR-039).
+  egressEndpoints: []
   # terminationGracePeriodSeconds of the Pods; 0 derives it from
   # config.server.shutdownGrace (ceil + 10 s, at least 30), as for the api
   # role (Spec 6.6). Set it with config.existingConfigMap and a shutdownGrace

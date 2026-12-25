@@ -11,6 +11,7 @@ package tasks
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -68,7 +69,8 @@ func WebhookReconcileKey(repoID int64) string {
 // IngestKey is the dedup key of an ingest task (Spec 4.10.2).
 func IngestKey(jobID string) string { return "ingest:" + jobID }
 
-// PackageFanoutKey is the dedup key of a package-fanout task (M5).
+// PackageFanoutKey is the dedup key of a package-fanout task (Spec 4.10.2;
+// Design choice: M5 Q-35): package-fanout:<Plumbline-Request-Id>.
 func PackageFanoutKey(requestID string) string { return "package-fanout:" + requestID }
 
 // DepotKVPurgeKey is the dedup key of a depot-kv-purge task (M2).
@@ -94,6 +96,58 @@ var M2Actions = append(append([]model.TaskAction(nil), M1Actions...), model.Task
 // actions and rollup-repair (Spec 3.6.4, Spec 7.6). The controller role
 // passes them as Config.Required once it registers the repair handler.
 var M3Actions = append(append([]model.TaskAction(nil), M2Actions...), model.TaskRollupRepair)
+
+// APIActionsM5 are the task actions of the executor api at milestone M5
+// (Spec 13.4.7, Spec 4.10.2, I-07): the M4 api actions (purge, log-expire,
+// session-expire, ingest) plus package-fanout and remediate-scan. The api
+// role passes them as Config.Required once it registers both handlers.
+var APIActionsM5 = []model.TaskAction{
+	model.TaskPurge, model.TaskLogExpire, model.TaskSessionExpire, model.TaskIngest,
+	model.TaskPackageFanout, model.TaskRemediateScan,
+}
+
+// PackageFanoutPayload is the payload of a package-fanout task (Spec
+// 4.10.2, Spec 7.7 package job trigger). The column task.repositories stays
+// empty: a fan-out can name 10000 repositories (Design choice: M5 Q-35).
+type PackageFanoutPayload struct {
+	// RepoIDs are the repo.id values that the trigger matched, in its order.
+	RepoIDs []int64 `json:"repoIds"`
+	// RequestedBy is the actor of the trigger; each job gets it in
+	// requested_by.
+	RequestedBy string `json:"requestedBy"`
+	// Done is the checkpoint of the handler: the number of RepoIDs that
+	// committed batches enqueued. A retry, or a worker that takes the task
+	// after an expired lease, starts there (Design choice: M5 Q-36).
+	Done int `json:"done,omitempty"`
+}
+
+// PackageFanout is the task of the package job trigger (Spec 7.7, Spec
+// 4.10.2; Design choice: M5 Q-35): reason api-request, the key
+// package-fanout:<Plumbline-Request-Id>, the priority of the action (40).
+// orgID nil gives type internal (the system path, enqueueSystemPackageJobs);
+// else type external with that org_id (one organization,
+// enqueueOrgPackageJobs). The trigger inserts no task without a match.
+func PackageFanout(orgID *int64, repoIDs []int64, requestID, requestedBy string) (queue.NewTask, error) {
+	if requestID == "" {
+		return queue.NewTask{}, errors.New("package-fanout: no request ID")
+	}
+	if len(repoIDs) == 0 {
+		return queue.NewTask{}, errors.New("package-fanout: no repository")
+	}
+	for _, id := range repoIDs {
+		if id <= 0 {
+			return queue.NewTask{}, fmt.Errorf("package-fanout: repository ID %d", id)
+		}
+	}
+	typ := model.TaskExternal
+	if orgID == nil {
+		typ = model.TaskInternal
+	}
+	n := newTask(model.TaskPackageFanout, typ, model.TaskReasonAPIRequest, PackageFanoutKey(requestID),
+		PackageFanoutPayload{RepoIDs: repoIDs, RequestedBy: requestedBy})
+	n.OrgID = orgID
+	return n, nil
+}
 
 // DepotKVPurgePayload is the payload of a depot-kv-purge task: {"domain":
 // "<domainId>"} (Spec 4.10.2, Spec 7.4).

@@ -2,7 +2,8 @@
 // M4 Q-12, Q-93, C-18): each screen, Run job, Create/Rebase, the live log
 // with a reconnect, the pages without JavaScript, dark mode (also with a
 // blocked localStorage), the documentation link, the RBAC filter for the
-// roles admin, operator and viewer and for a linked user, the GitHub mode,
+// roles admin, operator and viewer and for a linked user, the Packages
+// screen with its Run action (M5 Q-37), the GitHub mode,
 // the sign-out in the modes oidc and gateway with the redirect to the
 // identity provider (form-action of Spec 8.7), and no CSP violation and no
 // script from another origin on any page. Run by ../kt05_test.go.
@@ -286,6 +287,49 @@ await step("rbac-viewer", async () => {
   eq(await csrfPost(page, repoPath(live, "jobs/run"), { action: "run" }), 403, "viewer POST run");
   eq(await status(page, C.uiURL + "/ui/admin/audit"), 403, "viewer on /ui/admin/audit");
   await ctx.close();
+}, shot);
+
+// 12b. Packages screen (PKG-09, Spec 8.6 Packages row and "Packages run";
+// M5 Q-37): the admin has the nav entry, the search form, the packages
+// table and the Run form of all organizations; the Run answers 303 with a
+// result value; the operator (org:write@*) gets 403 on /ui/packages, has
+// no nav entry and runs on /ui/orgs/kt/-/packages; the viewer gets 403 on
+// both paths and on the Run. The pages work without JavaScript.
+await step("packages", async () => {
+  const run = { datasource: "npm", packageName: "kt-no-such-package" };
+  const resultOf = (p) => new URL(p.url()).searchParams.get("result");
+  const actx = await newContext(w);
+  page = await signInOIDC(actx, "kt-admin");
+  eq(await status(page, C.uiURL + "/ui/packages"), 200, "admin GET /ui/packages");
+  assert((await navIDs(page)).includes("nav-packages"), "admin navigation lacks nav-packages");
+  for (const id of ["packages-search", "packages-table", "packages-run-form", "pager"]) {
+    eq(await page.getByTestId(id).count(), 1, `admin /ui/packages ${id}`);
+  }
+  await page.locator("#pkg-name").fill("kt");
+  await Promise.all([page.waitForURL((u) => u.pathname === "/ui/packages" && u.searchParams.get("name") === "kt"),
+    page.getByTestId("packages-search-submit").click()]);
+  eq(await csrfPost(page, C.uiURL + "/ui/packages/jobs", run), 303, "admin POST /ui/packages/jobs");
+  const adminResult = resultOf(page);
+  assert(["none", "queued"].includes(adminResult), `admin run result ${adminResult}`);
+  assert(await page.getByTestId("flash").isVisible(), "no flash after the Packages run");
+  await actx.close();
+
+  const octx = await newContext(w);
+  page = await signInOIDC(octx, "kt-operator");
+  eq(await status(page, C.uiURL + "/ui/packages"), 403, "operator GET /ui/packages");
+  eq(await status(page, C.uiURL + "/ui/orgs/kt/-/packages"), 200, "operator GET /ui/orgs/kt/-/packages");
+  await navWithout(page, ["nav-packages"], "operator");
+  eq(await csrfPost(page, C.uiURL + "/ui/orgs/kt/-/packages/jobs", run), 303, "operator POST org packages run");
+  assert(["none", "queued"].includes(resultOf(page)), `operator run result ${resultOf(page)}`);
+  await octx.close();
+
+  const vctx = await newContext(w);
+  page = await signInOIDC(vctx, "kt-viewer");
+  eq(await status(page, C.uiURL + "/ui/orgs/kt/-/packages"), 403, "viewer GET /ui/orgs/kt/-/packages");
+  eq(await status(page, C.uiURL + "/ui/packages"), 403, "viewer GET /ui/packages");
+  eq(await csrfPost(page, C.uiURL + "/ui/orgs/kt/-/packages/jobs", run), 403, "viewer POST org packages run");
+  await vctx.close();
+  return { adminResult };
 }, shot);
 
 // 13. A user without a role goes to the account page (303); after the

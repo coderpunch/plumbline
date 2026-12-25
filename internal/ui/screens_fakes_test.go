@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/depot/depotwire"
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/pkgindex"
 	"github.com/coderpunch/plumbline/internal/restapi"
 	"github.com/coderpunch/plumbline/internal/restapi/auth"
 )
@@ -59,6 +61,17 @@ type screenServices struct {
 	statsErr   error // the error of RepoStats when set
 	lastQuery  any
 	lastNames  []string
+	// The Packages screen (M5 Q-37): the pages of SearchPackages and
+	// SearchUsages, the matched count of EnqueuePackageJobs and the
+	// arguments of the last package call.
+	pkgPage     restapi.PackagePage
+	usagePage   restapi.UsagePage
+	matched     int
+	lastOrg     string
+	lastCursor  string
+	lastFirst   int
+	lastTrigger pkgindex.TriggerFilter
+	lastReqID   string
 }
 
 var _ Services = (*screenServices)(nil)
@@ -244,6 +257,21 @@ func (f *screenServices) PurgeDepot(_ context.Context, _ *auth.Principal, in res
 	return depotwire.PurgeResponse{}, f.call("PurgeDepot")
 }
 
+func (f *screenServices) SearchPackages(_ context.Context, _ *auth.Principal, org string, q pkgindex.PackageFilter, cursor string, first int) (restapi.PackagePage, error) {
+	f.lastQuery, f.lastOrg, f.lastCursor, f.lastFirst = q, org, cursor, first
+	return f.pkgPage, f.call("SearchPackages " + org)
+}
+
+func (f *screenServices) SearchUsages(_ context.Context, _ *auth.Principal, org string, q pkgindex.UsageFilter, cursor string, first int) (restapi.UsagePage, error) {
+	f.lastQuery, f.lastOrg, f.lastCursor, f.lastFirst = q, org, cursor, first
+	return f.usagePage, f.call("SearchUsages " + org)
+}
+
+func (f *screenServices) EnqueuePackageJobs(_ context.Context, _ *auth.Principal, org string, t pkgindex.TriggerFilter, requestID string) (int, error) {
+	f.lastOrg, f.lastTrigger, f.lastReqID = org, t, requestID
+	return f.matched, f.call("EnqueuePackageJobs " + org)
+}
+
 // screenUI returns the handler of the screen tests: the Auth fake with the
 // principal p (a session for every non-nil principal) and the CSRF token
 // tok-1, and the services svc. mod changes the default configuration.
@@ -266,11 +294,12 @@ func screenUI(t *testing.T, p *auth.Principal, svc *screenServices, mod func(*co
 	return h, f
 }
 
-// testLinks is a LinkBuilder of github.com.
+// testLinks is a LinkBuilder of github.com. PullRequestLink uses its
+// number so that a test can see which pull request a link opens.
 type testLinks struct{}
 
 func (testLinks) PullRequestLink(repo string, n int) string {
-	return "https://github.com/" + repo + "/pull/1"
+	return "https://github.com/" + repo + "/pull/" + strconv.Itoa(n)
 }
 func (testLinks) OrgLink(org string) string   { return "https://github.com/" + url.PathEscape(org) }
 func (testLinks) RepoLink(repo string) string { return "https://github.com/" + repo }

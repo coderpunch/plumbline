@@ -72,7 +72,12 @@ names the file and the schema (M3 Q-51; MIT license above).
 Generated code that derives from these files: the generators of Section 2.7
 and the conformance tests of Section 7.11 read only these copies. Each
 generated file keeps a source notice that names the file of
-`third_party/mend/` (Section 11.10.3).
+`third_party/mend/` (Section 11.10.3). The generated files are
+`internal/pkgapi/packagesgql/exec.go` (from `packages.graphql`) and
+`internal/pkgapi/repositorygql/exec.go` (from `repository-packages.graphql`).
+gqlgen copies the SDL text into each of them. The tool `tools/gqlnotice`
+writes the notice block first in each file, in the same `go generate` step
+as gqlgen (M5 Q-2).
 
 The license text of `LICENSE` at that commit:
 
@@ -155,3 +160,27 @@ job above keeps their license texts:
 | `github.com/coreos/go-oidc/v3` | v3.21.0 | Apache-2.0 | `internal/uiauth` (OIDC discovery and ID token checks of the sign-in modes `oidc` and `gateway`) |
 | `github.com/go-jose/go-jose/v4` | v4.1.9 | Apache-2.0 (the subpackage `json`: BSD-3-Clause) | `internal/uiauth` (the JWKS key set of the gateway mode; also a module of `go-oidc`) |
 | `golang.org/x/oauth2` | v0.37.0 | BSD-3-Clause | `internal/uiauth` (code exchange and PKCE of the sign-in modes `oidc` and `github`) |
+
+Modules that milestone M5 adds (Section 2.7, Section 7.7, Section 7.9,
+Section 4.11; ADR-002; M5 Q-1, Q-3, Q-5, Q-48). The CI job above keeps the
+license texts of the modules that the binary links:
+
+| Module | Version | License | Used by |
+| --- | --- | --- | --- |
+| `github.com/99designs/gqlgen` | v0.17.98 | MIT | `internal/pkgapi` (the GraphQL executor and the complexity limit of the Package API) |
+| `github.com/vektah/gqlparser/v2` | v2.5.64 | MIT | `internal/pkgapi` (the depth check), `internal/conformance` (the schema comparison of CT-04 and CT-06); also a module of `gqlgen` |
+| `github.com/agnivade/levenshtein` | v1.2.2 | MIT | A module of `gqlparser` (the "did you mean" hints of the validator) |
+| `github.com/go-viper/mapstructure/v2` | v2.5.0 | MIT | A module of `gqlgen` (the package `graphql/handler/extension`, which `internal/pkgapi` uses for the complexity limit and the introspection switch) |
+| `github.com/sosodev/duration` | v1.4.0 | MIT | A module of `gqlgen` (its `Duration` scalar in the package `graphql`) |
+| `github.com/twmb/franz-go` | v1.22.4 | BSD-3-Clause | `internal/events` (the `kafka` sink) |
+| `github.com/twmb/franz-go/pkg/kmsg` | v1.15.2 | BSD-3-Clause | A module of `franz-go` (the Kafka protocol messages) |
+| `github.com/pierrec/lz4/v4` | v4.1.34 | BSD-3-Clause | A module of `franz-go` (the `lz4` compression codec) |
+| `github.com/pandatix/go-cvss` | v0.6.4 | MIT | `internal/remediate` (the CVSS 3.0, 3.1 and 4.0 base severity of Section 4.11.5) |
+| `github.com/youmark/pkcs8` | v0.0.0-20240726163527-a2c0da244d78 | MIT | `internal/events` (an encrypted PKCS#8 key of the `kafka` sink with `ssl.key.password`, M5 Q-48); the module has no release tag, so the pin is the pseudo-version of its newest commit |
+
+The generator of `gqlgen` (`go tool gqlgen`, a `tool` directive of
+`go.mod`) and its own modules (`urfave/cli/v3`, `goccy/go-yaml`,
+`golang.org/x/tools`, `golang.org/x/mod`) are build tools. They make the
+committed generated code and are not in the binary. The module
+`hashicorp/golang-lru/v2` is in `go.sum` only: a test of `gqlgen` reaches
+it, and the binary does not link it.

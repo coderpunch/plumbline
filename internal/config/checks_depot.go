@@ -137,6 +137,7 @@ func chk23(in *checkInput) []Problem {
 	if u, err := url.Parse(string(h.AdminURL)); err == nil && !adminHostRe.MatchString(u.Hostname()) {
 		out = append(out, problem("depot.http.adminUrl", "the host %q must be <service>.<namespace>.svc or <service>.<namespace>.svc.cluster.local; the replicas are found in that namespace (Spec 6.6)", u.Hostname()))
 	}
+	out = append(out, remediateDepotProblems(in.cfg)...)
 	if !h.Enabled {
 		return out
 	}
@@ -203,20 +204,7 @@ func urlReplaceOrder(h DepotHTTP) []Problem {
 
 // osvAllowed reports whether the github.com entry allows osvOfflinePath: a
 // rule matches the path, or otherPaths is pass (Spec 6.6).
-func osvAllowed(hosts []DepotHost) bool {
-	for _, e := range hosts {
-		if e.Host != "github.com" {
-			continue
-		}
-		for _, r := range e.Rules {
-			if m, err := pathglob.Compile(r.Path); err == nil && m.Match(osvOfflinePath) {
-				return true
-			}
-		}
-		return e.OtherPaths == "pass"
-	}
-	return false
-}
+func osvAllowed(hosts []DepotHost) bool { return hostAllows(hosts, "github.com", osvOfflinePath) }
 
 // MatchHostName returns the host name of a matchHost value of a host rule
 // or of rateLimits.hostBudgets: the lowercase host of a URL value (for

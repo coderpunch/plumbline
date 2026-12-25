@@ -27,10 +27,12 @@ func anyScope(_ *auth.Principal, scoped bool) bool { return scoped }
 // a GitHub scope has only the Account page). A hidden entry is not the control; the server checks each
 // grant (Spec 8.6 "Screens").
 //
-// The Packages screen (/ui/packages) is milestone M5 (Spec 8.6): its entry
-// goes here, after Organizations, with the system grant or org:write.
+// The Packages entry (/ui/packages, all organizations) shows with the
+// system grant; a user with org:write reaches /ui/orgs/{org}/-/packages
+// from the Repositories screen (Spec 8.6; Design choice: M5 Q-37).
 var navEntries = []navEntry{
 	{"orgs", "Organizations", "/ui/", anyScope},
+	{"packages", "Packages", packagesPath, system},
 	{"queues", "Queues and pools", "/ui/admin/queues", system},
 	{"limits", "Rate limits and depot", "/ui/admin/limits", system},
 	{"api-keys", "API keys", "/ui/admin/api-keys", system},

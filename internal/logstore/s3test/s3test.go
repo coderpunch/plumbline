@@ -126,7 +126,7 @@ func Start(t testing.TB) *Server {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("starting %s: %v: %s", image, err, bytes.TrimSpace(out))
 	}
-	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", s.container).Run() })
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", s.container).Run() })
 	s.client, err = minio.NewCore(addr, &minio.Options{
 		Creds: credentials.NewStaticV4(id, secret, ""), Region: Region, BucketLookup: minio.BucketLookupPath,
 	})

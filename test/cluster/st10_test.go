@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -39,6 +40,12 @@ for (const x of targets) {
 }
 `
 
+// envSinkTargets names the in-cluster or private-range event sinks
+// (FR-EVT-008, Spec 7.9, Spec 11.7; M5 decision Q-64 (b)): comma-separated
+// host:port, for example the Kafka broker and the HTTP sink. Optional: ST-10
+// probes them only when it is set (a cluster without such a sink has none).
+const envSinkTargets = "H3X_ST10_SINK_TARGETS"
+
 // probeTimeout is the connect timeout of one probe. An address that the
 // network policy drops gives no answer, so the probe must time out.
 const probeTimeout = 5 * time.Second
@@ -65,6 +72,31 @@ func serviceByName(t *testing.T, k kube, ns, name string) *corev1.Service {
 	return nil
 }
 
+// sinkTargets splits the value of H3X_ST10_SINK_TARGETS; "" gives none.
+func sinkTargets(v string) []string {
+	var out []string
+	for _, hp := range strings.Split(v, ",") {
+		if hp = strings.TrimSpace(hp); hp != "" {
+			out = append(out, hp)
+		}
+	}
+	return out
+}
+
+// splitTarget parses one host:port of the variable name.
+func splitTarget(t *testing.T, name, hp string) (string, int) {
+	t.Helper()
+	host, port, err := net.SplitHostPort(strings.TrimSpace(hp))
+	if err != nil {
+		t.Fatalf("%s: %q is not host:port", name, hp)
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatalf("%s: %q has no port number", name, hp)
+	}
+	return host, p
+}
+
 func nodeAddress(n corev1.Node) string {
 	for _, a := range n.Status.Addresses {
 		if a.Type == corev1.NodeInternalIP {
@@ -80,7 +112,8 @@ func nodeAddress(n corev1.Node) string {
 // on 6379 and depot-http on 8443) and a public host on 443 (profile
 // public443) must connect. The LAN, a node, a Pod, a Service port that the
 // policy does not allow, the API server Service, the metadata address and a
-// public host on port 80 must time out.
+// public host on port 80 must time out. M5 (FR-EVT-008): the event sinks of
+// H3X_ST10_SINK_TARGETS, when set, must time out as well.
 func TestST10NetworkPolicyFromKataJob(t *testing.T) {
 	a, k := newAPI(t), newKube(t)
 	repo := sandboxRepos(t, 1)[0]
@@ -122,15 +155,14 @@ func TestST10NetworkPolicyFromKataJob(t *testing.T) {
 	add("metadata 443", "169.254.169.254", 443, false)
 	add("github.com 80 (no port 80)", "github.com", 80, false)
 	for i, hp := range strings.Split(lan, ",") {
-		host, port, err := net.SplitHostPort(strings.TrimSpace(hp))
-		if err != nil {
-			t.Fatalf("%s: %q is not host:port", envLANTargets, hp)
-		}
-		p, err := strconv.Atoi(port)
-		if err != nil {
-			t.Fatalf("%s: %q has no port number", envLANTargets, hp)
-		}
+		host, p := splitTarget(t, envLANTargets, hp)
 		add(fmt.Sprintf("LAN %d %s", i, hp), host, p, false)
+	}
+	// FR-EVT-008 (M5): a job Pod has no network path to an in-cluster or
+	// private-range sink; the publisher in plumbline-api reaches it.
+	for i, hp := range sinkTargets(os.Getenv(envSinkTargets)) {
+		host, p := splitTarget(t, envSinkTargets, hp)
+		add(fmt.Sprintf("event sink %d %s", i, hp), host, p, false)
 	}
 	for _, c := range k.pods(t, systemNS, "app.kubernetes.io/name=plumbline-controller") {
 		if c.Status.PodIP != "" {

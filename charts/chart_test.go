@@ -581,6 +581,15 @@ func TestChartRefusals(t *testing.T) {
 		{"route with httpDisabled", append(base, "--set", "webhookRoute.enabled=true,webhookRoute.parentRefs[0].name=gw,webhookRoute.hostnames[0]=hooks.example.com",
 			"--set", "config.server.httpDisabled=true", "--set-json", `webhook.env.PLUMBLINE_SERVER_HTTPS_CONFIG="{\"baseConfig\":{\"cert\":\"file:///tls/tls.crt\",\"key\":\"file:///tls/tls.key\"}}"`,
 			"--set-json", `api.env.PLUMBLINE_SERVER_HTTPS_CONFIG="{\"baseConfig\":{\"cert\":\"file:///tls/tls.crt\",\"key\":\"file:///tls/tls.key\"}}"`), "webhookRoute.enabled"},
+		// The M5 render rules of Spec 10.9.4 (ADR-039); TestM5RenderRules
+		// has the accepted cases.
+		{"http sink egress", m5API(append(m5Events(httpSink), "--set", eventsHTTP)...), "config.events.http.url"},
+		{"kafka broker egress", m5API(m5Events(kafkaSink)...), "k1.example.com:9093"},
+		{"mc upstream egress", m5Depot("--set", "depotHttp.secretMounts.mergeConfidenceKey=k", "--set", "config.depot.mergeConfidence.upstream=https://mc.example.com/"), "config.depot.mergeConfidence.upstream"},
+		{"http sink hmac mount", append(noPolicies(), m5Events(httpSink)...), "api.secretMounts.eventsHttp"},
+		{"kafka file mount", append(noPolicies(), m5Events(`{"sinks":["kafka"],"kafka":{"producerGlobalConfig":{"metadata.broker.list":"k1:9092","ssl.ca.location":"/etc/k/ca.pem"}}}`)...), "api.extraSecretMounts"},
+		{"mc key mount", m5Depot(), "depotHttp.secretMounts.mergeConfidenceKey"},
+		{"egressEndpoints entry without ports", m5API("--set-json", `api.egressEndpoints=[{"namespace":"n","matchLabels":{"a":"b"},"ports":[]}]`), "ports"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

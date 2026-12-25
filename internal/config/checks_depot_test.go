@@ -165,8 +165,8 @@ func TestCHK25(t *testing.T) {
 }
 
 // TestDepotWarnings is UT-01 for the M2 load warnings of Spec 9.8: the
-// NFR-RATE-002 budget warning (M2 Q-58, Q-50) and
-// depot.mergeConfidence.enabled before M5 (Spec 6.6, M2 Q-24).
+// NFR-RATE-002 budget warning (M2 Q-58, Q-50). The pre-M5 warning of
+// depot.mergeConfidence.enabled is gone (TestNoPreM5Warnings).
 func TestDepotWarnings(t *testing.T) {
 	warnAt := func(t *testing.T, f *fixture, path, text string) {
 		t.Helper()
@@ -196,8 +196,6 @@ func TestDepotWarnings(t *testing.T) {
 	// must stay at 9 or less"). B = 50, C = 12 gives 109.
 	warnAt(t, newFixture(RoleCheck, minimalYAML+"tenants: [{id: t, orgs: [o], maxConcurrentJobs: 12}]\nlimits: {clusterMaxJobs: 9}\n"),
 		"rateLimits.hostBudgets[0].budget", "12 jobs of one installation, the jobs can hold 109 concurrent requests")
-	warnAt(t, newFixture(RoleCheck, minimalYAML+"depot: {mergeConfidence: {enabled: true}}\n"),
-		"depot.mergeConfidence.enabled", "milestone M5")
 }
 
 // TestCoderpunchM2Depot is the end-of-M2 file check (DS-4, Spec 12.10,

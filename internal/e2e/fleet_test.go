@@ -80,6 +80,8 @@ type fleetOptions struct {
 	Server string
 	// Limits is added to the section limits.
 	Limits string
+	// Pool is added to the pool entry (indented keys of the pool).
+	Pool string
 	// Installations of the fake GitHub; default: coderpunch with app and lib.
 	Installations []ghfake.Installation
 	// Depot is the section depot; default: m1Depot (depot-kv and
@@ -88,6 +90,10 @@ type fleetOptions struct {
 	// ExtraCA is added to the internal CA file (server.internalCaFile):
 	// the CAs of the test depot-kv and depot-http.
 	ExtraCA []byte
+	// Kube is called with the fake clientset before the kubelet simulator
+	// starts: a test adds its reactors there, while no goroutine reads the
+	// reactor chain yet (ST-18).
+	Kube func(*fake.Clientset)
 }
 
 // m1Depot turns off the depot parts that need a server (depot-kv,
@@ -189,8 +195,8 @@ limits:
 pools:
   - name: %s
     image: %s
-%s%s`, gh.Endpoint(), gh.AppID(), indent(o.Server, "  "), sync, indent(o.Limits, "  "), org, org, npmrc, privKey, hostRules, renSecrets,
-		indent(o.Tenant, "    "), defaultPoolName, testImage, o.Depot, o.YAML)
+%s%s%s`, gh.Endpoint(), gh.AppID(), indent(o.Server, "  "), sync, indent(o.Limits, "  "), org, org, npmrc, privKey, hostRules, renSecrets,
+		indent(o.Tenant, "    "), defaultPoolName, testImage, indent(o.Pool, "    "), o.Depot, o.YAML)
 	f.env["PLUMBLINE_CONFIG_FILE"] = write("config.yaml", yaml)
 
 	ctx := context.Background()
@@ -223,6 +229,9 @@ pools:
 		}
 		return false, nil, nil
 	})
+	if o.Kube != nil {
+		o.Kube(f.kube)
+	}
 	f.sim = newKubelet(t, f)
 	t.Cleanup(func() {
 		if t.Failed() || os.Getenv("E2E_LOGS") != "" {
@@ -257,12 +266,23 @@ func indent(s, pre string) string {
 // (Spec 9.8).
 func (f *fleet) load(role config.Role) *config.Config {
 	f.t.Helper()
+	return f.loadWith(role, nil)
+}
+
+// osReadFile is the file read of the configuration load (a variable for
+// the recording wrappers of ST-18).
+var osReadFile = os.ReadFile
+
+// loadWith is load with the file read seam of config.Options (nil:
+// os.ReadFile).
+func (f *fleet) loadWith(role config.Role, readFile func(string) ([]byte, error)) *config.Config {
+	f.t.Helper()
 	environ := make([]string, 0, len(f.env))
 	for k, v := range f.env {
 		environ = append(environ, k+"="+v)
 	}
 	cfg, problems := config.LoadWith(f.env["PLUMBLINE_CONFIG_FILE"], config.Options{
-		Role: role, Getenv: func(k string) string { return f.env[k] }, Environ: environ,
+		Role: role, Getenv: func(k string) string { return f.env[k] }, Environ: environ, ReadFile: readFile,
 	})
 	if cfg == nil || len(problems) > 0 {
 		f.t.Fatalf("config load of %s: %v", role, problems)
@@ -327,6 +347,9 @@ func (f *fleet) start(name string, role config.Role, mod func(*roles.Deps)) *run
 			r.addrs[l] = a.String()
 			mu.Unlock()
 		},
+	}
+	if role == config.RoleAPI {
+		d.RemediateSpoolDir = f.t.TempDir()
 	}
 	if role == config.RoleController {
 		d.MigrateConnString = dbtest.URLAs(f.t, f.db, dbtest.RoleMigrate)

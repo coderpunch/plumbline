@@ -33,11 +33,13 @@ import (
 	"github.com/coderpunch/plumbline/internal/apikey"
 	"github.com/coderpunch/plumbline/internal/appsync/rules"
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/events"
 	"github.com/coderpunch/plumbline/internal/jobconfig"
 	"github.com/coderpunch/plumbline/internal/livelog"
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/pkgindex"
 	"github.com/coderpunch/plumbline/internal/queue"
 	"github.com/coderpunch/plumbline/internal/restapi/auth"
 )
@@ -170,6 +172,16 @@ type Options struct {
 	// the stream route answers 500 internal (a wiring error; M4 plan
 	// Section 2.9).
 	LiveLog *livelog.Streamer
+	// Packages reads the package index of the package job triggers (Spec
+	// 7.7). Nil: the package routes answer 500 internal (a wiring error;
+	// M5 plan Section 2.5).
+	Packages pkgindex.Store
+	// PackageGraphQL is the GraphQL engine of the three GraphQL operations
+	// (Spec 7.7). Nil: they answer 500 internal (a wiring error).
+	PackageGraphQL pkgindex.GraphQL
+	// Outbox writes the event queue.changed of the worker queue operations
+	// (Spec 7.9). Nil writes none.
+	Outbox *events.Outbox
 }
 
 // openAPIFile is the contract file api/plumbline-v1.yaml (Spec 7.4).
@@ -198,6 +210,10 @@ type Handler struct {
 	knownDomains map[string]struct{}
 	// liveLog serves streamJobLog (Spec 7.4); nil answers 500 internal.
 	liveLog *livelog.Streamer
+	// packages, packageGQL and outbox are the parts of M5 (Options).
+	packages   pkgindex.Store
+	packageGQL pkgindex.GraphQL
+	outbox     *events.Outbox
 }
 
 // New returns the handler of port 8080. Options.Config must be the loaded
@@ -213,6 +229,7 @@ func newHandler(o Options) *Handler {
 		authn: o.Authenticator, authz: o.Authorizer, log: o.Log,
 		version: o.Version, revision: o.Revision, boot: o.BootTime, now: time.Now,
 		depot: o.Depot, knownDomains: o.KnownDomains, keys: o.Keys, liveLog: o.LiveLog,
+		packages: o.Packages, packageGQL: o.PackageGraphQL, outbox: o.Outbox,
 	}
 	if o.Now != nil {
 		h.now = o.Now
@@ -259,10 +276,10 @@ func priorityFunc(cfg *config.Config, log *slog.Logger) func(model.Reason, strin
 	if err != nil {
 		// The start checks refuse bad rules; this keeps the base priority.
 		log.Error("the repository rules do not compile; the API uses the base priorities", "error", err.Error())
-		return func(r model.Reason, _ string) int { return rules.Priority(cfg, r, 0, false) }
+		return func(r model.Reason, repo string) int { return rules.Priority(cfg, r, rules.OrgOf(repo), 0, false) }
 	}
 	return func(r model.Reason, repo string) int {
-		return rules.Priority(cfg, r, res.Resolve(repo).PriorityOffset, false)
+		return rules.Priority(cfg, r, rules.OrgOf(repo), res.Resolve(repo).PriorityOffset, false)
 	}
 }
 
@@ -277,6 +294,12 @@ const (
 	gateJobs                  // master, Jobs
 	gateExtension             // master, Extension
 	gateReporting             // master, Reporting
+	// gatePackages: the organization and repository package operations
+	// (EE-135 to EE-137): master, Reporting, Packages (Spec 7.1).
+	gatePackages
+	// gateSystemPackages: the System package operations (EE-117, EE-118):
+	// master, System, Reporting, Packages (Spec 7.1).
+	gateSystemPackages
 )
 
 // String is the gate name of RouteInfo.Gate.
@@ -292,6 +315,10 @@ func (g gate) String() string {
 		return "extension"
 	case gateReporting:
 		return "reporting"
+	case gatePackages:
+		return "packages"
+	case gateSystemPackages:
+		return "system-packages"
 	}
 	return "none"
 }
@@ -310,6 +337,10 @@ func (h *Handler) open(g gate) bool {
 		return a.Enabled && a.EnableExtension
 	case gateReporting:
 		return a.Enabled && a.EnableReporting
+	case gatePackages:
+		return a.Enabled && a.EnableReporting && a.BetaPackagesEnabled
+	case gateSystemPackages:
+		return a.Enabled && a.EnableSystem && a.EnableReporting && a.BetaPackagesEnabled
 	}
 	return true
 }
@@ -347,6 +378,10 @@ type call struct {
 	details map[string]any
 	// actx is the context of the platform lookups (authCtx).
 	actx context.Context
+	// start is the start of the request on the clock of the handler (the
+	// start of the write deadline of ServeHTTP); zero for a service call.
+	// The GraphQL time limit runs from it (Spec 7.7 "Time limit").
+	start time.Time
 }
 
 func (c *call) ctx() context.Context {
@@ -518,11 +553,10 @@ const (
 	opStreamJobLog = "streamJobLog"
 )
 
-// routes is the route table of M1 to M3. The order is the order of the
+// routes is the route table of M1 to M5. The order is the order of the
 // match: the fixed paths /api/v1/orgs, /api/v1/orgs/-/libyears and
 // /api/v1/orgs/-/rate-limit come before the paths with {org} (Spec 7.2 org
-// rule 3), and getRepositoryStats is the last route of /api/v1/repos. The 5
-// package operations of M5 have no route (Design choice: M3 Q-12).
+// rule 3), and getRepositoryStats is the last route of /api/v1/repos.
 var routes = []*route{
 	{op: "getPrometheusMetrics", method: http.MethodGet, template: "/metrics", gate: gateMetrics, public: true,
 		match: exact("/metrics"), serve: (*Handler).getPrometheusMetrics},
@@ -567,6 +601,16 @@ var routes = []*route{
 	{op: "clearRepoQueue", method: http.MethodDelete, template: "/system/v1/repos/{orgRepo}/queue",
 		gate: gateSystem, system: true, audit: "assignment.clear", match: matchSuffix(systemReposPrefix, queueSuffix),
 		target: targetRepo, serve: (*Handler).clearRepoQueue},
+	// M5 System package operations (Spec 7.3.1 rows 5 and 6, Spec 7.7):
+	// POST only; another method gets 405 with Allow: POST before the switch
+	// check (Spec 7.7 "Transport and limits"; Design choice: M5 Q-25).
+	{op: "systemPackagesGraphql", method: http.MethodPost, template: "/system/v1beta1/packages/graphql",
+		gate: gateSystemPackages, system: true, body: true, match: exact(systemPackagesGraphQLPath),
+		serve: (*Handler).systemPackagesGraphql},
+	{op: "enqueueSystemPackageJobs", method: http.MethodPost,
+		template: "/system/v1beta1/packages/{datasource}/{packageName}/jobs", gate: gateSystemPackages, system: true,
+		audit: "package-jobs.enqueue", match: matchSystemPackageJobs, target: targetPackage,
+		serve: (*Handler).enqueueSystemPackageJobs},
 	// M3 Jobs operations (Spec 7.3.1 rows 20 and 21, Spec 7.3.4).
 	{op: "downloadJobLogsPublic", method: http.MethodGet, template: "/api/v1/repos/{orgRepo}/-/jobs/{jobId}",
 		gate: gateJobs, stream: true, match: matchRepoParam("jobs"), serve: (*Handler).downloadJobLogsPublic},
@@ -593,6 +637,17 @@ var routes = []*route{
 		gate: gateReporting, match: matchRepoRoute("pulls"), serve: (*Handler).getPullRequests},
 	{op: "getRepositoryDashboard", method: http.MethodGet, template: "/api/v1/repos/{orgRepo}/-/dashboard",
 		gate: gateReporting, match: matchRepoRoute("dashboard"), serve: (*Handler).getRepositoryDashboard},
+	// M5 organization and repository package operations (Spec 7.3.1 rows
+	// 23 to 25, Spec 7.7); the handler authorizes (org:write, repo:write).
+	{op: "orgPackagesGraphql", method: http.MethodPost, template: "/api/v1beta1/orgs/{org}/-/packages/graphql",
+		gate: gatePackages, body: true, match: matchOrgRouteAt(orgsBetaPrefix, "packages/graphql"),
+		serve: (*Handler).orgPackagesGraphql},
+	{op: "repoPackagesGraphql", method: http.MethodPost, template: "/api/v1beta1/repos/{orgRepo}/-/packages/graphql",
+		gate: gatePackages, body: true, match: matchRepoRouteAt(repoBetaPrefix, "packages/graphql"),
+		serve: (*Handler).repoPackagesGraphql},
+	{op: "enqueueOrgPackageJobs", method: http.MethodPost,
+		template: "/api/v1beta1/orgs/{org}/-/packages/{datasource}/{packageName}/jobs", gate: gatePackages,
+		match: matchOrgPackageJobs, serve: (*Handler).enqueueOrgPackageJobs},
 	{op: "getRepositoryStats", method: http.MethodGet, template: "/api/v1/repos/{orgRepo}", gate: gateReporting,
 		match: matchRepoStats, serve: (*Handler).getRepositoryStats},
 	{op: opOpenAPI, method: http.MethodGet, template: "/plumbline/v1/openapi.yaml", gate: gateNone, public: true,
@@ -785,8 +840,14 @@ func matchRepoStats(p string) ([]string, bool) {
 // /api/v1/orgs/-/... have no text before a /-/, so they do not match. The
 // parameter is the escaped path; the handler splits it with SplitOrg.
 func matchOrgRoute(tail string) func(string) ([]string, bool) {
+	return matchOrgRouteAt(orgsPrefix, tail)
+}
+
+// matchOrgRouteAt is matchOrgRoute for the org prefix prefix: /api/v1/orgs/
+// or /api/v1beta1/orgs/ (Spec 7.2 org table).
+func matchOrgRouteAt(prefix, tail string) func(string) ([]string, bool) {
 	return func(p string) ([]string, bool) {
-		rest, ok := strings.CutPrefix(p, orgsPrefix)
+		rest, ok := strings.CutPrefix(p, prefix)
 		if !ok {
 			return nil, false
 		}
@@ -829,8 +890,15 @@ func matchJobLogs(p string) ([]string, bool) {
 // SplitOrgRepo, so that a bad orgRepo gets its 400 after the switch and the
 // authentication steps (Spec 8.1 order of the checks).
 func matchRepoRoute(tail string) func(string) ([]string, bool) {
+	return matchRepoRouteAt(repoPrefix, tail)
+}
+
+// matchRepoRouteAt is matchRepoRoute for the repository prefix prefix:
+// /api/v1/repos/ or /api/v1beta1/repos/ (Spec 7.2 rule 2). The handler
+// splits the parameter with SplitOrgRepo(param, prefix).
+func matchRepoRouteAt(prefix, tail string) func(string) ([]string, bool) {
 	return func(p string) ([]string, bool) {
-		rest, ok := strings.CutPrefix(p, repoPrefix)
+		rest, ok := strings.CutPrefix(p, prefix)
 		if !ok {
 			return nil, false
 		}
@@ -843,6 +911,89 @@ func matchRepoRoute(tail string) func(string) ([]string, bool) {
 }
 
 const repoPrefix = "/api/v1/repos/"
+
+// The fixed path parts of the M5 package routes (Spec 7.3.1 rows 5, 6, 23
+// to 25).
+const (
+	systemPackagesGraphQLPath = "/system/v1beta1/packages/graphql"
+	systemPackagesPrefix      = "/system/v1beta1/packages/"
+	orgsBetaPrefix            = "/api/v1beta1/orgs/"
+	repoBetaPrefix            = "/api/v1beta1/repos/"
+	packageJobsSuffix         = "jobs"
+)
+
+// matchSystemPackageJobs matches
+// /system/v1beta1/packages/{datasource}/{packageName}/jobs: three segments
+// after the prefix, the last one jobs. The parameters are the escaped
+// datasource and packageName segments. An empty segment also matches, so
+// that the handler answers 400 (Spec 7.7 "Package job trigger" step 1). A
+// datasource graphql is a datasource: the GraphQL path has one segment.
+func matchSystemPackageJobs(p string) ([]string, bool) {
+	rest, ok := strings.CutPrefix(p, systemPackagesPrefix)
+	if !ok {
+		return nil, false
+	}
+	segs := strings.Split(rest, "/")
+	if len(segs) != 3 || segs[2] != packageJobsSuffix {
+		return nil, false
+	}
+	return segs[:2], true
+}
+
+// matchOrgPackageJobs matches
+// /api/v1beta1/orgs/{org}/-/packages/{datasource}/{packageName}/jobs, where
+// org is the text between /orgs/ and the first /-/ (Spec 7.2 org table).
+// The parameters are the escaped path (the handler splits the org with
+// SplitOrg(param, orgsBetaPrefix, false)) and the escaped datasource and
+// packageName segments; an empty segment also matches (handler 400).
+func matchOrgPackageJobs(p string) ([]string, bool) {
+	rest, ok := strings.CutPrefix(p, orgsBetaPrefix)
+	if !ok {
+		return nil, false
+	}
+	_, after, found := strings.Cut(rest, "/-/")
+	if !found {
+		return nil, false
+	}
+	segs := strings.Split(after, "/")
+	if len(segs) != 4 || segs[0] != "packages" || segs[3] != packageJobsSuffix {
+		return nil, false
+	}
+	return []string{p, segs[1], segs[2]}, true
+}
+
+// decodePackageSegment decodes one escaped path segment one time (Spec 7.2 rule 1:
+// %40angular%2Fcore becomes @angular/core). A segment that does not decode,
+// an empty value and a value that is not text (isText) get 400
+// invalid-parameter (Spec 7.7 "Package job trigger" step 1).
+func decodePackageSegment(escaped, name string) (string, error) {
+	d, err := url.PathUnescape(escaped)
+	if err != nil || d == "" || !isText(d) {
+		return "", apierr.New(apierr.CodeInvalidParameter, "the path parameter "+name+" is empty or not valid")
+	}
+	return d, nil
+}
+
+// packageTarget is the audit target package:<datasource>/<packageName> of
+// package-jobs.enqueue (Spec 8.3).
+func packageTarget(datasource, packageName string) string {
+	return "package:" + datasource + "/" + packageName
+}
+
+// targetPackage sets the target of enqueueSystemPackageJobs from the path
+// before the authorization: the decoded values, or NULL for a path that
+// does not decode (Spec 8.3).
+func targetPackage(_ *Handler, c *call) {
+	ds, err := decodePackageSegment(c.params[0], "datasource")
+	if err != nil {
+		return
+	}
+	pn, err := decodePackageSegment(c.params[1], "packageName")
+	if err != nil {
+		return
+	}
+	c.target = packageTarget(ds, pn)
+}
 
 // matchExtJob matches /plumbline/v1/jobs/{jobId} (tail "") and
 // /plumbline/v1/jobs/{jobId}/<tail>, where tail has one or more segments
@@ -917,7 +1068,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if rt != nil {
 		label = rt.template
 	}
-	c := &call{w: sw, r: r, rt: rt, params: params, mode: mode}
+	c := &call{w: sw, r: r, rt: rt, params: params, mode: mode, start: start}
 	defer func() {
 		h.observe(listenerOf(r), label, metrics.MethodLabel(r.Method), sw.code(), start)
 		if h.cfg.Server.RequestLogger {

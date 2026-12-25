@@ -57,6 +57,7 @@ type Secrets struct {
 	S3AccessKeyID           Secret          // api, logStore.type s3
 	S3SecretAccessKey       Secret          // api, logStore.type s3
 	EventsHTTPHMACSecret    Secret          // api, events sink http
+	Kafka                   KafkaSecrets    // api, events sink kafka (Spec 7.9; resolved in the api role)
 	GitHubComToken          Secret          // controller, M7
 	GitLabPAT               Secret          // controller, M7
 	BitbucketPAT            Secret          // controller, M7

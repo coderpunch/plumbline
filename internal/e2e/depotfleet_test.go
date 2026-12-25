@@ -29,10 +29,12 @@ import (
 	"github.com/coderpunch/plumbline/internal/depot/httpcache"
 	"github.com/coderpunch/plumbline/internal/depot/kvadmin"
 	"github.com/coderpunch/plumbline/internal/depot/kvtest"
+	"github.com/coderpunch/plumbline/internal/depot/mcproxy"
 	"github.com/coderpunch/plumbline/internal/jobconfig"
 	"github.com/coderpunch/plumbline/internal/roles"
 	"github.com/coderpunch/plumbline/internal/roles/depothttprole"
 	"github.com/coderpunch/plumbline/internal/roles/rolebase"
+	"github.com/coderpunch/plumbline/internal/testfake/mend"
 )
 
 // depotReplicas is the count of the test depot-http replicas
@@ -114,7 +116,12 @@ type depotFleet struct {
 	up      *httptest.Server
 	reps    []*running
 	mirror  *http.Client // a client of port 8443 that trusts the depot CA
+	// mendAddr is the listener of the fake Mend server ("" without Mend).
+	mendAddr string
 }
+
+// mendHost is the host of depot.mergeConfidence.upstream in the tests.
+const mendHost = "mend.test"
 
 // depotOptions set up a depotFleet.
 type depotOptions struct {
@@ -125,6 +132,11 @@ type depotOptions struct {
 	KV string
 	// Upstream answers the requests of the replicas to their upstreams.
 	Upstream http.HandlerFunc
+	// Mend, when set, turns depot.mergeConfidence on: the Mend client of
+	// each replica reaches this fake through the dial seam (Spec 6.12),
+	// with the key MCKey.
+	Mend  *mend.Server
+	MCKey string
 }
 
 func newDepotFleet(t *testing.T, o depotOptions) *depotFleet {
@@ -141,6 +153,21 @@ func newDepotFleet(t *testing.T, o depotOptions) *depotFleet {
 	}
 	f.env["PLUMBLINE_VALKEY_ADMIN_PASSWORD_FILE"] = pw
 	d := &depotFleet{fleet: f, kv: kv, ca: ca}
+	if o.Mend != nil {
+		srv := httptest.NewUnstartedServer(o.Mend)
+		_, _, c := ca.leaf(t, mendHost)
+		srv.TLS = &tls.Config{Certificates: []tls.Certificate{c}}
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		d.mendAddr = srv.Listener.Addr().String()
+		key := filepath.Join(t.TempDir(), "mc-key")
+		if err := os.WriteFile(key, []byte(o.MCKey+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.env["PLUMBLINE_DEPOT_MERGE_CONFIDENCE_ENABLED"] = "true"
+		f.env["PLUMBLINE_MC_KEY_FILE"] = key
+		f.env["PLUMBLINE_MERGE_CONFIDENCE_ENDPOINT"] = "https://" + mendHost + "/"
+	}
 	d.kvAdmin = kvadmin.New(kvadmin.Options{Address: kv.Address, User: kvtest.AdminUser, Password: kv.AdminPassword, RootCAs: kv.Pool})
 	t.Cleanup(d.kvAdmin.Close)
 	d.mirror = &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{
@@ -218,6 +245,16 @@ func (d *depotFleet) startReplica(i int) *running {
 		},
 		RootCAs: d.ca.pool,
 	}}
+	if d.mendAddr != "" {
+		mendAddr := d.mendAddr
+		seams.MergeConfidence = mcproxy.TransportOptions{
+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var dl net.Dialer
+				return dl.DialContext(ctx, network, mendAddr)
+			},
+			RootCAs: d.ca.pool,
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.stop = cancel
 	go func() { r.done <- depothttprole.RunWith(ctx, deps, seams) }()
@@ -246,6 +283,11 @@ func (d *depotFleet) dial(ctx context.Context, network, addr string) (net.Conn, 
 		return nil, err
 	}
 	listener := map[string]string{"8443": "mirror", "8445": "admin"}[port]
+	// The Service name of depot.http.url (the scan of remediate-scan, Spec
+	// 4.11.3) goes to replica 0.
+	if host == depotService && listener == "mirror" && len(d.reps) > 0 {
+		host = podHost(0)
+	}
 	for i, r := range d.reps {
 		if host == podHost(i) && listener != "" {
 			d.mu.Lock()

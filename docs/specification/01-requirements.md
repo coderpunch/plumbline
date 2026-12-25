@@ -639,12 +639,12 @@ The script `gen.py` checked the traces. The results are:
 - Each trace refers to an EE row, a U-item, an ADR, an OD, a Q or an R that exists.
 - Each requirement has exactly one "must".
 
-Each EE row has one treatment (Appendix A). ADR-033 changed the treatment of 10 class A rows after the review of 2026-11-28. The class A and B rows have these treatments:
+Each EE row has one treatment (Appendix A). ADR-033 changed the treatment of 10 class A rows after the review of 2026-11-28. ADR-039 moved EE-197 from covered to partial. The class A and B rows have these treatments:
 
 | Treatment | Class A | Class B |
 | --- | --- | --- |
-| covered | 193 | 0 |
-| partial | 13 | 0 |
+| covered | 192 | 0 |
+| partial | 14 | 0 |
 | substitute | 25 | 6 |
 | pass-through | 0 | 5 |
 | not covered | 4 | 0 |
@@ -656,4 +656,4 @@ To trace a requirement:
 2. Find the requirement in Section 1.3 or Section 1.4. The column Owner gives the section with the details.
 3. Read the column Verification. [Section 13.3](13-testing-milestones.md) gives the acceptance criterion. Its matrix (Section 13.3.4) gives the test IDs of the requirement. [Section 13.2](13-testing-milestones.md) gives each test, also T1 to T14, V1 to V3 and D1 to D4.
 
-Sources: r1 §1, §2, §3; design.md Part D.2, Part D.3, Part E; Appendix A; script `scratchpad/plumbline/write/requirements/gen.py` (reads r1, design.md and the requirement data as text with `python3 -I`); ADR-033; `tools/spec_check.py` (parity counts after the review of 2026-11-28).
+Sources: r1 §1, §2, §3; design.md Part D.2, Part D.3, Part E; Appendix A; ADR-039; script `scratchpad/plumbline/write/requirements/gen.py` (reads r1, design.md and the requirement data as text with `python3 -I`); ADR-033; `tools/spec_check.py` (parity counts after the review of 2026-11-28).

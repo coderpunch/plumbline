@@ -1,0 +1,182 @@
+package pkgindex
+
+import (
+	"context"
+	"fmt"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// memQuerier is a Querier for the memory test of step 8: it answers the
+// INSERTs of the write, keeps a buffer of the size of the values of the
+// last statement (as pgx keeps the buffer of the statement it encoded) and
+// records, at each statement, the largest statement and the live heap.
+type memQuerier struct {
+	buf               []byte
+	usages, targets   int
+	maxStmt, maxHeap  int
+	statements, every int
+}
+
+// argBytes is the number of bytes of the text values of a statement.
+func argBytes(args []any) int {
+	n := 0
+	for _, a := range args {
+		switch v := a.(type) {
+		case string:
+			n += len(v)
+		case []string:
+			for _, s := range v {
+				n += len(s)
+			}
+		case []*string:
+			for _, s := range v {
+				if s != nil {
+					n += len(*s)
+				}
+			}
+		}
+	}
+	return n
+}
+
+func (q *memQuerier) measure(args []any) {
+	n := argBytes(args)
+	q.maxStmt = max(q.maxStmt, n)
+	q.buf = make([]byte, n)
+	q.statements++
+	if q.statements%q.every == 0 {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		q.maxHeap = max(q.maxHeap, int(m.HeapAlloc))
+	}
+}
+
+func (q *memQuerier) Query(_ context.Context, _ string, args ...any) (pgx.Rows, error) {
+	q.measure(args)
+	n := len(args[4].([]string)) // the package files of the batch
+	q.usages += n
+	return &idRows{n: n, next: int64(q.usages - n)}, nil
+}
+
+func (q *memQuerier) Exec(_ context.Context, _ string, args ...any) (pgconn.CommandTag, error) {
+	q.measure(args)
+	q.targets += len(args[1].([]int64))
+	return pgconn.CommandTag{}, nil
+}
+
+func (q *memQuerier) QueryRow(context.Context, string, ...any) pgx.Row { return nil }
+
+// idRows returns the IDs next+1 to next+n.
+type idRows struct {
+	n, i int
+	next int64
+}
+
+func (r *idRows) Close()                                       {}
+func (r *idRows) Err() error                                   { return nil }
+func (r *idRows) CommandTag() pgconn.CommandTag                { return pgconn.CommandTag{} }
+func (r *idRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (r *idRows) Next() bool                                   { r.i++; return r.i <= r.n }
+func (r *idRows) Values() ([]any, error)                       { return nil, nil }
+func (r *idRows) RawValues() [][]byte                          { return nil }
+func (r *idRows) Conn() *pgx.Conn                              { return nil }
+func (r *idRows) Scan(dest ...any) error {
+	*dest[0].(*int64) = r.next + int64(r.i)
+	return nil
+}
+
+// step8MaxBytes is the bound of the memory of step 8 for one ingest worker
+// beyond the report entry, which the ingest holds under its budget: the
+// rows of one batch (at most usageBatch usages and fewer than targetBatch
+// + MaxTargets targets, whose strings are those of the entry), their
+// columns, and the statement of at most batchBytes of values and one row.
+const step8MaxBytes = 8 << 20
+
+// Spec 7.6 step 2 and 10.2.3 ("less than 8 MiB for the index write of
+// step 8"; 4 task workers with about 120 MiB each outside the budget) and
+// ADR-037 ("Each part of the memory of the ingest has a
+// bound"): step 8 maps the decoded report entry without a copy of it and
+// writes in batches, so its live memory stays below step8MaxBytes for a
+// report entry of the report limit, with many dependencies and targets or
+// with long values that grow as JSON text (U+2028, quotes); each statement
+// holds at most batchBytes of values plus one row.
+func TestStep8Memory(t *testing.T) {
+	const reportMax = 16 << 20 // limits.uploads.reportMaxBytes, initial
+	for _, c := range []struct {
+		name  string
+		files func() ([]ManagerFiles, int) // the entry and its JSON size
+		every int
+	}{
+		{"many dependencies and targets", func() ([]ManagerFiles, int) {
+			deps := make([]any, MaxUsages)
+			size := 0
+			for i := range deps {
+				ups := make([]any, 3)
+				for j := range ups {
+					ups[j] = testObject{{"updateType", "minor"}, {"newVersion", fmt.Sprintf("1.%d.%d", i, j)},
+						{"branchName", fmt.Sprintf("renovate/dep-%d-%d", i, j)}}
+				}
+				deps[i] = testObject{{"depName", fmt.Sprintf("dep-%d", i)}, {"datasource", "npm"},
+					{"currentValue", "^1.0.0"}, {"updates", ups}}
+				size += 50 + 3*65
+			}
+			return []ManagerFiles{{Manager: "npm", Files: []any{testObject{{"packageFile", "package.json"}, {"deps", deps}}}}}, size
+		}, 20},
+		{"long escaped values", func() ([]ManagerFiles, int) {
+			long := strings.Repeat("\u2028", 1365) // 4095 bytes, 8190 bytes as JSON
+			quotes := strings.Repeat(`"`, 4096)    // 8192 bytes as JSON
+			file := strings.Repeat("\u2028", 1365)
+			deps := make([]any, 600)
+			size := 0
+			for i := range deps {
+				ups := []any{testObject{{"newValue", quotes}, {"newDigest", long}, {"branchName", fmt.Sprintf("renovate/x-%d", i)}}}
+				deps[i] = testObject{{"depName", fmt.Sprintf("x-%d", i)}, {"datasource", "npm"}, {"currentValue", long},
+					{"sourceUrl", long}, {"deprecationMessage", quotes}, {"skipReason", long}, {"updates", ups}}
+				size += 6 * 8192
+			}
+			return []ManagerFiles{{Manager: "npm", Files: []any{testObject{{"packageFile", file}, {"deps", deps}}}}}, size
+		}, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			files, size := c.files()
+			if size < reportMax*9/10 || size > 2*reportMax {
+				t.Fatalf("the entry has about %d bytes as JSON, want about the report limit %d", size, reportMax)
+			}
+			runtime.GC()
+			var m runtime.MemStats
+			runtime.ReadMemStats(&m)
+			base := int(m.HeapAlloc)
+			q := &memQuerier{every: c.every}
+			b := &batch{ctx: context.Background(), q: q, repoID: 1, jobID: uuid.New(), base: "main", now: time.Now()}
+			warns := 0
+			if err := mapPackageFiles(files, nil, func(string) { warns++ }, b.add); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.flush(); err != nil {
+				t.Fatal(err)
+			}
+			runtime.KeepAlive(files)
+			if warns != 0 || q.usages == 0 || q.targets == 0 {
+				t.Fatalf("%d usages, %d targets, %d warnings", q.usages, q.targets, warns)
+			}
+			growth := q.maxHeap - base
+			t.Logf("%d usages, %d targets, %d statements: live heap growth %d KiB, largest statement %d KiB",
+				q.usages, q.targets, q.statements, growth>>10, q.maxStmt>>10)
+			if growth > step8MaxBytes {
+				t.Errorf("step 8 grew the live heap by %d bytes, above %d", growth, step8MaxBytes)
+			}
+			// One row: 14 values of at most 4096 bytes, or one target.
+			if q.maxStmt > batchBytes+14*MaxValueBytes {
+				t.Errorf("a statement has %d bytes of values, above %d", q.maxStmt, batchBytes+14*MaxValueBytes)
+			}
+		})
+	}
+}

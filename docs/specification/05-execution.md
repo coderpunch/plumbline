@@ -966,6 +966,7 @@ The controller writes these keys. No configuration layer can set them (design Pa
 | `prFooter` | Own text, for example `This pull request comes from Plumbline, an orchestrator for Renovate.` | The CLI default names "Mend Renovate CLI" (renovate/lib/config/options/index.ts:L2981-L2988; ADR-019). |
 | `dryRun` | `full`, only for a job of a pool with `pools[].dryRun: full` ([Section 9.2](09-configuration.md)). Else the key is absent. | The dry-run stage before a cut-over ([Section 12.9.3](12-h3xinfra-deployment.md)). The job then writes no branch, pull request or repository cache. |
 | `mergeConfidenceEndpoint` | `https://depot-http.plumbline.svc:8443/mc/`, the proxy in `depot-http`. Only when Merge Confidence is on for the tenant and the pool (`tenants[].mergeConfidence`, `pools[].depot.mergeConfidence`, [Section 9.2](09-configuration.md)). | OD-4, ADR-024; [Section 7.8](07-api-reporting-events.md). The Mend key never enters a VM. |
+| `mergeConfidenceDatasources` | The list `depot.mergeConfidence.datasources`, written in layer 6 only when `mergeConfidenceEndpoint` is written. Else the key is absent. | The CLI marks the option global-only (renovate/lib/config/options/index.ts:L163-L182). [Section 7.8](07-api-reporting-events.md) has the controller write it. No `renovateConfig` layer can set it. (Design decision, ADR-039.) |
 | Fixed host rules | Section 5.4.4 | ADR-009, ADR-010; OD-4. |
 
 The configuration load also refuses these keys and options in every `renovateConfig` layer: `redisUrl`, `autodiscoverFilter`, `containerbaseDir`, `dryRun`, `writeDiscoveredRepos`, `dockerSidecarImage`, `globalExtends`, `inheritConfigTrusted`. Only the pool key `pools[].dryRun` gives `dryRun` (table above). They break the one-repository model or the trust split. `privateKey` and `secrets` come only from a tenant Secret (Section 5.5).
@@ -1044,11 +1045,12 @@ Merge rules (design decision):
 }
 ```
 
-With Merge Confidence on, the controller adds these two items (OD-4). The token is a placeholder, not a secret. The CLI needs a token to turn the feature on. It looks up the token with the host type `merge-confidence` and the endpoint URL (renovate/lib/util/merge-confidence/index.ts:L37-L51, L233-L236, L271-L276):
+With Merge Confidence on, the controller adds these three items (OD-4; `mergeConfidenceDatasources`: ADR-039). The token is a placeholder, not a secret. The CLI needs a token to turn the feature on. It looks up the token with the host type `merge-confidence` and the endpoint URL (renovate/lib/util/merge-confidence/index.ts:L37-L51, L233-L236, L271-L276):
 
 ```json
 {
   "mergeConfidenceEndpoint": "https://depot-http.plumbline.svc:8443/mc/",
+  "mergeConfidenceDatasources": ["go", "maven", "npm", "nuget", "packagist", "pypi", "rubygems"],
   "hostRules": [
     { "hostType": "merge-confidence", "matchHost": "https://depot-http.plumbline.svc:8443/mc/", "token": "plumbline-mc-placeholder" }
   ]
@@ -1109,7 +1111,7 @@ The `depot.kv` rule follows ADR-009 and Q6. `allowPlugins` is in the rule as wel
 | EE-070 Node.js options | `NODE_OPTIONS`, `RENOVATE_NODE_OPTIONS`, `MEND_RNV_NODE_OPTIONS` | `pools[].env` values that become `env` lines. The wrapper gives `RENOVATE_NODE_OPTIONS` to the CLI process as `NODE_OPTIONS` (Section 5.3.3), as the EE wrapper does. `MEND_RNV_NODE_OPTIONS` is for the EE Worker wrapper only, so it does not apply. `RENOVATE_NODE_ARGS` is also a key of `pools[].env`; the wrapper exports it to the launcher (Section 5.3.3, ADR-033). The CLI does not pass `NODE_OPTIONS` to its child processes, unless `exposeAllEnv` or `customEnvVariables` allows it (renovate/lib/util/exec/env.ts:L5-L68). |
 | EE-222 HeroDevs preset | `extends: ["github>mend/herodevs-replacements:all"]` | Normal preset resolution of the CLI in a layer or in the repository. The tenant gives the registry credentials of `@neverendingsupport` as a host rule from a Secret. (Inference: the job token can read this public repository. Test T13 checks it.) |
 
-Sources: design Part C.6; ADR-002, ADR-008, ADR-009, ADR-010, ADR-016, ADR-017, ADR-019, ADR-033; OD-4; Q6, Q8; EE-005, EE-022, EE-047, EE-063, EE-070, EE-071, EE-148, EE-216, EE-222, EE-228 to EE-232, EE-236; r1 §1.25; r2 §8.2, §8.8; P1 §5.5, §9.4; P2 §5.5; Renovate spec Sections 2.7, 5.2, 5.4, 5.8, 5.14, 10.4; renovate/lib/config/options/index.ts:L136-L3910, L4075-L4083; renovate/lib/modules/platform/github/index.ts:L262-L296; renovate/lib/modules/platform/github/user.ts:L9-L28; renovate/lib/util/merge-confidence/index.ts:L37-L51, L233-L236, L252-L276; renovate/lib/util/exec/env.ts:L60-L62; renovate/lib/util/http/host-guard.ts:L22-L50, L261-L301; renovate/lib/util/host-rules.ts:L759-L798; prototype:internal/registry/registry.go:L8-L22.
+Sources: design Part C.6; ADR-002, ADR-008, ADR-009, ADR-010, ADR-016, ADR-017, ADR-019, ADR-033; ADR-039; OD-4; Q6, Q8; EE-005, EE-022, EE-047, EE-063, EE-070, EE-071, EE-148, EE-216, EE-222, EE-228 to EE-232, EE-236; r1 §1.25; r2 §8.2, §8.8; P1 §5.5, §9.4; P2 §5.5; Renovate spec Sections 2.7, 5.2, 5.4, 5.8, 5.14, 10.4; renovate/lib/config/options/index.ts:L136-L3910, L4075-L4083; renovate/lib/modules/platform/github/index.ts:L262-L296; renovate/lib/modules/platform/github/user.ts:L9-L28; renovate/lib/util/merge-confidence/index.ts:L37-L51, L233-L236, L252-L276; renovate/lib/util/exec/env.ts:L60-L62; renovate/lib/util/http/host-guard.ts:L22-L50, L261-L301; renovate/lib/util/host-rules.ts:L759-L798; prototype:internal/registry/registry.go:L8-L22.
 
 ## 5.5 Tokens and other job credentials
 
@@ -2308,7 +2310,7 @@ The controller builds the check configuration of a pool from the layers of Secti
 1. The release defaults (layer 1) and `pools[].renovateConfig` of the pool (layer 2).
 2. Each `tenants[].renovateConfig` in the order of the file (layer 3).
 3. Each `repositoryRules[].renovateConfig` in the rule order of Section 5.4.2 (layer 4).
-4. The `remediate` overlays, if the `remediate` scheduler is on (layer 5): `schedulers.remediate.preset`, each `tenants[].remediate.preset` in the order of the file (also of a tenant with `remediate.enabled: false`), and each `schedulers.remediate.orgs.<org>.preset` in byte order of the org name. (Design decision.)
+4. The `remediate` overlays, if the `remediate` scheduler is on for any tenant ([Section 4.11.2](04-discovery-scheduling.md), ADR-039) (layer 5): the release default of [Section 4.11.4](04-discovery-scheduling.md), `schedulers.remediate.preset`, each `tenants[].remediate.preset` in the order of the file (also of a tenant with `remediate.enabled: false`), then each `schedulers.remediate.orgs.<org>.preset` in byte order of the org name. (Design decision, ADR-039.)
 5. The computed keys with the numbers of one active job (layer 6).
 6. The fixed keys of Section 5.4.1 (layer 7), with `repositories: ["plumbline/config-check"]`.
 
@@ -2464,4 +2466,4 @@ Adoption at each lease take (Section 5.10.6):
 - `GET /plumbline/v1/pools` shows the state and the message of each pool ([Section 7.4](07-api-reporting-events.md)).
 - The tests of [Section 13.2](13-testing-milestones.md) run the check with the stub job image. They check each row of the result table, the gate and the refusal of a check Pod with a wrong shape.
 
-Sources: ADR-002, ADR-016, ADR-018, ADR-025, ADR-037; r4 §7; P1 §1.3; Renovate spec Sections 3.8, 5.13; RFC 8785, JSON Canonicalization Scheme (not accessed for this text).
+Sources: ADR-002, ADR-016, ADR-018, ADR-025, ADR-037; ADR-039; r4 §7; P1 §1.3; Renovate spec Sections 3.8, 5.13; RFC 8785, JSON Canonicalization Scheme (not accessed for this text).

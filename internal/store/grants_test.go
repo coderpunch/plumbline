@@ -98,6 +98,9 @@ func TestGrantsAndRowLevelSecurity(t *testing.T) {
 				ON CONFLICT (pool) DO UPDATE SET image_state = 'usable', updated_at = now()`, allowed, 1},
 			{"delete pool_state", `DELETE FROM pool_state WHERE pool = 'gone'`, allowed, 0},
 			{"claim writes dry_run", `UPDATE job_attempt SET dry_run = true WHERE false`, allowed, 0},
+			// Migration 0003 (Design choice: M5 Q-69): the scan runs in the api role only.
+			{"read remediate_ecosystem", `SELECT ecosystem FROM remediate_ecosystem`, denied, -1},
+			{"read remediate_advisory_seen", `SELECT advisory_id FROM remediate_advisory_seen`, denied, -1},
 			{"ddl", `CREATE TABLE plumbline.x (id int)`, denied, -1},
 		},
 		dbtest.RoleAPI: {
@@ -128,6 +131,10 @@ func TestGrantsAndRowLevelSecurity(t *testing.T) {
 			{"write pool_state", `INSERT INTO pool_state (pool, config_checksum, image) VALUES ('x', 'c', 'i')`, denied, -1},
 			{"read job_attempt.dry_run", `SELECT dry_run FROM job_attempt`, allowed, -1},
 			{"write job_attempt.dry_run", `UPDATE job_attempt SET dry_run = true`, denied, -1},
+			// Migration 0003 (Design choice: M5 Q-69): the remediate scan state.
+			{"upsert remediate_ecosystem", `INSERT INTO remediate_ecosystem (ecosystem, last_modified_seen, last_scan_at)
+				VALUES ('npm', now(), now()) ON CONFLICT (ecosystem) DO UPDATE SET last_scan_at = now()`, allowed, 1},
+			{"prune remediate_advisory_seen", `DELETE FROM remediate_advisory_seen WHERE seen_at < now()`, allowed, 0},
 			{"ddl", `CREATE TABLE plumbline.x (id int)`, denied, -1},
 		},
 	}

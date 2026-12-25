@@ -735,6 +735,19 @@ Call: include "plumbline.depotHttpChecks" .
 {{- if le $size $max -}}
 {{- fail (printf "depotHttp.storage.size %s must be larger than config.depot.http.cacheMaxBytes %s (Spec 10.9.4)" (include "plumbline.quantityText" .Values.depotHttp.storage.size) (include "plumbline.quantityText" $maxValue)) -}}
 {{- end -}}
+{{- /* Spec 10.9.4 (ADR-039): Merge Confidence on with the default
+depot.mergeConfidence.keyFile needs depotHttp.secretMounts.mergeConfidenceKey
+or a depotHttp.extraSecretMounts entry at /etc/plumbline/mc, whatever
+networkPolicies.enabled says. */ -}}
+{{- $mc := (((.Values.config).depot).mergeConfidence) | default dict -}}
+{{- $keyDefault := "/etc/plumbline/mc/key" -}}
+{{- if and $mc.enabled (eq (toString ($mc.keyFile | default $keyDefault)) $keyDefault) (not .Values.depotHttp.secretMounts.mergeConfidenceKey) -}}
+{{- $extraDirs := list -}}
+{{- range .Values.depotHttp.extraSecretMounts }}{{ $extraDirs = append $extraDirs (trimSuffix "/" (toString .mountPath)) }}{{ end -}}
+{{- if not (has "/etc/plumbline/mc" $extraDirs) -}}
+{{- fail "config.depot.mergeConfidence.enabled true with the default config.depot.mergeConfidence.keyFile needs depotHttp.secretMounts.mergeConfidenceKey (the Secret with the key key) or a depotHttp.extraSecretMounts entry at /etc/plumbline/mc (Spec 10.9.4)" -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -784,4 +797,131 @@ Call: include "plumbline.s3Address" . | fromJson
 {{- $host = printf "%s.%s" $bucket $host -}}
 {{- end -}}
 {{- dict "host" $host "port" $port | toJson -}}
+{{- end -}}
+
+{{/*
+The host and the port of a URL (Spec 10.9.4 render rules for the event
+sinks and the Merge Confidence upstream, ADR-039) as JSON {"host", "port"}:
+the port of the URL, else 443 (80 for an http:// URL of the development
+mode, as plumbline.s3Address). host is lowercase and has no brackets.
+Call: include "plumbline.urlAddress" "https://h:8443/x" | fromJson
+*/}}
+{{- define "plumbline.urlAddress" -}}
+{{- $u := urlParse (toString .) -}}
+{{- $host := $u.host -}}
+{{- $port := ternary "80" "443" (eq $u.scheme "http") -}}
+{{- $p := regexFind ":[0-9]+$" $host -}}
+{{- if $p -}}
+{{- $port = trimPrefix ":" $p -}}
+{{- $host = trimSuffix $p $host -}}
+{{- end -}}
+{{- dict "host" (lower (trimAll "[]" $host)) "port" $port | toJson -}}
+{{- end -}}
+
+{{/*
+Whether a host is an IPv4 address (Spec 10.9.4 "Host names", Spec 12.4.5):
+Cilium toFQDNs allows only the addresses of DNS answers, and a connection
+to an IP literal makes no DNS lookup, so an egressHosts entry at an IP
+address covers nothing. The egressHosts schema patterns admit no IPv6
+address. Output "yes" or "".
+Call: include "plumbline.ipv4" "10.1.2.3"
+*/}}
+{{- define "plumbline.ipv4" -}}
+{{- if regexMatch "^[0-9]+(\\.[0-9]+){3}$" (toString .) -}}
+yes
+{{- end -}}
+{{- end -}}
+
+{{/*
+Whether a role covers the egress to host:port (Spec 10.9.4, ADR-039): an
+egressHosts entry of the role with the same host and port (pairs holds the
+entries as "host:port" with the default port of the role resolved), or,
+for a host <service>.<namespace>.svc[.cluster.local], an egressEndpoints
+entry with that namespace and the port in ports. The chart cannot match
+labels to a Service; DT-04 and DT-06 test that part. Output "yes" or "".
+Call: include "plumbline.egressCovered" (dict "host" h "port" "443" "pairs" (list) "endpoints" (list))
+*/}}
+{{- define "plumbline.egressCovered" -}}
+{{- $ctx := . -}}
+{{- if has (printf "%s:%s" $ctx.host $ctx.port) $ctx.pairs -}}
+yes
+{{- else if regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\\.svc(\\.cluster\\.local)?$" $ctx.host -}}
+{{- $ns := index (splitList "." $ctx.host) 1 -}}
+{{- $hit := "" -}}
+{{- range $ctx.endpoints -}}
+{{- $ports := list -}}
+{{- range .ports }}{{ $ports = append $ports (toString (int .)) }}{{ end -}}
+{{- if and (eq (toString .namespace) $ns) (has $ctx.port $ports) }}{{ $hit = "yes" }}{{ end -}}
+{{- end -}}
+{{- $hit -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The plain Kafka brokers of the inline configuration (Spec 10.9.4, ADR-039)
+as a JSON list of {"host", "port"}: each entry of metadata.broker.list or
+bootstrap.servers in config.events.kafka.producerGlobalConfig. A broker
+without a port has the port 9092 (the librdkafka default). A file:// or
+base64:// broker list is not checked, so it gives no entry.
+Call: include "plumbline.kafkaBrokers" . | fromJsonArray
+*/}}
+{{- define "plumbline.kafkaBrokers" -}}
+{{- $global := (((((.Values.config).events).kafka).producerGlobalConfig) | default dict) -}}
+{{- $out := list -}}
+{{- range $key := list "metadata.broker.list" "bootstrap.servers" -}}
+{{- $v := toString (get $global $key | default "") -}}
+{{- if and $v (not (hasPrefix "file://" $v)) (not (hasPrefix "base64://" $v)) -}}
+{{- range splitList "," $v -}}
+{{- $b := trim . -}}
+{{- if $b -}}
+{{- $port := "9092" -}}
+{{- $p := regexFind ":[0-9]+$" $b -}}
+{{- if $p }}{{ $port = trimPrefix ":" $p }}{{ $b = trimSuffix $p $b }}{{ end -}}
+{{- $out = append $out (dict "host" (lower (trimAll "[]" $b)) "port" $port) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $out | toJson -}}
+{{- end -}}
+
+{{/*
+The files that the Kafka sink of the inline configuration reads (Spec
+10.9.4, ADR-039) as a JSON list of {"key", "path"}: each file:// value and
+each plain ssl.*.location path of producerGlobalConfig and topicConfig. A
+base64:// value needs no mount. key is the configuration path of the value.
+Call: include "plumbline.kafkaFiles" . | fromJsonArray
+*/}}
+{{- define "plumbline.kafkaFiles" -}}
+{{- $kafka := ((((.Values.config).events).kafka) | default dict) -}}
+{{- $out := list -}}
+{{- range $map := list "producerGlobalConfig" "topicConfig" -}}
+{{- range $k, $v := (get $kafka $map | default dict) -}}
+{{- $s := toString $v -}}
+{{- if hasPrefix "file://" $s -}}
+{{- $out = append $out (dict "key" (printf "config.events.kafka.%s.%s" $map $k) "path" (trimPrefix "file://" $s)) -}}
+{{- else if and (hasPrefix "ssl." $k) (hasSuffix ".location" $k) (not (hasPrefix "base64://" $s)) $s -}}
+{{- $out = append $out (dict "key" (printf "config.events.kafka.%s.%s" $map $k) "path" $s) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $out | toJson -}}
+{{- end -}}
+
+{{/*
+The toEndpoints rules of <component>.egressEndpoints (Spec 10.9.4,
+ADR-039): one rule for each entry, with the label
+k8s:io.kubernetes.pod.namespace set to namespace (it wins over the same key
+in matchLabels), the given labels and the ports on TCP.
+Call: include "plumbline.egressEndpointRules" (list "api" .Values.api.egressEndpoints)
+*/}}
+{{- define "plumbline.egressEndpointRules" -}}
+{{- $comp := index . 0 -}}
+{{- range (index . 1) }}
+# {{ $comp }}.egressEndpoints: a peer in the cluster (Spec 10.9.4, ADR-039).
+- toEndpoints:
+    - matchLabels: {{ merge (dict "k8s:io.kubernetes.pod.namespace" (toString .namespace)) (deepCopy .matchLabels) | toJson }}
+  toPorts:
+    - ports: [{{ range $i, $p := .ports }}{{ if $i }}, {{ end }}{port: "{{ int $p }}", protocol: TCP}{{ end }}]
+{{- end }}
 {{- end -}}

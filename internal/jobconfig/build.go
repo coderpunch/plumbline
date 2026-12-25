@@ -389,6 +389,14 @@ func (b *Builder) assemble(a assembly) (map[string]any, []HostRuleValue, error) 
 	computed := map[string]any{}
 	if a.mergeConfidence {
 		computed["mergeConfidenceEndpoint"] = b.mergeConfidenceEndpoint()
+		// Spec 5.4.1 (ADR-039, M5 Q-95): the list
+		// depot.mergeConfidence.datasources, only with the endpoint
+		// (FR-SUB-016, Spec 7.8 step 3).
+		ds := make([]any, 0, len(b.cfg.Depot.MergeConfidence.Datasources))
+		for _, d := range b.cfg.Depot.MergeConfidence.Datasources {
+			ds = append(ds, d)
+		}
+		computed["mergeConfidenceDatasources"] = ds
 	}
 	layers = append(layers, computed, a.fixed)
 	merged := Merge(layers...)
@@ -565,7 +573,7 @@ func (b *Builder) Build(j Job) (*Files, error) {
 		user = append(user, r.RenovateConfig)
 	}
 	if j.Reason == model.ReasonRemediate {
-		user = append(user, remediateLayers(b.cfg, t, org)...)
+		user = append(user, remediateLayers(b.cfg, org)...)
 	}
 
 	cred := j.Credentials

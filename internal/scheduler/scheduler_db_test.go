@@ -172,6 +172,9 @@ func TestFireSpreadPriorityAndRules(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Schedulers.Spread = 10 * time.Minute
 	cfg.Schedulers.Remediate.Enabled = true
+	// Spec 4.11.2 and 4.11.7: the boost needs the remediate scheduler on
+	// for the tenant of the repository; an organization in no tenant is off.
+	cfg.Tenants = []config.Tenant{{ID: "acme", Orgs: []string{"acme"}}}
 	cfg.RepositoryRules = []config.RepositoryRule{{Name: "apps-hourly", Match: []string{"acme/h3xinfra-apps"},
 		PriorityOffset: new(7), Schedule: &config.RuleSchedule{Cold: "35 * * * *"}}}
 	s := d.scheduler(t, cfg, nil)
@@ -202,6 +205,19 @@ func TestFireSpreadPriorityAndRules(t *testing.T) {
 	if prios[0] != 10 || prios[len(prios)-1] != 15 || sort.SearchInts(prios, 15) != len(prios)-1 {
 		t.Errorf("priorities %v: 10, and 15 for the one vulnerable repository", prios)
 	}
+
+	// Spec 4.11.7 "Tenant of the boost" (M5 Q-66, FR-SUB-006): with the
+	// tenant switch off, the vulnerable repository gets no boost.
+	off := false
+	cfg.Tenants[0].Remediate = &config.TenantRemediate{Enabled: &off}
+	d.e.Exec(`DELETE FROM plumbline.job`)
+	if err := d.scheduler(t, cfg, nil).Handle(ctx, tasks.Run{Task: fireTask(model.SchedulerCold, at), Fence: &d.fence}); err != nil {
+		t.Fatal(err)
+	}
+	if n := d.e.Int(`SELECT count(*) FROM plumbline.job WHERE priority <> 10`); n != 0 {
+		t.Errorf("%d jobs with a boost while the tenant has remediate off", n)
+	}
+	cfg.Tenants[0].Remediate = nil
 
 	d.e.Exec(`DELETE FROM plumbline.job`)
 	if err := s.Handle(ctx, tasks.Run{Task: fireTask("cold-apps-hourly", at), Fence: &d.fence}); err != nil {
@@ -353,6 +369,58 @@ func TestAlways(t *testing.T) {
 	}
 	if n := d.e.Int(`SELECT count(*) FROM plumbline.job WHERE repo_id = $1`, newRepo); n != 1 {
 		t.Errorf("entries of acme/new: %d", n)
+	}
+}
+
+// TestAlwaysVulnerableBoost: Spec 4.11.7 and FR-SUB-006 on the path of the
+// rule of always (Spec 4.4.2): a repository with vulnerable_at set gets
+// the boost of 5 over the base priority of its schedule-* reason
+// (Spec 4.6: 10 for schedule-hot) when AfterJobEnd enqueues it again, and
+// the boost follows the effective switch of the tenant of the
+// organization of the repository (Spec 4.11.2; M5 Q-66, C-4): off for a
+// tenant with remediate.enabled: false and for an organization in no
+// tenant (Q-84). The priority is read from the queue row.
+func TestAlwaysVulnerableBoost(t *testing.T) {
+	ctx := context.Background()
+	d := newDBEnv(t)
+	acme := d.e.Org("t1", "acme")
+	other := d.e.Org("t1", "other")
+	vuln := d.repo(acme, "acme/vulnerable", model.RepoStatusNew)
+	plain := d.repo(acme, "acme/plain", model.RepoStatusNew)
+	loose := d.repo(other, "other/vulnerable", model.RepoStatusNew)
+	d.e.Exec(`UPDATE plumbline.repo SET vulnerable_at = now() WHERE id = ANY($1)`, []int64{vuln, loose})
+
+	off := false
+	cases := []struct {
+		name   string
+		tenant *config.TenantRemediate
+		repo   int64
+		want   int
+	}{
+		{"tenant remediate on, vulnerable", nil, vuln, 15},
+		{"tenant remediate on, not vulnerable", nil, plain, 10},
+		{"organization in no tenant, vulnerable", nil, loose, 10},
+		{"tenant remediate off, vulnerable", &config.TenantRemediate{Enabled: &off}, vuln, 10},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.Schedulers.Hot = "always"
+			cfg.Schedulers.Spread = 0
+			cfg.Schedulers.Remediate.Enabled = true
+			cfg.Tenants = []config.Tenant{{ID: "acme", Orgs: []string{"acme"}, Remediate: c.tenant}}
+			s := d.scheduler(t, cfg, nil)
+			d.e.Exec(`DELETE FROM plumbline.job`)
+			r, err := s.AfterJobEnd(ctx, d.fence, c.repo, time.Now())
+			if err != nil || r != model.ReasonScheduleHot {
+				t.Fatalf("AfterJobEnd = %q, %v; want %q", r, err, model.ReasonScheduleHot)
+			}
+			var prio int
+			d.e.Scan(`SELECT priority FROM plumbline.job WHERE repo_id = $1 AND state = 'pending'`, []any{c.repo}, &prio)
+			if prio != c.want {
+				t.Errorf("priority = %d, want %d", prio, c.want)
+			}
+		})
 	}
 }
 

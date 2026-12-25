@@ -17,9 +17,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/depot/replicas"
+	"github.com/coderpunch/plumbline/internal/events"
 	"github.com/coderpunch/plumbline/internal/gauges"
 	"github.com/coderpunch/plumbline/internal/inbox"
 	"github.com/coderpunch/plumbline/internal/ingest"
@@ -28,6 +30,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/pkgindex"
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/platform/github"
 	"github.com/coderpunch/plumbline/internal/queue"
@@ -98,10 +101,22 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 		return err
 	}
 
-	am, err := metrics.NewAPI(d.Registry, apiSets(cfg.Events.Sinks))
+	am, err := metrics.NewAPI(d.Registry, apiSets(cfg.Events))
 	if err != nil {
 		return err
 	}
+	// The event sinks of Spec 7.9: a sink that does not build (for example
+	// a bad Kafka key) stops the start before the listeners open.
+	sinkClient, err := eventsClient(cfg, d.HTTPClient, d.Log)
+	if err != nil {
+		return err
+	}
+	sinks, err := buildSinks(&d, cfg, sinkClient)
+	if err != nil {
+		return err
+	}
+	// One event writer for the role (Spec 7.9 "Writers of the outbox").
+	outbox := events.NewOutbox(cfg.Events)
 
 	// Port 8080 starts before the database with the probes only; the API
 	// handler replaces the placeholder when the pool is open (Spec 10.1.4).
@@ -144,7 +159,7 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 	}
 	api, err := BuildAPI(APIOptions{
 		Config: cfg, Pool: pool, Metrics: &restapi.Metrics{Common: p.Common, API: am, Gatherer: d.Registry},
-		GitHubRequests: p.Common.GitHubRequests, HTTPClient: d.HTTPClient, Depot: depot,
+		GitHubRequests: p.Common.GitHubRequests, HTTPClient: d.HTTPClient, Depot: depot, Outbox: outbox,
 		Log: d.Log, Version: d.Version, Revision: d.Revision, BootTime: boot, Now: d.Now,
 	})
 	if err != nil {
@@ -155,7 +170,7 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 	}
 	stores, reader := api.Stores, api.Reader
 	artifacts := logstore.NewArtifacts(stores, cfg.Retention.JobLogDays, d.Log.With("component", "logstore"))
-	jobs := queue.New(pool, nil)
+	jobs := queue.New(pool, nil).WithOutbox(outbox)
 	taskQueue := queue.NewTasks(pool, nil)
 	links, err := github.NewLinkBuilder(string(cfg.Platform.Endpoint))
 	if err != nil {
@@ -194,14 +209,21 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 		Pool: pool, Mapper: d.Platform.NewEventMapper(), Jobs: jobs, Tasks: taskQueue,
 		Settings: inbox.SettingsFrom(cfg), Priority: priority,
 		SuspectPush: am.SuspectPush, JobsEnqueued: p.Common.JobsEnqueued, Log: d.Log.With("component", "inbox"),
-		CleanupDone: inboxDone(recorder(am, d.Now)), Links: links,
+		CleanupDone: inboxDone(recorder(am, d.Now)), Links: links, Outbox: outbox,
 	})
 	if err != nil {
 		return err
 	}
 
 	// The api task runner (Spec 4.10.2, I-07).
-	runner, err := newTaskRunner(&d, pool, stores, reader, links, am)
+	runner, err := newTaskRunner(&d, runnerParts{pool: pool, stores: stores, reader: reader, links: links, am: am,
+		jobsEnqueued: p.Common.JobsEnqueued, outbox: outbox, packages: api.Packages})
+	if err != nil {
+		return err
+	}
+
+	// The publisher of the lease events (Spec 3.4.7, Spec 7.9).
+	pub, err := newPublisher(&d, cfg, pool, sinks, am, p.Common)
 	if err != nil {
 		return err
 	}
@@ -210,7 +232,7 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 	// stop, then the listeners drain (the deferred p.Shutdown) and the pool
 	// closes (p.Close).
 	work, stopWork := context.WithCancel(ctx)
-	errc := make(chan error, 3)
+	errc := make(chan error, 4)
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer stopWork()
@@ -220,6 +242,13 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 	wg.Go(func() { rolebase.ListenTasks(work, pool, model.ExecutorAPI, runner.Wake, d.Log) })
 	wg.Go(func() { inboxGauges(work, pool, am, cfg.Platform.Type, &d) })
 	wg.Go(func() { queueGauges(work, pool, am, cfg, &d) })
+	// The publisher stops before the pool closes. With CleanupOnly it ends
+	// after its one cleanup: that end is not an error of the role.
+	wg.Go(func() {
+		if err := pub.Run(work); err != nil && work.Err() == nil {
+			errc <- named("events", err)
+		}
+	})
 
 	p.Health.SetStarted()
 	d.Log.Info("plumbline-api started")
@@ -248,8 +277,12 @@ func named(what string, err error) error {
 // embedded name extract of the job base image (D-11). The report writer
 // runs the ingest steps 5 to 7 of Spec 7.6 (pull requests, dashboard,
 // LibYears and aggregates) with the pull request links of the platform.
+//
+// The package index writer of step 8 (Spec 7.7 "Index writes") and the
+// event writer of step 9 (Spec 7.9) are set before NewReporter, so the
+// report writer gets them.
 func ingestOptions(d *rolebase.Deps, pool *pgxpool.Pool, reader *logstore.Reader, links platform.LinkBuilder,
-	am *metrics.API) (ingest.Options, error) {
+	am *metrics.API, outbox *events.Outbox) (ingest.Options, error) {
 	sources, err := config.RenovateDatasources()
 	if err != nil {
 		return ingest.Options{}, err
@@ -258,6 +291,8 @@ func ingestOptions(d *rolebase.Deps, pool *pgxpool.Pool, reader *logstore.Reader
 		DB: pool, Logs: reader, ReportMaxBytes: d.Config.Limits.Uploads.ReportMaxBytes.Bytes(),
 		Metrics: am, Log: d.Log.With("component", "ingest"), DepotHosts: d.Config.Depot.HTTP.Hosts,
 		Datasources: sources, Config: d.Config, Links: links,
+		Packages: pkgindex.NewIndexer(pkgindex.Options{Config: d.Config, Log: d.Log.With("component", "pkgindex")}),
+		Events:   outbox,
 	}
 	rw, err := ingest.NewReporter(o)
 	if err != nil {
@@ -271,34 +306,65 @@ func ingestOptions(d *rolebase.Deps, pool *pgxpool.Pool, reader *logstore.Reader
 // replica: Spec 10.2.3, "Task workers in each API replica | 4 (initial)".
 const apiTaskWorkers = 4
 
-// newTaskRunner registers the handlers of the api actions (Spec 4.10.2):
-// ingest, purge, log-expire and session-expire. The purge deletes and writes
+// runnerParts are the inputs of newTaskRunner that Run has built.
+type runnerParts struct {
+	pool         *pgxpool.Pool
+	stores       *logstore.Stores
+	reader       *logstore.Reader
+	links        platform.LinkBuilder
+	am           *metrics.API
+	jobsEnqueued *prometheus.CounterVec // plumbline_jobs_enqueued_total of the role
+	outbox       *events.Outbox
+	packages     pkgindex.Store
+}
+
+// newTaskRunner registers the handlers of the api actions (Spec 4.10.2,
+// tasks.APIActionsM5): ingest, purge, log-expire, session-expire,
+// package-fanout (Spec 7.7) and remediate-scan (Spec 4.11.3). The purge deletes and writes
 // its audit row jobs.purge in one transaction (Spec 8.3 "Written at"); the
 // failed row comes only at the last failure. A missing handler stops the
 // start. Each of the apiTaskWorkers workers claims with its own claimed_by
 // value (holder/w<n>, tasks.Runner), so the claimed_by guard of Spec 3.3.10
 // also tells apart two workers of this replica.
-func newTaskRunner(d *rolebase.Deps, pool *pgxpool.Pool, stores *logstore.Stores, reader *logstore.Reader,
-	links platform.LinkBuilder, am *metrics.API) (*tasks.Runner, error) {
+func newTaskRunner(d *rolebase.Deps, rp runnerParts) (*tasks.Runner, error) {
 	holder, err := leader.NewHolder(d.Replica)
 	if err != nil {
 		return nil, err
 	}
+	am, pool := rp.am, rp.pool
 	r, err := tasks.New(tasks.Config{
 		Executor: model.ExecutorAPI, Holder: holder, Workers: apiTaskWorkers,
 		Results: am.Tasks, Duration: am.TaskDuration, Log: d.Log.With("component", "tasks"),
+		Required: tasks.APIActionsM5,
 	})
 	if err != nil {
 		return nil, err
 	}
-	opts, err := ingestOptions(d, pool, reader, links, am)
+	opts, err := ingestOptions(d, pool, rp.reader, rp.links, am, rp.outbox)
 	if err != nil {
 		return nil, err
 	}
-	handlers := cleanupHandlers(pool, stores.Delete, recorder(am, d.Now))
+	packages := rp.packages
+	if packages == nil {
+		packages = pkgindex.New()
+	}
+	jobs := queue.New(pool, nil).WithOutbox(rp.outbox)
+	var del retention.DeleteFunc
+	if rp.stores != nil {
+		del = rp.stores.Delete
+	}
+	handlers := cleanupHandlers(pool, del, recorder(am, d.Now))
 	handlers[model.TaskIngest] = ingest.New(opts)
-	handlers[model.TaskPurge] = tasks.PurgeHandler{Queue: queue.New(pool, nil), DB: pool,
+	handlers[model.TaskPurge] = tasks.PurgeHandler{Queue: jobs, DB: pool,
 		Done: tasks.AuditPurgeDone, Failed: tasks.AuditPurgeFailed}
+	handlers[model.TaskPackageFanout] = tasks.PackageFanoutHandler{DB: pool, Queue: jobs, Config: d.Config,
+		JobsEnqueued: rp.jobsEnqueued, Log: d.Log.With("component", "tasks")}
+	scanH, err := remediateHandler(d.Config, remediateParts{pool: pool, queue: jobs, store: packages, am: am,
+		jobsEnqueued: rp.jobsEnqueued, readFile: d.ReadFile, dial: d.DepotDial, spoolDir: d.RemediateSpoolDir, log: d.Log})
+	if err != nil {
+		return nil, err
+	}
+	handlers[model.TaskRemediateScan] = scanH
 	for a, h := range handlers {
 		if err := r.Register(a, h); err != nil {
 			return nil, err
@@ -312,8 +378,8 @@ func newTaskRunner(d *rolebase.Deps, pool *pgxpool.Pool, stores *logstore.Stores
 
 // apiSets are the fixed label sets of the metrics of plumbline-api: the
 // configured event sinks and the targets of the api cleanups (Spec 10.4.4).
-func apiSets(sinks []string) metrics.APISets {
-	return metrics.APISets{Sinks: sinks, RetentionTargets: retention.APITargets}
+func apiSets(c config.Events) metrics.APISets {
+	return metrics.APISets{Sinks: events.TypedSinks(c), RawStream: events.RawStreamOn(c), RetentionTargets: retention.APITargets}
 }
 
 // recorder counts the api cleanups in the retention metrics of Spec 10.4.4
@@ -382,8 +448,9 @@ func inboxGauges(ctx context.Context, pool *pgxpool.Pool, am *metrics.API, platf
 
 // queueGauges keeps the queue gauges of Spec 10.4.4 up to date (D-7):
 // plumbline_queue_size, plumbline_queue_max_wait, plumbline_worker_queue_*,
-// plumbline_repositories and plumbline_task_queue_size. A failed read keeps
-// the last values.
+// plumbline_repositories and plumbline_task_queue_size, and the event
+// backlog gauges (Spec 7.9). A failed read of the queue gauges keeps their
+// last values.
 func queueGauges(ctx context.Context, pool *pgxpool.Pool, am *metrics.API, cfg *config.Config, d *rolebase.Deps) {
 	poolQueues := make([][]string, 0, len(cfg.Pools))
 	for _, p := range cfg.Pools {
@@ -391,17 +458,39 @@ func queueGauges(ctx context.Context, pool *pgxpool.Pool, am *metrics.API, cfg *
 	}
 	g := gauges.NewAPIGauges(am)
 	gauges.RunEvery(ctx, GaugeEvery, func(ctx context.Context) {
-		qctx, cancel := context.WithTimeout(ctx, GaugeEvery)
-		defer cancel()
-		a, err := gauges.ReadAPI(qctx, pool, poolQueues)
-		if err != nil {
-			if ctx.Err() == nil {
-				d.Log.Warn("reading the queue gauges failed", "error", err.Error())
-			}
-			return
-		}
-		g.Apply(a)
+		readGauges(ctx, pool, g, poolQueues, cfg.Events, d.Log)
 	})
+}
+
+// readGauges reads the queue gauges and the event backlog gauges once. The
+// two reads are independent: each has its own timeout, and a failure of
+// one does not skip the other.
+//
+// Spec 7.9 "Backlog gauges" and 10.4.4: each replica reads the event
+// backlog itself, in the same cycle as the queue gauges (every GaugeEvery),
+// so a standby replica shows no old value. A failed read removes the event
+// series until a read succeeds, so no old backlog keeps
+// PlumblineEventsBacklog firing.
+func readGauges(ctx context.Context, q gauges.Querier, g *gauges.APIGauges, poolQueues [][]string, ev config.Events, log *slog.Logger) {
+	qctx, cancel := context.WithTimeout(ctx, GaugeEvery)
+	a, err := gauges.ReadAPI(qctx, q, poolQueues)
+	cancel()
+	switch {
+	case err != nil && ctx.Err() == nil:
+		log.Warn("reading the queue gauges failed", "error", err.Error())
+	case err == nil:
+		g.Apply(a)
+	}
+	ectx, cancel := context.WithTimeout(ctx, GaugeEvery)
+	defer cancel()
+	b, err := gauges.ReadEvents(ectx, q, ev)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Warn("reading the event gauges failed; the event backlog series are removed until a read succeeds", "error", err.Error())
+		}
+		b = nil
+	}
+	g.ApplyEvents(b)
 }
 
 // jobAPIRoute gives the route label of port 8444: the four paths of Spec 7.5.

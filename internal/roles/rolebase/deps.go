@@ -87,6 +87,11 @@ type Deps struct {
 	// Spec 6.7 probe): the tests send the Pod names to their in-process
 	// replicas. nil dials the address. No configuration key sets it.
 	DepotDial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// RemediateSpoolDir is the test seam of the spool directory of the OSV
+	// export in the remediate-scan task of plumbline-api (Spec 4.11.3: the
+	// emptyDir at /var/lib/plumbline/remediate-spool). "" gives that path.
+	// No configuration key sets it.
+	RemediateSpoolDir string
 	// Redactor is the redacting writer under Log (NewRedactWriter). The
 	// controller adds to it each token that it mints for a job and each job
 	// API token (Spec 10.6 rule 5, D-8). Optional: nil adds nothing.

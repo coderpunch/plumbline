@@ -115,7 +115,7 @@ Sources: ADR-038; OA:L9-L58, OA:L60-L84; renovate-ce-ee/docs/api.md:L17-L31; CO:
 2. For a path with `/-/`, `orgRepo` is the text between the fixed prefix and the first `/-/`.
 3. For `GET /api/v1/repos/{orgRepo}`, `orgRepo` is the rest of the path.
 4. For `/system/v1/repos/{orgRepo}/queue`, `orgRepo` is the text before the last segment `queue`.
-5. `orgRepo` must have two or more segments. A segment must not be empty or `-`. Each decoded segment must be UTF-8 text without U+0000. Else the request gets `400`.
+5. `orgRepo` must have two or more segments. A segment must not be empty or `-`. Each decoded segment must be UTF-8 text without U+0000. Else the request gets `400`. On `repoPackagesGraphql` (row 24 of Section 7.3.1), this `400` is a `GraphqlResponse` with `extensions.code` `BAD_REQUEST` instead of the `ErrorResponse` (Section 7.7). (Design decision, ADR-039.)
 6. On GitHub, name comparison is case-insensitive. The API returns the case that App Sync stored ([Section 4.2](04-discovery-scheduling.md)). Two `org` rows or two `repo` rows can have the same lower-case name, for example after a removal and a new installation. The lookup then takes the row with `removed_at IS NULL` first, then the row with the newest `id`. (Design decision, ADR-037.)
 
 The read operations serve a removed repository and a repository of a suspended installation: the stats, jobs, logs, pull requests, dashboard, LibYears and post-run operations. They give `404` only when no row has the name. Only the enqueue operations (Section 7.3.2) and `assignRepoQueue` and `clearRepoQueue` (Section 7.3.3) refuse a removed repository. (Design decision, ADR-037.)
@@ -134,11 +134,12 @@ The path parameter `org` is one segment on GitHub. On GitLab it is the full grou
 1. A client can send `org` as one segment with `%2F` for each `/`, for example `/api/v1/orgs/infrastructure%2Frenovate/-/repos`. The router decodes the segment one time (rule 1 above). This form is correct for each path.
 2. A client can also send the literal form. The next table tells how the router finds `org` then.
 3. The router matches the fixed paths `/api/v1/orgs`, `/api/v1/orgs/-/libyears` and `/api/v1/orgs/-/rate-limit` before the paths with `{org}`.
-4. A segment of `org` must not be empty or `-`, and it must be UTF-8 text without U+0000. Else the request gets `400` with `plumblineCode: invalid-org-repo`.
+4. A segment of `org` must not be empty or `-`, and it must be UTF-8 text without U+0000. Else the request gets `400` with `plumblineCode: invalid-org-repo`. On the GraphQL operations `systemPackagesGraphql`, `orgPackagesGraphql` and `repoPackagesGraphql` (rows 5, 23 and 24 of Section 7.3.1), a bad path gets `400` with a `GraphqlResponse` with `extensions.code` `BAD_REQUEST` instead (Section 7.7). OA documents only `GraphqlResponse` for their `400`. (Design decision, ADR-039.)
 5. An `org` value can match no organization. On GitHub, each value with `/` is such a value. The answer then depends on the caller and on the operation:
    - A caller that has no scope on the value gets `403`. This is each caller with RBAC scopes only ([Section 8.4](08-auth-rbac-ui.md)). On `getOrgRepos`, such a caller also gets `403` for an organization that has a row, unless it has `repo:read` on one of its repositories ([Section 8.4](08-auth-rbac-ui.md)).
    - A caller that passes the scope check of the operation for each name gets `404` with `org-not-found`, but only on an operation whose OA entry has a `404`. These are `assignOrgQueue`, `clearOrgQueue`, `orgLibYears`, `getOrgRateLimitSnapshot` and `getOrgStats`. On the System operations `assignOrgQueue` and `clearOrgQueue`, this is a caller with the server API secret or the `system` grant. On the reporting reads `orgLibYears`, `getOrgRateLimitSnapshot` and `getOrgStats`, this is a caller with the server API secret or a static grant on `*` (API key or UI role) that meets the scope of the operation. A caller with only the `system` grant gets `403` on the reporting reads, because System access gives no RBAC scopes ([Section 8.4](08-auth-rbac-ui.md), EE-171).
    - Three operations have no `404` in OA (rows 23, 25 and 31 of Section 7.3.1). On them, a caller with the server API secret or a static grant on `*` that meets the scope of the operation gets the empty answer. On `getOrgRepos`, a caller with the `system` grant also gets it, because the `system` grant counts as a scope on the organization there ([Section 8.4](08-auth-rbac-ui.md)). `getOrgRepos` returns `200` with `[]`. `enqueueOrgPackageJobs` returns `202` with `{"matchedRepositories": 0}`. `orgPackagesGraphql` returns `200` with lists that have no nodes.
+   - `repoPackagesGraphql` (row 24) has no `404` in OA either. A repository with no row, a removed repository and a disabled repository get the same answers as the three operations above: a caller with the server API secret, a static grant on `*` or the bypass, that meets `repo:write` on each name, gets `200` with lists that have no nodes; a caller with RBAC scopes only gets `403`. (Design decision, ADR-039.)
    - Thus, this rule adds no difference from OA to the table of Section 7.11.
 
 | Path shape | `org` in the literal form |
@@ -208,7 +209,7 @@ The `409` errors have one more rule. OA gives no example for its `ConflictError`
 | `invalid-limit` | `400` | `limit` is not an integer, or it is below 1. |
 | `invalid-cursor` | `400` | The cursor does not decode, or it belongs to other filters. |
 | `invalid-parameter` | `400` | A query or path parameter fails its check, and no other code of this table applies. An example is a bad `from` value of the audit list (Section 7.4). |
-| `invalid-org-repo` | `400` | `orgRepo` fails rule 5 of "Paths and the `orgRepo` parameter", or `org` has an empty segment, the segment `-`, or a segment that is not UTF-8 text without U+0000. |
+| `invalid-org-repo` | `400` | `orgRepo` fails rule 5 of "Paths and the `orgRepo` parameter", or `org` has an empty segment, the segment `-`, or a segment that is not UTF-8 text without U+0000. Not on the three GraphQL operations (rows 5, 23 and 24 of Section 7.3.1): there a bad path gets `400` with a `GraphqlResponse` with `extensions.code` `BAD_REQUEST` (Section 7.7, ADR-039). |
 | `repo-not-installed` | `404` | The repository is not in the database. For an enqueue, also a row with a `removed_at` time, a `state` other than `installed` or `enabled = false` (Section 7.3.2). For `assignRepoQueue` and `clearRepoQueue`, also a row with a `removed_at` time (Section 7.3.3). |
 | `installation-suspended` | `404` | The installation of the organization is suspended. |
 | `org-not-found` | `404` | The organization is not in the database. Only for a caller with the server API secret or a `system` grant, and only on an operation whose OA entry has a `404` (rule 5 of the `org` rules). |
@@ -261,7 +262,7 @@ JSON   = {"v":1,"op":"getOrgs","k":["coderpunch","12345"],"f":"9f86d081884c7d65"
   f    first 16 hex digits of the SHA-256 of the canonical filter string
 ```
 
-A cursor that does not decode, that has another `op`, or that has another `f` gets `400` with the message `Invalid cursor`. A cursor longer than 1024 bytes also gets `400`. A cursor whose keyset values are not UTF-8 text without U+0000 gets `400` `invalid-cursor`.
+A cursor that does not decode, that has another `op`, or that has another `f` gets `400` with the message `Invalid cursor`. A cursor longer than 1024 bytes also gets `400`. The JSON of a cursor has no HTML escapes (`<`, `>` and `&` stay as they are). One encoder serves the REST operations, the GraphQL Package API and the Web UI. (Design decision, ADR-039.) A cursor whose keyset values are not UTF-8 text without U+0000 gets `400` `invalid-cursor`.
 
 The filter string of an operation holds each query parameter that changes the rows, but not `limit` and `cursor`. For `getOrgRateLimitSnapshots`, these are `sort`, `state`, `q`, `usagePercentage` and `stale`. The core usage of `sort=usage` is a `numeric` value in SQL. The cursor holds its canonical text form. (Design decision, ADR-037.)
 
@@ -322,6 +323,7 @@ The index `job_history_repo_added` of migration 0002 serves the keyset of `getRe
 | `Plumbline-Request-Id` | Every response | A UUID. The log line of the request has the same value. |
 | `Cache-Control` | Every response of `/api/`, `/system/`, `/plumbline/` and `/job/` | `no-store`, because the responses can contain names of private repositories |
 | `Content-Type` | JSON bodies | `application/json; charset=utf-8` |
+| `Content-Type` | GraphQL responses whose request `Accept` header names `application/graphql-response+json` (Section 7.7) | `application/graphql-response+json; charset=utf-8` (design decision, ADR-039) |
 | `Content-Type` | Logs | `text/plain; charset=utf-8` (JSON Lines, OA:L2148-L2160) |
 
 ### Compatibility modes
@@ -367,7 +369,7 @@ Seven request schemas set `additionalProperties: false`: `EnqueueJobOptions`, `A
 - `/plumbline/v1` has its own OpenAPI file (Section 7.4) and follows SemVer.
 - Plumbline implements OA at commit `e0b0aba1cf7c`. A new OA version needs a manual review and a new conformance run (Section 7.11). (Design decision.)
 
-Sources: OA:L1555-L1703, OA:L1705-L1868, OA:L2038-L2058, OA:L2148-L2215, OA:L2243-L2262, OA:L2489-L2502, OA:L3612-L3614; renovate-ce-ee/docs/api.md:L50-L54; PKG:L12-L20; r1 EE-096, EE-105 to EE-110, EE-145, EE-164, EE-166, U-21, §4; TM-23; ADR-011, ADR-012, ADR-016, ADR-018, ADR-027, ADR-032, ADR-034, ADR-036, ADR-037, ADR-038; J §4.2; prototype:internal/httpserver/httpserver.go:L88-L89; prototype:docs/components/http-api.md:L204-L209; OD-1, OD-3; requirements FR-API-005 to FR-API-012.
+Sources: OA:L1555-L1703, OA:L1705-L1868, OA:L2038-L2058, OA:L2148-L2215, OA:L2243-L2262, OA:L2489-L2502, OA:L3612-L3614; renovate-ce-ee/docs/api.md:L50-L54; PKG:L12-L20; r1 EE-096, EE-105 to EE-110, EE-145, EE-164, EE-166, U-21, §4; TM-23; ADR-011, ADR-012, ADR-016, ADR-018, ADR-027, ADR-032, ADR-034, ADR-036, ADR-037, ADR-038; ADR-039; J §4.2; prototype:internal/httpserver/httpserver.go:L88-L89; prototype:docs/components/http-api.md:L204-L209; OD-1, OD-3; requirements FR-API-005 to FR-API-012.
 
 ## 7.3 The 35 EE REST operations
 
@@ -469,7 +471,7 @@ The messages are the OA examples (OA:L166-L196). If the repository has a job in 
 
 ### 7.3.3 Worker queue operations
 
-[Section 4.8](04-discovery-scheduling.md) owns the semantics of worker queues, assignments and declared objects (EE-050 to EE-054, U-21, U-22). This section gives the wire rules. Each successful call of the 7 operations that change state writes one audit row with the result `ok`, also a call that changes nothing ([Section 8.3](08-auth-rbac-ui.md)). `listWorkerQueues` writes no audit row. From M5, each successful change also writes one `queue.changed` event (Section 7.9). Until M5, the operations write no `event_outbox` row, because all typed event writers come together in M5 (ADR-037).
+[Section 4.8](04-discovery-scheduling.md) owns the semantics of worker queues, assignments and declared objects (EE-050 to EE-054, U-21, U-22). This section gives the wire rules. Each successful call of the 7 operations that change state writes one audit row with the result `ok`, also a call that changes nothing ([Section 8.3](08-auth-rbac-ui.md)). `listWorkerQueues` writes no audit row. Each successful call that changes a row also writes one `queue.changed` event (Section 7.9), if a sink takes typed events. A call that changes nothing writes no event. (Design decision, ADR-039.)
 
 These rules apply to all 8 operations (design decision, ADR-037):
 
@@ -689,7 +691,7 @@ Each replica answers from the same database. Thus each replica gives the full st
 
 The cron values in the example are the coderpunch values: HOT and COLD of [Section 9.7](09-configuration.md), the other ones at their defaults ([Section 9.2](09-configuration.md)). The other values are examples.
 
-Sources: OA:L60-L1552 (all 35 operations), OA:L1795-L1799, OA:L1956-L2010, OA:L2296-L2336, OA:L2489-L2502, OA:L2554-L2626, OA:L2730-L2856, OA:L2934-L3284; renovate/lib/logger/bunyan.ts:L51-L85; CO:L476; r1 EE-080, EE-082 to EE-084, EE-100, EE-113 to EE-147, EE-149, EE-151 to EE-155, EE-199, EE-250, U-07, U-14, U-17, U-20 to U-24, U-27, U-28, U-34, U-43, U-46, U-51, U-53; ADR-004, ADR-011, ADR-016, ADR-021, ADR-022, ADR-023, ADR-028, ADR-037; TM-23; P2 §7.2; P1 §7.2; P3 §7.1; OD-3; requirements FR-API-001, FR-API-004, FR-API-013 to FR-API-018, FR-RPT-009, FR-RPT-011, FR-RPT-013.
+Sources: OA:L60-L1552 (all 35 operations), OA:L1795-L1799, OA:L1956-L2010, OA:L2296-L2336, OA:L2489-L2502, OA:L2554-L2626, OA:L2730-L2856, OA:L2934-L3284; renovate/lib/logger/bunyan.ts:L51-L85; CO:L476; r1 EE-080, EE-082 to EE-084, EE-100, EE-113 to EE-147, EE-149, EE-151 to EE-155, EE-199, EE-250, U-07, U-14, U-17, U-20 to U-24, U-27, U-28, U-34, U-43, U-46, U-51, U-53; ADR-004, ADR-011, ADR-016, ADR-021, ADR-022, ADR-023, ADR-028, ADR-037; ADR-039; TM-23; P2 §7.2; P1 §7.2; P3 §7.1; OD-3; requirements FR-API-001, FR-API-004, FR-API-013 to FR-API-018, FR-RPT-009, FR-RPT-011, FR-RPT-013.
 
 ## 7.4 Plumbline extension API
 
@@ -1173,7 +1175,7 @@ The controller sets `reportType: file`, `reportPath`, `repositoryCache: enabled`
 ### Ingest steps
 
 1. Load the inputs with the limits of Section 7.5. Decode the repository cache payload (Base64, then Brotli, `renovate/lib/util/compress.ts:L8-L32`) with a limit of 256 MiB (initial) for the decoded JSON. The repository of the cache must be the job repository. Each failure of the cache input is a warning in the log, not a task error. The ingest then continues without the cache.
-2. Decode JSON with a strict decoder. The decoder allows a depth of 64 levels (initial), ignores unknown fields and cuts each string at 64 KiB (initial). The ingest reads the repository cache payload as a stream and keeps only the members in the table "Inputs". It does not hold the whole decoded JSON in memory. (Design decision.) The ingest also reads the report as a stream. It keeps only the entry of the job repository, and in that entry only the members in the table "Inputs". It checks all other values of the report with the same decoder, and then drops them. The decoded values of the entry use at most 4 times `limits.uploads.reportMaxBytes` of memory (64 MiB, initial), whatever the form of the JSON. This memory includes the buffer of a long number, because the decoder does not cut a number. The ingest does not use an entry above this limit. It writes a warning, as for a report that does not decode. The decoded values of one debug log line use at most 64 MiB, and the text of the line has at most 16 MiB. The buffer of the line does not grow above 16 MiB. From a line `HTTP cache statistics`, the ingest adds the counts of only the first 200 hosts, so the work memory of the line does not grow with its hosts. From all lines of the debug log, the ingest keeps at most 4 MiB of artifact errors (initial): it counts the JSON text of each item and of each branch name, and 32 bytes for each of them. The redaction can make a text up to 3 times longer (U+0000 becomes U+FFFD), so the ingest keeps a copy of the cut text only. From the line `Repository finished`, the ingest keeps only a string, or a number of at most 20 bytes, for each field that it reads. Another value fails its check. The ingest also keeps at most 1000 entries of `Datasource cache statistics` (the counts of one datasource, registry host and action add up) and at most 100 warnings for its log. It drops the rest and writes a warning. Thus the memory of the facts of the debug log does not grow with the log. A `plumbline-api` replica holds decoded report entries of at most 2 times the limit of one entry in memory at one time (128 MiB, initial). Thus an entry at its limit always fits in this budget, also with a higher `limits.uploads.reportMaxBytes`. Before the decode, the ingest reserves the limit of the entry from this budget. After the decode, it keeps the reservation only for the memory that the entry uses, until the ingest of the attempt ends. An ingest waits while the budget is used. The ingest then converts the entry for the steps 5 and 6. This memory is not in the budget. The cap of the list elements (the checks below) and the limits of the JSON texts keep it below 64 MiB for each ingest. The ingest checks the limit of the JSON text of `problems` and of `libYearsWithStatus` before their other checks. The check of the keys of a value then uses at most 4 times this text, because it sorts a copy of the keys of one object at a time (16 bytes for each member). The JSON text of a decoded value can be 3 times its text in the report, because the decoder replaces each byte that is not valid UTF-8 with U+FFFD (3 bytes). Thus the ingest stops the JSON text of the dashboard, of `problems` and of `libYearsWithStatus` at the limit of 4 MiB each (initial). It also stops the texts of `notes.repoProblems` at this limit, and the dashboard is then above its limit. It writes the values that it stores as they are without HTML escapes, as the CLI does. The decode of the repository cache first counts the bytes of the envelope, and then decodes the envelope into a buffer of that size. It reads the Base64 text of the payload from the envelope as a stream and undoes the JSON escapes in the stream, so it makes no copy of this text. Thus the decode holds at most the stored copy and the envelope at one time, and each of them has at most about the size of the envelope (at most `depot.state.maxBytes` at the upload). The ingest compacts the kept pull requests of the cache after each 4 MiB of new titles and branch names. Thus they use at most about 44 MiB after the decode (10000 pull requests with titles of 1024 characters of 4 bytes) and 4 MiB more during it. (Design decision, ADR-037.)
+2. Decode JSON with a strict decoder. The decoder allows a depth of 64 levels (initial), ignores unknown fields and cuts each string at 64 KiB (initial). The ingest reads the repository cache payload as a stream and keeps only the members in the table "Inputs". It does not hold the whole decoded JSON in memory. (Design decision.) The ingest also reads the report as a stream. It keeps only the entry of the job repository, and in that entry only the members in the table "Inputs". It checks all other values of the report with the same decoder, and then drops them. The decoded values of the entry use at most 4 times `limits.uploads.reportMaxBytes` of memory (64 MiB, initial), whatever the form of the JSON. This memory includes the buffer of a long number, because the decoder does not cut a number. The ingest does not use an entry above this limit. It writes a warning, as for a report that does not decode. The decoded values of one debug log line use at most 64 MiB, and the text of the line has at most 16 MiB. The buffer of the line does not grow above 16 MiB. From a line `HTTP cache statistics`, the ingest adds the counts of only the first 200 hosts, so the work memory of the line does not grow with its hosts. From all lines of the debug log, the ingest keeps at most 4 MiB of artifact errors (initial): it counts the JSON text of each item and of each branch name, and 32 bytes for each of them. The redaction can make a text up to 3 times longer (U+0000 becomes U+FFFD), so the ingest keeps a copy of the cut text only. From the line `Repository finished`, the ingest keeps only a string, or a number of at most 20 bytes, for each field that it reads. Another value fails its check. The ingest also keeps at most 1000 entries of `Datasource cache statistics` (the counts of one datasource, registry host and action add up) and at most 100 warnings for its log. It drops the rest and writes a warning. Thus the memory of the facts of the debug log does not grow with the log. A `plumbline-api` replica holds decoded report entries of at most 2 times the limit of one entry in memory at one time (128 MiB, initial). Thus an entry at its limit always fits in this budget, also with a higher `limits.uploads.reportMaxBytes`. Before the decode, the ingest reserves the limit of the entry from this budget. After the decode, it keeps the reservation only for the memory that the entry uses, until the ingest of the attempt ends. An ingest waits while the budget is used. The ingest then converts the entry for the steps 5 and 6. This memory is not in the budget. The cap of the list elements (the checks below) and the limits of the JSON texts keep it below 64 MiB for each ingest. Step 8 maps the decoded entry without a copy of it and writes the index in batches of at most 1000 usages, 5000 update targets and 4 MiB of values, so it uses less than 8 MiB for each ingest. (Design decision, ADR-037.) The ingest checks the limit of the JSON text of `problems` and of `libYearsWithStatus` before their other checks. The check of the keys of a value then uses at most 4 times this text, because it sorts a copy of the keys of one object at a time (16 bytes for each member). The JSON text of a decoded value can be 3 times its text in the report, because the decoder replaces each byte that is not valid UTF-8 with U+FFFD (3 bytes). Thus the ingest stops the JSON text of the dashboard, of `problems` and of `libYearsWithStatus` at the limit of 4 MiB each (initial). It also stops the texts of `notes.repoProblems` at this limit, and the dashboard is then above its limit. It writes the values that it stores as they are without HTML escapes, as the CLI does. The decode of the repository cache first counts the bytes of the envelope, and then decodes the envelope into a buffer of that size. It reads the Base64 text of the payload from the envelope as a stream and undoes the JSON escapes in the stream, so it makes no copy of this text. Thus the decode holds at most the stored copy and the envelope at one time, and each of them has at most about the size of the envelope (at most `depot.state.maxBytes` at the upload). The ingest compacts the kept pull requests of the cache after each 4 MiB of new titles and branch names. Thus they use at most about 44 MiB after the decode (10000 pull requests with titles of 1024 characters of 4 bytes) and 4 MiB more during it. (Design decision, ADR-037.)
 3. Use only the report entry of the job repository. Write a warning to the log of `plumbline-api` for each other entry.
 4. Write the `job_result` row (I-08).
 5. Write the `pull_request` rows of the repository ("Pull requests").
@@ -1184,16 +1186,16 @@ The controller sets `reportType: file`, `reportPath`, `repositoryCache: enabled`
 
 Steps 4 to 9 run in one transaction. A rerun of the task gives the same rows, because each step replaces the rows of the job or of the repository. An update writes only the values that change (`IS DISTINCT FROM`). Thus a rerun keeps `updated_in_db` of a pull request row.
 
-These rules limit steps 5 to 7 (design decision, ADR-037):
+These rules limit steps 5 to 8 (design decision, ADR-037; step 8: ADR-039):
 
-- An attempt without a report entry for its repository writes no steps 5 to 7.
-- Only the newest attempt of the job writes steps 5 to 7. It writes them only if no attempt of another job of the repository with a later `claimed_at` has a `job_result` row with `report_present`. Else the ingest writes only step 4. Thus a late ingest does not replace the data of a newer job.
+- An attempt without a report entry for its repository writes no steps 5 to 8.
+- Only the newest attempt of the job writes steps 5 to 8. It writes them only if no attempt of another job of the repository with a later `claimed_at` has a `job_result` row with `report_present`. Else the ingest writes only step 4 (and the events of step 9 for the rows that it writes). Thus a late ingest does not replace the data or the package index of a newer job.
 - The claim writes `job_attempt.dry_run` from `pools[].dryRun` ([Section 3.2.14](03-data-model.md)). The ingest of a dry-run attempt skips step 5 and the clear of `repo.vulnerable_at`. It writes `job_result`, the problems, the LibYears, the dashboard and the aggregate. Thus the pull requests that a dry run would make do not enter the table `pull_request`.
 - A value of the report or of the repository cache that fails its check never stops the transaction. The ingest keeps the stored value of the repository (a `NOT NULL` column or a column of the report), or it writes `NULL`, and it writes a warning to its log. This extends the rule of `job_result` to each column.
 - The checks are: a branch name of 1 to 255 bytes without a control character, valid as a Git reference; at most 100 base branches; at most 10000 package files of at most 4096 bytes each; at most 1000 automerge branches; at most 10000 pull requests in the repository cache (initial): above it, the ingest uses the 10000 items with the highest numbers and writes a warning; a dashboard issue number and a pull request number from 1 to 2147483647; a pull request title of 1 to 1024 characters; a `configFileName` of 1 to 4096 bytes without a control character; at most 1000 problems; a dashboard of at most 4 MiB as JSON; `problems` and `libYearsWithStatus` of at most 4 MiB each as JSON (initial). The limit of `problems` is a check of the stored value only: the notes of the dashboard read the problems with the limits of the dashboard. (Design decision, ADR-037.)
 - The ingest converts at most 100000 (initial) list elements of the report entry for the dashboard and the pull requests. These are the elements of `branches` and of their `upgrades`, the members of `packageFiles`, their package files, the `deps` of the package files and the `updates` of the deps if the report has a base branch, and the `problems` with their `warnings` and `files`, in all. The ingest reads the fields of step 5 of all elements of `branches` first, and then their `upgrades`. Thus the `upgrades`, which only the dashboard uses, do not take the elements that step 5 needs. Above this number, the ingest ignores the other elements, writes a warning and stores the dashboard as NULL. It still reads all package files for `repo.package_files`. If `branches` alone has more elements than this number, step 5 has no rows for the other branches. It then does not change the `ignored` flag of a pull request, because it does not know the results of the other branches, and it writes a warning. If the report has no base branch, the dashboard has no deps ("Dashboard model"). Thus the ingest does not convert the `deps` and the `updates`, and they do not count against this number. This number does not change with `limits.uploads.reportMaxBytes`. (Design decision, ADR-037.)
 - A value that the ingest stores as it is (`problems`, `libYearsWithStatus`) fails its check when an object in it has a key twice, when a key or a string in it holds U+0000, or when a number in it is outside PostgreSQL `numeric`: more than 131072 digits before the decimal point, or more than 16383 digits after it (the digits after the point minus the exponent). A pull request title with U+0000 fails its check. A dashboard with U+0000 in a string is stored as NULL. In `artifact_errors`, U+0000 becomes U+FFFD, and a line whose branch holds U+0000 is dropped. (Design decision, ADR-037.)
-- Steps 8 and 9 come in M5. Until then, the ingest writes no package index rows and no `event_outbox` rows.
+- Step 8 writes the package index only with the conditions and the rules of Section 7.7. Step 9 writes the `event_outbox` rows of the ingest (`pr.created` and `pr.merged`, Section 7.9) only if a sink takes typed events.
 
 ### Job result (I-08)
 
@@ -1413,19 +1415,34 @@ The ingest runs this query in step 7, and the finalize runs it after the update 
 - A hostile job can write false data for its own repository only, because ingest uses only the entry of the job repository.
 - The model does not mark a branch whose remediation is not possible ("Dashboard model").
 
-Sources: renovate/lib/instrumentation/types.ts:L49-L99; renovate/lib/instrumentation/reporting.ts:L32-L178; renovate/lib/util/cache/repository/types.ts:L10-L134; renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate/lib/util/compress.ts:L8-L32; renovate/lib/modules/platform/github/pr.ts:L137-L149; renovate/lib/modules/platform/github/common.ts:L13-L53; renovate/lib/workers/repository/dependency-dashboard.ts:L509-L637; renovate/lib/workers/repository/common.ts:L25-L70; renovate/lib/workers/repository/package-files.ts:L14-L25; renovate/lib/workers/repository/process/index.ts:L276-L291; renovate/lib/workers/repository/finalize/repository-statistics.ts:L87-L150; renovate/lib/workers/repository/result.ts:L20-L43; renovate/lib/workers/repository/index.ts:L229-L239; renovate/lib/workers/repository/init/merge.ts:L89-L116, L156, L181-L184, L678; renovate/lib/util/stats.ts:L489-L558; renovate/lib/util/sanitize.ts:L30-L45; renovate/lib/logger/bunyan.ts:L37-L42; OA:L32-L33, OA:L3184-L3199, OA:L3219-L3248, OA:L3359-L3531; r1 EE-148 to EE-155, EE-161, U-28, U-29, U-48, U-49; r3 §5.11; ADR-013, ADR-022, ADR-037; reconcile.md (ingest columns, redaction); Section 4.5, Section 4.11, Section 6.7, Section 6.10; https://www.postgresql.org/docs/18/explicit-locking.html (accessed 2026-12-05); P3 §7.3; P1 §7.3; P2 §7.6; requirements FR-RPT-001 to FR-RPT-008, FR-RPT-012, FR-HOOK-007.
+Sources: renovate/lib/instrumentation/types.ts:L49-L99; renovate/lib/instrumentation/reporting.ts:L32-L178; renovate/lib/util/cache/repository/types.ts:L10-L134; renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate/lib/util/compress.ts:L8-L32; renovate/lib/modules/platform/github/pr.ts:L137-L149; renovate/lib/modules/platform/github/common.ts:L13-L53; renovate/lib/workers/repository/dependency-dashboard.ts:L509-L637; renovate/lib/workers/repository/common.ts:L25-L70; renovate/lib/workers/repository/package-files.ts:L14-L25; renovate/lib/workers/repository/process/index.ts:L276-L291; renovate/lib/workers/repository/finalize/repository-statistics.ts:L87-L150; renovate/lib/workers/repository/result.ts:L20-L43; renovate/lib/workers/repository/index.ts:L229-L239; renovate/lib/workers/repository/init/merge.ts:L89-L116, L156, L181-L184, L678; renovate/lib/util/stats.ts:L489-L558; renovate/lib/util/sanitize.ts:L30-L45; renovate/lib/logger/bunyan.ts:L37-L42; OA:L32-L33, OA:L3184-L3199, OA:L3219-L3248, OA:L3359-L3531; r1 EE-148 to EE-155, EE-161, U-28, U-29, U-48, U-49; r3 §5.11; ADR-013, ADR-022, ADR-037; ADR-039; reconcile.md (ingest columns, redaction); Section 4.5, Section 4.11, Section 6.7, Section 6.10; https://www.postgresql.org/docs/18/explicit-locking.html (accessed 2026-12-05); P3 §7.3; P1 §7.3; P2 §7.6; requirements FR-RPT-001 to FR-RPT-008, FR-RPT-012, FR-HOOK-007.
 
 ## 7.7 Package index and GraphQL Package API
 
 ### Index writes (EE-156, U-30)
 
-The ingest task writes the package index after each successful job. These conditions must all be true:
+The ingest task writes the package index after each successful job (step 8 of Section 7.6). These conditions must all be true:
 
-- The Reporting switch and the Packages switch are on (PKG:L49-L52).
+- The Reporting switch and the Packages switch are on (PKG:L49-L52): `api.enableReporting` and `api.betaPackagesEnabled` are both `true`. `api.enabled` is not a condition. (Design decision, ADR-039.)
 - `exit_code_reported` is 0, and `cli_result` is `done`, `automerged` or `onboarding`. These are the results of a run without an error (`renovate/lib/workers/repository/result.ts:L54-L61`).
 - The pool of the job has `packageIndex: true` (`pools[].packageIndex`, default `true`, [Section 9.2](09-configuration.md)). This pool switch replaces the Worker variable `MEND_RNV_WORKER_PACKAGE_INDEX_DISABLED` (CO:L531).
 
-Each write replaces all `package_usage` and `package_update_target` rows of the repository in one transaction (U-30). App Sync deletes the rows when it removes the repository ([Section 3.6](03-data-model.md)). Plumbline does not backfill earlier scans, as EE (PKG:L49-L52). The queries include only enabled repositories in enabled organizations (PKG:L57-L58). This filter applies at query time. Thus a disabled repository keeps its rows until App Sync removes the repository.
+Each write replaces all `package_usage` and `package_update_target` rows of the repository in one transaction (U-30). App Sync deletes the rows after it removes the repository, in batches of 1000 usages in separate fenced transactions; each App Sync run also deletes the rows of repositories that are already removed ([Section 3.6](03-data-model.md), ADR-039). Plumbline does not backfill earlier scans, as EE (PKG:L49-L52). The queries include only enabled repositories in enabled organizations (PKG:L57-L58). This filter applies at query time. Thus a disabled repository keeps its rows until App Sync removes the repository.
+
+These rules complete the write (design decision, ADR-039):
+
+- A false condition writes nothing, and the rows of the last indexed scan stay, as EE. A job pool that is not in the configuration also writes nothing, with a warning in the log of the ingest.
+- A dry-run attempt writes the index. Section 7.6 limits a dry-run attempt only for step 5 and the `vulnerable_at` clear.
+- Step 8 has the gate of steps 5 to 7 ("Ingest steps", Section 7.6): only the newest attempt writes, and only if no newer report of another job exists. Thus a late ingest never replaces the index of a newer job.
+- The writer locks the `repo` row (`FOR NO KEY UPDATE`, the ingest repository lock) and writes only if `repo.state` is `installed`. The lock serializes the write with the removal of App Sync. A disabled repository that is installed gets its rows.
+- Without a base branch (no valid cache scan key and no valid report `defaultBranch`), the writer writes nothing and logs a warning. The existing rows stay.
+- A value that fails its check never stops the transaction (the column rule of Section 7.6). A required field that fails its check (`datasource`, `manager`, `packageName`, `packageFilePath`, `baseBranch`) skips the dependency with a warning. A nullable field that fails its check (`depName`, `currentValue`, `currentDigest`, `lockedVersion`, `sourceUrl`, `deprecationMessage`, `skipReason`, `replacement.newName`) is stored as `NULL` with a warning, and the usage stays. `deprecated` comes from the reported message also when the stored message is `NULL`. An update whose `branchName` fails the branch check of Section 7.6 skips only that update target.
+- The checks of a value are: valid UTF-8 without U+0000, not empty for a required field, no control character in `datasource`, `packageName` and `registryUrl`, and the size caps: `datasource` 64 bytes, `manager` 100 bytes, `packageName` and `registryUrl` 300 bytes each, each other value 4096 bytes.
+- The caps of the triple keep each `searchPackages` cursor below the 1024 bytes of Section 7.2: the largest cursor of the caps is 975 bytes. The writer also encodes the `searchPackages` cursor of each triple with the encoder of the API, and skips with a warning a dependency whose cursor is above 1024 bytes (for example after the JSON escapes of `"`, `\`, U+2028 and U+2029).
+- A repository has at most 100000 usages, and a usage at most 1000 update targets. Above a cap, the writer indexes the first entries and logs a warning. It writes with batched `INSERT ... RETURNING id`, because `package_update_target` needs the identity IDs of the usages.
+- `registryUrl` without user and password: the writer parses the value with the URL parser of Go. A value that does not parse becomes `__unknown__`. A value without user information and without `@` in its authority (for a value without a scheme: the text after any leading `/` and `\` up to the first `/`, `\`, `?` or `#`; Renovate prefixes such a value with `https://`) is stored byte for byte. If the parser finds user information, the writer removes exactly that text and its `@` from the raw value, and does not build the value again. If an `@` is still in the authority, or in the opaque part (`user:pass@ghcr.io` without a scheme), the value becomes `__unknown__`. A value without a host for the Go parser becomes `__unknown__` if the first segment after its scheme (if any) and after any leading `/` and `\`, up to the first `/`, `\`, `?` or `#`, holds an `@`: WHATWG URL reads that segment as the authority. An `@` in the path, as in an npm scope, stays.
+- An update of the type `replacement` without a `newName`, or with a `newName` that fails its check, is stored as `replacement_name = ''`. The CLI never reports an empty `newName`. The filter `replacementAvailable` thus matches it, and the read gives `replacement` with `newName` `null` ([Section 3.2](03-data-model.md)).
+- A report without `packageFiles` (absent, `null`, or above the limit of the ingest) writes nothing, and the rows stay. A `packageFiles` value that is not a JSON object also writes nothing, with a warning. An empty object deletes the rows of the repository. A `packageName` that is an empty string counts as absent, so the index takes `depName`. A `depType` that fails its check is stored as an empty string with a warning. A base branch that fails the branch check of Section 7.6 counts as no base branch. The writer logs at most 100 warnings for each write, then one line with the number of the other warnings.
 
 The index rows come from the report `packageFiles` of the base branch of Section 7.6. Each dependency gives one `Usage`:
 
@@ -1441,7 +1458,7 @@ The index rows come from the report `packageFiles` of the base branch of Section
 | `depName`, `currentValue`, `currentDigest`, `lockedVersion`, `sourceUrl`, `datasource`, `skipReason`, `deprecationMessage` | Same names | `datasource` is non-null. The index skips a dependency without it. |
 | `abandoned` | `isAbandoned` | `null` if absent |
 | `deprecated` | `deprecationMessage` | `true` if not empty, else `null` (GQL:L166-L169) |
-| `replacement.newName` | `newName` of an update with `updateType` `replacement` | `replacement` is `null` without such an update |
+| `replacement.newName` | `newName` of an update with `updateType` `replacement` | `replacement` is `null` without such an update. With such an update, `replacement` is not `null`, and `newName` is `null` if the update has no valid `newName`. |
 | `indexedAt` | — | Time of the index write, RFC 3339 UTC |
 | `updateTargets` | `updates[]` | One `UpdateTarget` for each update with a `branchName` |
 
@@ -1493,8 +1510,8 @@ SELECT u.*, r.full_name
   JOIN repo r ON r.id = u.repo_id
   JOIN org  o ON o.id = r.org_id
  WHERE r.enabled AND r.removed_at IS NULL AND o.enabled
-   AND ($1::text  IS NULL OR o.id = $1)                    -- organization endpoint
-   AND ($2::text  IS NULL OR r.id = $2)                    -- repository endpoint
+   AND ($1::bigint IS NULL OR o.id = $1)                   -- organization endpoint
+   AND ($2::bigint IS NULL OR r.id = $2)                   -- repository endpoint
    AND ($3::text  IS NULL OR u.datasource = $3)            -- exact
    AND ($4::text  IS NULL OR u.package_name = $4)          -- exact, case-sensitive
    AND ($5::text  IS NULL OR lower(u.package_name) LIKE '%' || lower($5) || '%' ESCAPE '\')
@@ -1505,7 +1522,7 @@ SELECT u.*, r.full_name
    AND ($10::bool IS NULL OR u.abandoned = $10)
    AND ($11::bool IS NULL OR ($11 AND u.deprecated))       -- false matches nothing
    AND ($12::bool IS NULL OR ($12 AND u.replacement_name IS NOT NULL))
-   AND ($13::text IS NULL OR (r.full_name, u.id) > ($13, $14))
+   AND ($13::text IS NULL OR (r.full_name, u.id) > ($13, $14::bigint))
  ORDER BY r.full_name, u.id
  LIMIT $15 + 1;
 ```
@@ -1523,11 +1540,15 @@ SELECT u.*, r.full_name
 
 `searchPackages` returns the distinct triples (`datasource`, `package_name`, `registry_url`) of the usages that match. The order and the keyset are that triple.
 
+The first cast of a parameter fixes its type for the statement. Thus `$1`, `$2` and `$14` have the cast `::bigint` (the IDs and the keyset ID), as the keyset query of `getOrgs` has `$3::bigint` ("Pagination", Section 7.2). A test prepares this statement on PostgreSQL. (Design decision, ADR-039.)
+
+The filter of the searches shows the last indexed data of each installed repository (`r.removed_at IS NULL` is the same as `r.state = 'installed'`). Each path that enqueues jobs from the index (the package job trigger, the task `package-fanout` and the scan of [Section 4.11](04-discovery-scheduling.md)) also excludes a suspended organization (`o.suspended`) and a removed organization (`o.removed_at IS NOT NULL`), because the dispatcher and purge drop the jobs of these organizations. (Design decision, ADR-039.)
+
 ### Pagination (EE-163)
 
-- `first` is from 1 to 10000. A larger value becomes 10000 (GQL:L31-L32). A value below 1 gives a GraphQL error with `extensions.code` `BAD_USER_INPUT`.
+- `first` is from 1 to 10000. A larger value becomes 10000 (GQL:L31-L32). A value below 1 gives a GraphQL error with `extensions.code` `BAD_USER_INPUT`. An explicit `first: null` counts as 50. (Design decision, ADR-039.)
 - `after` is an opaque cursor with the format of Section 7.2. Its `op` is the root field. Its `f` is the hash of the filters and of the scope.
-- A cursor with other filters gives a GraphQL error with `extensions.code` `INVALID_CURSOR` and `data` `null` for that field. The HTTP status is `200`, because the operation ran.
+- A cursor with other filters, or a cursor that does not decode, gives a GraphQL error with `extensions.code` `INVALID_CURSOR`. The root fields are non-null, so the null of the field goes up to the root: `data` is `null`. The HTTP status is `200`, because the operation ran. (Design decision, ADR-039.)
 - `pageInfo.hasNextPage` is `true` if row `first + 1` exists. `endCursor` is the cursor of the last node, or `null` for an empty page.
 - Pages read live data, not a snapshot (GQL:L110-L118; OA:L2063-L2066).
 
@@ -1535,36 +1556,66 @@ SELECT u.*, r.full_name
 
 | Rule | Value |
 | --- | --- |
-| Method | `POST` only. Another method gets `405` with `ErrorResponse`. |
-| Request | `GraphqlRequest`: `query` (necessary), `variables`, `operationName`, `extensions` (OA:L2216-L2242) |
+| Method | `POST` only. Another method gets `405` with `ErrorResponse` without `plumblineCode`, and the header `Allow: POST`. The method check comes before the API switch check: a `GET` to an endpoint whose switch is off gets `405`, not `api-disabled`. (Design decision, ADR-039.) |
+| Request | `GraphqlRequest`: `query` (necessary), `variables`, `operationName`, `extensions` (OA:L2216-L2242). `variables` and `operationName` can be `null`. `extensions` is an object or `null`, and Plumbline ignores it. The request `Content-Type` is not checked. |
 | Operation types | `query` only. A `mutation` or a `subscription` gets `400`. |
-| Response media type | `application/graphql-response+json` if the `Accept` header names it; else `application/json` (OA:L2119-L2141) |
+| Response media type | `application/graphql-response+json; charset=utf-8` if the `Accept` header names `application/graphql-response+json`; else `application/json; charset=utf-8` (OA:L2119-L2141) |
 | `200` | The operation ran. The body can have `data`, `errors` or both. |
-| `400` | No operation ran: a parse error, a validation error, an unknown operation name or bad variables. With `application/json`, the `ee` mode returns `200` for parse and validation errors (Section 7.2). |
+| `400` | No operation ran. The body is a `GraphqlResponse` without `data`, in both modes. The cases are in the table "Request errors" below. |
 | `401`, `403` | As in Section 7.2, with `ErrorResponse`, not `GraphqlResponse` |
+| `500` | `ErrorResponse` with `plumblineCode: internal`: a fault before the operation starts (the scope lookup, the database connection, the time limit). (Design decision, ADR-039.) |
 | Introspection | On, as in EE (PKG:L60-L106) |
-| Depth limit | `api.graphql.maxDepth`, 10 levels (initial). A deeper query gets `400` with `extensions.code` `QUERY_TOO_DEEP`. |
-| Complexity limit | `api.graphql.maxCost`, 10000 (initial). The `gqlgen` extension `FixedComplexityLimit` applies it (`99designs/gqlgen` `graphql/handler/extension/complexity.go:L41-L49`, accessed 2026-11-28). The default `gqlgen` cost of a field is 1 plus the cost of its children (`complexity/complexity.go:L132-L139`, accessed 2026-11-28). Plumbline adds a complexity function for `searchPackages` and `searchUsages` that multiplies the cost of the children by `first`. (Design decision.) A query above the limit gets `400` with `extensions.code` `COMPLEXITY_LIMIT_EXCEEDED`, the code of the extension (`complexity.go:L14`, `:L77-L84`). |
-| Time limit | 10 s for each request (initial) |
+| Depth limit | `api.graphql.maxDepth`, 10 levels (initial). A deeper query gets `400` with `extensions.code` `QUERY_TOO_DEEP`. The fields of the subtree of `__schema` and `__type` count against a fixed limit of 16 levels instead, because the standard introspection query of the GraphQL tools nests 13 to 15 levels. A root field is level 1. Fragment spreads and inline fragments add no level. The check runs before the validation of the document. (Design decision, ADR-039.) |
+| Parser limit | A query document with more than 10000 tokens, or with selection sets, list and object values and list types nested deeper than 1000 levels in total (the gqlparser limit, parser.MaxNestingDepth), gets the parse error (`GRAPHQL_PARSE_FAILED`). (Design decision, ADR-039.) After the depth limit and before the validation, a document with more than 500 selections gets `400` with `extensions.code` `GRAPHQL_VALIDATION_FAILED`, in both modes. The selections are the fields and the fragment spreads of all operations and fragment definitions of the document, counted as written: a spread counts once and is not expanded, and an inline fragment does not count (its fields count). The validation compares same-named sibling fields, and the fragment spreads of one selection set, in pairs; this limit bounds that work. A response holds at most 100 errors: the first 100. (Design decision, ADR-039.) |
+| Complexity limit | `api.graphql.maxCost`, 10000 (initial), in `gqlgen` complexity units. The `gqlgen` extension `FixedComplexityLimit` applies it (`99designs/gqlgen` `graphql/handler/extension/complexity.go:L41-L49`, accessed 2026-11-28). The default `gqlgen` cost of a field is 1 plus the cost of its children (`complexity/complexity.go:L132-L139`, accessed 2026-11-28). Plumbline adds a complexity function for `searchPackages` and `searchUsages` that multiplies the cost of the children by `first`: cost = 1 + (cost of the children) × min(max(`first`, 1), 10000), where `first` is 50 (the SDL default) if the argument is absent. (Design decision, ADR-039.) A query above the limit gets `400` with `extensions.code` `COMPLEXITY_LIMIT_EXCEEDED`, the code of the extension (`complexity.go:L14`, `:L77-L84`). The engine computes this cost before the executor with the same rule, but it computes the cost of each named fragment once, because the cost of a fragment does not depend on the place of its spread. Thus a document whose fragments each spread the next one twice gets `400` at once, and the `gqlgen` walker, which expands each spread again, runs only for documents of at most `maxCost` expanded fields. The product of the complexity function and each sum stop at the largest integer, so a cost cannot wrap around. The metric result is `rejected-cost`. (Design decision, ADR-039.) |
+| Time limit | 10 s for each request (initial), from the start of the handler. Before the operation starts, the expiry gives `500` `internal`. During the operation, it gives `200` with a GraphQL error with `extensions.code` `INTERNAL_SERVER_ERROR` and the message `time limit`, and `null` for the fields that did not finish. The context of the request cancels the database statement. (Design decision, ADR-039.) |
 
 EE documents no depth or complexity limit (EE-164). The limits are a design decision. The `gqlgen` handler extensions are `apq.go`, `complexity.go` and `introspection.go`; none of them limits the depth (`gh api repos/99designs/gqlgen/contents/graphql/handler/extension`, accessed 2026-11-28). Plumbline checks the depth on the parsed document before the run.
 
 The `gqlgen` POST transport answers `422` for a parse or validation error with `application/json`, and `400` with `application/graphql-response+json` (`graphql/handler/transport/http_get.go:L112-L129`, accessed 2026-11-28). Neither matches the status rules of this table. Thus Plumbline sets the HTTP status itself, from the error kind, before it writes the response. (Design decision.)
 
-`errors[].extensions.code` takes these values: `GRAPHQL_PARSE_FAILED` and `GRAPHQL_VALIDATION_FAILED` (the `gqlgen` codes, `graphql/errcode/codes.go:L7-L10`), `BAD_USER_INPUT`, `INVALID_CURSOR`, `QUERY_TOO_DEEP`, `COMPLEXITY_LIMIT_EXCEEDED`, `INTERNAL_SERVER_ERROR`. `GraphqlError.extensions` allows them (OA:L2263-L2295). `GraphqlResponse` itself gets no extension field.
+`errors[].extensions.code` takes these values: `GRAPHQL_PARSE_FAILED` and `GRAPHQL_VALIDATION_FAILED` (the `gqlgen` codes, `graphql/errcode/codes.go:L7-L10`), `BAD_REQUEST`, `BAD_USER_INPUT`, `INVALID_CURSOR`, `QUERY_TOO_DEEP`, `COMPLEXITY_LIMIT_EXCEEDED`, `INTERNAL_SERVER_ERROR`. `GraphqlError.extensions` allows them (OA:L2263-L2295). `GraphqlResponse` itself gets no extension field. `BAD_REQUEST` is for a request that Plumbline cannot read; `BAD_USER_INPUT` stays for the value of an argument (for example `first` below 1). (Design decision, ADR-039.)
+
+Request errors. These cases get `400` with a `GraphqlResponse` without `data` (design decision, ADR-039):
+
+| Case | `extensions.code` | `ee` mode with `application/json` |
+| --- | --- | --- |
+| A body that is not a JSON object, an unknown member, a `query` that is missing or not a string, `variables` that is not an object or `null`, `operationName` that is not a string or `null`, `extensions` that is not an object or `null` | `BAD_REQUEST` | `400` |
+| A bad `org` path (rule 4) or `orgRepo` path (rule 5) of Section 7.2 on the three GraphQL operations | `BAD_REQUEST` | `400` |
+| A parse error | `GRAPHQL_PARSE_FAILED` | `200` with `errors` and no `data` |
+| A failed rule of the validation of the document | `GRAPHQL_VALIDATION_FAILED` | `200` with `errors` and no `data` |
+| A `mutation` or `subscription`, an unknown `operationName`, a variable that does not coerce | `GRAPHQL_VALIDATION_FAILED` or `BAD_USER_INPUT` | `400` |
+| Above the depth limit | `QUERY_TOO_DEEP` | `400` |
+| Above the complexity limit | `COMPLEXITY_LIMIT_EXCEEDED` | `400` |
+
+With `application/graphql-response+json`, each case gets `400` in both modes. A body above the limit of Section 7.1 keeps the `ErrorResponse` with `plumblineCode: body-too-large`, which Section 7.11 allows. OA documents only `GraphqlResponse` for the `400` of these operations ("Invalid GraphQL request parameters"), so the `BAD_REQUEST` answer to a bad path adds no difference from OA.
+
+Faults. Plumbline resolves the scope and gets a database connection before the operation starts. A fault there gets `500` with `ErrorResponse` `internal`. A fault during the operation gets `200` with a GraphQL error with `extensions.code` `INTERNAL_SERVER_ERROR` and `null` data for the fields of the fault. (Design decision, ADR-039.)
+
+A repository that is not installed, removed or disabled on `repoPackagesGraphql` follows rule 5 of Section 7.2: a caller whose grant covers each name gets `200` with empty lists, and a caller with only RBAC grants gets `403`. The filter of the queries gives the empty lists. (Design decision, ADR-039.)
+
+The unit of `api.graphql.maxCost` is the `gqlgen` complexity unit, not a count of nodes. With the initial limit of 10000, a query that selects all fields of `Usage` with `updateTargets` gets a `first` of about 300 at most. The owner can raise `api.graphql.maxCost` ([Section 9.2](09-configuration.md)). The text of FR-PKG-006 ("10000 nodes") stays; the owner accepts FR-PKG-006 on this unit in the record of M5 (Section 13.4.7). (Design decision, ADR-039.)
 
 ### Package job trigger (EE-118, EE-137, EE-165, U-31)
 
 `POST .../packages/{datasource}/{packageName}/jobs` applies these steps:
 
 1. Decode `datasource` and `packageName` one time. An empty value gets `400`.
-2. Count the distinct repositories with a usage that matches `datasource`, `packageName` and the optional query filters `registryUrl`, `currentValue`, `currentDigest` and `lockedVersion`. The scope is all organizations (EE-118) or one organization (EE-137). Only enabled repositories in enabled organizations count.
+2. Count the distinct repositories with a usage that matches `datasource`, `packageName` and the optional query filters `registryUrl`, `currentValue`, `currentDigest` and `lockedVersion`. The scope is all organizations (EE-118) or one organization (EE-137). Only enabled repositories in enabled organizations count; a suspended or removed organization does not count ("Filter semantics").
 3. If the count is not 0, insert one task `package-fanout` (executor `api`) with the list of repository IDs.
 4. Return `202` with `{"matchedRepositories": <count>}` (OA:L2110-L2118). The body has no other field.
 
 The task enqueues each repository with reason `package-api-request`, priority 25 and the normal queue routing (ADR-021, U-31). Each job uses the configuration of its repository. A job does not guarantee an update (OA:L265-L267; PKG:L420-L425). The dispatcher caps of [Section 4.9](04-discovery-scheduling.md) limit the load of a large fan-out.
 
-Sources: GQL:L1-L232; RGQL:L1-L184; PKG:L12-L120, PKG:L378-L425; OA:L229-L288, OA:L978-L1081, OA:L1705-L1789, OA:L2060-L2141, OA:L2205-L2295; CO:L213, CO:L531; renovate/lib/modules/manager/types.ts:L170-L334; https://github.com/99designs/gqlgen/blob/master/graphql/handler/extension/complexity.go, https://github.com/99designs/gqlgen/blob/master/complexity/complexity.go, https://github.com/99designs/gqlgen/blob/master/graphql/handler/transport/http_get.go, https://github.com/99designs/gqlgen/blob/master/graphql/errcode/codes.go (master at 4c4858a47825, accessed 2026-11-28); r1 EE-117, EE-118, EE-135 to EE-137, EE-156 to EE-166, U-30, U-31; ADR-002, ADR-011, ADR-021, ADR-028; P2 §7.7.1, §7.7.2; P1 §7.4; P3 §7.4; requirements FR-PKG-001 to FR-PKG-008.
+These rules complete the trigger (design decision, ADR-039):
+
+- Query filters: a value that is not UTF-8 text, a value with U+0000, or a parameter that is in the query more than one time gets `400` with `plumblineCode: invalid-parameter`. An empty value is an exact filter on the empty string, not an absent filter. Plumbline sets no length limit beyond the URL limits of the server. Unknown parameters are ignored, as on the other EE operations.
+- The task row: `payload` is `{"repoIds": [...], "requestedBy": "<actor>"}`, and the column `repositories` stays empty ([Section 4.10](04-discovery-scheduling.md)). A fan-out to 10000 repositories would otherwise put about 400 KB of names into one row of `getTaskQueue`. The system path inserts a task of the type `internal` with `org_id` `NULL`; the organization path inserts a task of the type `external` with the `org_id` of the organization. The reason is `api-request`, and the `dedup_key` is `package-fanout:<Plumbline-Request-Id>`.
+- Audit: `enqueueSystemPackageJobs` writes `package-jobs.enqueue` with the result `ok` in the transaction of the task insert, also for 0 matches (`details` `{"repositories": 0}`). It writes `denied` for a `403`, with the decoded target, or `NULL` for a path that does not decode. The System scope action of the Packages screen writes the same row through the service layer ([Section 8.3](08-auth-rbac-ui.md), [Section 8.6](08-auth-rbac-ui.md)). The organization trigger (REST or UI) writes no row.
+- The handler of the task works in batches of 500 repositories, one transaction for each batch. It checks each repository again with the enqueue rule of [Section 4.7.2](04-discovery-scheduling.md) and skips a repository that is removed, disabled, not installed or in a suspended organization, without an error. The priority comes from the rules of [Section 4.6](04-discovery-scheduling.md): 25 plus the offset of the repository rule, at least 0, with the override of `limits.jobPriorities`. `not_before` is now, and `requested_by` is the `requestedBy` of the payload. The queue layer writes `job.queued` (Section 7.9). Each upsert counts in `plumbline_jobs_enqueued_total{role="api",reason="package-api-request",result}` with the result `inserted`, `updated` or `unchanged` ([Section 10.4](10-operations.md)).
+- Checkpoint: each batch transaction also runs `UPDATE plumbline.task SET payload = jsonb_set(payload, '{done}', to_jsonb($n)) WHERE id = $1 AND claimed_by = $2 AND state = 'running'`, and rolls the batch back unless exactly one row changed. A retry, or a worker that claims the task after an expired lease, starts at `payload.done`. Thus a repository of a finished batch never gets a second `package-api-request` job, also if its first job is already claimed.
+
+Sources: GQL:L1-L232; RGQL:L1-L184; PKG:L12-L120, PKG:L378-L425; OA:L229-L288, OA:L978-L1081, OA:L1705-L1789, OA:L2060-L2141, OA:L2205-L2295; CO:L213, CO:L531; renovate/lib/modules/manager/types.ts:L170-L334; https://github.com/99designs/gqlgen/blob/master/graphql/handler/extension/complexity.go, https://github.com/99designs/gqlgen/blob/master/complexity/complexity.go, https://github.com/99designs/gqlgen/blob/master/graphql/handler/transport/http_get.go, https://github.com/99designs/gqlgen/blob/master/graphql/errcode/codes.go (master at 4c4858a47825, accessed 2026-11-28); https://github.com/vektah/gqlparser/blob/v2.5.64/validator/rules/overlapping_fields_can_be_merged.go, https://url.spec.whatwg.org/#authority-state (accessed 2026-12-25); r1 EE-117, EE-118, EE-135 to EE-137, EE-156 to EE-166, U-30, U-31; ADR-002, ADR-011, ADR-021, ADR-028; ADR-039; P2 §7.7.1, §7.7.2; P1 §7.4; P3 §7.4; requirements FR-PKG-001 to FR-PKG-008.
 
 ## 7.8 Merge Confidence pass-through (class B)
 
@@ -1643,7 +1694,7 @@ The placeholder token `plumbline-mc-placeholder` (`depot.mergeConfidence.placeho
 
 The CLI cache of Merge Confidence results goes to `depot-kv` under the tenant prefix ([Section 6.4](06-depot.md)). The key has the hash of the placeholder token. Thus the jobs of one trust domain share a result for 60 minutes. This is the normal CLI behavior with a shared package cache (`index.ts:L180-L214`). (Inference.)
 
-If `depot-http` itself is not reachable, the CLI gets a connection error. `ECONNREFUSED` is not in the list of stop errors. Thus the CLI logs a warning and uses `neutral` (`index.ts:L284-L300`). A connection timeout (`ETIMEDOUT`) stops the run instead. Not verified: which of the two errors a job gets when the Service of `depot-http` has no ready endpoint. Test: stop both replicas. Then run one job with Merge Confidence on.
+If `depot-http` itself is not reachable, the CLI gets a connection error. `ECONNREFUSED` is not in the list of stop errors. Thus the CLI logs a warning and uses `neutral` (`index.ts:L284-L300`). A connection timeout (`ETIMEDOUT`) stops the run instead. Not verified: which of the two errors a job gets when the Service of `depot-http` has no ready endpoint. Test: remove the ready endpoints of the Service `depot-http`; the replicas and the headless Service stay, so the gate of Section 6.7 stays open (FR-DEPOT-012). Then run one job with Merge Confidence on (ET-14).
 
 ### EE rows
 
@@ -1661,7 +1712,7 @@ Sources: renovate/lib/util/merge-confidence/index.ts:L24-L301; renovate/lib/util
 
 ## 7.9 Events
 
-No event writer runs before M5. Before M5, the operations of Section 7.3 and the ingest write no outbox row, also for `queue.changed`. A setting of `events.sinks` before M5 gives a load warning ([Section 9.8](09-configuration.md)). (Design decision, ADR-037.)
+This section specifies the two event streams, the writers of the outbox, the publisher and the sinks `log`, `http` and `kafka`.
 
 ### Streams
 
@@ -1676,7 +1727,7 @@ Plumbline has two event streams (ADR-015):
 
 The controller removes the exact bytes of the job credentials from each chunk before it stores the chunk (ADR-023). Thus the raw stream carries the lines of the stored stdout log. The publisher adds one field to each raw line: `org`, the organization name, as EE has it (ADR-033). If a line has the field `org` already, the publisher replaces its value. The stored stdout log does not get the field. A record header also carries the organization (see "Kafka sink"). (Inference: the field `org` of the EE example comes from EE, not from the CLI.)
 
-Job VMs never reach a sink (EE-194 note, FR-EVT-008).
+Job VMs never reach a sink (EE-194 note, FR-EVT-008). Plumbline reads FR-EVT-008 in this way: a job Pod holds no sink credential (no HMAC key, no SASL password, no TLS client key) and has no network path to a sink in the cluster or in a private address range. A public sink on TCP port 443 is reachable at the network level through the `public443` egress of the jobs ([Section 5.7](05-execution.md)), but a job cannot sign a batch (HMAC) or authenticate (SASL or mTLS). [Section 11.7](11-security.md) lists this residual risk. DT-06 and ST-10 prove that the sinks in the cluster are not reachable. The owner confirms this reading in the record of M5 (Section 13.4.7). (Design decision, ADR-039.)
 
 ### Writers of the outbox
 
@@ -1684,17 +1735,23 @@ The role that writes a state change also writes the `event_outbox` row in the sa
 
 | Type | Writer | Trigger |
 | --- | --- | --- |
-| `job.queued` | The role that runs the enqueue upsert: `plumbline-api` (API, inbox mapping, package fan-out) or `plumbline-controller` (schedulers, start-up) | Upsert result `inserted` or `updated` |
+| `job.queued` | The role that runs the enqueue upsert: `plumbline-api` (API, inbox mapping, package fan-out, remediate scan) or `plumbline-controller` (schedulers, start-up) | Upsert result `inserted` or `updated`. A retry of a job and the release of a claim write no `job.queued`: `job.started` of the next attempt and `job.finished` cover them. (Design decision, ADR-039.) |
 | `job.started` | `plumbline-controller` | Job state changes to `running` |
-| `job.finished` | `plumbline-controller` | History row written ([Section 5.9](05-execution.md)) |
-| `repo.status_changed` | `plumbline-controller` | Repository status changes at finalization |
-| `pr.created` | `plumbline-api` (ingest or inbox mapping) | First insert of a `pull_request` row |
-| `pr.merged` | `plumbline-api` (ingest or inbox mapping) | Row state changes to `merged` |
-| `queue.changed` | `plumbline-api` | A worker queue operation of Section 7.3.3 succeeds |
-| `org.installed` | The role that writes the organization row ([Section 4.2](04-discovery-scheduling.md)) | New installation |
-| `org.uninstalled` | The role that writes the organization row | Installation removed |
+| `job.finished` | The role that writes the `job_history` row: `plumbline-controller` (finalize, [Section 5.9](05-execution.md)), `plumbline-api` (cancel of a pending job, purge) or the role of App Sync (a pending job of a removed repository) | History row written. For a job that never ran, `durationMs` is `null`. (Design decision, ADR-039.) |
+| `repo.status_changed` | `plumbline-controller` | Repository status changes at finalization. `data.from` and `data.to` are EE values (`new` becomes `unknown`, `kernel-out-of-memory` becomes `resource-limit`). The event is written only when the two differ. (Design decision, ADR-039.) |
+| `pr.created` | `plumbline-api` (ingest or inbox mapping) | First insert of a `pull_request` row. A first insert in the state `merged` writes `pr.created` and `pr.merged`. (Design decision, ADR-039.) |
+| `pr.merged` | `plumbline-api` (ingest or inbox mapping) | Row state changes to `merged`, also on a first insert in the state `merged` |
+| `queue.changed` | `plumbline-api` | A worker queue operation of Section 7.3.3 changes a row. The REST operations and the Queues screen of the Web UI call the same service function, which writes the row ([Section 8.6](08-auth-rbac-ui.md)). A call that changes no row writes no event; its audit row stays. The reconcile of [Section 9.6](09-configuration.md) writes no event. (Design decision, ADR-039.) |
+| `org.installed` | The role that writes the organization row ([Section 4.2](04-discovery-scheduling.md)) | A new organization row, or an update that clears `removed_at` or sets a new `installation_id` (a new installation). A suspend or an unsuspend writes no event. `data.repositorySelection` is `null` when the column is `NULL`. (Design decision, ADR-039.) |
+| `org.uninstalled` | The role that writes the organization row | The removal of the installation changes the row. A suspend or an unsuspend writes no event, because no type exists for it. (Design decision, ADR-039.) |
 
 For the raw stream, the controller sets `job_log_chunk.raw_pending` to `true` when it stores a chunk, if the `kafka` sink and the raw stream are on.
+
+Row layout (design decision, ADR-039):
+
+- `event_key` is `<org>/<repo>` for an event of a repository and `<org>` for an event of an organization. For `queue.changed`, it is the target (`<org>` or `<org>/<repo>`) for `assigned` and `cleared`, and else the name of the queue.
+- `payload` is a JSON object `{"org", "repository", "jobId", "data"}`. A member without a value is absent. The envelope takes `id`, `type` and `schemaVersion` from the columns, and `time` from `created_at`.
+- `pr.merged` takes `mergedAt` from `merged_at` of the GitHub webhook payload. A write from the repository cache of the ingest takes `updated_in_db` of the row, else the time of the write.
 
 ### Typed event schema
 
@@ -1732,22 +1789,28 @@ All typed events share one envelope. `schemaVersion` starts at 1. A compatible c
 
 `id` is the outbox row ID as a string. Consumers must accept duplicates and can use `id` to find them.
 
+Field rules (design decision, ADR-039):
+
+- `time` and each time value in `data` have the RFC 3339 form in UTC with milliseconds and `Z`, for example `2026-11-28T10:21:44.310Z`.
+- A `data` field whose value can be unknown (`durationMs`, `node`, `queueName`, `notBefore`, `target`) is present with the JSON value `null`, so the schema of each type is stable.
+- `org` and `repository` are present only for an event with an organization or a repository. A `queue.changed` event without a target has neither.
+- `jobId` is present only when a job is the cause of the event: the three `job.*` types, `repo.status_changed`, and `pr.created` and `pr.merged` from the ingest of a job. The events of a queue, of an organization and of a webhook pull request have no job. FR-EVT-007 says "the nine types"; its text stays, and the owner accepts this rule in the record of M5 (Section 13.4.7).
+
 ### Publisher
 
 The publisher runs in `plumbline-api` under the lease `events` (U-19, ADR-005; [Section 3.4](03-data-model.md)). Only the holder of the lease publishes. Each event arrives one or more times (U-25).
 
 1. For each configured sink, the publisher reads up to 500 typed rows (initial) that name the sink in `pending_sinks`, ordered by `id`.
-2. It sends them as one batch to the sink.
-3. After the sink accepts the batch, it removes the sink from `pending_sinks` of the rows.
+2. It sends them to the sink: one `PublishTyped` call for each slice of `events.http.batchMaxEvents` rows for the `http` sink, and one call for the 500 rows for the other sinks.
+3. After the sink accepts a call, it removes the sink from `pending_sinks` of the rows of that call.
 4. For the raw stream, it reads the chunks with `raw_pending` of each job in `seq` order. It sends the lines at level 30 or higher. It sets `raw_pending` to `false` after the `kafka` sink accepts the lines.
 
 ```sql
 SELECT id, type, schema_version, event_key, payload, created_at
   FROM event_outbox
- WHERE $1 = ANY (pending_sinks)
+ WHERE $1 = ANY (pending_sinks) AND pending_sinks <> '{}'
  ORDER BY id
- LIMIT 500
-   FOR UPDATE SKIP LOCKED;
+ LIMIT 500;
 
 -- after the sink $1 accepted the batch
 UPDATE event_outbox
@@ -1756,24 +1819,40 @@ UPDATE event_outbox
  WHERE id = ANY ($2);
 ```
 
+The `SELECT` runs in a short read transaction that commits before the send. It takes no row lock: only the holder of the lease sends, and a lock with `SKIP LOCKED` would skip the rows that the read or the `UPDATE` of the loop of another sink holds, so that sink would send later rows first. The condition `pending_sinks <> '{}'` changes no result, because a row that names the sink is not empty, but it lets the planner use the partial index `event_outbox_open` ([Section 3.2](03-data-model.md)) instead of a walk over the delivered rows of the 7-day retention. The send runs outside each transaction. The `UPDATE` runs in a short transaction behind the fence of the lease `events` ([Section 3.4.7](03-data-model.md)). Thus the fence is not held during an HTTP `POST` or a Kafka produce, and the renewal of the lease does not wait for a sink. Two publishers can send a row two times after a change of the lease holder; consumers accept duplicates (U-25). (Design decision, ADR-039.)
+
 A chunk contains whole lines ([Section 3.2](03-data-model.md)). Thus a line never spans two chunks.
+
+Run rules of the publisher (design decision, ADR-039):
+
+- Pacing: the publisher polls each 1 s when it has no work, and loops at once after a full batch. Plumbline adds no `NOTIFY` channel for it. After a failed send, the sink waits 5 s, then 10 s and so on, with jitter, up to 5 minutes. A success resets the wait.
+- Call bound: each call of a sink has a deadline. For the `http` sink it is 3 × `events.http.timeout` + 2 × 60 s + 10 s, so that the 3 attempts of the retry rule fit. For the other sinks it is 2 minutes (initial). The `kafka` sink also ends each call at 30 s (initial), also when the client still waits for the answer of an idempotent produce; those records can still arrive later (U-25).
+- Failure records: behind the fence, the publisher adds 1 to `attempts`, and sets `last_attempt_at` and `last_error` of the rows of a failed call. `last_error` holds the code of `plumbline_events_sink_errors_total` ([Section 10.4](10-operations.md)), never a secret.
+- Raw batches: the publisher reads at most 100 chunks (initial) by `chunk_id` and sorts them again by (`job_id`, `seq`). It sends only lines that are JSON objects with a numeric `level` of 30 or higher. A cut line and a line that is not JSON are skipped without a count, as in the live log ([Section 7.4](07-api-reporting-events.md)).
+- Raw key: the publisher computes the key after it sets `org`. A string value is the key as it is. A number or a boolean gives its JSON text. `null`, an object or an array counts as absent, and the next candidate applies.
+- Poison items: a chunk that does not decode, and a record that the broker refuses with an error that a retry cannot fix (`MESSAGE_TOO_LARGE`, `INVALID_RECORD`), are skipped. The publisher counts them in `plumbline_events_sink_errors_total{code}` and `plumbline_events_dropped_total`, and clears their `raw_pending` or their `pending_sinks` entry behind the fence. The broker refuses a whole partition batch, so the `kafka` sink sends the records of a refused batch again in smaller groups, down to one record, before it counts a record as a poison item; only a record that the broker refuses alone is skipped, and each poison item counts with its own code. A typed row that the `http` sink refuses with a `4xx` other than `429` keeps its retries, because the cause is a configuration problem; the backlog alert shows it.
+- Raw drops: when the publisher skips a chunk older than 7 days, it sets `raw_pending` to `false` behind the fence and counts it in `plumbline_events_dropped_total{stream="raw",sink="kafka"}`. The retention of the controller counts the chunks with `raw_pending` that the publisher never reached ([Section 3.6](03-data-model.md), [Section 10.4](10-operations.md)). Thus each chunk counts one time.
+- Configuration changes: at each take of the lease, the publisher removes the sinks that are not configured from `pending_sinks`, and clears `raw_pending` if the raw stream is off. It counts these items as dropped and writes a warning. The dropped series of a sink that is no longer configured, and of the raw stream after `rawStream` is off, has no 0 sample before the cleanup, so it first appears with the count; the alert `PlumblineEventsDropped` uses the first-event form for this reason (Section 10.5.2). With `events.sinks: []`, `plumbline-api` takes the lease `events` one time at the start, runs this cleanup, and releases the lease. Then `plumbline_leader{lease="events"}` is 0 on each replica.
+- Backlog gauges: each `plumbline-api` replica computes `plumbline_events_backlog` and `plumbline_events_oldest_undelivered_seconds` from the database, in the same read cycle as the queue gauges and with their 15 s cache (Section 10.4.4), so a standby replica shows no old value. If the read fails, the replica removes the series of the two gauges until a read succeeds. (Design decision, ADR-039.) The typed values are the count and the oldest `created_at` of the open rows of each configured sink. The raw values are the sum of `line_count` and the oldest `first_time` of the chunks with `raw_pending`; this count is an upper bound, because it includes the lines below level 30. The value is 0 without items. Only the valid pairs of stream and sink have a series.
 
 A row that commits late gets a lower `id` than a row that the publisher sent. The `pending_sinks` list prevents a loss in that case. The order is thus by `id` in most cases, but it is not strict.
 
-The retention deletes rows and chunks after 7 days. It counts the rows without delivery in `plumbline_events_dropped_total` ([Section 3.6](03-data-model.md), ADR-015). The retention must keep a chunk with `raw_pending` set until that bound, also when the debug log arrived.
+The retention deletes rows and chunks after 7 days. It counts the rows without delivery in `plumbline_events_dropped_total` ([Section 3.6](03-data-model.md), ADR-015). The retention must keep a chunk with `raw_pending` set until that bound, also when the debug log arrived. This 7-day bound is the backlog limit of the events; Plumbline has no limit on the number of rows. (Design decision, ADR-039.)
 
 ### Sinks
 
-`events.sinks` (`PLUMBLINE_EVENTS_SINKS`) lists the sinks. The empty list `[]` is the sink `none` and the default. The coderpunch value is `[]`, because Loki collects the stdout of all Pods (Q17). [Section 9.2](09-configuration.md) owns the keys of this subsection.
+`events.sinks` (`PLUMBLINE_EVENTS_SINKS`) lists the sinks. The empty list `[]` is the sink `none` and the default. The coderpunch value is `[]`, because Loki collects the stdout of all Pods (Q17). [Section 9.2](09-configuration.md) owns the keys of this subsection. The configuration accepts only `[]`, or an empty environment value, for no sink. The value `none` gets a load error that says that "none" is the empty list. A configuration in which no stream reaches a configured sink (for example `events.typed: false` with only `log` or `http`) gets a load warning. (Design decision, ADR-039.)
 
 | Sink | Streams | Delivery |
 | --- | --- | --- |
 | `none` (`[]`) | None | — |
-| `log` | Typed | One JSON line for each event on stdout of the publisher: `{"level":"info","msg":"plumbline event","event":{...}}` |
+| `log` | Typed | One JSON line for each event on stdout of the publisher: `{"time":"<RFC 3339 UTC, ms, Z>","level":"info","msg":"plumbline event","role":"api","version":"...","replica":"...","event":{...}}` |
 | `http` | Typed | HTTPS `POST` of a JSON batch with an HMAC signature |
 | `kafka` | Typed and raw | One record for each event or line |
 
 The `log` and `http` sinks take no raw lines. Loki has the job stdout already, and the raw stream is a Kafka feature in EE (EV:L3-L4).
+
+**Log sink.** The sink writes each line with one write call straight to the stdout of the role, through the redaction writer of [Section 10.6](10-operations.md). The line has the common fields of Section 10.6 (`time`, `level`, `msg`, `role`, `version`, `replica`) and the field `event`, in this order. The line is always JSON at level `info`: `PLUMBLINE_LOG_LEVEL` and `PLUMBLINE_LOG_FORMAT=text` do not change it. (Design decision, ADR-039.)
 
 **HTTP sink.** The settings are `events.http.url` (`PLUMBLINE_EVENTS_HTTP_URL`, `https://` only), `events.http.hmacSecretFile` (`PLUMBLINE_EVENTS_HTTP_HMAC_SECRET_FILE`), `events.http.batchMaxEvents` (100, initial) and `events.http.timeout` (10 s, initial).
 
@@ -1789,6 +1868,14 @@ Plumbline-Signature: sha256=<hex of HMAC-SHA256(key, timestamp + "." + body)>
 
 A `2xx` answer accepts the batch. For `429`, `500`, `502`, `503` and `504`, and for network errors, the sink uses the retry rule of the prototype (`prototype:internal/httpx/httpx.go:L14-L63`). The rule makes 3 attempts. The wait starts at 500 ms and doubles. For a `429`, a `Retry-After` value of up to 60 s replaces the wait. A longer value ends the retries immediately. After that, and for other answers, the publisher waits up to 5 minutes (initial) and tries the batch again. A receiver must check the signature and the timestamp.
 
+HTTP sink details (design decision, ADR-039):
+
+- One `POST` has at most `events.http.batchMaxEvents` events. Its `Plumbline-Delivery` UUID stays the same for the retries of that `POST`; a new UUID comes after the backoff of the publisher. Each attempt computes `Plumbline-Timestamp` and `Plumbline-Signature` again.
+- The sink follows no redirect. A `3xx` answer is an error with the code `3xx`.
+- `events.http.timeout` applies to each attempt.
+- The HTTP client of the sink uses the client HTTPS options of the role ([Section 11.8](11-security.md)): the system roots and the configured CAs, and the client certificate and key for mTLS.
+- An `http://` URL is accepted only with `PLUMBLINE_DEV_MODE` ([Section 9.3](09-configuration.md)).
+
 ### Kafka sink
 
 The Kafka sink uses `franz-go` (ADR-002). EE uses `node-rdkafka` with `librdkafka` settings (EV:L22-L26). Plumbline accepts the same settings as YAML maps, but only the keys of the next tables (EE-194, status `partial`). Another key stops the start with an error that names the key.
@@ -1800,11 +1887,13 @@ The Kafka sink uses `franz-go` (ADR-002). EE uses `node-rdkafka` with `librdkafk
 | `events.kafka.topicConfig` | — | `MEND_RNV_KAFKA_TOPIC_CONFIG` | Map of topic keys |
 | `events.kafka.partitionKeyCandidates` | `PLUMBLINE_EVENTS_KAFKA_PARTITION_KEY_CANDIDATES` | `MEND_RNV_KAFKA_PARTITION_KEY_CANDIDATES` | Comma-separated keys for the raw stream. The publisher removes spaces around a key. Without a value, the key is `null` (EV:L54-L58). |
 
-Each value of the two maps accepts `file://<ABSOLUTE_PATH>` and `base64://<DATA>` (EE-197, EV:L45-L49). A whole map can also be one such string with a JSON object, as in EE. Secret values, for example `sasl.password`, must use `file://`, because the ConfigMap is not secret ([Section 9.2](09-configuration.md)).
+Each value of the two maps, except the `ssl.*.location` keys, accepts `file://<ABSOLUTE_PATH>` and `base64://<DATA>` (EE-197, EV:L45-L49). Secret values, for example `sasl.password` and `ssl.key.password`, must use `file://`, because the ConfigMap is not secret ([Section 9.2](09-configuration.md)). The maps are typed maps of strings in the YAML file. Plumbline does not accept a whole map as one string with a JSON object, as EE does: the closed schema lets `plumbline config check` check each key. A `file://` value of one key covers the secrets. This rule and the location rule below reduce the parity of EE-197 ([Appendix A](appendix-a-ee-parity.md)). (Design decision, ADR-039.)
+
+FR-EVT-006 says that each sink setting accepts `file://` and `base64://`. EE-197 and this section limit the forms to the two Kafka maps; the other sink settings use their own file keys (for example `events.http.hmacSecretFile`). The text of FR-EVT-006 stays, and the owner accepts this scope in the record of M5 (Section 13.4.7). (Design decision, ADR-039.)
 
 | Global key | Alias | Accepted values | `franz-go` effect |
 | --- | --- | --- | --- |
-| `metadata.broker.list` | `bootstrap.servers` | Comma-separated `host:port` | Seed brokers |
+| `metadata.broker.list` | `bootstrap.servers` | Comma-separated `host` or `host:port` (port 9092 by default, as `librdkafka`) | Seed brokers. (Design decision, ADR-039.) |
 | `client.id` | — | String | Client ID |
 | `security.protocol` | — | `plaintext`, `ssl`, `sasl_plaintext`, `sasl_ssl` | TLS dialer and SASL |
 | `sasl.mechanisms` | `sasl.mechanism` | `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` | `pkg/sasl/plain` or `pkg/sasl/scram` |
@@ -1820,7 +1909,14 @@ Each value of the two maps accepts `file://<ABSOLUTE_PATH>` and `base64://<DATA>
 | `message.timeout.ms` | `delivery.timeout.ms` | 0 to 2147483647 | Record delivery timeout |
 | `compression.codec` | `compression.type` | As the global key, and `inherit` | Batch compression |
 
-The keys, aliases and ranges come from the `librdkafka` configuration list that EV:L37 links (commit `6d8ce88`, CONFIGURATION.md L7-L178, accessed 2026-11-28). In that list, `linger.ms` is the alias of `queue.buffering.max.ms`, and the topic key `compression.codec` has the extra value `inherit`. The minimal EE example uses `metadata.broker.list` (EV:L41-L43). Thus Plumbline must accept that key. The `franz-go` packages `pkg/sasl/plain` and `pkg/sasl/scram` exist (`gh api repos/twmb/franz-go/contents/pkg/sasl`, accessed 2026-11-28). The map from each key to a `franz-go` option must pass a test in M5. Plumbline v1 does not accept `GSSAPI` and `OAUTHBEARER`.
+The keys, aliases and ranges come from the `librdkafka` configuration list that EV:L37 links (commit `6d8ce88`, CONFIGURATION.md L7-L178, accessed 2026-11-28). In that list, `linger.ms` is the alias of `queue.buffering.max.ms`, and the topic key `compression.codec` has the extra value `inherit`. The minimal EE example uses `metadata.broker.list` (EV:L41-L43). Thus Plumbline must accept that key. The `franz-go` packages `pkg/sasl/plain` and `pkg/sasl/scram` exist (`gh api repos/twmb/franz-go/contents/pkg/sasl`, accessed 2026-11-28). The map from each key to a `franz-go` option must pass a test (UT-15, IT-21). Plumbline v1 does not accept `GSSAPI` and `OAUTHBEARER`. One table of keys in the configuration package serves the check of CHK-15 ([Section 9.8](09-configuration.md)) and the option map of the sink, so the two cannot differ.
+
+Kafka option rules (design decision, ADR-039):
+
+- Defaults: an absent key takes the `librdkafka` default, set explicitly on the `franz-go` client, for the parity with EE. `client.id` takes the default `plumbline`. `enable.idempotence: true` with acks other than `-1` stops the start with an error that names both keys. `message.timeout.ms: 0` means no record timeout, but each publish call keeps a context deadline, so the publisher backs off.
+- Location keys: `ssl.ca.location`, `ssl.certificate.location` and `ssl.key.location` take a plain absolute path only. A `file://` or `base64://` value on a location key stops the start with an error that names the key, because `file://` means the content of a file in each other value. CHK-03 checks that the path is readable in the role `api`. The role reads the files at the start; a new certificate needs a restart (ADR-016). `ssl.certificate.location` and `ssl.key.location` are set together, and `ssl.key.password` needs `ssl.key.location`. Otherwise the start stops with an error that names the keys, and CHK-15 refuses the same cases.
+- Key password: `ssl.key.password` decrypts a legacy encrypted PEM key (`DEK-Info`) and an encrypted PKCS#8 key (`-----BEGIN ENCRYPTED PRIVATE KEY-----`, PBES2 with PBKDF2 and AES-CBC, the default of OpenSSL 3). A wrong password, or an encrypted key without `ssl.key.password`, stops the start with an error that names `ssl.key.location`. The error never shows the value.
+- Trust: without `ssl.ca.location`, the TLS client trusts the system roots and the CAs of the client HTTPS options ([Section 11.8](11-security.md)), as each other outbound TLS client of the role. `ssl.ca.location` adds its CAs to that pool.
 
 Each record has these headers:
 
@@ -1869,7 +1965,7 @@ type RawLine struct {
 
 [Section 10.4](10-operations.md) owns the metric catalogue. The events use these metrics of that catalogue: `plumbline_events_backlog{stream,sink}`, `plumbline_events_oldest_undelivered_seconds{stream,sink}`, `plumbline_events_published_total{stream,sink}`, `plumbline_events_dropped_total{stream,sink}` and `plumbline_events_sink_errors_total{sink,code}`. The alert `PlumblineEventsBacklog` reads `plumbline_events_oldest_undelivered_seconds` ([Section 10.5](10-operations.md)).
 
-Sources: EV:L1-L85; https://raw.githubusercontent.com/confluentinc/librdkafka/6d8ce88c6a2d02881e6c93f405c4518dcec9570a/CONFIGURATION.md (accessed 2026-11-28); https://github.com/twmb/franz-go/tree/master/pkg/sasl (accessed 2026-11-28); prototype:internal/httpx/httpx.go:L14-L63; r1 EE-194 to EE-197, U-19, U-25; ADR-002, ADR-005, ADR-015, ADR-016, ADR-023, ADR-033, ADR-037; P2 §7.8; P1 §7.5; P3 §7.5; Q17; requirements FR-EVT-001 to FR-EVT-009.
+Sources: EV:L1-L85; https://raw.githubusercontent.com/confluentinc/librdkafka/6d8ce88c6a2d02881e6c93f405c4518dcec9570a/CONFIGURATION.md (accessed 2026-11-28); https://github.com/twmb/franz-go/tree/master/pkg/sasl (accessed 2026-11-28); prototype:internal/httpx/httpx.go:L14-L63; r1 EE-194 to EE-197, U-19, U-25; ADR-002, ADR-005, ADR-015, ADR-016, ADR-023, ADR-033, ADR-037, ADR-039; P2 §7.8; P1 §7.5; P3 §7.5; Q17; requirements FR-EVT-001 to FR-EVT-009.
 
 ## 7.10 Health endpoints
 
@@ -1903,16 +1999,19 @@ The conformance test proves the wire compatibility of OD-3. M0 builds the harnes
    - jobs in every state
    - logs that exist, and logs that expired
    - queues that are locked, assigned and declared
-   - reports and pull requests; from M5, package usages
+   - reports and pull requests
+   - package usages and update targets, and one `external` task `package-fanout`
 
-   SQL fixtures write most of the data set. The declared queues and assignments come from the reconcile of [Section 9.6](09-configuration.md), so the column `declared` and the YAML file agree. The test computes the organization aggregates with the query of Section 7.6. Until M5, the data set has no package usages. (Design decision.)
-3. The test calls each operation that exists at the milestone one time for each documented status code. Until M5, the 5 package operations have no route. The test checks that each of them gets the `404` of an unknown path, not `api-disabled` ([Section 9.8](09-configuration.md)). (Design decision.)
+   SQL fixtures write most of the data set. The declared queues and assignments come from the reconcile of [Section 9.6](09-configuration.md), so the column `declared` and the YAML file agree. The test computes the organization aggregates with the query of Section 7.6. (Design decision.)
+3. The test calls each of the 35 operations one time for each documented status code. (Design decision.)
+   - For the three GraphQL operations, it checks the request errors of Section 7.7 in both modes: `400` in `strict` mode, `200` with `errors` and no `data` in `ee` mode for a parse or validation error with `application/json`, and `400` in both modes with `application/graphql-response+json`. A broken database pool gives `500` on the three endpoints. (Design decision, ADR-039.)
+   - The package operations need three or four switches ("API switches", Section 7.1). The test checks that each of these switches alone turns the operation off with `api-disabled`. (Design decision, ADR-039.)
    - The test calls each operation with an RBAC scheme with S (with and without `Bearer `), B, R and G, and each System operation with S, A and G `system`.
    - It checks `403` with R on a System operation and with B when `rbac.enabled` is `false`.
    - It checks `503` in `strict` mode and `500` in `ee` mode, with `Retry-After`, with a fake GitHub that does not answer. No cache keeps that answer.
 4. It checks the status code, the headers (`Link`, `x-next-cursor`, `Location`, `Content-Type`, `Plumbline-Version`) and the body against the OA schema with an OpenAPI 3.1 validator.
 5. It runs the full set two times: one time in `ee` mode and one time in `strict` mode.
-6. For each GraphQL endpoint, it compares the introspection result with the SDL file. The two schemas must be equal.
+6. For each GraphQL endpoint, it compares the introspection result with the SDL file. The two schemas must be equal: the full type system with the descriptions and the deprecation reasons, without the built-in scalars, the built-in directives and the `__` types. One helper serves this step and CT-06. (Design decision, ADR-039.)
 7. It checks that `EnqueuePackageJobsResponse` and `GraphqlResponse` have no extension field. It checks that all other extension fields are in the list of Section 7.2.
 8. The same method checks the extension API against its contract file `api/plumbline-v1.yaml` (Section 7.4, test CT-05).
 
@@ -1940,7 +2039,7 @@ In `ee` mode, each response must match OA except the differences that this table
 
 A failure of the conformance test stops the merge of the pull request in `coderpunch/plumbline`.
 
-Sources: OA (all); GQL; RGQL; ADR-002, ADR-011, ADR-016, ADR-018, ADR-028, ADR-031, ADR-034, ADR-037; OD-3; TM-23; U-21; P2 §7.2; P3 §7.1; J §4.2; Section 13.2, Section 13.4 (M0, M3, M5); requirements FR-API-002.
+Sources: OA (all); GQL; RGQL; ADR-002, ADR-011, ADR-016, ADR-018, ADR-028, ADR-031, ADR-034, ADR-037, ADR-039; OD-3; TM-23; U-21; P2 §7.2; P3 §7.1; J §4.2; Section 13.2, Section 13.4 (M0, M3, M5); requirements FR-API-002.
 
 ## 7.12 Owned EE rows and U-items
 
@@ -1986,7 +2085,7 @@ The status values are those of [Appendix A](appendix-a-ee-parity.md). OD-4 chang
 | EE-194 | Enable events | partial | Section 7.9 (only the mapped Kafka keys) | M5 |
 | EE-195 | Topic | covered | Section 7.9 | M5 |
 | EE-196 | Record content and key | covered | Section 7.9 | M5 |
-| EE-197 | `file://` and `base64://` values | covered | Section 7.9 | M5 |
+| EE-197 | `file://` and `base64://` values | partial | Section 7.9 (plain paths for the `ssl.*.location` keys; no JSON string form of a map, ADR-039) | M5 |
 | EE-223 | Merge Confidence Workflows | pass-through | Section 7.8 | M5 |
 | EE-224 | Merge Confidence API contract (CLI side) | pass-through | Section 7.8 | M5 |
 | EE-225 | `matchConfidence` and the confidence status check | pass-through | Section 7.8 | M5 |
@@ -2012,4 +2111,4 @@ The status values are those of [Appendix A](appendix-a-ee-parity.md). OD-4 chang
 | U-50 | Merge Confidence is off without a Mend key. | 7.8 |
 | U-51 | A rate-limit snapshot is stale if it is older than `PLUMBLINE_GITHUB_RATE_LIMIT_STALE_AFTER` (default `10m`). | 7.3.5 |
 
-Sources: r1 §1.7, §1.10, §1.12 to §1.15, §1.18, §1.24, §3; Appendix A; OD-4; ADR-011, ADR-015.
+Sources: r1 §1.7, §1.10, §1.12 to §1.15, §1.18, §1.24, §3; Appendix A; OD-4; ADR-011, ADR-015; ADR-039.

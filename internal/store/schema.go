@@ -12,7 +12,9 @@ import (
 // SchemaVersion is the newest migration that this binary embeds (Spec 3.7.3).
 // A test checks it against the embedded files. Version 2 is the expand-only
 // migration 0002 of milestone M3 (Design choice: M3 Q-46, Q-57, Q-83).
-const SchemaVersion = 2
+// Version 3 is migration 0003 of milestone M5, the remediate scan state
+// (Design choice: M5 Q-69, C-1).
+const SchemaVersion = 3
 
 // Required schema versions of the roles (Spec 3.7.3).
 const (
@@ -22,7 +24,9 @@ const (
 	// plumbline-webhook: the schemaVersion of the release before.
 	// Design choice: the first release has no release before it, so the value
 	// is 1, the init schema; a value of 0 would let the roles run on an empty
-	// database.
+	// database. M5 keeps it at 1 (C-1: at most 2): the code paths that read
+	// an object of 0002 or 0003 check the schema version and have a fallback
+	// (Spec 3.2.14; the remediate scan ends below schema 3).
 	RequiredSchemaAPI = 1
 )
 

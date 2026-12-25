@@ -65,6 +65,13 @@ func reportConfig() *config.Config {
 
 func newReportEnv(t *testing.T, cfg *config.Config) *renv {
 	t.Helper()
+	return newReportEnvWith(t, cfg, nil)
+}
+
+// newReportEnvWith is newReportEnv; mod changes the Options before
+// NewReporter.
+func newReportEnvWith(t *testing.T, cfg *config.Config, mod func(*Options)) *renv {
+	t.Helper()
 	env := logstoretest.New(t)
 	stores, err := logstore.NewStores(config.LogStore{}, env.API)
 	if err != nil {
@@ -83,6 +90,9 @@ func newReportEnv(t *testing.T, cfg *config.Config) *renv {
 	o := Options{DB: env.API, Logs: logstore.NewReader(env.API, stores, 30), Metrics: m, Log: log,
 		DepotHosts: []config.DepotHost{{Host: "registry.npmjs.org"}}, Datasources: []string{"npm"},
 		Config: cfg, Links: links}
+	if mod != nil {
+		mod(&o)
+	}
 	rw, err := NewReporter(o)
 	if err != nil {
 		t.Fatal(err)

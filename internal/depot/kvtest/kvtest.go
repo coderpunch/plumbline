@@ -141,7 +141,7 @@ func Start(t testing.TB) *Server {
 	if err != nil {
 		t.Fatalf("starting %s: %v: %s", image, err, bytes.TrimSpace(out))
 	}
-	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", s.container).Run() })
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", s.container).Run() })
 	s.waitReady(t)
 	return s
 }

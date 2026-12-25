@@ -125,7 +125,7 @@ func (s *Scheduler) enqueueSelection(ctx context.Context, f leader.Fence, e Entr
 				d := max(base.Add(delay()).Sub(now), 0)
 				res, err := s.o.Queue.Enqueue(ctx, tx, queue.EnqueueRequest{
 					RepoID: c.id, Reason: string(reason),
-					Priority: rules.Priority(s.o.Config, reason, c.offset, c.vulnerable),
+					Priority: rules.Priority(s.o.Config, reason, rules.OrgOf(c.fullName), c.offset, c.vulnerable),
 					Delay:    d, RequestedBy: RequestedBy, TriggerRef: trigger,
 				})
 				if err != nil {
@@ -238,7 +238,7 @@ func (s *Scheduler) AfterJobEnd(ctx context.Context, f leader.Fence, repoID int6
 		delay := max(base.Add(s.o.Config.Schedulers.AlwaysMinInterval).Sub(s.o.Now()), 0)
 		er, err := s.o.Queue.Enqueue(ctx, tx, queue.EnqueueRequest{
 			RepoID: repoID, Reason: string(r),
-			Priority: rules.Priority(s.o.Config, r, res.PriorityOffset, vulnerable),
+			Priority: rules.Priority(s.o.Config, r, rules.OrgOf(fullName), res.PriorityOffset, vulnerable),
 			Delay:    delay, RequestedBy: RequestedBy, TriggerRef: model.CronAlways,
 		})
 		if err != nil {
