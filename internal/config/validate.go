@@ -21,15 +21,25 @@ import (
 // pattern, min, max (for a quantity, on its Bytes value); the checks of
 // the types URL, Path, Cron, Scheduler and OffOrCron. It walks the whole
 // tree, the lists and maps too.
-func validateTags(cfg *Config, devMode bool) []Problem {
-	w := &tagWalker{devMode: devMode}
+// refused holds the key paths whose value the check of its type refused.
+func validateTags(cfg *Config, devMode bool) (problems []Problem, refused map[string]bool) {
+	w := &tagWalker{devMode: devMode, refused: map[string]bool{}}
 	w.walkStruct(reflect.ValueOf(cfg).Elem(), "")
-	return w.problems
+	return w.problems, w.refused
 }
 
 type tagWalker struct {
 	devMode  bool
 	problems []Problem
+	refused  map[string]bool
+}
+
+// checkType reports the error of the check of a type.
+func (w *tagWalker) checkType(path string, err error) {
+	if err != nil {
+		w.fail(path, "%v", err)
+		w.refused[path] = true
+	}
 }
 
 func (w *tagWalker) fail(path, format string, args ...any) {
@@ -61,29 +71,21 @@ func (w *tagWalker) walkValue(v reflect.Value, tag reflect.StructTag, p string) 
 	}
 	switch v.Type() {
 	case reflect.TypeOf(URL("")):
-		if err := URL(v.String()).check(w.devMode); err != nil {
-			w.fail(p, "%v", err)
-		}
+		w.checkType(p, URL(v.String()).check(w.devMode))
 		return
 	case reflect.TypeOf(Path("")):
-		if err := Path(v.String()).check(); err != nil {
-			w.fail(p, "%v", err)
-		}
+		w.checkType(p, Path(v.String()).check())
 		return
 	case reflect.TypeOf(Cron("")):
-		if err := Cron(v.String()).check(); err != nil {
-			w.fail(p, "%v", err)
-		}
+		w.checkType(p, Cron(v.String()).check())
 		return
 	case reflect.TypeOf(Scheduler("")):
 		if err := Scheduler(v.String()).check(); err != nil {
-			w.fail(p, "must be off, always or a cron expression: %v", err)
+			w.checkType(p, fmt.Errorf("must be off, always or a cron expression: %w", err))
 		}
 		return
 	case reflect.TypeOf(OffOrCron("")):
-		if err := OffOrCron(v.String()).check(); err != nil {
-			w.fail(p, "%v", err)
-		}
+		w.checkType(p, OffOrCron(v.String()).check())
 		return
 	case quantityType:
 		// A range tag of a quantity bounds its Bytes value (the byte caps
@@ -131,7 +133,7 @@ func (w *tagWalker) checkString(p string, tag reflect.StructTag, s string) {
 	}
 	if pat := tag.Get("pattern"); pat != "" {
 		if !compiled(pat).MatchString(s) {
-			w.fail(p, "%q does not match %s", s, pat)
+			w.fail(p, "%s does not match %s", shown(s), pat)
 		}
 	}
 }

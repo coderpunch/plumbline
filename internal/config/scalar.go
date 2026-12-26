@@ -22,30 +22,34 @@ func (u URL) check(devMode bool) error {
 		return nil
 	}
 	p, err := url.Parse(string(u))
-	// The problem line never shows a password (Spec 9.3): user information
-	// is refused first, and a value with an '@' that fails another check is
-	// not shown. Design choice: the '@' test also hides a value that does
-	// not parse, whose user information url.Parse cannot find.
 	if err == nil && p.User != nil {
 		return errors.New("a URL must not hold credentials")
 	}
-	shown := strconv.Quote(string(u))
-	if strings.Contains(string(u), "@") {
-		shown = "the value (not shown: it has an '@')"
-	}
 	if err != nil || !p.IsAbs() || p.Host == "" {
-		return fmt.Errorf("%s is not an absolute URL", shown)
+		return fmt.Errorf("%s is not an absolute URL", shown(string(u)))
 	}
 	switch p.Scheme {
 	case "https":
 	case "http":
 		if !devMode {
-			return fmt.Errorf("%s must use https:// (http:// only with PLUMBLINE_DEV_MODE=true)", shown)
+			return fmt.Errorf("%s must use https:// (http:// only with PLUMBLINE_DEV_MODE=true)", shown(string(u)))
 		}
 	default:
-		return fmt.Errorf("%s must use https://", shown)
+		return fmt.Errorf("%s must use https://", shown(string(u)))
 	}
 	return nil
+}
+
+// shown returns the value of a URL, a host or an address for a problem
+// line: the quoted value, or a note when it has an '@'. The part before the
+// '@' can hold a password (https://user:password@host), which no problem
+// line shows (Spec 9.8 "Report"). Design choice: the '@' test also hides a
+// value that does not parse, whose user information url.Parse cannot find.
+func shown(s string) string {
+	if strings.Contains(s, "@") {
+		return "the value (not shown: it has an '@')"
+	}
+	return strconv.Quote(s)
 }
 
 // Path is the Spec 9.2 type `path`: an absolute file path. The empty value

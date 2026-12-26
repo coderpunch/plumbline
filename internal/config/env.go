@@ -221,6 +221,7 @@ func (l *loader) applyEnv() {
 		}
 		if err := setFromEnv(f, raw); err != nil {
 			l.add(f.name, "%s (%s): %v", f.name, f.path, err)
+			l.unknown[f.path] = true
 			continue
 		}
 		l.setByEnv(f.path)

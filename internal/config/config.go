@@ -168,7 +168,7 @@ func LoadWith(path string, opts Options) (*Config, []Problem) {
 	if opts.Role == RoleCheck {
 		opts.SkipSecretFiles = true
 	}
-	l := &loader{cfg: Defaults(), opts: opts, env: newEnv(opts.Getenv, opts.Environ), envSet: map[string]bool{}}
+	l := &loader{cfg: Defaults(), opts: opts, env: newEnv(opts.Getenv, opts.Environ), envSet: map[string]bool{}, unknown: map[string]bool{}, gaps: map[string]bool{}}
 	l.cfg.Process.Role = opts.Role
 	l.cfg.Process.ConfigFile = path
 	l.run(path)
@@ -186,17 +186,75 @@ type loader struct {
 	// envSet holds the key paths whose value the environment set: the
 	// environment wins over the file (Spec 9.1).
 	envSet map[string]bool
+	// unknown holds the key paths whose value could not be decoded, from the
+	// file or from the environment, and gaps the lists of the file with such
+	// an entry (see undecided). refused holds the key paths whose value the
+	// check of its type refused (validateTags).
+	unknown, gaps, refused map[string]bool
 }
 
 func (l *loader) add(path, format string, args ...any) {
-	l.problems = append(l.problems, Problem{Path: path, Message: fmt.Sprintf(format, args...)})
+	l.report(Problem{Path: path, Message: fmt.Sprintf(format, args...)})
 }
 
 func (l *loader) warn(path, format string, args ...any) {
-	l.problems = append(l.problems, Problem{Path: path, Message: fmt.Sprintf(format, args...), Warning: true})
+	l.report(Problem{Path: path, Message: fmt.Sprintf(format, args...), Warning: true})
 }
 
-func (l *loader) addAll(ps []Problem) { l.problems = append(l.problems, ps...) }
+func (l *loader) addAll(ps []Problem) {
+	for _, p := range ps {
+		l.report(p)
+	}
+}
+
+// report takes one problem into the list, but not a line for a value that no
+// rule can judge: a value that could not be decoded, or that its type
+// refused (a text that is no URL, a file path that is not absolute). The
+// line that says so stands alone (Spec 9.8 "Report"; UT-01: one fault gives
+// one problem line).
+func (l *loader) report(p Problem) {
+	if !l.refused[p.Path] && !l.undecided(p.Path) {
+		l.problems = append(l.problems, p)
+	}
+}
+
+// undecided reports whether the value of the key path p, of a parent of p or
+// of an entry of the list p could not be decoded. Such a key keeps its
+// default, and such an entry is empty, which says nothing about the value of
+// the operator. A value that the environment set for p or for a parent does
+// not come from the file (Spec 9.1), so it is known.
+func (l *loader) undecided(p string) bool {
+	hit := l.gaps[p]
+	for ; p != ""; p = parentPath(p) {
+		if l.envSet[p] {
+			return false
+		}
+		hit = hit || l.unknown[p]
+	}
+	return hit
+}
+
+// unread reports whether the value of the key path p, or of a key or an
+// entry below it, could not be decoded: a rule that looks for a name in the
+// list p then cannot say that the name is absent.
+func (l *loader) unread(p string) bool {
+	for q := range l.unknown {
+		if rest, ok := strings.CutPrefix(q, p); ok && (rest == "" || rest[0] == '.' || rest[0] == '[') && l.undecided(q) {
+			return true
+		}
+	}
+	return false
+}
+
+// parentPath returns the key path of the parent of p: "events.http" for
+// "events.http.url", "events.sinks" for "events.sinks[0]", and "" for a key
+// of the top level.
+func parentPath(p string) string {
+	if i := strings.LastIndexAny(p, ".["); i >= 0 {
+		return p[:i]
+	}
+	return ""
+}
 
 // setByEnv records that the environment set the key path p (Spec 9.1).
 func (l *loader) setByEnv(p string) {
@@ -214,17 +272,30 @@ func (l *loader) run(path string) {
 	d := &decoder{set: l.cfg.set}
 	d.decodeFile(data, l.cfg)
 	l.addAll(d.problems)
+	// A file that holds no YAML mapping has no key: its line has no path.
+	noKeys := len(d.problems) > 0 && d.problems[0].Path == "" && len(l.cfg.set) == 0
+	for _, p := range d.problems {
+		l.unknown[p.Path] = true
+		if strings.HasSuffix(p.Path, "]") {
+			l.gaps[parentPath(p.Path)] = true
+		}
+	}
 
 	// Layer 1: the environment wins over the file for a scalar key (Spec 9.1).
 	l.processEnv()
 	l.applyEnv()
 	l.scanEnvNames()
+	if noKeys {
+		return
+	}
 
 	// Defaults that depend on the role or on another key (Spec 9.2).
 	l.applyDerived()
 
 	// The rules of each key (Spec 9.2), then the rules across keys (Spec 9.8).
-	l.addAll(validateTags(l.cfg, l.cfg.Process.DevMode))
+	problems, refused := validateTags(l.cfg, l.cfg.Process.DevMode)
+	l.addAll(problems)
+	l.refused = refused
 	l.validateKeys()
 	l.runChecks()
 }

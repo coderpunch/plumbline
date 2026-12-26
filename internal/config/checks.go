@@ -29,8 +29,9 @@ type Check struct {
 // checkInput is what a check reads. files holds the content of the secret
 // files of the role that CHK-03 read, by path. failed holds the key paths
 // that already have a problem from the decoder or the type checks, so a
-// check can give no second line for the same fault (UT-01). envSet holds the
-// key paths whose value the environment set (Spec 9.1).
+// check can give no second line for the same fault (UT-01). loader.report
+// does this for each value that no check can judge. A check that looks for a
+// name in another list asks unread first (loader.unread).
 type checkInput struct {
 	cfg       *Config
 	role      Role
@@ -40,39 +41,15 @@ type checkInput struct {
 	schema    StructureChecker
 	files     map[string]string
 	failed    map[string]bool
-	envSet    map[string]bool
+	unread    func(list string) bool
 }
 
 func (in *checkInput) devMode() bool { return in.cfg.Process.DevMode }
 
-// refused reports whether the value of the key path p comes from the file
-// and the decoder or a type check refused p or a parent of p (failed). A
-// value that the decoder refused keeps its default, so a check that reads it
-// gives no second line for the same fault (UT-01). A value that the
-// environment set for p or for a parent does not come from the file (Spec
-// 9.1), so refused reports false for it. p is a path of the schema tree: a
-// key of a free-form map can hold a dot, so the walk does not start at an
-// entry of such a map.
-func (in *checkInput) refused(p string) bool {
-	hit := false
-	for ; p != ""; p = parentPath(p) {
-		if in.envSet[p] {
-			return false
-		}
-		hit = hit || in.failed[p]
-	}
-	return hit
-}
-
-// parentPath returns the key path of the parent of p: "events.http" for
-// "events.http.url", "events.sinks" for "events.sinks[0]", and "" for a key
-// of the top level.
-func parentPath(p string) string {
-	if i := strings.LastIndexAny(p, ".["); i >= 0 {
-		return p[:i]
-	}
-	return ""
-}
+// apiFiles reports whether CHK-03 reads the secret files of the api role: it
+// then has the line of a key with an empty path, and no other check repeats
+// it (UT-01).
+func (in *checkInput) apiFiles() bool { return in.role == RoleAPI && !in.skipFiles }
 
 // Checks are CHK-01 to CHK-26 of Spec 9.8, in order (CHK-26: ADR-037,
 // M3 Q-76, Q-78). Load runs each check
@@ -116,7 +93,7 @@ func (l *loader) runChecks() {
 		schema:    l.opts.RenovateSchema,
 		files:     map[string]string{},
 		failed:    map[string]bool{},
-		envSet:    l.envSet,
+		unread:    l.unread,
 	}
 	for _, p := range l.problems {
 		if !p.Warning && p.Path != "" {
@@ -130,7 +107,7 @@ func (l *loader) runChecks() {
 		}
 		for _, p := range c.Run(in) {
 			p.Message = c.ID + ": " + p.Message
-			l.problems = append(l.problems, p)
+			l.report(p)
 		}
 	}
 }
@@ -499,7 +476,7 @@ func chk07(in *checkInput) []Problem {
 			switch {
 			case !isRepoName(r):
 				out = append(out, problem(p, "%q must have the form <owner>/<repo>", r))
-			case !containsFold(t.Orgs, owner):
+			case !containsFold(t.Orgs, owner) && !in.unread(fmt.Sprintf("tenants[%d].orgs", i)):
 				out = append(out, problem(p, "the owner %q is not in orgs of the tenant", owner))
 			}
 		}
@@ -521,7 +498,7 @@ func chk07(in *checkInput) []Problem {
 		}
 		rules[r.Name] = true
 	}
-	return append(out, remediateOrgsProblems(c)...)
+	return append(out, remediateOrgsProblems(in)...)
 }
 
 func containsFold(list []string, v string) bool {
@@ -599,7 +576,7 @@ func chk09(in *checkInput) []Problem {
 // queues of the queues section, not main and not all (TM-23).
 func chk10(in *checkInput) []Problem {
 	var out []Problem
-	declared := map[string]bool{}
+	declared, unread := map[string]bool{}, in.unread("queues")
 	for _, q := range in.cfg.Queues {
 		declared[q.Name] = true
 	}
@@ -611,7 +588,7 @@ func chk10(in *checkInput) []Problem {
 			out = append(out, problem(fmt.Sprintf("pools[%d].depot.kv", i), "an exec pool must set ro or off (ADR-009, Q6)"))
 		}
 		for j, q := range p.Queues {
-			if !declared[q] || q == QueueMain || q == QueueAll {
+			if (!declared[q] && !unread) || q == QueueMain || q == QueueAll {
 				out = append(out, problem(fmt.Sprintf("pools[%d].queues[%d]", i, j), "an exec pool can list only queues of the queues section, not main and not all; got %q (TM-23)", q))
 			}
 		}
@@ -644,14 +621,19 @@ func chk11(in *checkInput) []Problem {
 			out = append(out, problem(key, "is required with the sign-in mode of the key"))
 		}
 	}
+	needFile := func(key string, p Path) {
+		if !in.apiFiles() {
+			need(key, string(p))
+		}
+	}
 	if seen["oidc"] {
 		need("ui.oidc.issuerUrl", string(u.OIDC.IssuerURL))
 		need("ui.oidc.clientId", u.OIDC.ClientID)
-		need("ui.oidc.clientSecretFile", string(u.OIDC.ClientSecretFile))
+		needFile("ui.oidc.clientSecretFile", u.OIDC.ClientSecretFile)
 	}
 	if seen["github"] {
 		need("ui.github.clientId", u.GitHub.ClientID)
-		need("ui.github.clientSecretFile", string(u.GitHub.ClientSecretFile))
+		needFile("ui.github.clientSecretFile", u.GitHub.ClientSecretFile)
 	}
 	if seen["gateway"] {
 		need("ui.gateway.issuerUrl", string(u.Gateway.IssuerURL))
@@ -677,7 +659,7 @@ func chk11(in *checkInput) []Problem {
 			out = append(out, problem("ui.gateway.signOutPath", "%s", msg))
 		}
 	}
-	if in.role != RoleAPI || in.skipFiles {
+	if !in.apiFiles() {
 		return out
 	}
 	if s, ok := in.files[string(u.SessionKeyFile)]; ok {
@@ -722,22 +704,22 @@ func originProblem(v string) string {
 func signOutPathProblem(v string, devMode bool) string {
 	const want = "must be an absolute path that starts with / or an https:// URL"
 	if strings.ContainsAny(v, "\\ \t\r\n") {
-		return fmt.Sprintf("%s; got %q", want, v)
+		return fmt.Sprintf("%s; got %s", want, shown(v))
 	}
 	if strings.HasPrefix(v, "/") && !strings.HasPrefix(v, "//") {
 		if pu, err := url.Parse(v); err == nil && pu.Scheme == "" && pu.Host == "" {
 			return ""
 		}
-		return fmt.Sprintf("%s; got %q", want, v)
+		return fmt.Sprintf("%s; got %s", want, shown(v))
 	}
 	pu, err := url.Parse(v)
 	switch {
 	case err != nil || pu.Host == "" || pu.User != nil:
-		return fmt.Sprintf("%s; got %q", want, v)
+		return fmt.Sprintf("%s; got %s", want, shown(v))
 	case pu.Scheme == "https", pu.Scheme == "http" && devMode:
 		return ""
 	}
-	return fmt.Sprintf("%s (http:// only with PLUMBLINE_DEV_MODE=true); got %q", want, v)
+	return fmt.Sprintf("%s (http:// only with PLUMBLINE_DEV_MODE=true); got %s", want, shown(v))
 }
 
 func checkHexKeyLines(s string, maxLines int) string {
@@ -774,7 +756,7 @@ func chk12(in *checkInput) []Problem {
 		case strings.Contains(l, "'unsafe-inline'"), strings.Contains(l, "'unsafe-eval'"):
 			out = append(out, problem(f.key, "must not contain 'unsafe-inline' or 'unsafe-eval'"))
 		case !cspSourceRe.MatchString(f.v):
-			out = append(out, problem(f.key, "%q is not a CSP source list (space-separated sources, no ; or ,)", f.v))
+			out = append(out, problem(f.key, "%s is not a CSP source list (space-separated sources, no ; or ,)", shown(f.v)))
 		}
 	}
 	// Design choice: M4 Q-38. form-action 'none' with another source is
@@ -786,7 +768,7 @@ func chk12(in *checkInput) []Problem {
 	// Design choice: M4 Q-65. The About page puts the CLI version into the
 	// link template (Spec 8.6).
 	if t := in.cfg.UI.CLIDocsURLTemplate; !strings.HasPrefix(t, "https://") || !strings.Contains(t, "{version}") {
-		out = append(out, problem("ui.cliDocsUrlTemplate", "must start with https:// and contain {version}; got %q", t))
+		out = append(out, problem("ui.cliDocsUrlTemplate", "must start with https:// and contain {version}; got %s", shown(t)))
 	}
 	return out
 }
@@ -946,7 +928,7 @@ func chk18(in *checkInput) []Problem {
 // CHK-19: assignments use declared queues, or main for a repository.
 func chk19(in *checkInput) []Problem {
 	var out []Problem
-	declared := map[string]bool{}
+	declared, unread := map[string]bool{}, in.unread("queues")
 	for _, q := range in.cfg.Queues {
 		declared[q.Name] = true
 	}
@@ -971,7 +953,7 @@ func chk19(in *checkInput) []Problem {
 		if !isOrgName(org) {
 			out = append(out, problem(p, "%q is not an organization name", org))
 		}
-		if q := a.Orgs[org]; !declared[q] {
+		if q := a.Orgs[org]; !declared[q] && !unread {
 			out = append(out, problem(p, "queue %q must be a declared queue, not main, all or null (EE-052)", q))
 		}
 	}
@@ -980,7 +962,7 @@ func chk19(in *checkInput) []Problem {
 		if !isRepoName(repo) {
 			out = append(out, problem(p, "%q must have the form <org>/<repo>", repo))
 		}
-		if q := a.Repos[repo]; !declared[q] && q != QueueMain {
+		if q := a.Repos[repo]; !declared[q] && q != QueueMain && !unread {
 			out = append(out, problem(p, "queue %q must be a declared queue or main (EE-053)", q))
 		}
 	}

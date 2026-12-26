@@ -1152,7 +1152,13 @@ The `remediate` presets enter the check configuration and the checksum of each p
 
 ### Report
 
-Plumbline collects all problems first. It then prints one error with one line for each problem and exits with a status that is not 0. The prototype uses the same pattern (prototype:internal/config/config.go:L422-L424). The Pod then shows `CrashLoopBackOff`, and the log names each problem.
+Plumbline collects all problems first. It then prints one error with one line for each problem and exits with a status that is not 0. These rules hold for the lines (design decision):
+
+- One fault gives one line. A value that cannot be decoded (for example `null`, or a number for a string) or that its type refuses (for example a relative `path`) has only that line. No later rule judges the default that such a key keeps. A rule that looks for a name in a list with such a value gives no line for the name.
+- A file that is not a YAML mapping has one line, and no line for a missing key.
+- No line shows a password. The value of a URL, a host or an address that has an `@` is not in the line.
+
+The prototype uses the same pattern (prototype:internal/config/config.go:L422-L424). The Pod then shows `CrashLoopBackOff`, and the log names each problem.
 
 ```go
 package config

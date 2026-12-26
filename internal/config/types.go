@@ -16,6 +16,7 @@ import (
 //	                   quantity, a range of its Bytes value
 //	rangecheck:"CHK-n" the schema files carry min and max, but the check
 //	                   CHK-n reports a value out of range (one problem line)
+//	enumcheck:"CHK-n"  the same for enum: CHK-n reports a value outside it
 //	optional:"true"    the zero value means "not set" and skips the checks
 //	required:"true"    the key must be in the YAML mapping (Spec 9.2 "required")
 //
@@ -69,7 +70,7 @@ func (c *Config) IsSet(path string) bool { return c.set[path] }
 
 // Platform is the section `platform` (Spec 9.2).
 type Platform struct {
-	Type          string `yaml:"type" env:"PLUMBLINE_PLATFORM" enum:"github|gitlab|bitbucket-server"`
+	Type          string `yaml:"type" env:"PLUMBLINE_PLATFORM" enum:"github|gitlab|bitbucket-server" enumcheck:"CHK-02"`
 	Endpoint      URL    `yaml:"endpoint" env:"PLUMBLINE_ENDPOINT"`
 	WebURL        URL    `yaml:"webUrl" optional:"true"`
 	JobCredential string `yaml:"jobCredential" env:"PLUMBLINE_PLATFORM_JOB_CREDENTIAL" enum:"project-token|bot-token"`

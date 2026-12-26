@@ -38,7 +38,7 @@ func chk22(in *checkInput) []Problem {
 	var out []Problem
 	kv := in.cfg.Depot.KV
 	if msg := checkHostPort(kv.Address); msg != "" {
-		out = append(out, problem("depot.kv.address", "%q %s (Spec 6.8: the controller adds rediss:// itself)", kv.Address, msg))
+		out = append(out, problem("depot.kv.address", "%s %s (Spec 6.8: the controller adds rediss:// itself)", shown(kv.Address), msg))
 	}
 	if len(kv.JobCommands) == 0 {
 		return append(out, problem("depot.kv.jobCommands", "must not be empty; the job ACL user needs get (Spec 6.3)"))
@@ -116,7 +116,7 @@ func chk23(in *checkInput) []Problem {
 		}
 		for j, t := range e.RedirectTargets {
 			if msg := dnsNameProblem(t); msg != "" {
-				out = append(out, problem(fmt.Sprintf("%s.redirectTargets[%d]", base, j), "%q %s (Spec 6.6)", t, msg))
+				out = append(out, problem(fmt.Sprintf("%s.redirectTargets[%d]", base, j), "%s %s (Spec 6.6)", shown(t), msg))
 			}
 		}
 		for j, r := range e.Rules {
@@ -257,7 +257,7 @@ func chk24(in *checkInput) []Problem {
 			// dnsNameProblem refuses a URL, a port, a path, a glob and upper
 			// case; the empty value has its own line above.
 			if host != "" && dnsNameProblem(b.MatchHost) != "" {
-				out = append(out, problem(base+".matchHost", "concurrentRequestLimit needs an exact host, not %q (Spec 6.7)", b.MatchHost))
+				out = append(out, problem(base+".matchHost", "concurrentRequestLimit needs an exact host, not %s (Spec 6.7)", shown(b.MatchHost)))
 			}
 		case "maxRequestsPerSecond":
 			if !integer && !FractionalRequestsPerSecond {

@@ -25,10 +25,10 @@ var OSVEcosystems = []string{"Maven", "crates.io", "Go", "Hackage", "Hex", "npm"
 // schedulers.remediate.orgs is an organization of some tenants[].orgs,
 // compared without case, and no two keys are equal without case (Spec 4.11.2,
 // M5 Q-78). A typo would turn a security setting off without a sign.
-func remediateOrgsProblems(c *Config) []Problem {
+func remediateOrgsProblems(in *checkInput) []Problem {
 	var out []Problem
-	seen := map[string]string{}
-	for _, org := range sortedKeys(c.Schedulers.Remediate.Orgs) {
+	seen, unread := map[string]string{}, in.unread("tenants")
+	for _, org := range sortedKeys(in.cfg.Schedulers.Remediate.Orgs) {
 		p := "schedulers.remediate.orgs." + org
 		k := strings.ToLower(org)
 		if prev, dup := seen[k]; dup {
@@ -36,7 +36,7 @@ func remediateOrgsProblems(c *Config) []Problem {
 			continue
 		}
 		seen[k] = org
-		if c.TenantForOrg(org) == nil {
+		if in.cfg.TenantForOrg(org) == nil && !unread {
 			out = append(out, problem(p, "the organization %q is in no tenants[].orgs (Spec 4.11.2)", org))
 		}
 	}
