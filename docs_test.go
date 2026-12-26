@@ -2,6 +2,9 @@ package plumbline
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +18,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/events/kafkacfg"
 	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/pkgindex"
 	"github.com/coderpunch/plumbline/internal/store"
 )
 
@@ -320,7 +324,6 @@ func thousands(n int64) string {
 // with every key of Section 7.9 set. M5 review runbook-poison-text: the
 // runbook said that the publisher drops the item "after its attempts".
 func TestSpecRunbookKafkaPoison(t *testing.T) {
-	norm := func(s string) string { return strings.Join(strings.Fields(s), " ") }
 	runbook := norm(specSection(t, "10-operations.md", "### 10.10.11 Event backlog or lost events (`PlumblineEventsBacklog`, `PlumblineEventsDropped`)"))
 	publisher := norm(specSection(t, "07-api-reporting-events.md", "### Publisher"))
 	const split = "down to one record"
@@ -408,5 +411,296 @@ func TestSpecMigrationFileNames(t *testing.T) {
 		if !named[f] {
 			t.Errorf("Section 3 (03-data-model.md) names no migration file %s", f)
 		}
+	}
+}
+
+// norm collapses each run of white space of s into one space.
+func norm(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// specRow returns the cells after the first cell of the table row of text
+// whose first cell is first, joined with " | ".
+func specRow(t *testing.T, text, first string) string {
+	t.Helper()
+	for _, l := range strings.Split(text, "\n") {
+		if strings.HasPrefix(l, "| "+first+" | ") {
+			cells := strings.Split(strings.Trim(strings.TrimSpace(l), "|"), " | ")
+			return strings.TrimSpace(strings.Join(cells[1:], " | "))
+		}
+	}
+	t.Fatalf("no table row with the first cell %q", first)
+	return ""
+}
+
+// adr039Decisions returns the bullets of the Decision list of ADR-039
+// (B.42), each with the white space collapsed.
+func adr039Decisions(t *testing.T) []string {
+	t.Helper()
+	adr := specSection(t, "appendix-b-decisions.md", "## B.42 ADR-039 M5 implementation decisions")
+	i, j := strings.Index(adr, "- **Decision.**"), strings.Index(adr, "- **Alternatives.**")
+	if i < 0 || j < i {
+		t.Fatal("ADR-039 has no Decision list before its Alternatives")
+	}
+	var out []string
+	for _, b := range strings.Split(adr[i:j], "\n  - ")[1:] {
+		out = append(out, norm(b))
+	}
+	if len(out) == 0 {
+		t.Fatal("the Decision list of ADR-039 has no bullet")
+	}
+	return out
+}
+
+// adr039Decision returns the bullet of the Decision list of ADR-039 that
+// contains text; there must be exactly one.
+func adr039Decision(t *testing.T, text string) string {
+	t.Helper()
+	var found []string
+	for _, b := range adr039Decisions(t) {
+		if strings.Contains(b, text) {
+			found = append(found, b)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("%d bullets of the Decision list of ADR-039 contain %q, want 1", len(found), text)
+	}
+	return found[0]
+}
+
+// sentence returns the first sentence of text that contains part, or "".
+func sentence(text, part string) string {
+	for _, s := range strings.Split(text, ". ") {
+		if strings.Contains(s, part) {
+			return s
+		}
+	}
+	return ""
+}
+
+// retentionStatements returns the SQL of each step of controllerSteps in
+// internal/retention/controller.go by the name of its target constant. The
+// steps are not exported, so the test reads them with the Go parser.
+func retentionStatements(t *testing.T) map[string]string {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), "internal/retention/controller.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, d := range f.Decls {
+		g, ok := d.(*ast.GenDecl)
+		if !ok || g.Tok != token.VAR {
+			continue
+		}
+		for _, s := range g.Specs {
+			v, ok := s.(*ast.ValueSpec)
+			if !ok || len(v.Names) != 1 || v.Names[0].Name != "controllerSteps" || len(v.Values) != 1 {
+				continue
+			}
+			list, ok := v.Values[0].(*ast.CompositeLit)
+			if !ok {
+				t.Fatal("controllerSteps is not a composite literal")
+			}
+			for _, e := range list.Elts {
+				st, ok := e.(*ast.CompositeLit)
+				if !ok {
+					continue
+				}
+				var target, sql string
+				for _, field := range st.Elts {
+					kv, ok := field.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					key, _ := kv.Key.(*ast.Ident)
+					switch {
+					case key == nil:
+					case key.Name == "target":
+						if id, ok := kv.Value.(*ast.Ident); ok {
+							target = id.Name
+						}
+					case key.Name == "sql":
+						if lit, ok := kv.Value.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+							if sql, err = strconv.Unquote(lit.Value); err != nil {
+								t.Fatalf("the sql of a step: %v", err)
+							}
+						}
+					}
+				}
+				if target != "" && sql != "" {
+					out[target] = sql
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		t.Fatal("internal/retention/controller.go has no step with a target and a sql in controllerSteps")
+	}
+	return out
+}
+
+// Spec 3.6.2 and Spec 3.6.3: each cleanup statement that Section 3.6.3 gives
+// is the statement of the controller (internal/retention), apart from the
+// white space and the parameters that the comments of the code name: $1 of
+// the stdout chunks is retention.liveLogChunkDays, $1 of the outbox is
+// retention.eventOutboxDays (Section 9.2; Section 3.6.3 writes the initial
+// values), and $1 of pool_check is $3 of Section 3.6.3. Thus a statement
+// of the specification returns what the runner reads: the number of the
+// deleted rows of a batch, because the runner repeats a statement until a
+// batch deletes no row, and for the outbox the pending_sinks of each
+// deleted row, because the retention counts each entry that names a sink
+// of the typed stream of the configuration for that sink, and no entry of
+// a removed sink (Section 3.6.2, ADR-039). M5 review spec-363-lost-sql: the
+// outbox statement of Section 3.6.3 counted the rows with a pending sink,
+// with no sink and with the entries of removed sinks, and the stdout chunk
+// statement gave no number of deleted rows.
+func TestSpecRetentionSQLIsTheCode(t *testing.T) {
+	sec := specSection(t, "03-data-model.md", "### 3.6.3 Cleanup SQL")
+	i := strings.Index(sec, "```sql\n")
+	if i < 0 {
+		t.Fatal("Section 3.6.3 has no SQL block")
+	}
+	block := sec[i+len("```sql\n"):]
+	block = block[:strings.Index(block, "```")]
+	block = regexp.MustCompile(`--[^\n]*`).ReplaceAllString(block, "")
+	var spec []string
+	for _, s := range strings.Split(block, ";") {
+		if s = norm(s); s != "" {
+			spec = append(spec, s)
+		}
+	}
+	def := config.Defaults().Retention
+	code := retentionStatements(t)
+	for _, c := range []struct{ target, param, value string }{
+		{"TargetJobHistory", "", ""},
+		{"TargetJobLogChunk", "THEN make_interval(days => $1)", fmt.Sprintf("THEN interval '%d days'", def.LiveLogChunkDays)},
+		{"TargetSchedulerFire", "", ""},
+		{"TargetPoolCheck", "$1::text[]", "$3::text[]"},
+		{"TargetEventOutbox", "make_interval(days => $1)", fmt.Sprintf("interval '%d days'", def.EventOutboxDays)},
+		{"TargetRepoCache", "", ""},
+		{"TargetRepo", "", ""},
+		{"TargetOrg", "", ""},
+	} {
+		sql, ok := code[c.target]
+		if !ok {
+			t.Errorf("controllerSteps has no step %s", c.target)
+			continue
+		}
+		if c.param != "" {
+			if !strings.Contains(sql, c.param) {
+				t.Errorf("the statement of %s has no %s", c.target, c.param)
+				continue
+			}
+			sql = strings.Replace(sql, c.param, c.value, 1)
+		}
+		if !slices.Contains(spec, norm(sql)) {
+			t.Errorf("the statement of %s is not a statement of Section 3.6.3:\n%s", c.target, norm(sql))
+		}
+	}
+}
+
+// Spec 10.9.4 (row api.egressHosts) and Spec 12.4.5: both sections state the
+// same render rule for the S3 log store (ADR-039). With logStore.type s3 and
+// networkPolicies.enabled, the S3 host on the port of the endpoint must be
+// covered by the "Covered" rule, which also takes an api.egressEndpoints
+// entry for a <service>.<namespace>.svc host; without a known S3 host the
+// render fails only when api.egressHosts and api.egressEndpoints are both
+// empty; an IPv4 endpoint host fails the render. M5 review
+// spec-1245-s3-rule: Section 12.4.5 said that the render fails when
+// api.egressHosts is empty or does not have the S3 host.
+func TestSpecS3EgressRuleAgrees(t *testing.T) {
+	row := norm(specRow(t, specSection(t, "10-operations.md", "### 10.9.4 Chart values reference (ADR-027)"), "`api.egressHosts`"))
+	const head = "- `plumbline-api` also gets egress by `toFQDNs` to the entries of `api.egressHosts`"
+	var bullet string
+	for _, l := range strings.Split(specSection(t, "12-h3xinfra-deployment.md", "### 12.4.5 Network policies of `plumbline`"), "\n") {
+		if strings.HasPrefix(l, head) {
+			bullet = norm(l)
+		}
+	}
+	if bullet == "" {
+		t.Fatalf("Section 12.4.5 has no bullet %q", head)
+	}
+	for _, r := range []struct{ name, re string }{
+		{"the condition", "With `logStore\\.type: s3` and `networkPolicies\\.enabled`, the render"},
+		{"the port of the S3 host", `the S3 host of the inline configuration,? on the port of the endpoint`},
+		{"the \"Covered\" rule", `"Covered" rule`},
+		{"an api.egressEndpoints entry for a <service>.<namespace>.svc host", "`<service>\\.<namespace>\\.svc` or `<service>\\.<namespace>\\.svc\\.cluster\\.local`, an `api\\.egressEndpoints` entry with that namespace and port"},
+		{"the rule without a known S3 host", "`api\\.egressEndpoints` are both empty"},
+		{"the IPv4 endpoint host", "the host of `logStore\\.s3\\.endpoint` is an IPv4 address, the render fails"},
+		{"ADR-039", `ADR-039`},
+	} {
+		re := regexp.MustCompile(r.re)
+		if !re.MatchString(row) {
+			t.Fatalf("the row api.egressHosts of Section 10.9.4 does not state %s (%s)", r.name, r.re)
+		}
+		if !re.MatchString(bullet) {
+			t.Errorf("Section 12.4.5 does not state %s of the S3 render rule of Section 10.9.4 (%s)", r.name, r.re)
+		}
+	}
+	if strings.Contains(bullet, "fails when the list is empty") {
+		t.Error("Section 12.4.5 says that the render fails when api.egressHosts is empty; an api.egressEndpoints entry can cover the S3 host (Section 10.9.4)")
+	}
+}
+
+// Spec 9.8 CHK-23 and M5 decision Q-68: ADR-039, which the remediate part of
+// CHK-23 cites as its design decision, records that part. One sentence of a
+// Decision bullet names CHK-23 and each setting that the start needs when
+// the remediate scheduler is on for a tenant, and the same bullet records
+// the later option that relaxes the start problem: an index write for
+// remediate whatever the API switches say. M5 review adr039-q68: ADR-039 had
+// no record of the start problem and no later option.
+func TestSpecADR039RemediatePrerequisites(t *testing.T) {
+	row := specRow(t, specSection(t, "09-configuration.md", "## 9.8 Checks at start"), "CHK-23")
+	const on = "When the remediate scheduler is on for any tenant"
+	i := strings.Index(row, on)
+	if i < 0 {
+		t.Fatalf("CHK-23 has no remediate part (%q)", on)
+	}
+	part := row[i:]
+	if !strings.Contains(part, "ADR-039") {
+		t.Fatal("the remediate part of CHK-23 does not cite ADR-039")
+	}
+	bullet := adr039Decision(t, on)
+	rule := sentence(bullet, on)
+	if !strings.Contains(rule, "CHK-23") {
+		t.Errorf("the sentence of ADR-039 that starts %q does not name CHK-23: %q", on, rule)
+	}
+	n := 0
+	for _, m := range regexp.MustCompile("`([^`]+)`").FindAllStringSubmatch(part, -1) {
+		if !strings.ContainsAny(m[1], "./:") {
+			continue // a value, for example `true`
+		}
+		n++
+		if !strings.Contains(rule, m[0]) {
+			t.Errorf("the sentence of ADR-039 that starts %q does not name %s, a setting of the remediate part of CHK-23", on, m[0])
+		}
+	}
+	if n < 5 {
+		t.Fatalf("the remediate part of CHK-23 names %d settings, want at least 5", n)
+	}
+	const later = "whatever the API switches say"
+	if !strings.Contains(bullet, later) {
+		t.Errorf("the bullet of ADR-039 for the remediate part of CHK-23 does not record the later option %q (M5 Q-68)", later)
+	}
+}
+
+// Spec 7.7 "Index writes" and ADR-039: the caps of the package index are the
+// caps of internal/pkgindex, and ADR-039 states them as Section 7.7 does: at
+// most MaxUsages usages for each repository, and at most MaxTargets update
+// targets with at most MaxTargetBytes of text values for each usage. M5
+// review adr039-target-cap: ADR-039 gave 1000 targets for each repository.
+func TestSpecPackageIndexCaps(t *testing.T) {
+	if pkgindex.MaxTargetBytes%(1<<20) != 0 {
+		t.Fatalf("pkgindex.MaxTargetBytes is %d, not a whole number of MiB", pkgindex.MaxTargetBytes)
+	}
+	caps := fmt.Sprintf("A repository has at most %d usages. A usage has at most %d update targets, and the text values of its update targets have at most %d MiB together.",
+		pkgindex.MaxUsages, pkgindex.MaxTargets, pkgindex.MaxTargetBytes>>20)
+	if !strings.Contains(norm(specSection(t, "07-api-reporting-events.md", "### Index writes (EE-156, U-30)")), caps) {
+		t.Errorf("Section 7.7 \"Index writes\" does not state the caps of internal/pkgindex: %q", caps)
+	}
+	if !strings.Contains(adr039Decision(t, "Package index:"), caps) {
+		t.Errorf("the bullet \"Package index\" of ADR-039 does not state the caps of Section 7.7: %q", caps)
+	}
+	if m := regexp.MustCompile(`(?i)\btargets[^.;]* for each repository`).FindString(strings.Join(adr039Decisions(t), " ")); m != "" {
+		t.Errorf("ADR-039 caps the update targets for each repository (%q); Section 7.7 caps them for each usage", m)
 	}
 }

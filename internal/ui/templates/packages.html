@@ -9,8 +9,8 @@
 <td><code>{{.PackageFilePath}}</code></td>
 <td>{{.Manager}}</td>
 <td>{{with .CurrentValue}}<code>{{.}}</code>{{else}}—{{end}}{{with .LockedVersion}} <span class="muted">locked {{.}}</span>{{end}}</td>
-<td>{{range .Targets}}<span class="badge" data-testid="usage-target">{{with .UpdateType}}{{.}}{{end}}{{with .To}} {{.}}{{end}}</span> {{if .PRLink}}<a href="{{.PRLink}}" rel="noreferrer" data-testid="usage-pr">#{{.PR}}</a>{{else if .PR}}#{{.PR}}{{end}} <span class="muted">{{.State}}</span><br>
-{{else}}—{{end}}</td>
+<td>{{range .Targets}}<span class="badge" data-testid="usage-target">{{.UpdateType}}{{with .To}} {{.}}{{end}}</span> {{if .PRLink}}<a href="{{.PRLink}}" rel="noreferrer" data-testid="usage-pr">#{{.PR}}</a>{{else if .PR}}#{{.PR}}{{end}} <span class="muted">{{.State}}</span><br>
+{{else}}—{{end}}{{with .MoreTargets}}<span class="muted" data-testid="usage-more">and {{.}} more</span>{{end}}</td>
 <td>{{with utc .IndexedAt}}<time datetime="{{.}}">{{.}}</time>{{end}}</td>
 </tr>
 {{else}}<tr><td colspan="6" class="muted" data-testid="empty">No usage.</td></tr>

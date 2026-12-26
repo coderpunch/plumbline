@@ -25,9 +25,14 @@ var OSVEcosystems = []string{"Maven", "crates.io", "Go", "Hackage", "Hex", "npm"
 // schedulers.remediate.orgs is an organization of some tenants[].orgs,
 // compared without case, and no two keys are equal without case (Spec 4.11.2,
 // M5 Q-78). A typo would turn a security setting off without a sign.
+//
+// The lookup gives no line while an organization of tenants could not be
+// decoded or is refused (Spec 9.8 "Report"). A key that is no organization
+// name is in no tenant whatever such a value is, because validateKeys
+// refuses each such name in tenants[].orgs, so it keeps its line.
 func remediateOrgsProblems(in *checkInput) []Problem {
 	var out []Problem
-	seen, unread := map[string]string{}, in.unread("tenants")
+	seen := map[string]string{}
 	for _, org := range sortedKeys(in.cfg.Schedulers.Remediate.Orgs) {
 		p := "schedulers.remediate.orgs." + org
 		k := strings.ToLower(org)
@@ -36,7 +41,7 @@ func remediateOrgsProblems(in *checkInput) []Problem {
 			continue
 		}
 		seen[k] = org
-		if in.cfg.TenantForOrg(org) == nil && !unread {
+		if in.cfg.TenantForOrg(org) == nil && (!isOrgName(org) || !in.tenantOrgsUnread) {
 			out = append(out, problem(p, "the organization %q is in no tenants[].orgs (Spec 4.11.2)", org))
 		}
 	}
@@ -70,22 +75,49 @@ func remediatePresetProblems(c *Config) []Problem {
 	return out
 }
 
+// remediateOn is Config.RemediateOn by the values that were decoded (Spec
+// 4.11.2): a tenant whose remediate switch could not be decoded, or that
+// inherits a global switch that could not be decoded, does not count. Such a
+// switch keeps a default that says nothing about the value of the operator,
+// so no rule of the remediate scheduler judges it (Spec 9.8 "Report").
+func remediateOn(c *Config, undecided func(string) bool) bool {
+	global := c.Schedulers.Remediate.Enabled && !undecided("schedulers.remediate.enabled")
+	for i, t := range c.Tenants {
+		switch {
+		case undecided(fmt.Sprintf("tenants[%d].remediate.enabled", i)):
+		case t.Remediate != nil && t.Remediate.Enabled != nil:
+			if *t.Remediate.Enabled {
+				return true
+			}
+		case global:
+			return true
+		}
+	}
+	return false
+}
+
 // remediateDepotProblems is the remediate part of CHK-23 (Spec 4.11.3, M5
 // Q-67, Q-68): when the remediate scheduler is on for any tenant,
 // depot.http.enabled is true, the allowlist allows /<ECOSYSTEM>/all.zip of
 // the OSV export host for each ecosystem of Spec 4.11.6, api.enableReporting
 // and api.betaPackagesEnabled are true (the index write condition of Spec
 // 7.7), and at least one pool has packageIndex: true. A scan without these
-// settings cannot read the export, or matches nothing.
-func remediateDepotProblems(c *Config) []Problem {
-	if !c.RemediateOn() {
+// settings cannot read the export, or matches nothing. The rules judge no
+// switch that could not be decoded, and the allowlist rule looks up the OSV
+// export entry only when allowlistJudged (Spec 9.8 "Report").
+func remediateDepotProblems(in *checkInput) []Problem {
+	c := in.cfg
+	if !remediateOn(c, in.undecided) {
 		return nil
 	}
 	var out []Problem
 	const why = "the remediate scheduler is on for a tenant (Spec 4.11.2)"
-	if !c.Depot.HTTP.Enabled {
+	switch {
+	case !c.Depot.HTTP.Enabled:
 		out = append(out, problem("depot.http.enabled", "must be true: %s, and the scan reads the OSV export through depot-http (Spec 4.11.3)", why))
-	} else {
+	case in.undecided("depot.http.enabled") || !allowlistJudged(in, OSVExportHost):
+		// The line of the switch or of the entry stands alone.
+	default:
 		var missing []string
 		for _, eco := range OSVEcosystems {
 			if p := "/" + eco + "/all.zip"; !hostAllows(c.Depot.HTTP.Hosts, OSVExportHost, p) {
@@ -132,18 +164,19 @@ func hostAllows(hosts []DepotHost, host, path string) bool {
 // warnRemediate gives the warning of Spec 9.8: a pool with packageIndex:
 // false while another pool has packageIndex: true and the remediate
 // scheduler is on for any tenant. The scan does not see the repositories
-// of that pool (Spec 4.11, M5 Q-68).
+// of that pool (Spec 4.11, M5 Q-68). The warning judges no switch that could
+// not be decoded (Spec 9.8 "Report").
 func (l *loader) warnRemediate() {
 	c := l.cfg
-	if !c.RemediateOn() {
+	if !remediateOn(c, l.undecided) {
 		return
 	}
 	index := false
-	for _, p := range c.Pools {
-		index = index || p.PackageIndex
+	for i, p := range c.Pools {
+		index = index || (p.PackageIndex && !l.undecided(fmt.Sprintf("pools[%d].packageIndex", i)))
 	}
 	if !index {
-		return // CHK-23 refuses it
+		return // CHK-23 refuses it, or the switch that is on could not be decoded
 	}
 	for i, p := range c.Pools {
 		if !p.PackageIndex {

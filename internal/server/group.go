@@ -97,23 +97,31 @@ const MaxDrainDelay = 5 * time.Second
 // below the terminationGracePeriodSeconds of the Pod (initial 30 s).
 func DrainDelay(grace time.Duration) time.Duration { return min(MaxDrainDelay, grace/4) }
 
-// Shutdown is the stop order of a role after SIGTERM (Spec 9.2
-// server.shutdownGrace, Spec 10.1.4):
+// Shutdown is ShutdownAt with the stop now.
+func (g *Group) Shutdown(grace time.Duration) error { return g.ShutdownAt(time.Now(), grace) }
+
+// ShutdownAt is the stop order of a role after SIGTERM (Spec 9.2
+// server.shutdownGrace, Spec 10.1, Spec 10.1.4), measured from stop, the
+// time of the stop that the role took one time:
 //
 //  1. readiness off: /readyz and /health answer 503 "not ready", so the
 //     Service takes the Pod out;
 //  2. drain delay: a group with a client listener (any listener but
-//     metrics) still accepts new connections for DrainDelay(grace), while
-//     the endpoint removal reaches the Service proxies and the gateway;
+//     metrics) still accepts new connections until DrainDelay(grace) after
+//     stop, while the endpoint removal reaches the Service proxies and the
+//     gateway;
 //  3. drain: the OnDrain functions run; each listener stops accepting and
 //     waits for its open requests, until grace (server.shutdownGrace,
-//     initial 20 s) after the start of Shutdown;
+//     initial 20 s) after stop;
 //  4. close: a listener whose requests did not end within grace is closed.
 //
-// Job Pods do not depend on it (U-15). It returns the error of a listener
-// that had to be closed.
-func (g *Group) Shutdown(grace time.Duration) error {
-	ctx, cancel := context.WithTimeout(context.Background(), grace)
+// A stop in the past shortens the delay and the drain by the time since
+// stop, so other work of the role at the stop does not move them (M5
+// review m5s4 api-drain-sink-close: "until server.shutdownGrace after
+// SIGTERM"). Job Pods do not depend on it (U-15). It returns the error of a
+// listener that had to be closed.
+func (g *Group) ShutdownAt(stop time.Time, grace time.Duration) error {
+	ctx, cancel := context.WithDeadline(context.Background(), stop.Add(grace))
 	defer cancel()
 	for _, p := range g.probes {
 		p.SetStopping()
@@ -123,8 +131,9 @@ func (g *Group) Shutdown(grace time.Duration) error {
 	g.mu.Unlock()
 	for _, l := range ls {
 		if l.name != ListenerMetrics {
-			g.log.Info("readiness off; waiting before the drain", "delay", DrainDelay(grace).String())
-			time.Sleep(DrainDelay(grace))
+			wait := time.Until(stop.Add(DrainDelay(grace)))
+			g.log.Info("readiness off; waiting before the drain", "delay", max(wait, 0).String())
+			time.Sleep(wait)
 			break
 		}
 	}

@@ -183,7 +183,11 @@ func TestPackageFanoutHandler(t *testing.T) {
 // Q-36): batches of 500 repositories; a failure in batch 2 keeps batch 1
 // committed with payload.done 500; the retry starts there, so no repository
 // of batch 1 gets a second job, also one whose job is already claimed; a
-// worker that lost the claim rolls its batch back.
+// worker that lost the claim rolls its batch back. Spec 7.7 "Package job
+// trigger" and Spec 10.4.2: plumbline_jobs_enqueued_total counts the
+// results of the upserts of committed batches only, because an upsert of a
+// rolled-back batch has no result (the rule of the scheduler test "a
+// rolled-back batch was counted").
 func TestPackageFanoutCheckpoint(t *testing.T) {
 	// specBatch is the literal of Spec 7.7 ("batches of 500 repositories,
 	// one transaction for each batch"), not PackageFanoutBatch, so that a
@@ -203,6 +207,17 @@ SELECT $1, 'repo:bulk/r' || g, 'bulk/r' || g, 'r' || g FROM generate_series(1, 5
 	if err != nil || len(ids) != 520 {
 		t.Fatalf("repos: %d %v", len(ids), err)
 	}
+	// counted checks the counter after a step: every committed upsert of
+	// this test inserts a job, so updated and unchanged stay 0.
+	reason := string(model.ReasonPackageAPIRequest)
+	counted := func(step string, inserted float64) {
+		t.Helper()
+		for res, want := range map[string]float64{queue.ChangeInserted: inserted, queue.ChangeUpdated: 0, queue.ChangeUnchanged: 0} {
+			if got := testutil.ToFloat64(e.counter.WithLabelValues(reason, res)); got != want {
+				t.Errorf("%s: counter %s = %v, want %v (only the upserts of a committed batch count)", step, res, got, want)
+			}
+		}
+	}
 	cfg := config.Defaults()
 	task := e.claim(t, ids, "w1")
 	fail := failingQueue{Queue: e.q, failRepo: ids[510]}
@@ -216,6 +231,9 @@ SELECT $1, 'repo:bulk/r' || g, 'bulk/r' || g, 'r' || g FROM generate_series(1, 5
 	if n := e.Int(`SELECT count(*) FROM plumbline.job WHERE repo_id = ANY($1)`, ids); n != specBatch {
 		t.Fatalf("%d jobs after the failure, want the %d of batch 1 (batch 2 rolled back)", n, specBatch)
 	}
+	// The 10 upserts of batch 2 before the failure (ids[500..509]) rolled
+	// back with it.
+	counted("after the failure in batch 2", specBatch)
 	// The job of a repository of batch 1 is claimed before the retry.
 	e.Exec(`UPDATE plumbline.job SET state = 'claimed', claimed_at = now(), claimed_epoch = 1, pool = 'default',
   queue_at_dequeue = 'main' WHERE repo_id = $1`, ids[0])
@@ -229,6 +247,8 @@ SELECT $1, 'repo:bulk/r' || g, 'bulk/r' || g, 'r' || g FROM generate_series(1, 5
 	if n := e.Int(`SELECT count(*) FROM plumbline.job WHERE repo_id = ANY($1)`, ids); n != specBatch {
 		t.Fatalf("%d jobs after the refused batch, want %d", n, specBatch)
 	}
+	// The 20 upserts of the refused batch rolled back with its checkpoint.
+	counted("after the refused batch of w2", specBatch)
 
 	if err := e.handler(e.q, cfg).Handle(ctx, Run{Task: e.reload(t, task)}); err != nil {
 		t.Fatal(err)
@@ -236,6 +256,7 @@ SELECT $1, 'repo:bulk/r' || g, 'bulk/r' || g, 'r' || g FROM generate_series(1, 5
 	if n := e.Int(`SELECT count(*) FROM plumbline.job WHERE repo_id = ANY($1)`, ids); n != int64(len(ids)) {
 		t.Fatalf("%d jobs after the retry, want one for each of the %d repositories (IT-19)", n, len(ids))
 	}
+	counted("after the retry", float64(len(ids)))
 	if n := e.Int(`SELECT count(*) FROM plumbline.job WHERE repo_id = $1`, ids[0]); n != 1 {
 		t.Fatalf("the claimed repository of batch 1 has %d jobs, want 1", n)
 	}

@@ -126,6 +126,13 @@ func TestS3EgressHosts(t *testing.T) {
 			map[string]string{"s3.example": "443"}},
 		{"aws", []string{"--set", "config.logStore.s3.url=s3://logs/p,config.logStore.s3.region=eu-central-1,api.egressHosts[0]=logs.s3.eu-central-1.amazonaws.com"},
 			map[string]string{"logs.s3.eu-central-1.amazonaws.com": "443"}},
+		// An empty port after the ":" is the default port of the scheme, as
+		// the URL parser of Go and the S3 client read it (m5s4
+		// chart-empty-port): the entry without a port takes it.
+		{"endpoint empty port", []string{"--set", "config.logStore.s3.url=s3://logs/p,config.logStore.s3.endpoint=https://s3.example:,config.logStore.s3.forcePathStyle=true,api.egressHosts[0]=s3.example"},
+			map[string]string{"s3.example": "443"}},
+		{"http endpoint empty port", []string{"--set", "config.logStore.s3.url=s3://logs/p,config.logStore.s3.endpoint=http://s3.example:,config.logStore.s3.forcePathStyle=true,api.egressHosts[0]=s3.example"},
+			map[string]string{"s3.example": "80"}},
 	}
 	for _, c := range accepted {
 		t.Run(c.name, func(t *testing.T) {
@@ -177,6 +184,7 @@ func TestS3AddressMatchesStore(t *testing.T) {
 	for _, s3 := range []config.LogStoreS3{
 		{URL: "s3://logs/p", Endpoint: "https://s3.example:9000"},
 		{URL: "s3://logs/p", Endpoint: "https://s3.example", ForcePathStyle: true},
+		{URL: "s3://logs/p", Endpoint: "https://s3.example:", ForcePathStyle: true},
 		{URL: "s3://logs.h3x/p", Endpoint: "https://s3.example"},
 		{URL: "s3://logs/p", Region: "eu-central-1"},
 		{URL: "s3://logs", Region: "eu-central-1", ForcePathStyle: true},

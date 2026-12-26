@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -154,6 +155,16 @@ func (e *env) pkgHandler(mode string, st pkgindex.Store, gql pkgindex.GraphQL, p
 	o.Authorizer = az
 	o.Packages, o.PackageGraphQL = st, gql
 	return New(o)
+}
+
+// auditResults returns the number of audit rows of action for each result.
+func (e *env) auditResults(t *testing.T, action string) map[string]int {
+	t.Helper()
+	out := map[string]int{}
+	for _, a := range e.audits(t, action) {
+		out[a.Result]++
+	}
+	return out
 }
 
 // pkgTask is one package-fanout task row.

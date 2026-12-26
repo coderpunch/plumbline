@@ -623,3 +623,37 @@ func TestScanEcosystemFilter(t *testing.T) {
 		t.Error("the PyPI entry of an npm record must not match acme/req")
 	}
 }
+
+// TestScanWithdrawnFalsy is Spec 4.11.3 step 3 ("Skip `withdrawn`
+// advisories") with the rule of the CLI (vulnerabilities.ts L252, the
+// JavaScript truth of the value) and Spec 4.11.5 ("a miss is not" safe): an
+// advisory whose withdrawn member is false or 0 is live for the CLI, so the
+// scan matches and enqueues it; an advisory with a withdrawn time is
+// skipped and counted.
+func TestScanWithdrawnFalsy(t *testing.T) {
+	v := newEnv(t)
+	v.usage("acme/qs", "npm", "qs", "dependencies")
+	v.usage("acme/zero", "npm", "zero", "dependencies")
+	v.usage("acme/gone", "npm", "gone", "dependencies")
+	v.setWatermark("npm", fixtureWatermark, time.Now())
+	falsy := record("GHSA-aaaa-bbbb-cccc", inWindow, "HIGH", [2]string{"npm", "qs"})
+	falsy["withdrawn"] = false
+	zero := record("GHSA-aaaa-bbbb-dddd", inWindow, "HIGH", [2]string{"npm", "zero"})
+	zero["withdrawn"] = 0
+	gone := record("GHSA-aaaa-bbbb-eeee", inWindow, "HIGH", [2]string{"npm", "gone"})
+	gone["withdrawn"] = "2026-12-21T00:00:00Z"
+	v.fetch.exports["npm"] = osvtest.New().AddRecord(falsy).AddRecord(zero).AddRecord(gone).Zip()
+	if err := v.run(t); err != nil {
+		t.Fatal(err)
+	}
+	j := v.jobs(t)
+	if j["acme/qs"].triggerRef != "GHSA-aaaa-bbbb-cccc" || j["acme/zero"].triggerRef != "GHSA-aaaa-bbbb-dddd" {
+		t.Errorf("jobs %v: withdrawn false and 0 are falsy, so both advisories must enqueue", j)
+	}
+	if _, ok := j["acme/gone"]; ok {
+		t.Errorf("jobs %v: the advisory with a withdrawn time must be skipped", j)
+	}
+	if l := v.ecoLog("npm"); !strings.Contains(l, "skippedWithdrawn=1 ") {
+		t.Errorf("task log %q: want skippedWithdrawn=1", l)
+	}
+}

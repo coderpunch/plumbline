@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -453,6 +454,39 @@ func TestPGRaw(t *testing.T) {
 	}
 }
 
+// Spec 7.9 "Raw batches", Spec 10.2.3 (ADR-039; M5 review m5s4
+// raw-batch-oom): a read ends with the chunk that reaches 8 MiB of stored
+// data, because a chunk can hold one line of 1 MiB that does not compress.
+// The next read starts after the acknowledged chunks.
+func TestPGRawReadBytes(t *testing.T) {
+	e := newPG(t)
+	ctx := context.Background()
+	data := make([]byte, 1<<20) // random bytes: 1 MiB of stored data
+	for i := range data {
+		data[i] = byte(rand.Uint32())
+	}
+	var ids []int64
+	for i := range 10 {
+		ids = append(ids, e.chunk(t, e.jobLive, i, data, time.Minute))
+	}
+	for _, want := range [][]int64{ids[:8], ids[8:]} {
+		got, err := e.store.ReadRaw(ctx, DefaultRawBatch, DefaultRawMaxAge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var read []int64
+		for _, c := range got {
+			read = append(read, c.ID)
+		}
+		if !slices.Equal(read, want) {
+			t.Fatalf("chunks %v, want %v", read, want)
+		}
+		if _, err := e.store.AckRaw(ctx, e.fence, read); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // FR-EVT-004 (the backlog keeps 7 days), Spec 7.9 "Raw drops" (a chunk
 // older than 7 days is skipped), Spec 3.6: the bound is exactly 7 days,
 // in the constant and in the SQL of the read.
@@ -655,10 +689,20 @@ func TestPGOldConfigurationTakeKeepsNewItems(t *testing.T) {
 			}
 			deadline := time.Now().Add(15 * time.Second)
 			if httpSink != nil {
-				// The loops start after the cleanup of the take.
-				for n, _ := httpSink.count(); n < 5; n, _ = httpSink.count() {
+				// The loops start after the cleanup of the take. The stop
+				// waits for the fenced writes after the sends too: a stop
+				// between a send and its write leaves http pending (U-25).
+				acked := func() bool {
+					for _, sinks := range e.pending(t) {
+						if slices.Contains(sinks, "http") {
+							return false
+						}
+					}
+					return true
+				}
+				for n, _ := httpSink.count(); n < 5 || !acked(); n, _ = httpSink.count() {
 					if time.Now().After(deadline) {
-						t.Fatalf("the old replica sent %d of 5 rows to http", n)
+						t.Fatalf("the old replica sent %d of 5 rows to http, acknowledged: %v", n, acked())
 					}
 					time.Sleep(20 * time.Millisecond)
 				}

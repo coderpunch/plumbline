@@ -3,6 +3,7 @@ package cursor
 import (
 	"encoding/base64"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -120,24 +121,73 @@ func TestDecodeRefusals(t *testing.T) {
 	}
 }
 
-// FuzzDecode: Decode never panics, and a cursor that decodes encodes again
-// to a cursor that decodes to the same keyset.
+// lineSepCursor is a cursor of op "op" with the filter hash h whose JSON has
+// 230 raw copies of sep (U+2028 or U+2029, 3 bytes each) in its first
+// keyset value: 991 bytes, so Decode accepts it. encoding/json writes each
+// of the two as the 6 bytes \u2028 or \u2029, also without the HTML escape,
+// so Encode of its keyset needs more than MaxBytes.
+func lineSepCursor(h, sep string) string {
+	raw := `{"v":1,"op":"op","k":["` + strings.Repeat(sep, 230) + `","b"],"f":"` + h + `"}`
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+// Spec 7.2 "Pagination" (a cursor longer than 1024 bytes gets 400) and
+// Spec 7.7 (the JSON escapes of U+2028 and U+2029; Design choice: M5
+// Q-12): Decode accepts a cursor of at most MaxBytes whose JSON has raw
+// U+2028 or U+2029, but its keyset can need more than MaxBytes when it is
+// encoded again. Encode then refuses it with ErrInvalid; it never returns
+// a cursor that Decode refuses. The server never encodes a decoded cursor
+// again: the next cursor comes from the last row of the page. The seed of
+// FuzzDecode reaches this branch.
+func TestDecodedCursorAboveLimitAfterEscape(t *testing.T) {
+	h := Hash("")
+	for _, sep := range []string{"\u2028", "\u2029"} {
+		c := lineSepCursor(h, sep)
+		if len(c) > MaxBytes {
+			t.Fatalf("%q: the cursor has %d bytes, want at most %d", sep, len(c), MaxBytes)
+		}
+		k, err := Decode(c, "op", h, 2)
+		if err != nil || !slices.Equal(k, []string{strings.Repeat(sep, 230), "b"}) {
+			t.Fatalf("%q: Decode = %q, %v; want the keyset", sep, k, err)
+		}
+		if n := EncodedLen("op", h, k); n <= MaxBytes {
+			t.Fatalf("%q: EncodedLen = %d, want above %d (6 bytes for each escape)", sep, n, MaxBytes)
+		}
+		if again, err := Encode("op", h, k); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("%q: Encode = %d bytes, %v; want ErrInvalid", sep, len(again), err)
+		}
+	}
+}
+
+// FuzzDecode: Decode never panics. A cursor that decodes encodes again to
+// a cursor that decodes to the same keyset, unless the JSON escapes of
+// Encode make it longer than MaxBytes: then Encode returns ErrInvalid
+// (TestDecodedCursorAboveLimitAfterEscape). The size is the only reason,
+// because Decode and Encode apply the same text check to the keyset.
 func FuzzDecode(f *testing.F) {
 	h := Hash("")
 	c, _ := Encode("op", h, []string{"a", "b"})
 	f.Add(c)
 	f.Add("e30")
+	f.Add(lineSepCursor(h, "\u2028"))
+	f.Add(lineSepCursor(h, "\u2029"))
 	f.Fuzz(func(t *testing.T, s string) {
 		k, err := Decode(s, "op", h, 2)
 		if err != nil {
 			return
 		}
 		again, err := Encode("op", h, k)
+		if n := EncodedLen("op", h, k); n > MaxBytes {
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("a keyset of %d encoded bytes: Encode = %d bytes, %v; want ErrInvalid", n, len(again), err)
+			}
+			return
+		}
 		if err != nil {
 			t.Fatalf("a decoded keyset does not encode: %v", err)
 		}
 		k2, err := Decode(again, "op", h, 2)
-		if err != nil || k2[0] != k[0] || k2[1] != k[1] {
+		if err != nil || !slices.Equal(k2, k) {
 			t.Fatalf("round trip: %v, %v", k2, err)
 		}
 	})

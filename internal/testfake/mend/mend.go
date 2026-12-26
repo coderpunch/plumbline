@@ -129,8 +129,21 @@ func New(base string) *Server {
 // test ends.
 func Start(t testing.TB, base string) *Server {
 	t.Helper()
+	return start(t, base, false)
+}
+
+// StartHTTP2 is Start with HTTP/2: the TLS server offers only h2, so a
+// client that tries HTTP/2 (as the client of the proxy does) speaks it.
+func StartHTTP2(t testing.TB, base string) *Server {
+	t.Helper()
+	return start(t, base, true)
+}
+
+func start(t testing.TB, base string, h2 bool) *Server {
 	s := New(base)
-	s.HTTP = httptest.NewTLSServer(s)
+	s.HTTP = httptest.NewUnstartedServer(s)
+	s.HTTP.EnableHTTP2 = h2
+	s.HTTP.StartTLS()
 	s.URL = s.HTTP.URL + s.base
 	t.Cleanup(s.Close)
 	return s

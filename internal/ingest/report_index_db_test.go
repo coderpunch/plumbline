@@ -354,6 +354,7 @@ func TestReportStep8BaseBranch(t *testing.T) {
 		{"scan key without package files fails the branch check", `{"scan":{"bad..x":{"packageFiles":{}},"main":{}}}`, "", "main", ""},
 		{"later scan key fails the branch check", `{"scan":{"main":` + filled + `,"bad..x":{}}}`, `"trunk"`, "main", ""},
 		{"base branch of the report fails the branch check", `{"scan":{"bad..x":` + filled + `,"main":{}}}`, `"main"`, "", ""},
+		{"base branch of the report is the empty key", `{"scan":{"":` + filled + `,"main":` + filled + `}}`, `"main"`, "", ""},
 		{"more than 100 keys, package files in the cap", `{"scan":{"first":` + filled + `,` + emptyKeys(150) + `}}`, `"main"`, "first", ""},
 		{"more than 100 keys, package files above the cap", `{"scan":{` + emptyKeys(MaxBaseBranches+1) + `,"late":` + filled + `}}`, `"main"`, "late", ""},
 		{"no valid scan key and no defaultBranch", `{"scan":{"bad..x":{}}}`, "", "", ""},
@@ -402,6 +403,11 @@ func TestReportStep8EmptyPackageFiles(t *testing.T) {
 			`{"scan":{"develop":{"packageFiles":{}},"main":{"packageFiles":{}}}}`, 0},
 		{"scan without keys", `,"defaultBranch":"main","packageFiles":{}`, `{"scan":{}}`, 0},
 		{"no base branch", `,"packageFiles":{}`, `{"scan":{"bad..x":{"packageFiles":{}}}}`, 1},
+		// Spec 7.6: the first scan key with package files is the base
+		// branch of the report, also the key "", which fails the branch
+		// check (Spec 7.7). The later valid key does not count.
+		{"base branch of the report is the empty key", `,"defaultBranch":"main","packageFiles":{}`,
+			`{"scan":{"":{"packageFiles":{"npm":[{}]}},"main":{"packageFiles":{}}}}`, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newReportEnv(t, reportConfig())

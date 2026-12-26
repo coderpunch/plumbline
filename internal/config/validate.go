@@ -378,13 +378,15 @@ func (l *loader) validateKeys() {
 	l.warnEventStreams()
 	l.warnRemediate()
 	l.warnMergeConfidence()
-	declared := map[string]bool{}
+	// The warning looks for a name in queues, unless no name can declare
+	// the queue (neverDeclared; Spec 9.8 "Report").
+	declared, unread := map[string]bool{}, l.queueNamesUnread()
 	for _, q := range c.Queues {
 		declared[q.Name] = true
 	}
 	for i, p := range c.Pools {
 		for j, q := range p.Queues {
-			if q != QueueMain && q != QueueAll && !declared[q] {
+			if q != QueueMain && q != QueueAll && (neverDeclared(q) || (!declared[q] && !unread)) {
 				l.warn(fmt.Sprintf("pools[%d].queues[%d]", i, j), "queue %q is not main, all or a declared queue; the API can make it later", q)
 			}
 		}

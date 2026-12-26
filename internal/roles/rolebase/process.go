@@ -69,6 +69,10 @@ type Process struct {
 	// ready is the readiness check of a role without a database
 	// (SetReadyCheck).
 	ready atomic.Pointer[func(ctx context.Context) (int, string)]
+	// drainOnce starts the stop order of the listeners one time
+	// (StartShutdown); drained is closed when it has ended.
+	drainOnce sync.Once
+	drained   chan struct{}
 }
 
 // Start makes the metrics of all roles (Spec 10.4.2) and the probes of the
@@ -358,8 +362,8 @@ func (p *Process) WaitSchema(ctx context.Context, pool *pgxpool.Pool, requiredSc
 	}
 }
 
-// Close is the end of the stop order (server.Group.Shutdown runs first): it
-// stops the background loops and closes the pool.
+// Close is the end of the stop order (Shutdown runs first): it stops the
+// background loops and closes the pool.
 func (p *Process) Close() {
 	p.stop()
 	p.wg.Wait()
@@ -368,13 +372,31 @@ func (p *Process) Close() {
 	}
 }
 
-// Shutdown runs the stop order of the listeners: readiness off, drain
-// within server.shutdownGrace, close (server.Group.Shutdown).
-func (p *Process) Shutdown() {
-	if err := p.Group.Shutdown(p.Deps.Config.Server.ShutdownGrace); err != nil {
-		p.Deps.Log.Warn("listeners closed with open requests", "error", err.Error())
-	}
+// StartShutdown starts the stop order of the listeners in the background:
+// readiness off, the drain delay, the drain within server.shutdownGrace and
+// the close (server.Group.ShutdownAt). It takes the time of the stop one
+// time, at the first call, and the drain delay and the grace count from it
+// (Spec 10.1). The returned channel is closed when the listeners have
+// stopped; later calls return the same channel. A role with other work at
+// the stop starts the drain first and stops that work beside it, so the
+// work does not move the drain (M5 review m5s4 api-drain-sink-close).
+func (p *Process) StartShutdown() <-chan struct{} {
+	p.drainOnce.Do(func() {
+		p.drained = make(chan struct{})
+		stop := time.Now()
+		go func() {
+			defer close(p.drained)
+			if err := p.Group.ShutdownAt(stop, p.Deps.Config.Server.ShutdownGrace); err != nil {
+				p.Deps.Log.Warn("listeners closed with open requests", "error", err.Error())
+			}
+		}()
+	})
+	return p.drained
 }
+
+// Shutdown runs the stop order of the listeners (StartShutdown) and waits
+// for its end.
+func (p *Process) Shutdown() { <-p.StartShutdown() }
 
 // SecretPaths lists the paths of the secret files that the role read (Spec
 // 10.6 rule 4). It never gives a value.

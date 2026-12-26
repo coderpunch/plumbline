@@ -613,15 +613,16 @@ func longestName(query string) int {
 	}
 }
 
-// validate runs the default rules of gqlparser on doc and returns the first
-// MaxResponseErrors errors (Spec 7.7 "Parser limit", "Memory budget"). The
-// rule OverlappingFieldsCanBeMerged runs alone, on a document without other
-// errors: it joins the conflicts of all pairs of subfields in one message,
-// so with the unknown names that the other rules refuse, its messages would
-// have hundreds of megabytes.
+// validate runs the default rules of gqlparser and intRangeRule on doc and
+// returns the first MaxResponseErrors errors (Spec 7.7 "Parser limit",
+// "Memory budget", "Request errors"). The rule OverlappingFieldsCanBeMerged
+// runs alone, on a document without other errors: it joins the conflicts of
+// all pairs of subfields in one message, so with the unknown names that the
+// other rules refuse, its messages would have hundreds of megabytes.
 func validate(schema *ast.Schema, doc *ast.QueryDocument) gqlerror.List {
 	other := rules.NewDefaultRules()
 	other.RemoveRule(rules.OverlappingFieldsCanBeMergedRule.Name)
+	other.AddRule(intRangeRule.Name, intRangeRule.RuleFunc)
 	if errs := firstErrors(schema, doc, other); len(errs) > 0 {
 		return errs
 	}

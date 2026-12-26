@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/coderpunch/plumbline/internal/dbtest"
+	"github.com/coderpunch/plumbline/internal/remediate/osv"
 	"github.com/coderpunch/plumbline/internal/store"
 )
 
@@ -563,7 +565,8 @@ func TestMigration0002Objects(t *testing.T) {
 // Migration 0003 (Design choice: M5 Q-69, C-1; Spec 3.7.3, 3.7.4): the
 // remediate scan state. The file keeps min-binary-schema 1, uses
 // schema-qualified names, and drops only remediate_state, which no binary
-// reads. The new tables exist with their keys, CHECK and cascade, and
+// reads. The new tables exist with their keys, the two bounds of each CHECK
+// (Spec 3.2.15: 1 to 64 and 1 to 256 bytes) and cascade, and
 // remediate_state is gone.
 func TestMigration0003Objects(t *testing.T) {
 	migs, err := store.Migrations()
@@ -608,15 +611,39 @@ func TestMigration0003Objects(t *testing.T) {
 		INSERT INTO plumbline.remediate_advisory_seen (ecosystem, advisory_id, modified) VALUES ('npm', 'GHSA-1', now())`); err != nil {
 		t.Fatal(err)
 	}
+	// Spec 3.2.15: both CHECKs have an exact upper bound. An ecosystem of 64
+	// bytes and an advisory ID of 256 bytes fit; one byte more is refused
+	// below. The parser limit of Spec 4.11.3 is the same 256 bytes
+	// (osv.MaxIDBytes: a longer ID is a broken record), so each ID that the
+	// scan reads fits the seen set. A lower bound in the file would refuse
+	// the seen row in the transaction of the last enqueue of the ecosystem
+	// on each run, and that transaction holds the enqueues and the watermark.
+	if osv.MaxIDBytes != 256 {
+		t.Errorf("osv.MaxIDBytes = %d, want 256: the CHECK of remediate_advisory_seen.advisory_id (Spec 3.2.15)", osv.MaxIDBytes)
+	}
 	for name, sql := range map[string]string{
-		"empty ecosystem":   `INSERT INTO plumbline.remediate_ecosystem VALUES ('', now(), now())`,
-		"long ecosystem":    `INSERT INTO plumbline.remediate_ecosystem VALUES (repeat('x', 65), now(), now())`,
-		"empty advisory":    `INSERT INTO plumbline.remediate_advisory_seen (ecosystem, advisory_id, modified) VALUES ('npm', '', now())`,
-		"unknown ecosystem": `INSERT INTO plumbline.remediate_advisory_seen (ecosystem, advisory_id, modified) VALUES ('PyPI', 'x', now())`,
-		"duplicate seen":    `INSERT INTO plumbline.remediate_advisory_seen (ecosystem, advisory_id, modified) VALUES ('npm', 'GHSA-1', now())`,
+		"ecosystem of 64 bytes":    `INSERT INTO plumbline.remediate_ecosystem VALUES (repeat('x', 64), now(), now())`,
+		"advisory ID of 256 bytes": `INSERT INTO plumbline.remediate_advisory_seen (ecosystem, advisory_id, modified) VALUES ('npm', repeat('x', 256), now())`,
 	} {
-		if _, err := admin.Exec(ctx, sql); err == nil {
-			t.Errorf("%s: accepted", name)
+		if _, err := admin.Exec(ctx, sql); err != nil {
+			t.Errorf("%s: refused: %v", name, err)
+		}
+	}
+	// Each refusal has the SQLSTATE of its rule, so that a typo in a
+	// statement or another constraint cannot pass for it: 23514
+	// check_violation, 23503 foreign_key_violation, 23505 unique_violation.
+	for _, c := range []struct{ name, sql, code string }{
+		{"empty ecosystem", `INSERT INTO plumbline.remediate_ecosystem VALUES ('', now(), now())`, "23514"},
+		{"long ecosystem", `INSERT INTO plumbline.remediate_ecosystem VALUES (repeat('x', 65), now(), now())`, "23514"},
+		{"empty advisory", `INSERT INTO plumbline.remediate_advisory_seen (ecosystem, advisory_id, modified) VALUES ('npm', '', now())`, "23514"},
+		{"long advisory", `INSERT INTO plumbline.remediate_advisory_seen (ecosystem, advisory_id, modified) VALUES ('npm', repeat('x', 257), now())`, "23514"},
+		{"unknown ecosystem", `INSERT INTO plumbline.remediate_advisory_seen (ecosystem, advisory_id, modified) VALUES ('PyPI', 'x', now())`, "23503"},
+		{"duplicate seen", `INSERT INTO plumbline.remediate_advisory_seen (ecosystem, advisory_id, modified) VALUES ('npm', 'GHSA-1', now())`, "23505"},
+	} {
+		_, err := admin.Exec(ctx, c.sql)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != c.code {
+			t.Errorf("%s: error %v, want SQLSTATE %s", c.name, err, c.code)
 		}
 	}
 	var seen int

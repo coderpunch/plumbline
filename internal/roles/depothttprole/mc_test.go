@@ -320,6 +320,39 @@ func TestMergeConfidenceResponseStoreRole(t *testing.T) {
 	}
 }
 
+// TestMergeConfidenceDatasourcesRole is Spec 7.8 "Proxy contract"
+// ("Datasources | depot.mergeConfidence.datasources ... The proxy refuses
+// another datasource with 404") and Spec 6.12 "Paths" at the role level
+// (FR-SUB-008; m5s4 mc-datasources-wiring-test): the role passes the
+// configured list to the proxy, not the release default. With [npm] an npm
+// lookup reaches Mend; a pypi and a maven lookup, both in the release
+// default, get the plain 404 and count as refused, and the Mend key does
+// not go out for them.
+func TestMergeConfidenceDatasourcesRole(t *testing.T) {
+	ca := newTestCA(t)
+	fake, addr := startMend(t, ca)
+	fake.Set("api/mc/json/npm/a/1/2", mend.Answer{Body: `{"confidence":"high"}`})
+	r := mcReplica(t, ca, addr, ca.pool, mcConfig(t, "datasources: [npm]"))
+	r.waitReady(server.ListenerMirror, 200, "ready")
+	if resp, body := r.get("/mc/api/mc/json/npm/a/1/2"); resp.StatusCode != 200 || body != `{"confidence":"high"}` {
+		t.Fatalf("npm lookup: %d %q", resp.StatusCode, body)
+	}
+	for _, path := range []string{"/mc/api/mc/json/pypi/a/1/2", "/mc/api/mc/json/maven/org.example%3Aa/1.0/2.0"} {
+		if resp, body := r.get(path); resp.StatusCode != 404 || body != "404 page not found\n" {
+			t.Errorf("%s with datasources [npm]: %d %q, want the plain 404", path, resp.StatusCode, body)
+		}
+	}
+	if got := fake.Count(); got != 1 {
+		t.Errorf("%d requests reached Mend, want 1 (the npm lookup)", got)
+	}
+	if got := r.metric("plumbline_mc_proxy_requests_total", map[string]string{"path": "refused", "code": "404"}); got != 2 {
+		t.Errorf("requests_total{refused,404} = %v, want 2", got)
+	}
+	if got := r.metric("plumbline_mc_proxy_requests_total", map[string]string{"path": "json", "code": "200"}); got != 1 {
+		t.Errorf("requests_total{json,200} = %v, want 1", got)
+	}
+}
+
 // TestMergeConfidenceBudgetRole is Spec 6.12 "Configuration" and Spec
 // 11.12.2 rule 11 at the role level (m5s3 mc-role-wiring-test): the role
 // passes depot.mergeConfidence.budget and maxQueueWait to the proxy. With

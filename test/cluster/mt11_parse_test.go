@@ -110,30 +110,37 @@ type mt11Row struct {
 	Missing                     string // why the row has no value
 }
 
-// splitPRs sorts the pull requests of a job for the record: fix holds the
-// vulnerability fixes of the CLI (isFixPR, every package); other holds the
-// pull requests with a branch and a title that are not fixes, the ordinary
-// updates of the run (Spec 4.11.4: the remediate preset is the top layer of
-// an ordinary run); unclassified holds the pull requests that the log
-// cannot classify, because one of their two "PR created" lines is missing
-// (no branch or no title).
-func splitPRs(prs []createdPR) (fix, other, unclassified []createdPR) {
+// splitPRs sorts the pull requests of a job for the record. fix holds the
+// vulnerability fixes of the CLI (isFixPR) whose title names a package of
+// fixPkgs, the packages of the OSV findings with a fix of the job
+// (namesPackage). alert holds the other vulnerability fixes: the CLI makes
+// them also from the GitHub (Dependabot) alerts of the repository
+// (msgAlertRules), in every job, so they do not show the OSV lookup of the
+// remediate job. other holds the pull requests with a branch and a title
+// that are not fixes, the ordinary updates of the run (Spec 4.11.4: the
+// remediate preset is the top layer of an ordinary run). unclassified holds
+// the pull requests that the log cannot classify, because one of their two
+// "PR created" lines is missing (no branch or no title).
+func splitPRs(prs []createdPR, fixPkgs []string) (fix, alert, other, unclassified []createdPR) {
 	for _, p := range prs {
 		switch {
-		case isFixPR(p):
+		case isFixPR(p) && slices.ContainsFunc(fixPkgs, func(pkg string) bool { return namesPackage(p.Title, pkg) }):
 			fix = append(fix, p)
+		case isFixPR(p):
+			alert = append(alert, p)
 		case p.Ref == "" || p.Title == "":
 			unclassified = append(unclassified, p)
 		default:
 			other = append(other, p)
 		}
 	}
-	return fix, other, unclassified
+	return fix, alert, other, unclassified
 }
 
 // result is the Result column: the fixes that the CLI makes, the
-// advisories without a fix, the pull requests that are not fixes (link
-// renders one pull request) and the outcome.
+// advisories without a fix, the vulnerability pull requests without an OSV
+// fix finding, the pull requests that are not fixes (link renders one pull
+// request), the package rules of GitHub alerts and the outcome.
 func (r mt11Row) result(link func(int) string) string {
 	if r.Missing != "" {
 		return "not measured: " + r.Missing
@@ -157,12 +164,18 @@ func (r mt11Row) result(link func(int) string) string {
 	if len(noFix) > 0 {
 		parts = append(parts, "no fixed version: "+strings.Join(noFix, "; "))
 	}
-	_, other, unclassified := splitPRs(r.Log.PRs)
+	_, alert, other, unclassified := splitPRs(r.Log.PRs, r.Log.fixedPackages(""))
+	if len(alert) > 0 {
+		parts = append(parts, "vulnerability pull requests without an OSV fix finding (the CLI makes them from the GitHub alerts of the repository): "+prLinks(alert, link))
+	}
 	if len(other) > 0 {
 		parts = append(parts, "other pull requests: "+prLinks(other, link))
 	}
 	if len(unclassified) > 0 {
 		parts = append(parts, fmt.Sprintf("unclassified pull requests (a %q line without the branch or the title): %s", msgPRCreated, prLinks(unclassified, link)))
+	}
+	if r.Log.AlertRules > 0 {
+		parts = append(parts, fmt.Sprintf("package rules of GitHub alerts: %d", r.Log.AlertRules))
 	}
 	parts = append(parts, "outcome "+r.Outcome)
 	return strings.Join(parts, "; ")
@@ -179,7 +192,8 @@ func prLinks(prs []createdPR, link func(int) string) string {
 
 // mt11Table renders the rows as the table of docs/milestones/M5.md Section
 // 7.3. The column "Fix pull request" has only the vulnerability fixes of
-// the CLI; the Result cell lists the other pull requests of the job. The
+// the CLI for a package of an OSV finding with a fix of the job
+// (splitPRs); the Result cell lists the other pull requests of the job. The
 // owner adds the transitive or direct judgment of each fix from the pull
 // requests.
 func mt11Table(repoURL func(string) string, rows []mt11Row) string {
@@ -189,7 +203,7 @@ func mt11Table(repoURL func(string) string, rows []mt11Row) string {
 	for _, r := range rows {
 		link := func(n int) string { return fmt.Sprintf("[#%d](%s/pull/%d)", n, repoURL(r.Repo), n) }
 		adv := strings.Join(r.Log.advisories(), ", ")
-		fix, _, _ := splitPRs(r.Log.PRs)
+		fix, _, _, _ := splitPRs(r.Log.PRs, r.Log.fixedPackages(""))
 		job := r.Job
 		if r.Repo != "" {
 			job = strings.TrimSpace(r.Repo + " " + r.Job)
@@ -242,6 +256,16 @@ func TestMT11RecordTable(t *testing.T) {
 		{Manager: "pip", Repo: "o/py", Job: "j3", Outcome: "success", Log: remediateLog{
 			Findings: []vulnFinding{{Advisory: "GHSA-4", Package: "django", Version: "3.2.0", NoFix: true}},
 			PRs:      []createdPR{{Number: 3, Title: "Update dependency foo to v2", Ref: "renovate/foo-2.x"}}}},
+		// The CLI also makes vulnerability pull requests from the GitHub
+		// (Dependabot) alerts of the repository: the column credits only a
+		// pull request of a package with an OSV fix finding of the job.
+		{Manager: "Composer", Repo: "o/php", Job: "j4", Outcome: "success", Log: remediateLog{
+			Findings:   []vulnFinding{{Advisory: "GHSA-5", Package: "guzzlehttp/guzzle", Version: "7.4.0", Fix: ">= 7.4.5"}},
+			AlertRules: 1,
+			PRs: []createdPR{
+				{Number: 5, Title: "Update dependency guzzlehttp/guzzle to v7.4.5 [SECURITY]", Ref: "renovate/packagist-guzzlehttp-guzzle-vulnerability"},
+				{Number: 6, Title: "Update dependency symfony/http-kernel to v5.4.20 [SECURITY]", Ref: "renovate/packagist-symfony-http-kernel-vulnerability"},
+			}}},
 	}
 	table := mt11Table(func(r string) string { return "https://github.com/" + r }, rows)
 	want := "| Manager | Advisory | `remediate` job | Fix pull request | Result |\n" +
@@ -251,7 +275,10 @@ func TestMT11RecordTable(t *testing.T) {
 		"| Maven | - | - | - | not measured: no repository in H3X_MT11_REPOS |\n" +
 		"| Yarn | GHSA-3 | o/yarn j2 | [#8](https://github.com/o/yarn/pull/8) | fix: lodash 4.17.15 -> 4.17.21; " +
 		"other pull requests: [#7](https://github.com/o/yarn/pull/7); outcome success |\n" +
-		"| pip | GHSA-4 | o/py j3 | - | no fixed version: django 3.2.0; other pull requests: [#3](https://github.com/o/py/pull/3); outcome success |\n"
+		"| pip | GHSA-4 | o/py j3 | - | no fixed version: django 3.2.0; other pull requests: [#3](https://github.com/o/py/pull/3); outcome success |\n" +
+		"| Composer | GHSA-5 | o/php j4 | [#5](https://github.com/o/php/pull/5) | fix: guzzlehttp/guzzle 7.4.0 -> >= 7.4.5; " +
+		"vulnerability pull requests without an OSV fix finding (the CLI makes them from the GitHub alerts of the repository): [#6](https://github.com/o/php/pull/6); " +
+		"package rules of GitHub alerts: 1; outcome success |\n"
 	if table != want {
 		t.Errorf("table\n%s\nwant\n%s", table, want)
 	}
@@ -259,6 +286,7 @@ func TestMT11RecordTable(t *testing.T) {
 	// The pinned CLI writes two "PR created" lines for one pull request
 	// (the platform and the worker line): the record lists it once.
 	row := mt11Row{Manager: "npm", Repo: "o/web", Job: "j1", Outcome: "success", Log: parseRemediateLog([]map[string]any{
+		{"msg": "Setting allowed version >= 4.17.21 to fix vulnerability GHSA-1 in lodash 4.17.15", "datasource": "npm"},
 		{"msg": "PR created", "branch": "renovate/npm-lodash-vulnerability", "pr": float64(7), "draft": false},
 		{"msg": "PR created", "pr": float64(7), "prTitle": "Update dependency lodash to v4.17.21 [SECURITY]"},
 	})}

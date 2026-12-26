@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -24,6 +26,7 @@ import (
 	"github.com/prometheus/common/expfmt"
 
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/depot/httpcache"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/testfake/mend"
 )
@@ -69,7 +72,13 @@ type fixtureOpt func(*Options)
 
 func newFixture(t *testing.T, base string, opts ...fixtureOpt) *fixture {
 	t.Helper()
-	f := &fixture{t: t, fake: mend.Start(t, base), reg: prometheus.NewRegistry(), log: &syncBuf{},
+	return newFixtureOn(t, mend.Start(t, base), opts...)
+}
+
+// newFixtureOn is newFixture in front of the fake fake.
+func newFixtureOn(t *testing.T, fake *mend.Server, opts ...fixtureOpt) *fixture {
+	t.Helper()
+	f := &fixture{t: t, fake: fake, reg: prometheus.NewRegistry(), log: &syncBuf{},
 		now: time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)}
 	m, err := metrics.NewDepotHTTP(f.reg)
 	if err != nil {
@@ -495,6 +504,203 @@ func TestLeaderLeaves(t *testing.T) {
 	}
 }
 
+// inFlight returns the number of calls of the single flight.
+func (f *fixture) inFlight() int {
+	f.proxy.mu.Lock()
+	defer f.proxy.mu.Unlock()
+	return len(f.proxy.calls)
+}
+
+// upstreamPaths counts the recorded upstream requests by request target.
+func (f *fixture) upstreamPaths() map[string]int {
+	n := map[string]int{}
+	for _, r := range f.fake.Requests() {
+		n[r.RequestURI]++
+	}
+	return n
+}
+
+// TestAbandonedCalls is Spec 6.12 "Single flight and the response store"
+// (Spec 11 TM-20; M5 decision "Merge Confidence calls", ADR-039): a call
+// that waits for the budget ends with its last client. It leaves the queue
+// of the budget and sends no request, so clients that leave hold no call,
+// no goroutine and no place in the queue for maxQueueWait. A call that
+// still has a waiter goes on, also when its first client leaves during the
+// wait for the budget (M5 Q-99: only the first request takes the slot, and
+// the waiters get the answer). A new request for the key of an abandoned
+// call starts a call of its own, which later requests join.
+func TestAbandonedCalls(t *testing.T) {
+	f := newFixture(t, "/", func(o *Options) {
+		o.Budget = config.Budget{Concurrency: 1}
+		o.MaxQueueWait = 10 * time.Minute
+	})
+	f.fake.Hold()
+	var wg sync.WaitGroup
+	get := func(pkg string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		wg.Go(func() { *w = *f.get("/mc/api/mc/json/npm/" + pkg + "/1/2") })
+		return w
+	}
+	upstream := func(pkg string) int { return f.upstreamPaths()["/api/mc/json/npm/"+pkg+"/1/2"] }
+	// The call "slot" takes the one slot of the budget and stays at Mend.
+	slot := get("slot")
+	waitFor(t, func() bool { return f.fake.InFlight() == 1 })
+	goroutines := runtime.NumGoroutine()
+
+	// 50 clients leave while their calls wait for the budget. The first
+	// client of the call "shared" leaves too, but a second request waits for
+	// that call.
+	ctx, cancel := context.WithCancel(context.Background())
+	const n = 50
+	var gone sync.WaitGroup
+	for i := range n {
+		gone.Go(func() { f.serve(ctx, http.MethodGet, fmt.Sprintf("/mc/api/mc/json/npm/gone%d/1/2", i)) })
+	}
+	gone.Go(func() { f.serve(ctx, http.MethodGet, "/mc/api/mc/json/npm/shared/1/2") })
+	waitFor(t, func() bool { return f.inFlight() == n+2 })
+	shared := get("shared")
+	waitFor(t, func() bool { return f.coalesced() == 1 })
+	cancel()
+	gone.Wait()
+	if got := f.inFlight(); got != 2 {
+		t.Errorf("%d calls after the clients left, want 2 (slot, shared)", got)
+	}
+	// Two goroutines more than with "slot" alone: the call "shared" and the
+	// request that waits for it.
+	waitFor(t, func() bool { return runtime.NumGoroutine() <= goroutines+2 })
+
+	// The call "shared" sends its request when it gets the slot, and its
+	// waiter gets the answer of Mend. No abandoned call sends a request.
+	f.fake.Release()
+	wg.Wait()
+	for name, w := range map[string]*httptest.ResponseRecorder{"slot": slot, "shared": shared} {
+		if w.Code != http.StatusOK || w.Body.String() != mend.DefaultJSON {
+			t.Errorf("%s: %d %q, want 200 with the answer of Mend", name, w.Code, w.Body)
+		}
+	}
+	if f.fake.Count() != 2 || upstream("slot") != 1 || upstream("shared") != 1 {
+		t.Errorf("upstream requests %v, want one for slot and one for shared", f.upstreamPaths())
+	}
+	// The clients that left count nothing: requests_total has only the
+	// answers that went out, and the abandoned calls add no duration sample.
+	if got := f.count(PathJSON, "200"); got != 2 {
+		t.Errorf("requests_total{json,200} = %v, want 2", got)
+	}
+	if got := f.count(PathJSON, "429"); got != 0 {
+		t.Errorf("requests_total{json,429} = %v, want 0", got)
+	}
+	if got := upstreamSamples(t, f.reg); got != 2 {
+		t.Errorf("upstream_duration_seconds count %d, want 2", got)
+	}
+	waitFor(t, func() bool { return f.inFlight() == 0 })
+
+	// The keys of the abandoned calls again: one new call and one joiner
+	// each, and one upstream request each.
+	f.fake.Hold()
+	slot = get("slot2")
+	waitFor(t, func() bool { return f.fake.InFlight() == 1 })
+	again := make([]*httptest.ResponseRecorder, 0, 2*n)
+	for i := range n {
+		again = append(again, get(fmt.Sprintf("gone%d", i)))
+	}
+	waitFor(t, func() bool { return f.inFlight() == n+1 })
+	for i := range n {
+		again = append(again, get(fmt.Sprintf("gone%d", i)))
+	}
+	waitFor(t, func() bool { return f.coalesced() == n+1 })
+	f.fake.Release()
+	wg.Wait()
+	for i, w := range append(again, slot) {
+		if w.Code != http.StatusOK || w.Body.String() != mend.DefaultJSON {
+			t.Errorf("answer %d: %d %q", i, w.Code, w.Body)
+		}
+	}
+	if got := f.fake.Count(); got != n+3 {
+		t.Errorf("%d upstream requests, want %d", got, n+3)
+	}
+	for i := range n {
+		if got := upstream(fmt.Sprintf("gone%d", i)); got != 1 {
+			t.Errorf("gone%d: %d upstream requests, want 1", i, got)
+		}
+	}
+	waitFor(t, func() bool { return f.inFlight() == 0 })
+
+	// An abandoned call can end after a successor took its key. Its end
+	// removes only its own call, so a later request joins the successor:
+	// one upstream request for the key.
+	f.fake.Hold()
+	slot = get("slot3")
+	waitFor(t, func() bool { return f.fake.InFlight() == 1 })
+	successor := get("succ")
+	waitFor(t, func() bool { return f.inFlight() == 2 })
+	up, err := url.Parse(f.proxy.base + "api/mc/json/npm/succ/1/2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := newCall(context.Background(), "mc:GET:"+up.EscapedPath(), up)
+	f.proxy.leave(old) // its last client leaves while it waits for the budget
+	f.proxy.run(old)   // its wait ends at once, and nobody reads the answer
+	if old.ans.code != CodeBudgetExceeded {
+		t.Errorf("the abandoned call ended with %+v", old.ans)
+	}
+	joiner := get("succ")
+	waitFor(t, func() bool { return f.coalesced() == n+2 })
+	f.fake.Release()
+	wg.Wait()
+	for name, w := range map[string]*httptest.ResponseRecorder{"slot3": slot, "successor": successor, "joiner": joiner} {
+		if w.Code != http.StatusOK {
+			t.Errorf("%s: %d", name, w.Code)
+		}
+	}
+	if got := upstream("succ"); got != 1 {
+		t.Errorf("succ: %d upstream requests, want 1", got)
+	}
+
+	// A call whose last client left just before it got a free slot sends
+	// nothing either, and gives the slot back.
+	sent := f.fake.Count()
+	late := newCall(context.Background(), "mc:GET:"+up.EscapedPath(), up)
+	f.proxy.leave(late)
+	f.proxy.run(late)
+	if late.ans.code != CodeBudgetExceeded || f.fake.Count() != sent {
+		t.Errorf("a call without a client: %+v, %d upstream requests, want %d", late.ans, f.fake.Count(), sent)
+	}
+	if w := f.get("/mc/api/mc/json/npm/after/1/2"); w.Code != http.StatusOK {
+		t.Errorf("after a call without a client: %d", w.Code)
+	}
+}
+
+// TestSentCallGoesOn is Spec 6.12 "Single flight and the response store"
+// (M5 Q-99, decision "Merge Confidence calls"): a call whose request is
+// under way goes on when its last client leaves, and a new request for its
+// key joins it.
+func TestSentCallGoesOn(t *testing.T) {
+	f := newFixture(t, "/")
+	f.fake.Hold()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.serve(ctx, http.MethodGet, "/mc/api/mc/json/npm/sent/1/2")
+	}()
+	waitFor(t, func() bool { return f.fake.InFlight() == 1 })
+	cancel()
+	<-done
+	if got := f.inFlight(); got != 1 {
+		t.Errorf("%d calls after the last client left, want 1", got)
+	}
+	joiner := make(chan *httptest.ResponseRecorder, 1)
+	go func() { joiner <- f.get("/mc/api/mc/json/npm/sent/1/2") }()
+	waitFor(t, func() bool { return f.coalesced() == 1 })
+	f.fake.Release()
+	if w := <-joiner; w.Code != http.StatusOK || w.Body.String() != mend.DefaultJSON {
+		t.Errorf("joiner: %d %q", w.Code, w.Body)
+	}
+	if f.fake.Count() != 1 || f.count(PathJSON, "200") != 1 {
+		t.Errorf("upstream requests %d, requests_total{json,200} %v; want 1 and 1", f.fake.Count(), f.count(PathJSON, "200"))
+	}
+}
+
 // TestNoStoreByDefault is UT-17 (Spec 6.12, OD-4): with
 // responseCacheTTL 0s the proxy stores no answer.
 func TestNoStoreByDefault(t *testing.T) {
@@ -579,6 +785,104 @@ func TestStoreBounds(t *testing.T) {
 	}
 	if StoreMaxEntries != 4096 || StoreMaxBytes != 32<<20 {
 		t.Error("the bounds of Spec 6.12 changed")
+	}
+}
+
+// TestStoreKeepsNoRetryAfter is Spec 6.12 "Single flight and the response
+// store" (M5 decision "Merge Confidence store"): the store keeps the
+// status, the Content-Type and the body of a 200 answer, but no
+// Retry-After, and the size of an entry counts its key, its body and its
+// Content-Type. The requests of the call itself get the Retry-After of
+// Mend ("Status pass-through").
+func TestStoreKeepsNoRetryAfter(t *testing.T) {
+	f := newFixture(t, "/", func(o *Options) { o.ResponseCacheTTL = 10 * time.Minute })
+	const body, ctype = `{"confidence":"high"}`, "application/json; charset=utf-8"
+	f.fake.Set("api/mc/json/npm/ra/1/2", mend.Answer{Body: body, ContentType: ctype, RetryAfter: "7"})
+	first := f.get("/mc/api/mc/json/npm/ra/1/2")
+	if first.Code != 200 || first.Body.String() != body || first.Header().Get("Retry-After") != "7" {
+		t.Errorf("answer of Mend: %d %q %v", first.Code, first.Body, first.Header())
+	}
+	hit := f.get("/mc/api/mc/json/npm/ra/1/2")
+	if hit.Code != 200 || hit.Body.String() != body || hit.Header().Get("Content-Type") != ctype {
+		t.Errorf("store hit: %d %q %v", hit.Code, hit.Body, hit.Header())
+	}
+	if v, ok := hit.Header()["Retry-After"]; ok {
+		t.Errorf("store hit with Retry-After %q", v)
+	}
+	if f.fake.Count() != 1 {
+		t.Errorf("upstream requests %d, want 1 (the second answer is a store hit)", f.fake.Count())
+	}
+	key := "mc:GET:/api/mc/json/npm/ra/1/2"
+	f.proxy.store.mu.Lock()
+	stored, n := f.proxy.store.items[key].Value.(*storeEntry).ans, f.proxy.store.bytes
+	f.proxy.store.mu.Unlock()
+	if stored.retryAfter != "" || n != len(key)+len(body)+len(ctype) {
+		t.Errorf("stored Retry-After %q, counted %d bytes, want none and %d", stored.retryAfter, n, len(key)+len(body)+len(ctype))
+	}
+
+	// The store itself: a long Retry-After is not kept, and the answer of
+	// the caller (the copy for the waiters) keeps it.
+	s := newStore(time.Hour, time.Now)
+	a := answer{status: 200, contentType: "application/json", retryAfter: strings.Repeat("9", 60<<10), body: []byte("{}")}
+	s.put("k", a)
+	got, ok := s.get("k")
+	if !ok || got.retryAfter != "" || string(got.body) != "{}" || got.contentType != "application/json" {
+		t.Errorf("stored: hit %v, Retry-After of %d bytes, body %q, Content-Type %q", ok, len(got.retryAfter), got.body, got.contentType)
+	}
+	if s.bytes != len("k")+len("{}")+len("application/json") || len(a.retryAfter) != 60<<10 {
+		t.Errorf("counted %d bytes; the caller's Retry-After has %d bytes", s.bytes, len(a.retryAfter))
+	}
+}
+
+// TestHeaderBlockCap is Spec 6.12 "Status pass-through" (M5 decision
+// "Merge Confidence store"): the client of the proxy reads at most 64 KiB
+// (initial) of the header block of Mend, as internal/depot/replicas does.
+// A larger header block is an upstream error: 502 upstream-error, over
+// HTTP/1.1 and over HTTP/2. This bounds the Content-Type and the
+// Retry-After that the proxy keeps for the waiters of a call and in the
+// store. A header block below the cap passes.
+func TestHeaderBlockCap(t *testing.T) {
+	for proto, start := range map[string]func(testing.TB, string) *mend.Server{"HTTP/1.1": mend.Start, "HTTP/2.0": mend.StartHTTP2} {
+		t.Run(proto, func(t *testing.T) {
+			f := newFixtureOn(t, start(t, "/"), func(o *Options) { o.ResponseCacheTTL = 10 * time.Minute })
+			kib := func(n int) string { return strings.Repeat("x", n<<10) }
+			// Over HTTP/2 net/http counts the header list size of RFC 9113
+			// (32 bytes more for each field) against the cap plus 320 bytes,
+			// so the values above the cap have 1 KiB of margin.
+			cases := []struct {
+				name   string
+				ans    mend.Answer
+				status int
+			}{
+				{"one-value", mend.Answer{RetryAfter: kib(65)}, 502},
+				{"sum", mend.Answer{ContentType: "application/json; x=" + kib(22), RetryAfter: kib(22), Location: kib(22)}, 502},
+				{"error-status", mend.Answer{Status: 429, RetryAfter: kib(65)}, 502},
+				{"below", mend.Answer{RetryAfter: kib(60)}, 200},
+			}
+			for _, c := range cases {
+				f.fake.Set("api/mc/json/npm/"+c.name+"/1/2", c.ans)
+				w := f.get("/mc/api/mc/json/npm/" + c.name + "/1/2")
+				if w.Code != c.status {
+					t.Errorf("%s: %d, want %d", c.name, w.Code, c.status)
+					continue
+				}
+				if c.status == 502 {
+					if code := errorOf(t, w); code != CodeUpstreamError {
+						t.Errorf("%s: code %q, want %q", c.name, code, CodeUpstreamError)
+					}
+				} else if w.Header().Get("Retry-After") != c.ans.RetryAfter {
+					t.Errorf("%s: Retry-After of %d bytes, want %d", c.name, len(w.Header().Get("Retry-After")), len(c.ans.RetryAfter))
+				}
+			}
+			for _, r := range f.fake.Requests() {
+				if r.Proto != proto {
+					t.Errorf("%s: upstream proto %q", r.RequestURI, r.Proto)
+				}
+			}
+			if f.fake.Count() != len(cases) || f.count(PathJSON, "502") != 3 {
+				t.Errorf("upstream requests %d, requests_total{json,502} %v", f.fake.Count(), f.count(PathJSON, "502"))
+			}
+		})
 	}
 }
 
@@ -861,7 +1165,9 @@ func TestConnectTimeoutIsUpstreamError(t *testing.T) {
 }
 
 // TestAddressGuard is Spec 6.6 "Upstream address guard" (the reduced guard
-// of the Merge Confidence upstream, M5 Q-88).
+// of the Merge Confidence upstream, M5 Q-88): the default dial step of the
+// transport is the one of the mirror guard with the reduced list, and its
+// refusal is the error of the mirror guard.
 func TestAddressGuard(t *testing.T) {
 	refused := []string{"127.0.0.1", "127.1.2.3", "::1", "0.0.0.0", "0.1.2.3", "::", "169.254.169.254",
 		"169.254.170.2", "169.254.170.23", "169.254.1.1", "fe80::1", "fe80::1%eth0", "224.0.0.1", "239.1.1.1",
@@ -878,22 +1184,36 @@ func TestAddressGuard(t *testing.T) {
 			t.Errorf("%s refused", s)
 		}
 	}
-	dial := GuardedDialer(time.Second, nil)
-	// localhost is a name: the pre-lookup checks pass it, and only the
-	// Control step refuses its DNS answer (Spec 6.6: "after the DNS
-	// answer"; the tests of the default guarded dialer use the default
-	// dialer). The net package wraps a Control error in *net.OpError.
-	for _, addr := range []string{"127.0.0.1:443", "[::1]:443", "metadata.google.internal:80", "METADATA.packet.net.:443", "bad", "localhost:1"} {
-		if _, err := dial(context.Background(), "tcp", addr); !errors.Is(err, ErrAddressRefused) {
-			t.Errorf("%s: %v", addr, err)
+	// The default transport dials through the dial step of the mirror guard
+	// with the reduced list (Spec 6.6: "The same dial step applies it"; M5
+	// Q-88), so a refusal is the error of that step. localhost is a name:
+	// the checks before the lookup pass it, and only the Control step
+	// refuses its DNS answer (Spec 6.6: "after the DNS answer"; the tests of
+	// the default guarded dialer use the default dialer). The net package
+	// wraps a Control error in *net.OpError.
+	tr, ok := NewTransport(TransportOptions{ConnectTimeout: time.Second}).(*http.Transport)
+	if !ok {
+		t.Fatal("not an *http.Transport")
+	}
+	dial := func(addr string, timeout time.Duration) error {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		c, err := tr.DialContext(ctx, "tcp", addr)
+		if c != nil {
+			_ = c.Close()
+		}
+		return err
+	}
+	for _, addr := range []string{"127.0.0.1:443", "[::1]:443", "169.254.169.254:80", "100.100.100.200:80",
+		"[fd00:ec2::254]:80", "metadata.google.internal:80", "METADATA.packet.net.:443", "bad", "localhost:1"} {
+		if err := dial(addr, time.Second); !errors.Is(err, httpcache.ErrAddressRefused) || !errors.Is(err, ErrAddressRefused) {
+			t.Errorf("%s: %v, want the refusal of the dial step of Spec 6.6", addr, err)
 		}
 	}
-	// A name whose DNS answer is refused fails in the Control step.
-	if err := guardControl("tcp", "127.0.0.1:443", nil); err != ErrAddressRefused {
-		t.Errorf("control: %v", err)
-	}
-	if err := guardControl("tcp", "10.1.2.3:443", nil); err != nil {
-		t.Errorf("control 10/8: %v", err)
+	// A private address passes both checks of the step, which the mirror
+	// list would refuse: the dial then fails or connects, without a refusal.
+	if err := dial("10.255.255.1:9", 200*time.Millisecond); errors.Is(err, ErrAddressRefused) {
+		t.Errorf("10.255.255.1 refused: %v", err)
 	}
 	// Through the proxy with the default transport and dialer (no Dial
 	// option): 502 upstream-address-refused, for a refused literal and for
@@ -918,7 +1238,8 @@ func TestAddressGuard(t *testing.T) {
 }
 
 // TestTransport is Spec 6.12 "Authentication swap" and Spec 6.6: no proxy
-// variables, no automatic compression.
+// variables, no automatic compression, and the header block cap of the M5
+// decision "Merge Confidence store" (MaxHeaderBytes).
 func TestTransport(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
 	tr, ok := NewTransport(TransportOptions{ConnectTimeout: time.Second}).(*http.Transport)
@@ -928,9 +1249,14 @@ func TestTransport(t *testing.T) {
 	if tr.Proxy != nil || !tr.DisableCompression || tr.TLSClientConfig.InsecureSkipVerify {
 		t.Errorf("proxy %v, compression off %v", tr.Proxy != nil, tr.DisableCompression)
 	}
+	// M5 decision "Merge Confidence store": a header block of at most 64
+	// KiB (initial), as internal/depot/replicas.
+	if tr.MaxResponseHeaderBytes != 65536 {
+		t.Errorf("MaxResponseHeaderBytes = %d, want 65536", tr.MaxResponseHeaderBytes)
+	}
 	wrapped := false
 	NewTransport(TransportOptions{Wrap: func(t *http.Transport) http.RoundTripper {
-		wrapped = t.DisableCompression && t.Proxy == nil
+		wrapped = t.DisableCompression && t.Proxy == nil && t.MaxResponseHeaderBytes == 65536
 		return t
 	}})
 	if !wrapped {

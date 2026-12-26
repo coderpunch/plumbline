@@ -127,7 +127,7 @@ func newUI(t *testing.T, o Options) (http.Handler, *UI, *bytes.Buffer) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return h, &UI{o: o, rd: rd}, &logs
+	return h, newHandler(o, rd), &logs
 }
 
 // viewer, admin and noRole are principals of UI sessions.

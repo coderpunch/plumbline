@@ -26,9 +26,12 @@
 //
 // Automated (M5, Spec 13.4.7): SP-12, the M5 part of ST-10 (the event
 // sinks, H3X_ST10_SINK_TARGETS), ET-13, SP-11, MT-11 and ET-14 (the
-// H3X_ET14_* variables). TestRemediateLogParse, TestMT11RecordTable and
-// TestET14Helpers run on fixed data without a cluster; their files
-// (et13_parse_test.go, mt11_parse_test.go, et14_parse_test.go) have no
-// build tag, so they run in each go test ./.... Owner procedure
-// (M5): the ET-14 window with the stub Mend server (Spec 12.6.5).
+// H3X_ET14_* variables). TestRemediateLogParse, TestRemediateJobChecks,
+// TestRemediateFixEvidence, TestSP11Contrast, TestMT11RecordTable,
+// TestMT11JobSelection, TestET14Helpers and TestJobLogRead (the job log
+// reader of all h3x tests) run on fixed data without a cluster; their files
+// (et13_parse_test.go, sp11_parse_test.go, mt11_parse_test.go,
+// et14_parse_test.go, joblog_parse_test.go) have no build tag, so they run
+// in each go test ./.... Owner procedure (M5): the ET-14 window with the
+// stub Mend server (Spec 12.6.5).
 package cluster

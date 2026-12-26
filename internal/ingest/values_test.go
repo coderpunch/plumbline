@@ -500,6 +500,15 @@ func TestIndexBaseBranch(t *testing.T) {
 		{"no package files, more keys than the cap", `{"scan":{` + cut + `"late":{}}}`, `{"defaultBranch":"main"}`, "k"},
 		{"no package files: the first valid key after the cap", `{"scan":{` + strings.Repeat(`"a..b":{},`, MaxBaseBranches+1) +
 			`"late":{},"later":{}}}`, `{"defaultBranch":"main"}`, "late"},
+		// The key "" is a key of the scan map too. As the first key with
+		// package files it is the base branch of the report (Spec 7.6), and
+		// it fails the branch check: no base branch, whatever comes later.
+		{"base branch of the report is the empty key", `{"scan":{"":` + filled + `,"main":` + filled + `}}`, `{"defaultBranch":"main"}`, ""},
+		{"base branch of the report is the empty key, later valid key", `{"scan":{"":` + filled + `,"main":{"packageFiles":{}}}}`,
+			`{"defaultBranch":"main"}`, ""},
+		{"base branch of the report is the only key, the empty key", `{"scan":{"":` + filled + `}}`, `{"defaultBranch":"main"}`, ""},
+		{"empty key without package files", `{"scan":{"":{"packageFiles":{}},"main":` + filled + `}}`, `{"defaultBranch":"trunk"}`, "main"},
+		{"empty key, no package files: first valid key", `{"scan":{"":{},"release":{}}}`, `{"defaultBranch":"main"}`, "release"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var cache *Cache

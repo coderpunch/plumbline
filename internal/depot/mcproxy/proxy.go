@@ -202,65 +202,132 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case <-c.done:
 		p.write(w, t.kind, c.ans)
 	case <-r.Context().Done():
-		// The client went away: no answer, no count. The upstream request
-		// goes on for the other waiters (Spec 6.12, M5 Q-99).
+		// The client went away: no answer, no count. A sent request goes on
+		// for the other waiters (Spec 6.12, M5 Q-99); a call that waits for
+		// the budget ends with its last client.
+		p.leave(c)
 	}
 }
 
 // call is one upstream request of the single flight.
 type call struct {
+	key  string
+	up   *url.URL
 	done chan struct{} // closed when ans is set
 	ans  answer
+	// base keeps the values of the context of the first request, but not
+	// its end (Spec 6.12, M5 Q-99). queue is base until the last client
+	// leaves while the call waits for the budget: giveUp ends it then.
+	base   context.Context
+	queue  context.Context
+	giveUp context.CancelFunc
+	// waiters counts the requests that wait for done; sent says that the
+	// call has its slot of the budget and sends its request. Proxy.mu
+	// guards both.
+	waiters int
+	sent    bool
+}
+
+// newCall returns the call of key with one waiter.
+func newCall(ctx context.Context, key string, up *url.URL) *call {
+	base := context.WithoutCancel(ctx)
+	queue, giveUp := context.WithCancel(base)
+	return &call{key: key, up: up, done: make(chan struct{}), base: base, queue: queue, giveUp: giveUp, waiters: 1}
 }
 
 // join returns the call in flight for key, or starts one. A request that
 // joins a call in flight counts in plumbline_mc_proxy_coalesced_total when
-// it joins (Spec 6.12, M5 C-11). The first request starts the upstream
-// request in its own goroutine, so it does not end with its client.
+// it joins (Spec 6.12, M5 C-11). The first request starts the call in its
+// own goroutine, so the call does not end with the client of the first
+// request. Each request that stops its wait before the answer calls leave.
 //
 // Design choice: a small single flight of its own instead of
 // golang.org/x/sync/singleflight, which tells a caller only after the end
 // whether it shared a result; the count must show the joiners while the
-// request is in flight.
+// request is in flight, and a call must know its waiters.
 func (p *Proxy) join(ctx context.Context, key string, up *url.URL) *call {
 	p.mu.Lock()
 	if c, ok := p.calls[key]; ok {
+		c.waiters++
 		p.mu.Unlock()
 		p.m.MCProxyCoalesced.Inc()
 		return c
 	}
-	c := &call{done: make(chan struct{})}
+	c := newCall(ctx, key, up)
 	p.calls[key] = c
 	p.mu.Unlock()
-	go func() {
-		c.ans = p.fetch(ctx, up)
-		if p.store != nil {
-			p.store.put(key, c.ans)
-		}
-		p.mu.Lock()
-		delete(p.calls, key)
-		p.mu.Unlock()
-		close(c.done)
-	}()
+	go p.run(c)
 	return c
 }
 
-// fetch sends the upstream request on a context that does not end with
-// the client of the first request, bounded by maxQueueWait for the budget
-// and by upstreamTimeout for the request (Spec 6.12 "Single flight").
-func (p *Proxy) fetch(parent context.Context, up *url.URL) answer {
-	base := context.WithoutCancel(parent)
-	bctx, bcancel := context.WithTimeout(base, p.o.MaxQueueWait)
+// run sends the request of c, stores a 200 answer and ends c.
+func (p *Proxy) run(c *call) {
+	defer c.giveUp()
+	c.ans = p.fetch(c)
+	if p.store != nil {
+		p.store.put(c.key, c.ans)
+	}
+	p.mu.Lock()
+	p.remove(c)
+	p.mu.Unlock()
+	close(c.done)
+}
+
+// leave ends the wait of one request for c. A call that has no slot of the
+// budget yet and that nobody waits for ends at once: it leaves the queue of
+// the budget and sends no request (Spec 6.12 "Single flight and the
+// response store", ADR-039). Else each client that leaves would keep a
+// call, a goroutine and a place in the queue for maxQueueWait (Spec 11
+// TM-20). A sent call goes on without a client (M5 Q-99), and a new request
+// for its key joins it.
+func (p *Proxy) leave(c *call) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c.waiters--
+	if c.waiters == 0 && !c.sent {
+		p.remove(c)
+		c.giveUp()
+	}
+}
+
+// remove takes c out of the calls in flight. The caller holds mu. A call
+// that ends after its last client left can have a successor with the same
+// key: the successor stays.
+func (p *Proxy) remove(c *call) {
+	if p.calls[c.key] == c {
+		delete(p.calls, c.key)
+	}
+}
+
+// send marks c as sent if a request still waits for it, and reports
+// whether one does.
+func (p *Proxy) send(c *call) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c.sent = c.waiters > 0
+	return c.sent
+}
+
+// fetch sends the upstream request of c on a context that does not end
+// with the client of the first request (Spec 6.12 "Single flight"). The
+// wait for the budget ends after maxQueueWait or when the last client
+// leaves; upstreamTimeout bounds the request.
+func (p *Proxy) fetch(c *call) answer {
+	bctx, bcancel := context.WithTimeout(c.queue, p.o.MaxQueueWait)
 	release, wait, err := p.budget.Acquire(bctx, p.host)
 	bcancel()
 	if err != nil {
 		return answer{code: CodeBudgetExceeded, wait: wait}
 	}
 	defer release()
+	// The last client can leave between the slot and the request.
+	if !p.send(c) {
+		return answer{code: CodeBudgetExceeded} // nobody reads it
+	}
 
-	ctx, cancel := context.WithTimeout(base, p.o.UpstreamTimeout)
+	ctx, cancel := context.WithTimeout(c.base, p.o.UpstreamTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, up.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.up.String(), nil)
 	if err != nil {
 		return answer{code: CodeUpstreamError}
 	}
@@ -281,7 +348,7 @@ func (p *Proxy) fetch(parent context.Context, up *url.URL) answer {
 	}
 	// Spec 6.12 "Metrics": the escaped path, the status and the time; no
 	// header.
-	p.log.Info("merge confidence upstream request", "path", up.EscapedPath(), "status", status,
+	p.log.Info("merge confidence upstream request", "path", c.up.EscapedPath(), "status", status,
 		"code", a.code, "duration_ms", d.Milliseconds())
 	return a
 }

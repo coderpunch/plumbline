@@ -178,6 +178,24 @@ tests:
         eval_time: 40m
         exp_alerts: []
 
+  # One scan with the result success in the same 3 h keeps the alert silent
+  # too (M5 Q-86 "silent with one success"; Q-79: success is the result of
+  # each normal completed scan). The series of the same replica; no first
+  # scan grows, so only the success arm of result=~"success|first-scan"
+  # silences the alert (m5s4 promtool-success-case).
+  - interval: 10m
+    input_series:
+      - series: 'plumbline_remediate_scans_total{pod="plumbline-api-0", result="failed"}'
+        values: '0 1 2 3 4x20'
+      - series: 'plumbline_remediate_scans_total{pod="plumbline-api-0", result="success"}'
+        values: '0 0 1x22'
+      - series: 'plumbline_remediate_scans_total{pod="plumbline-api-0", result="first-scan"}'
+        values: '0x24'
+    alert_rule_test:
+      - alertname: PlumblineRemediateScanFailed
+        eval_time: 40m
+        exp_alerts: []
+
   # Remediate off: the scan never runs, so no result grows and the alert is
   # silent (PlumblineSchedulerLate covers a scan that never fires).
   - interval: 10m

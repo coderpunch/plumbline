@@ -39,7 +39,8 @@ func newStore(ttl time.Duration, now func() time.Time) *store {
 		ll: list.New(), items: map[string]*list.Element{}}
 }
 
-// size counts the body and the key of an entry.
+// size counts the key, the body and the Content-Type of an entry: the
+// values that it keeps. MaxHeaderBytes bounds the Content-Type.
 func (e *storeEntry) size() int { return len(e.key) + len(e.ans.body) + len(e.ans.contentType) }
 
 // get returns the stored answer of key if it has not expired.
@@ -59,11 +60,15 @@ func (s *store) get(key string) (answer, bool) {
 	return e.ans, true
 }
 
-// put stores a 200 answer. Another status is never stored.
+// put stores a 200 answer without its Retry-After: a stored answer keeps
+// the status, the Content-Type and the body (Spec 6.12 "Single flight and
+// the response store"). Another status is never stored. a is a copy: the answer of the
+// call itself keeps its Retry-After.
 func (s *store) put(key string, a answer) {
 	if a.status != 200 || a.code != "" {
 		return
 	}
+	a.retryAfter = ""
 	e := &storeEntry{key: key, ans: a, expires: s.now().Add(s.ttl)}
 	if e.size() > s.maxBytes {
 		return

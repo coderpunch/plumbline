@@ -354,8 +354,8 @@ func TestReadTotalCapBoundary(t *testing.T) {
 // central-directory records of 46 bytes (no name) that all point to it, and
 // an end record whose record count is n modulo 65536. The zip reader of
 // the standard library compares only these 16 bits and reads records up
-// to the first bad header, so neither the count nor the size of the end
-// record bounds the records it builds.
+// to the first bad header, so the count of the end record bounds no
+// records.
 func minimalDirectory(n int) []byte {
 	var b bytes.Buffer
 	le := binary.LittleEndian
@@ -384,8 +384,9 @@ func minimalDirectory(n int) []byte {
 // TestReadEntryCount: Spec 4.11.3 "Data source" (OSV data is untrusted
 // input, ADR-013): the central directory has at most
 // remediateArchiveMaxEntries records; beyond, the read fails with
-// ErrTooManyEntries before the reader builds one file for each record, so
-// the archive cap also bounds the memory of the directory.
+// ErrTooManyEntries before it opens an entry. The count holds one record in
+// memory, so a crafted directory far above the cap costs no memory for its
+// records (Spec 10.2.3).
 func TestReadEntryCount(t *testing.T) {
 	entries := map[string][]byte{}
 	var order []string
@@ -418,8 +419,8 @@ func TestReadEntryCount(t *testing.T) {
 		runtime.ReadMemStats(&before)
 		_, err := osv.Read(context.Background(), bytes.NewReader(z), int64(len(z)), osv.ReadOptions{Dir: dir, MaxEntries: 1000}, func(*osv.Record) error { return nil })
 		runtime.ReadMemStats(&after)
-		if !errors.Is(err, osv.ErrTooManyEntries) {
-			t.Errorf("err = %v, want ErrTooManyEntries", err)
+		if !errors.Is(err, osv.ErrTooManyEntries) || !strings.Contains(err.Error(), "200000 records") {
+			t.Errorf("err = %v, want ErrTooManyEntries with the count of the records", err)
 		}
 		if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 12<<20 {
 			t.Errorf("the read allocated %d bytes for a directory of %d records above the cap: the reader built the files", alloc, n)

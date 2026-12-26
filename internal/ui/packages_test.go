@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -227,6 +228,109 @@ func TestPackagesUsages(t *testing.T) {
 			`<a href="` + tc.path + `?cursor=c2&amp;` + esc + `" data-testid="page-next">`,
 		}, nil)
 	}
+}
+
+// hostileUsage returns a usage with the largest values of the index (Spec
+// 7.7 "Index writes": 4096 bytes for a value, 100 bytes for the manager,
+// at most 1 MiB of update target text for one usage) on each field that the
+// usages table shows, filled with "'", which HTML writes with 5 bytes
+// (&#39;). Each update target has a pull request number.
+func hostileUsage(targets int) pkgindex.Usage {
+	long := strings.Repeat("'", pkgindex.MaxValueBytes)
+	pr := int64(123)
+	u := pkgindex.Usage{ID: 1, Repository: "acme/web", Datasource: "npm", PackageName: "lodash", RegistryURL: pkgindex.UnknownRegistry,
+		BaseBranch: long, PackageFilePath: long, Manager: long[:pkgindex.MaxManagerBytes], CurrentValue: &long, LockedVersion: &long,
+		IndexedAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)}
+	for range targets {
+		u.UpdateTargets = append(u.UpdateTargets, pkgindex.UpdateTarget{UpdateType: &long, ToVersion: &long, BranchName: "renovate/x",
+			State: long, PRNumber: &pr})
+	}
+	return u
+}
+
+// Spec 8.6 "Memory of the pages" (Spec 11.5.2 TM-11; m5s4 finding
+// ui-packages-memory): the usages table shows at most 256 characters of
+// each value of the package index, with "…" after a cut value, and at most
+// 10 update targets of one usage, with "and N more". So one usage has at
+// most 48 KiB of HTML for each content of the index, and the page has a
+// bound. The first page is the largest page that the store gives (Spec 7.7
+// "Pagination": 8 MiB of Usage.Bytes) with usages of 85 update targets
+// (1 MiB of target text); before the cut it had about 37 MB of HTML. The
+// second page has ui.pageSize (at most 100) usages.
+func TestPackagesHostileUsages(t *testing.T) {
+	const shownChars, shownTargets, usageHTML = 256, 10, 48 << 10
+	// The index keeps the update targets of a usage up to 1 MiB of their
+	// values (updateType, toVersion, branchName and state here), and a page
+	// of the store ends before the usage that goes above 8 MiB.
+	storeTargets := pkgindex.MaxTargetBytes / (3*pkgindex.MaxValueBytes + len("renovate/x"))
+	big := hostileUsage(storeTargets)
+	storeUsages := pkgindex.MaxPageBytes / big.Bytes()
+	for _, tc := range []struct {
+		name            string
+		usages, targets int // ui.pageSize is usages
+		wantMore        bool
+	}{
+		{"the largest page of the store", storeUsages, storeTargets, true},
+		{"ui.pageSize usages", 100, shownTargets + 2, true},
+		{"10 update targets", 3, shownTargets, false},
+	} {
+		page := restapi.UsagePage{Next: "c2"}
+		for range tc.usages {
+			page.Items = append(page.Items, hostileUsage(tc.targets))
+		}
+		size := func(c *config.Config) { c.UI.PageSize = tc.usages }
+		h, _ := screenUI(t, uiPrincipal(auth.RoleAdmin), &screenServices{usagePage: page}, size, true)
+		empty, _ := screenUI(t, uiPrincipal(auth.RoleAdmin), &screenServices{}, size, true)
+		w := get(h, "/ui/packages?datasource=npm&packageName=lodash")
+		body, layout := w.Body.String(), get(empty, "/ui/packages?datasource=npm&packageName=lodash").Body.Len()
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d", tc.name, w.Code)
+		}
+		if n := strings.Count(body, `data-testid="usage-row"`); n != tc.usages {
+			t.Errorf("%s: %d usages, want %d", tc.name, n, tc.usages)
+		}
+		if n, want := strings.Count(body, `data-testid="usage-target"`), tc.usages*min(tc.targets, shownTargets); n != want {
+			t.Errorf("%s: %d update targets, want %d", tc.name, n, want)
+		}
+		more := fmt.Sprintf(`<span class="muted" data-testid="usage-more">and %d more</span>`, tc.targets-shownTargets)
+		if n := strings.Count(body, more); tc.wantMore && n != tc.usages || !tc.wantMore && strings.Contains(body, `data-testid="usage-more"`) {
+			t.Errorf("%s: %d usages tell the number of their other targets (want them: %v)", tc.name, n, tc.wantMore)
+		}
+		if n := strings.Count(body, `data-testid="usage-pr">#123</a>`); n != tc.usages*min(tc.targets, shownTargets) {
+			t.Errorf("%s: %d pull request links", tc.name, n)
+		}
+		cut := strings.Repeat("&#39;", shownChars) + "…"
+		for _, v := range []string{"<code>" + cut + "</code>", `<span class="muted">` + cut + "</span>", "locked " + cut,
+			`data-testid="usage-target">` + cut + " " + cut + "</span>", "<td>" + strings.Repeat("&#39;", pkgindex.MaxManagerBytes) + "</td>"} {
+			if !strings.Contains(body, v) {
+				t.Errorf("%s: the page has no %.80q", tc.name, v)
+			}
+		}
+		if strings.Contains(body, strings.Repeat("&#39;", shownChars+1)) {
+			t.Errorf("%s: the page shows a value with more than %d characters", tc.name, shownChars)
+		}
+		if limit := layout + tc.usages*usageHTML; len(body) > limit {
+			t.Errorf("%s: the page has %d bytes, want at most %d (%d usages of 48 KiB)", tc.name, len(body), limit, tc.usages)
+		}
+	}
+}
+
+// Spec 8.6 "Memory of the pages": the packages table also shows at most 256
+// characters of each value of the index (Spec 7.7 "Index writes":
+// packageName and registryUrl have at most 300 bytes); the link to the
+// usages keeps the full values.
+func TestPackagesListCut(t *testing.T) {
+	name := strings.Repeat("n", pkgindex.MaxNameBytes)
+	registry := "https://r.example/" + strings.Repeat("p", pkgindex.MaxNameBytes-len("https://r.example/"))
+	svc := &screenServices{pkgPage: restapi.PackagePage{Items: []pkgindex.PackageSummary{{Datasource: "npm", PackageName: name, RegistryURL: registry}}}}
+	h, _ := screenUI(t, uiPrincipal(auth.RoleAdmin), svc, nil, false)
+	w := get(h, "/ui/packages")
+	link := url.Values{"datasource": {"npm"}, "packageName": {name}, "registryUrl": {registry}}.Encode()
+	checkBody(t, "packages", w.Body.String(), []string{
+		`<a href="/ui/packages?` + strings.ReplaceAll(link, "&", "&amp;") + `" data-testid="package-link">` + name[:256] + "…</a>",
+		"<td>" + registry[:256] + "…</td>",
+		"<td><code>npm</code></td>",
+	}, []string{name + "</a>", registry + "</td>"})
 }
 
 // PKG-09, Spec 8.6 "Packages run" (Design choice: M5 Q-37): the form

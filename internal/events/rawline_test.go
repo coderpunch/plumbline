@@ -23,6 +23,11 @@ func TestPrepareRawLine(t *testing.T) {
 		{"float level", `{"level":30.5}`, `{"level":30.5,"org":"coderpunch"}`},
 		{"org replaced", `{"org":"evil","level":40,"msg":"m"}`, `{"org":"coderpunch","level":40,"msg":"m"}`},
 		{"escaped org key replaced", `{"o\u0072g":{"a":1},"level":40}`, `{"o\u0072g":"coderpunch","level":40}`},
+		// Spec 7.9 "Streams" (M5 review m5s4 raw-batch-oom): the first org
+		// keeps its place, each further org goes with the comma before it.
+		{"a second org is removed", `{"org":"a","level":30,"org":"b"}`, `{"org":"coderpunch","level":30}`},
+		{"a run of orgs is removed", `{"level":30,"org":1,"org":[2], "o\u0072g" : {"x":3},"msg":"m","org":4 }`, `{"level":30,"org":"coderpunch","msg":"m" }`},
+		{"spaces before a removed org stay", `{"level":30 ,"org":1 , "org":2}`, `{"level":30 ,"org":"coderpunch" }`},
 		{"nested org stays", `{"level":30,"ctx":{"org":"inner"}}`, `{"level":30,"ctx":{"org":"inner"},"org":"coderpunch"}`},
 		{"spaces kept", `{ "level" : 30 , "msg" : "a  b" }`, `{ "level" : 30 , "msg" : "a  b","org":"coderpunch"}`},
 		{"trailing newline removed", "{\"level\":30}\r\n", `{"level":30,"org":"coderpunch"}`},
@@ -54,12 +59,53 @@ func TestPrepareRawLine(t *testing.T) {
 	}
 }
 
+// Spec 7.9 "Streams", Spec 10.2.3 (ADR-039; M5 review m5s4 raw-batch-oom):
+// the code of a job writes the line, so the line must not grow with the
+// number of its members org: it grows by one organization name at most.
+func TestPrepareRawLineSize(t *testing.T) {
+	org := strings.Repeat("o", 39) // the longest GitHub login
+	for _, c := range []struct {
+		name, line, want string
+	}{
+		{"many members org", `{"level":30` + strings.Repeat(`,"org":1`, 1<<17) + `}`, `{"level":30,"org":"` + org + `"}`},
+		{"many escaped members org", `{"level":30` + strings.Repeat(`,"o\u0072g":"evil"`, 1<<15) + `}`, `{"level":30,"o\u0072g":"` + org + `"}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, ok := PrepareRawLine([]byte(c.line), org)
+			if !ok || string(got) != c.want {
+				t.Fatalf("a line of %d bytes gives %d bytes (%v), want %q", len(c.line), len(got), ok, c.want)
+			}
+			// The publisher bounds a call by the length of its lines, so a
+			// line holds no buffer of the size of the input line.
+			if cap(got) != len(got) {
+				t.Errorf("the line of %d bytes holds %d bytes", len(got), cap(got))
+			}
+		})
+	}
+	// Without a member org, the line grows by `,"org":` and the name.
+	line := `{"level":30,"msg":"` + strings.Repeat("m", 1<<20) + `"}`
+	got, ok := PrepareRawLine([]byte(line), org)
+	if want := len(line) + len(`,"org":""`) + len(org); !ok || len(got) != want || cap(got) != want {
+		t.Errorf("a line of %d bytes gives %d bytes in %d (%v), want %d", len(line), len(got), cap(got), ok, want)
+	}
+}
+
 // UT-15 (Spec 7.9 "Raw key", EV:L54-L82): the first candidate that the line
 // has gives the key; strings as they are, numbers and booleans as JSON
 // text, null, objects and arrays count as absent. The EE example value
-// " no_such_key, repository" keys by repository.
+// " no_such_key, repository" keys by repository. A value longer than
+// MaxRawKey (4096 bytes) counts as absent too (M5 review m5s4
+// raw-batch-oom): its length counts after the decode, in which a byte that
+// is not UTF-8 becomes the 3 bytes of U+FFFD.
 func TestRawKey(t *testing.T) {
-	line := []byte(`{"level":30,"repository":"coderpunch/h3xinfra","n":42,"b":true,"z":null,"o":{"a":1},"a":[1],"org":"coderpunch"}`)
+	if MaxRawKey != 4096 {
+		t.Errorf("MaxRawKey = %d, want 4096 (Spec 7.9 \"Raw key\", initial)", MaxRawKey)
+	}
+	line := []byte(`{"level":30,"repository":"coderpunch/h3xinfra","n":42,"b":true,"z":null,"o":{"a":1},"a":[1],"org":"coderpunch"` +
+		`,"key4096":"` + strings.Repeat("k", 4096) + `","key4097":"` + strings.Repeat("k", 4097) + `"` +
+		`,"esc4096":"` + strings.Repeat(`\u00e9`, 2048) + `","esc4098":"` + strings.Repeat(`\u00e9`, 2049) + `"` +
+		`,"num4096":` + strings.Repeat("1", 4096) + `,"num4097":` + strings.Repeat("1", 4097) +
+		`,"bad1365":"` + strings.Repeat("\xff", 1365) + `","bad1366":"` + strings.Repeat("\xff", 1366) + `"}`)
 	cases := []struct {
 		name       string
 		candidates []string
@@ -73,6 +119,14 @@ func TestRawKey(t *testing.T) {
 		{"object is absent", []string{"o", "a", "n"}, "42"},
 		{"org after it is set", []string{"org"}, "coderpunch"},
 		{"none", []string{"missing"}, "<nil>"},
+		{"the longest key", []string{"key4096"}, strings.Repeat("k", 4096)},
+		{"a longer value is absent", []string{"key4097", "n"}, "42"},
+		{"escapes count after the decode", []string{"esc4096"}, strings.Repeat("\u00e9", 2048)},
+		{"a longer decoded value is absent", []string{"esc4098", "n"}, "42"},
+		{"the longest number", []string{"num4096"}, strings.Repeat("1", 4096)},
+		{"a longer number is absent", []string{"num4097", "n"}, "42"},
+		{"bytes that are not UTF-8 count as U+FFFD", []string{"bad1365"}, strings.Repeat("\uFFFD", 1365)},
+		{"a longer value of such bytes is absent", []string{"bad1366", "n"}, "42"},
 		{"no candidates", nil, "<nil>"},
 		{"empty entries", []string{" , "}, "<nil>"},
 	}

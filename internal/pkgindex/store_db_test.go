@@ -2,12 +2,17 @@ package pkgindex
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/coderpunch/plumbline/internal/dbtest"
 	"github.com/coderpunch/plumbline/internal/restapi/cursor"
@@ -45,6 +50,7 @@ type fixtureUsage struct {
 
 type storeEnv struct {
 	ctx   context.Context
+	url   string // the scratch database
 	admin *pgx.Conn
 	api   *pgx.Conn
 	ids   map[string]int64 // usage key -> id
@@ -55,7 +61,7 @@ func newStoreEnv(t *testing.T) *storeEnv {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	t.Cleanup(cancel)
 	db := dbtest.New(t)
-	e := &storeEnv{ctx: ctx, admin: dbtest.Conn(t, db), api: dbtest.ConnAs(t, db, dbtest.RoleAPI), ids: map[string]int64{}}
+	e := &storeEnv{ctx: ctx, url: db, admin: dbtest.Conn(t, db), api: dbtest.ConnAs(t, db, dbtest.RoleAPI), ids: map[string]int64{}}
 	if _, err := e.admin.Exec(ctx, storeFixture); err != nil {
 		t.Fatal(err)
 	}
@@ -731,4 +737,215 @@ func TestSearchUsagesOneSnapshot(t *testing.T) {
 	if n := e.usagesOf(t, "acme/alpha"); n != 1 {
 		t.Fatalf("%d usages after the write", n)
 	}
+}
+
+// countConn counts the bytes that arrive from PostgreSQL.
+type countConn struct {
+	net.Conn
+	n *atomic.Int64
+}
+
+func (c countConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+// cancelTracer counts the ends of the statements of a connection: the ends
+// that SearchUsages asked for (CanceledOnPurpose) and the other errors.
+type cancelTracer struct{ purposeful, failed atomic.Int64 }
+
+func (tr *cancelTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return ctx
+}
+
+func (tr *cancelTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryEndData) {
+	switch {
+	case CanceledOnPurpose(ctx, d.Err):
+		tr.purposeful.Add(1)
+	case d.Err != nil:
+		tr.failed.Add(1)
+	}
+}
+
+// apiConn is a connection of the role plumbline_api to the scratch database
+// that counts the bytes it reads in read and traces its statements with tr.
+func (e *storeEnv) apiConn(t *testing.T, read *atomic.Int64, tr pgx.QueryTracer) *pgx.Conn {
+	t.Helper()
+	cfg, err := pgx.ParseConfig(dbtest.URLAs(t, e.url, dbtest.RoleAPI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Tracer = tr
+	dial := cfg.DialFunc
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return countConn{c, read}, nil
+	}
+	conn, err := pgx.ConnectConfig(e.ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	return conn
+}
+
+// targetRows adds n usages to acme/alpha, each with 250 update targets of
+// 4096 bytes: 1 MiB of rows and 1.1 MiB of Usage.Bytes for each usage, so a
+// page with the targets has 7 usages.
+func targetRows(n int) string {
+	return fmt.Sprintf(`
+WITH u AS (
+  INSERT INTO plumbline.package_usage (repo_id, job_id, base_branch, package_file, manager, dep_type, package_name, datasource, registry_url)
+  SELECT r.id, gen_random_uuid(), 'main', 'package.json', 'npm', '', 'p' || i, 'npm', '__unknown__'
+    FROM generate_series(1, %d) i, plumbline.repo r WHERE r.full_name = 'acme/alpha'
+  RETURNING id)
+INSERT INTO plumbline.package_update_target (usage_id, ordinal, to_value, branch_name, branch_state, indexed_at)
+SELECT u.id, t, repeat('v', 4096), 'renovate/t', 'unknown', now() FROM u, generate_series(0, 249) t`, n)
+}
+
+// Spec 7.7 "Pagination" and "Memory budget" (ADR-039): a page that
+// MaxPageBytes cuts ends its statement, so the database neither reads nor
+// sends the rest of the first+1 rows, with and without the update targets:
+// only about one page of bytes arrives from PostgreSQL. The connection
+// serves the next page. The end of the statement is no database error
+// (CanceledOnPurpose, Spec 10.4.2).
+func TestSearchUsagesCutEndsStatement(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		rows        string // the usages of acme/alpha
+		withTargets bool
+		perPage     int // the usages of a cut page
+	}{
+		// 150 MiB of rows.
+		{"update targets", targetRows(150), true, 7},
+		// 4000 usages whose 10 free text values each have 4096 control
+		// characters, which the checks of the index writer let pass: 160 MiB
+		// of rows without targets. A control character counts 6 bytes in
+		// Usage.Bytes, so a page has 34 usages and LIMIT 10001 has the rest.
+		{"control characters", `
+INSERT INTO plumbline.package_usage (repo_id, job_id, base_branch, package_file, manager, dep_type, package_name, datasource,
+       registry_url, dep_name, current_value, current_digest, locked_version, source_url, skip_reason, deprecation_message,
+       replacement_name)
+SELECT r.id, gen_random_uuid(), 'main', v, 'npm', v, 'p' || lpad(i::text, 4, '0'), 'npm', '__unknown__', v, v, v, v, v, v, v, v
+  FROM generate_series(1, 4000) i, plumbline.repo r, repeat(chr(1), 4096) v WHERE r.full_name = 'acme/alpha'`, false, 34},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newStoreEnv(t)
+			if _, err := e.admin.Exec(e.ctx, c.rows); err != nil {
+				t.Fatal(err)
+			}
+			var read atomic.Int64
+			tr := &cancelTracer{}
+			conn := e.apiConn(t, &read, tr)
+			scope := Scope{Kind: ScopeOrg, OrgID: e.orgID(t, "acme")}
+			var after *UsageKey
+			for i := range 3 {
+				before := read.Load()
+				page, err := New().SearchUsages(e.ctx, conn, scope, UsageFilter{}, after, MaxFirst, c.withTargets)
+				if err != nil {
+					t.Fatalf("page %d: %v", i+1, err)
+				}
+				if len(page.Items) != c.perPage || !page.HasNext {
+					t.Fatalf("page %d: %d usages, HasNext %v", i+1, len(page.Items), page.HasNext)
+				}
+				// Above the page: only what is under way in the socket buffers.
+				got := read.Load() - before
+				t.Logf("page %d: %d KiB arrived from PostgreSQL", i+1, got>>10)
+				if got > 64<<20 {
+					t.Errorf("page %d of 8 MiB: %d MiB arrived from PostgreSQL", i+1, got>>20)
+				}
+				if p, f := tr.purposeful.Load(), tr.failed.Load(); p != int64(i+1) || f != 0 {
+					t.Fatalf("page %d: %d statements ended on purpose, %d failed", i+1, p, f)
+				}
+				last := page.Items[len(page.Items)-1]
+				if after != nil && (last.Repository != after.FullName || last.ID <= after.ID) {
+					t.Fatalf("page %d ends at usage %d, the page before at %d", i+1, last.ID, after.ID)
+				}
+				after = &UsageKey{FullName: last.Repository, ID: last.ID}
+			}
+		})
+	}
+}
+
+// Spec 7.7 "Pagination": in a transaction, a page that MaxPageBytes cuts
+// reads the rest of its rows and sends no cancel request, because the
+// cancel would abort the transaction. The transaction goes on.
+func TestSearchUsagesCutInTransaction(t *testing.T) {
+	e := newStoreEnv(t)
+	// The rest of the page (33 MiB) is still under way at the cut.
+	if _, err := e.admin.Exec(e.ctx, targetRows(40)); err != nil {
+		t.Fatal(err)
+	}
+	var read atomic.Int64
+	tr := &cancelTracer{}
+	tx, err := e.apiConn(t, &read, tr).Begin(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(e.ctx) }()
+	page, err := New().SearchUsages(e.ctx, tx, Scope{Kind: ScopeOrg, OrgID: e.orgID(t, "acme")}, UsageFilter{}, nil,
+		MaxFirst, true)
+	if err != nil || len(page.Items) != 7 || !page.HasNext {
+		t.Fatalf("%d usages, HasNext %v, %v", len(page.Items), page.HasNext, err)
+	}
+	if p, f := tr.purposeful.Load(), tr.failed.Load(); p != 0 || f != 0 {
+		t.Fatalf("%d statements ended on purpose, %d failed", p, f)
+	}
+	var n int
+	if err := tx.QueryRow(e.ctx, `SELECT count(*) FROM plumbline.package_usage`).Scan(&n); err != nil || n != 40 {
+		t.Fatalf("the transaction after the page: %d usages, %v", n, err)
+	}
+	if err := tx.Commit(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// closeHookQuerier gives rows that run hook after each Close.
+type closeHookQuerier struct {
+	Querier
+	hook func()
+}
+
+func (q closeHookQuerier) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	rows, err := q.Querier.Query(ctx, sql, args...)
+	return closeHookRows{Rows: rows, hook: q.hook}, err
+}
+
+type closeHookRows struct {
+	pgx.Rows
+	hook func()
+}
+
+func (r closeHookRows) Close() {
+	r.Rows.Close()
+	r.hook()
+}
+
+// Spec 7.7 "Pagination" and "Time limit": the end on purpose of the
+// statement of a cut page is no error only while the request goes on. A
+// request that ended during the cut gets the error.
+func TestSearchUsagesCutAfterRequestEnd(t *testing.T) {
+	e := newStoreEnv(t)
+	if _, err := e.admin.Exec(e.ctx, targetRows(40)); err != nil {
+		t.Fatal(err)
+	}
+	var read atomic.Int64
+	conn := e.apiConn(t, &read, &cancelTracer{})
+	ctx, cancel := context.WithCancel(e.ctx)
+	defer cancel()
+	_, err := New().SearchUsages(ctx, closeHookQuerier{Querier: conn, hook: cancel},
+		Scope{Kind: ScopeOrg, OrgID: e.orgID(t, "acme")}, UsageFilter{}, nil, MaxFirst, true)
+	if !isCanceled(err) {
+		t.Fatalf("got %v, want the end of the statement", err)
+	}
+}
+
+// isCanceled reports the SQLSTATE query_canceled.
+func isCanceled(err error) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "57014"
 }

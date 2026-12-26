@@ -773,9 +773,10 @@ with the virtual host style (no forcePathStyle and a bucket name without a
 dot) the bucket comes in front. port is the endpoint port, else 443 (80 for
 an http:// endpoint of the development mode). host is "" when the inline
 configuration does not give it. The endpoint is read through
-plumbline.urlOrigin, so no user information reaches a message.
-TestS3AddressMatchesStore (charts/logstore_s3_test.go) keeps the rule equal
-to the store.
+plumbline.urlAddress, so no user information reaches a message, and its
+host is lowercase (a DNS name compares without case; the egressHosts
+entries are lowercase). TestS3AddressMatchesStore
+(charts/logstore_s3_test.go) keeps the rule equal to the store.
 Call: include "plumbline.s3Address" . | fromJson
 */}}
 {{- define "plumbline.s3Address" -}}
@@ -784,14 +785,9 @@ Call: include "plumbline.s3Address" . | fromJson
 {{- $host := "" -}}
 {{- $port := "443" -}}
 {{- if $s3.endpoint -}}
-{{- $u := urlParse (include "plumbline.urlOrigin" (dict "url" $s3.endpoint "key" "config.logStore.s3.endpoint")) -}}
-{{- $parts := splitList ":" $u.host -}}
-{{- $host = first $parts -}}
-{{- if gt (len $parts) 1 -}}
-{{- $port = last $parts -}}
-{{- else if eq $u.scheme "http" -}}
-{{- $port = "80" -}}
-{{- end -}}
+{{- $a := include "plumbline.urlAddress" (dict "url" $s3.endpoint "key" "config.logStore.s3.endpoint") | fromJson -}}
+{{- $host = $a.host -}}
+{{- $port = $a.port -}}
 {{- else if $s3.region -}}
 {{- $host = printf "s3.%s.amazonaws.com" (toString $s3.region) -}}
 {{- end -}}
@@ -808,13 +804,21 @@ fragment. The authority is read as the URL parser of Go reads it: after
 "://", up to the first "/", "?" or "#", after the last "@" of that part.
 Spec 9.3 allows no secret in a configuration value, and the role refuses a
 URL with user information at start without printing it; the chart reads
-hosts and ports only from this origin, so neither its messages nor a parse
-error of urlParse (which prints the whole string) show a credential.
-Design choice: when the authority without user information is not a host
-or an IP literal with an optional port (for example a "/" in a password
-ends it early), the render fails, and the message names only the key,
-never the value. Without the rule urlParse failed for most such values with
-the whole value in its message.
+hosts and ports only from this origin, so its messages never show a
+credential. When the authority without user information is not a host
+name or an IP address with an optional port (for example a "/" in a
+password ends it early), the render fails, and the message names only the
+key, never the value (Spec 10.9.4).
+Design choice (m5s4 chart-urlorigin-host-class): a host name has only
+letters, digits, ".", "-" and "_". An IP literal in brackets is an IPv6
+address as netip.ParseAddr of Go reads it: groups of 1 to 4 hex digits, one
+"::" for at least one group of zeros, the last 32 bits also as a dotted
+IPv4 address; no IPv4 address alone in brackets and no zone (no egress rule
+of the chart covers a link-local address). Every authority that passes
+also passes the URL parser of Go (TestURLOriginMatchesGo), and no template
+calls urlParse on the value, whose error message prints the whole value.
+Design choice (m5s4 chart-empty-port): a ":" without digits after it is
+the default port of the scheme, as Go reads it; the origin drops it.
 Call: include "plumbline.urlOrigin" (dict "url" "https://u:p@h:9000/x" "key" "config.logStore.s3.endpoint")
 gives https://h:9000
 */}}
@@ -822,25 +826,29 @@ gives https://h:9000
 {{- $s := toString .url -}}
 {{- $scheme := regexFind "^[a-zA-Z][a-zA-Z0-9+.-]*://" $s -}}
 {{- $hostPort := regexReplaceAll "(?s)^.*@" (regexFind "^[^/?#]*" (trimPrefix $scheme $s)) "" -}}
-{{- if not (and $scheme (regexMatch "^(\\[[^\\]]*\\]|[^:\\[\\]\\s\\x00-\\x1f\\x7f]+)(:[0-9]*)?$" $hostPort)) -}}
+{{- $v4 := "((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" -}}
+{{- /* H is one group, V the last 32 bits as IPv4; one alternative for each number of groups before "::". */ -}}
+{{- $v6 := "(H:){6}(H:H|V)|::((H:){0,6}H|(H:){0,5}V)?|H::((H:){0,5}H|(H:){0,4}V)?|(H:){1}H::((H:){0,4}H|(H:){0,3}V)?|(H:){2}H::((H:){0,3}H|(H:){0,2}V)?|(H:){3}H::((H:){0,2}H|(H:){0,1}V)?|(H:){4}H::((H:){0,1}H|V)?|(H:){5}H::H?|(H:){6}H::" | replace "H" "[0-9a-fA-F]{1,4}" | replace "V" $v4 -}}
+{{- if not (and $scheme (regexMatch (printf "^([A-Za-z0-9._-]+|\\[(%s)\\])(:[0-9]*)?$" $v6) $hostPort)) -}}
 {{- fail (printf "%s has no host name or IP address with an optional port after the scheme, so the chart cannot check the network policy for it; the message does not show the value, which may hold credentials (Spec 9.3, Spec 10.9.4)" .key) -}}
 {{- end -}}
-{{- printf "%s%s" $scheme $hostPort -}}
+{{- printf "%s%s" $scheme (trimSuffix ":" $hostPort) -}}
 {{- end -}}
 
 {{/*
 The host and the port of a URL value (Spec 10.9.4 render rules for the
-event sinks and the Merge Confidence upstream, ADR-039) as JSON {"host",
-"port"}: the port of the URL, else 443 (80 for an http:// URL of the
-development mode, as plumbline.s3Address). host is lowercase and has no
-brackets. The URL is read through plumbline.urlOrigin; key is the
-configuration key of the value for its failure message.
+event sinks, the Merge Confidence upstream and the S3 endpoint, ADR-039)
+as JSON {"host", "port"}: the port of the URL, else 443 (80 for an http://
+URL of the development mode). host is lowercase and has no brackets. The
+URL is read through plumbline.urlOrigin; key is the configuration key of
+the value for its failure message. The scheme, host and port come from the
+origin with regular expressions, so no parse error can print the value.
 Call: include "plumbline.urlAddress" (dict "url" "https://h:8443/x" "key" "config.events.http.url") | fromJson
 */}}
 {{- define "plumbline.urlAddress" -}}
-{{- $u := urlParse (include "plumbline.urlOrigin" .) -}}
-{{- $host := $u.host -}}
-{{- $port := ternary "80" "443" (eq $u.scheme "http") -}}
+{{- $origin := include "plumbline.urlOrigin" . -}}
+{{- $host := regexReplaceAll "^[a-zA-Z][a-zA-Z0-9+.-]*://" $origin "" -}}
+{{- $port := ternary "80" "443" (eq (lower (regexFind "^[a-zA-Z][a-zA-Z0-9+.-]*" $origin)) "http") -}}
 {{- $p := regexFind ":[0-9]+$" $host -}}
 {{- if $p -}}
 {{- $port = trimPrefix ":" $p -}}

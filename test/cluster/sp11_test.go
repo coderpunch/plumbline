@@ -3,8 +3,6 @@
 package cluster
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -81,13 +79,14 @@ func TestSP11ForceOSV(t *testing.T) {
 }
 
 // jobLog is GET /system/v1/jobs/logs/{jobId} (Spec 7.3.4): the debug log as
-// JSON Lines, or false if the job has no log (404).
+// JSON Lines, read in full by getJobLog, or false if the job has no log
+// (404).
 func (a api) jobLog(t *testing.T, jobID string) ([]map[string]any, bool) {
 	t.Helper()
-	status, body := a.call(t, http.MethodGet, "/system/v1/jobs/logs/"+jobID, nil)
+	status, lines, body := a.getJobLog(t, jobID)
 	switch status {
 	case http.StatusOK:
-		return jsonLines(body), true
+		return lines, true
 	case http.StatusNotFound:
 		return nil, false
 	}
@@ -128,19 +127,4 @@ func sp11CheckRepoConfig(t *testing.T, token, repo, file string) {
 	if v, ok := cfg["osvVulnerabilityAlerts"]; ok && v != false {
 		t.Fatalf("SP-11 needs osvVulnerabilityAlerts: false in %s of %s, found %v", file, repo, v)
 	}
-}
-
-// jsonLines decodes a JSON Lines body; a line that is not a JSON object is
-// skipped, as in debugLog.
-func jsonLines(body []byte) []map[string]any {
-	var out []map[string]any
-	sc := bufio.NewScanner(bytes.NewReader(body))
-	sc.Buffer(make([]byte, 1<<20), 64<<20)
-	for sc.Scan() {
-		var m map[string]any
-		if json.Unmarshal(sc.Bytes(), &m) == nil {
-			out = append(out, m)
-		}
-	}
-	return out
 }

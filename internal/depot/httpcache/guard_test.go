@@ -43,7 +43,7 @@ func TestGuardControlZone(t *testing.T) {
 		"[fe80::1%eth0]:443": true, "[::1%lo]:443": true, "[fd00:ec2::254%1]:443": true,
 		"[fe80::1]:443": true, "140.82.112.3:443": false, "[2606:50c0:8000::153]:443": false,
 	} {
-		err := guardControl("tcp6", addr, nil)
+		err := guardControlWith(RefusedAddr)("tcp6", addr, nil)
 		if got := errors.Is(err, ErrAddressRefused); got != refused {
 			t.Errorf("%s: refused %v (%v), want %v", addr, got, err, refused)
 		}
@@ -69,6 +69,91 @@ func TestGuardedDialer(t *testing.T) {
 		}
 		if errorCode(err) != CodeUpstreamAddressRefused {
 			t.Errorf("%s: code %s", addr, errorCode(err))
+		}
+	}
+}
+
+// TestGuardedDialerWith is Spec 6.6 "Upstream address guard": the reduced
+// guard of the Merge Confidence upstream uses the same dial step as the
+// mirror guard with its own list of refused addresses. The step refuses
+// the metadata host names of Renovate spec Section 5.8 and a refused
+// address literal before the lookup, and each refused address of a DNS
+// answer in the Control step; it applies the given list, not the list of
+// the mirror, in both places.
+func TestGuardedDialerWith(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	dial := func(refused func(netip.Addr) bool, addr string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		c, err := GuardedDialerWith(2*time.Second, nil, refused)(ctx, "tcp", addr)
+		if c != nil {
+			_ = c.Close()
+		}
+		return err
+	}
+	none := func(netip.Addr) bool { return false }
+	all := func(netip.Addr) bool { return true }
+	// A list without loopback: the literal and the name localhost (through
+	// the Control step) reach the listener, which the mirror list refuses.
+	for _, addr := range []string{"127.0.0.1:" + port, "localhost:" + port} {
+		if err := dial(none, addr); err != nil {
+			t.Errorf("%s with an empty list: %v", addr, err)
+		}
+		if err := dial(RefusedAddr, addr); !errors.Is(err, ErrAddressRefused) {
+			t.Errorf("%s with the mirror list: %v", addr, err)
+		}
+	}
+	// The metadata host names stay refused with each list.
+	for _, addr := range []string{"metadata.google.internal:80", "METADATA.packet.net.:443", "bad"} {
+		if err := dial(none, addr); !errors.Is(err, ErrAddressRefused) {
+			t.Errorf("%s with an empty list: %v", addr, err)
+		}
+	}
+	// The given list refuses a literal before the dial, and an address of
+	// the DNS answer of a name in the Control step.
+	for _, addr := range []string{"127.0.0.1:" + port, "localhost:" + port} {
+		if err := dial(all, addr); !errors.Is(err, ErrAddressRefused) {
+			t.Errorf("%s with a list that refuses all: %v", addr, err)
+		}
+	}
+	only := func(ip netip.Addr) bool { return ip == netip.MustParseAddr("10.1.2.3") }
+	if err := guardControlWith(only)("tcp", "10.1.2.3:443", nil); !errors.Is(err, ErrAddressRefused) {
+		t.Errorf("Control with the given list: %v", err)
+	}
+	if err := guardControlWith(only)("tcp", "127.0.0.1:443", nil); err != nil {
+		t.Errorf("Control applies another list: %v", err)
+	}
+}
+
+// TestMetadataAddr is Spec 6.6 "Upstream address guard": the cloud
+// metadata addresses of Renovate spec Section 5.8, which both guards
+// refuse, also in IPv4-mapped form and with an IPv6 zone.
+func TestMetadataAddr(t *testing.T) {
+	for s, want := range map[string]bool{
+		"169.254.169.254": true, "fd00:ec2::254": true, "169.254.170.2": true, "169.254.170.23": true,
+		"100.100.100.200": true, "::ffff:169.254.169.254": true, "fd00:ec2::254%eth0": true,
+		"169.254.169.253": false, "100.100.100.199": false, "fd00:ec2::253": false, "8.8.8.8": false,
+	} {
+		ip := netip.MustParseAddr(s)
+		if got := MetadataAddr(ip); got != want {
+			t.Errorf("%s: metadata %v, want %v", s, got, want)
+		}
+		if want && !RefusedAddr(ip) {
+			t.Errorf("%s: the mirror guard allows a metadata address", s)
 		}
 	}
 }

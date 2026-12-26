@@ -70,10 +70,13 @@ func chk16(in *checkInput) []Problem {
 	if msg := placeholderProblem(mc.PlaceholderToken); msg != "" {
 		out = append(out, problem(base+".placeholderToken", "%s", msg))
 	}
-	if !mc.Enabled {
+	// A switch that could not be decoded keeps its default or the value of
+	// the file that its environment variable overrides: the rules of
+	// "enabled: true" do not judge it (Spec 9.8 "Report").
+	if !mc.Enabled || in.undecided(base+".enabled") {
 		return out
 	}
-	if !in.cfg.Depot.HTTP.Enabled {
+	if !in.cfg.Depot.HTTP.Enabled && !in.undecided("depot.http.enabled") {
 		out = append(out, problem(base+".enabled", "true needs depot.http.enabled: true; the pass-through runs in depot-http (Spec 6.12)"))
 	}
 	if mc.KeyFile == "" {
@@ -127,18 +130,31 @@ func headerValueProblem(s string) string {
 // Q-96): the global switch is on while no pair of a tenant and a pool has
 // both switches on; a tenant or pool switch is on while the global switch is
 // off. The controller then writes no Merge Confidence key.
+//
+// A switch that could not be decoded keeps its default, false, which says
+// nothing about the value of the operator, and no warning judges it (Spec
+// 9.8 "Report"). So the global switch must be decoded, and the pair warning
+// needs all tenant switches, or all pool switches, decoded and off. A
+// warning at the path of a switch that could not be decoded is dropped by
+// loader.report.
 func (l *loader) warnMergeConfidence() {
 	c := l.cfg
 	mc := c.Depot.MergeConfidence
+	if l.undecided("depot.mergeConfidence.enabled") {
+		return
+	}
 	if mc.Enabled {
-		tenant, pool := false, false
-		for _, t := range c.Tenants {
+		tenant, tenantUnread := false, l.undecided("tenants")
+		for i, t := range c.Tenants {
 			tenant = tenant || t.MergeConfidence
+			tenantUnread = tenantUnread || l.undecided(fmt.Sprintf("tenants[%d].mergeConfidence", i))
 		}
-		for _, p := range c.Pools {
+		pool, poolUnread := false, l.undecided("pools")
+		for i, p := range c.Pools {
 			pool = pool || p.Depot.MergeConfidence
+			poolUnread = poolUnread || l.undecided(fmt.Sprintf("pools[%d].depot.mergeConfidence", i))
 		}
-		if !tenant || !pool {
+		if (!tenant && !tenantUnread) || (!pool && !poolUnread) {
 			l.warn("depot.mergeConfidence.enabled", "true while no pair of a tenant and a pool has both Merge Confidence switches on (tenants[].mergeConfidence and pools[].depot.mergeConfidence); the controller writes no Merge Confidence key (Spec 6.12)")
 		}
 		return

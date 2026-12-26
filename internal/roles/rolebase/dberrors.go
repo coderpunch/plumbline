@@ -11,6 +11,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/coderpunch/plumbline/internal/pkgindex"
 )
 
 // dbErrorTracer counts the database errors of the pool of a role in
@@ -54,6 +56,9 @@ func (t *dbErrorTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.
 }
 
 func (t *dbErrorTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryEndData) {
+	if pkgindex.CanceledOnPurpose(ctx, d.Err) {
+		return // a page of usages that ends early (Spec 7.7 "Pagination"), not a database error
+	}
 	t.count(ctx, d.Err)
 }
 

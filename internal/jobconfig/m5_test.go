@@ -213,7 +213,9 @@ func TestRemediatePresetLayers(t *testing.T) {
 // the order release default, schedulers.remediate.preset, each tenant
 // preset in file order (also of a tenant with enabled: false), and the
 // organization presets in byte order; with the scheduler off for every
-// tenant it has none.
+// tenant it has none. The cases here have one tenant: the order of two
+// tenant presets is TestCheckRemediateLayersTenantOrder, the preset of a
+// tenant with enabled: false TestCheckRemediateLayersDisabledTenant.
 func TestCheckRemediateLayers(t *testing.T) {
 	orgs := "    orgs:\n      coderpunch: {preset: {labels: [org-c], prPriority: 5}}\n      Coderpunch2: {preset: {labels: [org-C2]}}\n"
 	cases := []struct {
@@ -265,25 +267,27 @@ func TestCheckRemediateLayers(t *testing.T) {
 	}
 }
 
-// remediateYAML2 is remediateYAML with a second tenant "other" (org
-// other) after the tenant coderpunch; tenantB is its remediate block.
-func remediateYAML2(schedulers, tenantB string) string {
+// remediateYAML2 is remediateYAML with a second tenant "acme" (org acme)
+// after the tenant coderpunch; tenantA and tenantB are their remediate
+// blocks. The ID of the second tenant comes first in byte order, so the
+// order of the file and the order of the IDs differ.
+func remediateYAML2(schedulers, tenantA, tenantB string) string {
 	first := "    hostRulesFile: " + hostRulesFn + "\n"
-	second := first + "  - id: other\n    orgs: [other]\n" + tenantB
-	return strings.Replace(remediateYAML(schedulers, ""), first, second, 1)
+	second := first + "  - id: acme\n    orgs: [acme]\n" + tenantB
+	return strings.Replace(remediateYAML(schedulers, tenantA), first, second, 1)
 }
 
 // TestCheckRemediateLayersDisabledTenant is Spec 5.16.2 item 4 (ADR-039,
 // M5 C-7): "each tenants[].remediate.preset in the order of the file (also
 // of a tenant with remediate.enabled: false)". Tenant coderpunch keeps the
-// scheduler on through the global enabled: true; tenant other has
+// scheduler on through the global enabled: true; tenant acme has
 // remediate.enabled: false, and its preset is still a layer of the check
 // configuration, under the later organization preset.
 func TestCheckRemediateLayersDisabledTenant(t *testing.T) {
 	sched := "    enabled: true\n    orgs:\n      coderpunch: {preset: {labels: [org]}}\n"
 	tenantB := "    remediate: {enabled: false, preset: {commitMessageSuffix: off-tenant, labels: [b]}}\n"
-	yaml := remediateYAML2(sched, tenantB)
-	if !strings.Contains(yaml, "  - id: other\n") {
+	yaml := remediateYAML2(sched, "", tenantB)
+	if !strings.Contains(yaml, "  - id: acme\n") {
 		t.Fatalf("the second tenant is missing from the test configuration:\n%s", yaml)
 	}
 	b := load(t, yaml, baseFiles())
@@ -302,5 +306,42 @@ func TestCheckRemediateLayersDisabledTenant(t *testing.T) {
 	}
 	if !reflect.DeepEqual(cfg["labels"], []any{"org"}) {
 		t.Errorf("labels = %v, want [org]: the organization preset comes after the tenant presets", cfg["labels"])
+	}
+}
+
+// TestCheckRemediateLayersTenantOrder is Spec 5.16.2 item 4 (ADR-039, M5
+// C-7): "each tenants[].remediate.preset in the order of the file". Both
+// tenants set labels and commitMessageSuffix, and neither
+// schedulers.remediate.preset nor an organization preset sets them, so the
+// preset of the later tenant in the file wins. A key that only the first
+// tenant sets stays, because the presets merge key by key. The later tenant
+// acme comes first in byte order of the tenant IDs, so neither the reverse
+// order nor the order of the IDs gives this result.
+func TestCheckRemediateLayersTenantOrder(t *testing.T) {
+	sched := "    enabled: true\n    preset: {prPriority: 2}\n"
+	tenantA := "    remediate: {preset: {labels: [first], commitMessageSuffix: first, commitMessagePrefix: only-first}}\n"
+	tenantB := "    remediate: {preset: {labels: [second], commitMessageSuffix: second}}\n"
+	b := load(t, remediateYAML2(sched, tenantA, tenantB), baseFiles())
+	var ids []string
+	for _, tn := range b.cfg.Tenants {
+		ids = append(ids, tn.ID)
+	}
+	if !reflect.DeepEqual(ids, []string{"coderpunch", "acme"}) || !b.cfg.RemediateOn() {
+		t.Fatalf("tenants %v, remediate on %v: want coderpunch, then acme, and the scheduler on", ids, b.cfg.RemediateOn())
+	}
+	cfg, err := b.CheckConfig("default", githubPlatform())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if force, _ := cfg["force"].(map[string]any); force["osvVulnerabilityAlerts"] != true {
+		t.Errorf("force = %v: the remediate overlays are missing", cfg["force"])
+	}
+	if !reflect.DeepEqual(cfg["labels"], []any{"second"}) || cfg["commitMessageSuffix"] != "second" {
+		t.Errorf("labels %v, commitMessageSuffix %v: want [second] and second of the later tenant in the file",
+			cfg["labels"], cfg["commitMessageSuffix"])
+	}
+	if cfg["commitMessagePrefix"] != "only-first" || cfg["prPriority"] != int64(2) {
+		t.Errorf("commitMessagePrefix %v, prPriority %v: want only-first of the first tenant and 2 of the global preset",
+			cfg["commitMessagePrefix"], cfg["prPriority"])
 	}
 }

@@ -94,7 +94,7 @@ func VectorSeverity(v string) (string, error) {
 // so the GHSA rule applies.
 func AdvisorySeverity(rec *osv.Record, a osv.Affected) string {
 	vector, ok := firstVector(rec, a)
-	if ok && truthy(vector) {
+	if ok && osv.Truthy(vector) {
 		var s string
 		if err := json.Unmarshal(vector, &s); err != nil {
 			return SeverityUnknown // a number or an object: no CVSS vector
@@ -105,7 +105,7 @@ func AdvisorySeverity(rec *osv.Record, a osv.Affected) string {
 		}
 		return sev
 	}
-	if strings.HasPrefix(rec.ID, "GHSA-") && truthy(rec.DatabaseSpecificSeverity) {
+	if strings.HasPrefix(rec.ID, "GHSA-") && osv.Truthy(rec.DatabaseSpecificSeverity) {
 		var s string
 		if err := json.Unmarshal(rec.DatabaseSpecificSeverity, &s); err != nil {
 			return SeverityUnknown
@@ -125,7 +125,7 @@ func firstVector(rec *osv.Record, a osv.Affected) (json.RawMessage, bool) {
 			}
 			// find() returns the first item of the type; its score decides
 			// whether the chain goes on.
-			if !nullish(it.Score) {
+			if !osv.Nullish(it.Score) {
 				return it.Score, true
 			}
 			break
@@ -134,35 +134,10 @@ func firstVector(rec *osv.Record, a osv.Affected) (json.RawMessage, bool) {
 	var ds struct {
 		CVSS json.RawMessage `json:"cvss"`
 	}
-	if bytes.HasPrefix(bytes.TrimSpace(a.DatabaseSpecific), []byte("{")) && json.Unmarshal(a.DatabaseSpecific, &ds) == nil && !nullish(ds.CVSS) {
+	if bytes.HasPrefix(bytes.TrimSpace(a.DatabaseSpecific), []byte("{")) && json.Unmarshal(a.DatabaseSpecific, &ds) == nil && !osv.Nullish(ds.CVSS) {
 		return ds.CVSS, true
 	}
 	return nil, false
-}
-
-// nullish is the JavaScript null or undefined.
-func nullish(v json.RawMessage) bool {
-	v = bytes.TrimSpace(v)
-	return len(v) == 0 || bytes.Equal(v, []byte("null"))
-}
-
-// truthy is the JavaScript truth of a JSON value.
-func truthy(v json.RawMessage) bool {
-	v = bytes.TrimSpace(v)
-	if nullish(v) {
-		return false
-	}
-	switch string(v) {
-	case `""`, "false", "0", "-0", "0.0":
-		return false
-	}
-	if v[0] >= '0' && v[0] <= '9' || v[0] == '-' {
-		var f float64
-		if json.Unmarshal(v, &f) == nil && f == 0 {
-			return false
-		}
-	}
-	return true
 }
 
 // rank is the order of Spec 4.11.5 (renovate/lib/util/vulnerability/

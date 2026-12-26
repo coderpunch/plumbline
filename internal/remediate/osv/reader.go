@@ -28,25 +28,15 @@ const (
 	// MaxTotalBytes). Beyond it, the read fails.
 	MaxTotalBytes int64 = 4 << 30
 	// MaxEntries is remediateArchiveMaxEntries: the limit of the records of
-	// the central directory (npm had 234,863 on 2026-12-25). archive/zip
-	// builds one file (about 185 bytes of heap) for each record before any
-	// other cap applies, and an archive of 512 MiB holds about 11 million
-	// minimal records. Beyond the limit, the read fails.
+	// the central directory (npm had 234,863 on 2026-12-25). It bounds the
+	// work of a read; an archive of 512 MiB holds about 11 million minimal
+	// records. The memory does not grow with the records (directory.go).
+	// Beyond the limit, the read fails before it reads an entry.
 	MaxEntries int64 = 2_000_000
 )
 
-// Bounds of the central-directory read (see budgetReaderAt).
-const (
-	// minDirectoryRecord is the size of the smallest central-directory
-	// record: 46 bytes without name, extra field and comment.
-	minDirectoryRecord = 46
-	// dirReadSlack covers the other reads of zip.NewReader: the search for
-	// the end record (65 KiB), the zip64 records, one probe header (46 +
-	// 3 x 65535 bytes) and one bufio buffer (4 KiB).
-	dirReadSlack = 512 << 10
-	// spoolPattern is the name pattern of the spool file of Read.
-	spoolPattern = "osv-*.zip"
-)
+// spoolPattern is the name pattern of the spool file of Read.
+const spoolPattern = "osv-*.zip"
 
 // Errors of Read. Each one fails the task (Spec 4.10.3 retry).
 var (
@@ -83,11 +73,15 @@ type ReadOptions struct {
 	MaxEntries int64
 }
 
-// Read copies the export body to a size-capped temp file in o.Dir, opens
-// it with archive/zip and calls fn for each record, one entry at a time
-// (Spec 4.11.3 "Data source"). contentLength is the Content-Length of the
-// response, or -1 if unknown. The temp file is removed on each path. An
-// error of fn stops the read and is returned.
+// Read copies the export body to a size-capped temp file in o.Dir, counts
+// the records of its central directory, reads the entries with archive/zip
+// one part of the directory at a time (directory.go) and calls fn for each
+// record, one entry at a time (Spec 4.11.3 "Data source"). contentLength
+// is the Content-Length of the response, or -1 if unknown. The temp file
+// is removed on each path. An error of fn stops the read and is returned.
+// An error of the read can come after calls of fn (the total cap, or a
+// part of the directory that archive/zip refuses); the caller keeps
+// nothing of a failed read (the scan writes no state for it).
 func Read(ctx context.Context, body io.Reader, contentLength int64, o ReadOptions, fn func(*Record) error) (Stats, error) {
 	var st Stats
 	maxArchive := o.MaxArchiveBytes
@@ -120,60 +114,62 @@ func Read(ctx context.Context, body io.Reader, contentLength int64, o ReadOption
 	if n > maxArchive {
 		return st, fmt.Errorf("%w: more than %d bytes", ErrTooLarge, maxArchive)
 	}
-	// The record count of the end record is no bound: archive/zip compares
-	// only its low 16 bits and reads records up to the first bad header.
-	// The read budget bounds the records that zip.NewReader can build to
-	// about maxEntries; the count check then makes the cap exact.
-	br := &budgetReaderAt{r: f, left: maxEntries*minDirectoryRecord + dirReadSlack}
-	zr, err := zip.NewReader(br, n)
-	if br.exceeded {
-		return st, fmt.Errorf("%w: more than %d", ErrTooManyEntries, maxEntries)
-	}
+	d, err := findDirectory(f, n)
 	if err != nil {
-		return st, fmt.Errorf("%w: %v", ErrNotZip, err)
+		return st, err
 	}
-	if int64(len(zr.File)) > maxEntries {
-		return st, fmt.Errorf("%w: %d > %d", ErrTooManyEntries, len(zr.File), maxEntries)
+	// The count of the end record is no bound: it has only the low 16 bits
+	// of the count, and a crafted archive can have more records. The count
+	// of the records comes first, so an archive above the cap fails before
+	// the first entry is read, with the count for the task log.
+	records, err := d.count(f)
+	if err != nil {
+		return st, err
 	}
-	br.left = -1 // the entry reads have their own caps
+	if records > maxEntries {
+		return st, fmt.Errorf("%w: %d records, more than %d", ErrTooManyEntries, records, maxEntries)
+	}
+	// As archive/zip for the whole archive: the low 16 bits of the counts
+	// must agree (each part gets an end record with its own count).
+	if uint16(records) != uint16(d.records) {
+		return st, fmt.Errorf("%w: the end record counts %d records, the directory has %d", ErrNotZip, d.records, records)
+	}
 	totalCap := min(4*n, MaxTotalBytes)
 	var total int64
-	for _, zf := range zr.File {
+	err = d.files(f, func(zf *zip.File) error {
 		if err := ctx.Err(); err != nil {
-			return st, err
+			return err
 		}
 		if strings.HasSuffix(zf.Name, "/") {
-			continue // a directory entry
+			return nil // a directory entry
 		}
 		st.Entries++
 		if zf.UncompressedSize64 > uint64(maxEntry) {
 			st.Oversize++
-			continue
+			return nil
 		}
 		b, read, err := readEntry(zf, maxEntry)
 		total += read
 		if total > totalCap {
-			return st, fmt.Errorf("%w: more than %d bytes", ErrTotalTooLarge, totalCap)
+			return fmt.Errorf("%w: more than %d bytes", ErrTotalTooLarge, totalCap)
 		}
 		switch {
 		case errors.Is(err, errEntryTooLarge):
 			st.Oversize++
-			continue
+			return nil
 		case err != nil:
 			st.Broken++
-			continue
+			return nil
 		}
 		rec, err := ParseRecord(b)
 		if err != nil {
 			st.Broken++
-			continue
+			return nil
 		}
 		st.Records++
-		if err := fn(rec); err != nil {
-			return st, err
-		}
-	}
-	return st, nil
+		return fn(rec)
+	})
+	return st, err
 }
 
 var errEntryTooLarge = errors.New("osv: entry above the entry cap")
@@ -196,29 +192,6 @@ func readEntry(zf *zip.File, maxEntry int64) ([]byte, int64, error) {
 		return nil, read, errEntryTooLarge
 	}
 	return b, read, nil
-}
-
-// errReadBudget ends the central-directory read of zip.NewReader.
-var errReadBudget = errors.New("osv: the central directory is above the entry count cap")
-
-// budgetReaderAt limits the bytes that zip.NewReader reads. Each record
-// has at least minDirectoryRecord bytes, so a budget of n records plus
-// dirReadSlack bounds the records it builds. left < 0 is no limit.
-type budgetReaderAt struct {
-	r        io.ReaderAt
-	left     int64
-	exceeded bool
-}
-
-func (b *budgetReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	if b.left >= 0 {
-		if int64(len(p)) > b.left {
-			b.exceeded = true
-			return 0, errReadBudget
-		}
-		b.left -= int64(len(p))
-	}
-	return b.r.ReadAt(p, off)
 }
 
 // RemoveSpool removes the spool files of earlier reads from dir: files that

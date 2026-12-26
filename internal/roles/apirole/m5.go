@@ -96,6 +96,11 @@ func buildSinks(d *rolebase.Deps, cfg *config.Config, client *http.Client) ([]ev
 			return nil, fmt.Errorf("unknown event sink %q (Spec 7.9)", name)
 		}
 	}
+	if d.WrapSink != nil {
+		for i, s := range out {
+			out[i] = d.WrapSink(s)
+		}
+	}
 	return out, nil
 }
 

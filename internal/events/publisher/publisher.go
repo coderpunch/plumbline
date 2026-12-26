@@ -28,17 +28,17 @@ import (
 // publisher").
 const (
 	DefaultTypedBatch = 500             // typed rows of one read
-	DefaultRawBatch   = 100             // chunks of one raw read
+	DefaultRawBatch   = 20              // chunks of one raw read; a chunk has at most 256 KiB of lines, or one line of at most 1 MiB
 	DefaultIdle       = time.Second     // poll interval without work
 	DefaultBackoffMin = 5 * time.Second // first wait after a failed send
 	DefaultBackoffMax = 5 * time.Minute // longest wait
 	DefaultRawMaxAge  = 7 * 24 * time.Hour
 	// DefaultPublishTimeout bounds one Publish call of a sink, so that a
-	// hanging destination does not hold a loop. A sink that implements
+	// hanging destination does not hold a loop: "For the other sinks it is
+	// 2 minutes (initial)" (Spec 7.9 "Call bound"). A sink that implements
 	// events.PublishBounder gives its own bound from its configuration
 	// instead (the http sink: its 3 attempts and the Retry-After waits).
-	// Design choice: 2 minutes for the other sinks (the kafka sink bounds
-	// its calls with its own 30 s).
+	// The kafka sink also ends each call at its own 30 s.
 	DefaultPublishTimeout = 2 * time.Minute
 	// DefaultCloseTimeout bounds the Close of each sink at the stop.
 	DefaultCloseTimeout = 10 * time.Second
@@ -237,10 +237,12 @@ func (p *Publisher) setLeader(held bool) {
 }
 
 // Lead implements leader.Handler: the cleanup of the configuration changes,
-// then the loops until the term ends. A failed fence ends all loops and the
+// then the loops until the term ends. A failed cleanup is tried again
+// beside the loops (retryCleanup). A failed fence ends all loops and the
 // term.
 func (p *Publisher) Lead(ctx context.Context, term leader.Term) {
-	if err := p.cleanup(ctx, term.Fence); isNotLeader(err) {
+	cleanupErr := p.cleanup(ctx, term.Fence)
+	if isNotLeader(cleanupErr) {
 		return
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -262,7 +264,27 @@ func (p *Publisher) Lead(ctx context.Context, term leader.Term) {
 	if p.raw != nil {
 		run(p.rawLoop)
 	}
+	if cleanupErr != nil && ctx.Err() == nil {
+		run(p.retryCleanup)
+	}
 	wg.Wait()
+}
+
+// retryCleanup runs the cleanup again after a failure, with the waits of a
+// failed send (Spec 7.9 "Pacing"), until it passes, the fence fails or the
+// term ends (Spec 7.9 "Configuration changes"). The loops do not wait for
+// it. It keeps the bounds of the start of the process. A failed fence is
+// returned, which ends the term.
+func (p *Publisher) retryCleanup(ctx context.Context, f leader.Fence) error {
+	for n := 1; ; n++ {
+		sleep(ctx, p.backoff(n))
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err := p.cleanup(ctx, f); err == nil || isNotLeader(err) {
+			return err
+		}
+	}
 }
 
 // cleanup removes the sinks that are not configured from pending_sinks and
@@ -276,7 +298,8 @@ func (p *Publisher) Lead(ctx context.Context, term leader.Term) {
 // count it (Spec 3.6.2). The series of a sink that is no longer configured
 // has no 0 sample before, so it first appears with the count; the alert
 // PlumblineEventsDropped uses the first-event form (Spec 10.5.2). A failure
-// other than the fence is logged; the next take runs the cleanup again.
+// other than the fence is logged; Lead runs the cleanup again inside the
+// term (retryCleanup), and each later take runs it again too.
 func (p *Publisher) cleanup(ctx context.Context, f leader.Fence) error {
 	typed := make([]string, 0, len(p.typed))
 	for _, s := range p.typed {
@@ -446,6 +469,10 @@ func (p *Publisher) rawLoop(ctx context.Context, f leader.Fence) error {
 			sleep(ctx, p.o.Idle)
 			continue
 		}
+		// A read that ends at the byte bound is full too: more chunks wait.
+		// sendRaw drops the stored data of the chunks, so the size counts
+		// before it.
+		full := len(chunks) >= p.o.RawBatch || rawSize(chunks) >= rawReadBytes
 		ok, err := p.sendRaw(ctx, f, chunks)
 		if err != nil {
 			return err
@@ -454,7 +481,7 @@ func (p *Publisher) rawLoop(ctx context.Context, f leader.Fence) error {
 		case !ok:
 			fails++
 			sleep(ctx, p.backoff(fails))
-		case len(chunks) < p.o.RawBatch:
+		case !full:
 			fails = 0
 			sleep(ctx, p.o.Idle)
 		default:
@@ -464,34 +491,58 @@ func (p *Publisher) rawLoop(ctx context.Context, f leader.Fence) error {
 	return nil
 }
 
+// The bounds of the raw stream (Spec 7.9 "Raw batches", Spec 10.2.3;
+// ADR-039; M5 review m5s4 raw-batch-oom). The code of a job writes the
+// lines, so no bound depends on the text of a line. The memory of a call
+// grows with its lines: the kafka sink holds a record with its headers for
+// each line, about 700 bytes besides the text, and a chunk of 256 KiB can
+// hold about 20,000 short lines. A call ends with the line that reaches
+// rawCallLines lines or rawCallBytes bytes of text. A read ends with the
+// chunk that reaches rawReadBytes of stored data, because a chunk can hold
+// one line of 1 MiB that does not compress.
+const (
+	rawCallLines = 5000
+	rawCallBytes = 1 << 20
+	rawReadBytes = 8 << 20
+)
+
+// rawSize is the stored data of the chunks of one read.
+func rawSize(chunks []Chunk) (n int) {
+	for _, c := range chunks {
+		n += len(c.Data)
+	}
+	return n
+}
+
+// rawCall collects the lines of one PublishRaw call, and the chunks whose
+// last line is in this call (or that have no line to send).
+type rawCall struct {
+	lines []events.RawLine
+	bytes int
+	done  []int64
+}
+
+// full reports a call that has reached a bound: a call ends with the line
+// that reaches rawCallLines lines or rawCallBytes bytes of text.
+func (c *rawCall) full() bool {
+	return len(c.lines) >= rawCallLines || c.bytes >= rawCallBytes
+}
+
 // sendRaw handles one read of chunks: the expired chunks are skipped and
 // counted, the chunks that do not decode are poison items, and the lines
-// of the others go to the sink in one call, in (job_id, seq) order.
+// of the others go to the sink in (job_id, seq) order, in calls within the
+// bounds of rawCall. The chunks are decoded one at a time, when their lines
+// are due. A chunk is acknowledged after the call with its last line, so
+// after a failed call the next read sends only the chunks again that are
+// not complete (U-25).
 func (p *Publisher) sendRaw(ctx context.Context, f leader.Fence, chunks []Chunk) (ok bool, err error) {
-	if len(chunks) == 0 {
-		return true, nil
-	}
 	slices.SortFunc(chunks, func(a, b Chunk) int {
 		return cmp.Or(bytes.Compare(a.JobID[:], b.JobID[:]), cmp.Compare(a.Seq, b.Seq), cmp.Compare(a.Attempt, b.Attempt))
 	})
-	var expired, broken, send []int64
-	var lines []events.RawLine
+	var expired []int64
 	for _, c := range chunks {
 		if c.Expired {
 			expired = append(expired, c.ID)
-			continue
-		}
-		data, err := p.dec.DecodeAll(c.Data, nil)
-		if err != nil {
-			broken = append(broken, c.ID)
-			continue
-		}
-		send = append(send, c.ID)
-		job := c.JobID.String()
-		for line := range bytes.SplitSeq(data, []byte("\n")) {
-			if out, ok := events.PrepareRawLine(line, c.Org); ok {
-				lines = append(lines, events.RawLine{JobID: job, Org: c.Org, Repository: c.Repository, Line: out})
-			}
 		}
 	}
 	if len(expired) > 0 {
@@ -502,22 +553,53 @@ func (p *Publisher) sendRaw(ctx context.Context, f leader.Fence, chunks []Chunk)
 		p.dropped(events.StreamRaw, events.SinkKafka, n)
 		p.log.Warn("raw chunks older than the 7-day bound are dropped", "chunks", n)
 	}
-	if len(broken) > 0 {
-		n, err := p.o.Store.AckRaw(ctx, f, broken)
-		if err != nil {
-			return false, p.writeErr(ctx, err)
+	var call rawCall
+	for i, c := range chunks {
+		chunks[i].Data = nil // the decoded lines replace the stored data
+		if c.Expired {
+			continue
 		}
-		p.sinkErrors(events.SinkKafka, events.CodeDecode, n)
-		p.dropped(events.StreamRaw, events.SinkKafka, n)
-		p.log.Warn("raw chunks that do not decode are dropped", "chunks", n)
+		data, err := p.dec.DecodeAll(c.Data, nil)
+		if err != nil {
+			n, err := p.o.Store.AckRaw(ctx, f, []int64{c.ID})
+			if err != nil {
+				return false, p.writeErr(ctx, err)
+			}
+			p.sinkErrors(events.SinkKafka, events.CodeDecode, n)
+			p.dropped(events.StreamRaw, events.SinkKafka, n)
+			p.log.Warn("a raw chunk that does not decode is dropped", "chunks", n)
+			continue
+		}
+		job := c.JobID.String()
+		for line := range bytes.SplitSeq(data, []byte("\n")) {
+			out, ok := events.PrepareRawLine(line, c.Org)
+			if !ok {
+				continue
+			}
+			// A full call goes out when the next line is due, so a chunk
+			// whose last line ends a call is complete with that call.
+			// Design choice: M5 review m5s4 raw-batch-oom.
+			if call.full() {
+				if ok, err := p.publishRaw(ctx, f, &call); !ok {
+					return false, err
+				}
+			}
+			call.lines = append(call.lines, events.RawLine{JobID: job, Org: c.Org, Repository: c.Repository, Line: out})
+			call.bytes += len(out)
+		}
+		call.done = append(call.done, c.ID)
 	}
-	if len(send) == 0 {
-		return true, nil
-	}
-	published := int64(len(lines))
-	if len(lines) > 0 {
+	return p.publishRaw(ctx, f, &call)
+}
+
+// publishRaw sends the lines of call, acknowledges its complete chunks
+// behind the fence and empties it. ok is false after a failed call; err is
+// the error of a fenced write that ends the term.
+func (p *Publisher) publishRaw(ctx context.Context, f leader.Fence, call *rawCall) (ok bool, err error) {
+	published := int64(len(call.lines))
+	if len(call.lines) > 0 {
 		pctx, cancel := context.WithTimeout(ctx, p.publishTimeout(p.raw))
-		sendErr := p.raw.PublishRaw(pctx, lines)
+		sendErr := p.raw.PublishRaw(pctx, call.lines)
 		cancel()
 		var poison *events.PoisonError
 		switch {
@@ -536,14 +618,19 @@ func (p *Publisher) sendRaw(ctx context.Context, f leader.Fence, chunks []Chunk)
 		default:
 			code := events.ErrorCode(sendErr)
 			p.sinkErrors(events.SinkKafka, code, 1)
-			p.log.Warn("sending raw lines failed", "sink", events.SinkKafka, "code", code, "lines", len(lines), "error", sendErr.Error())
+			p.log.Warn("sending raw lines failed", "sink", events.SinkKafka, "code", code, "lines", len(call.lines), "error", sendErr.Error())
 			return false, nil
 		}
 	}
-	if _, err := p.o.Store.AckRaw(ctx, f, send); err != nil {
-		return false, p.writeErr(ctx, err)
+	if len(call.done) > 0 {
+		if _, err := p.o.Store.AckRaw(ctx, f, call.done); err != nil {
+			return false, p.writeErr(ctx, err)
+		}
 	}
 	p.published(events.StreamRaw, events.SinkKafka, published)
+	// New slices: a sink whose call ended at its deadline can still hold
+	// the old ones.
+	*call = rawCall{}
 	return true, nil
 }
 

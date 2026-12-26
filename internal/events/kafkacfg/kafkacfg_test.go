@@ -119,6 +119,10 @@ func TestKeyMap(t *testing.T) {
 		{"topic compression inherit", with(map[string]string{"compression.codec": "gzip"}), map[string]string{"compression.codec": "inherit"}, kgo.ProducerBatchCompression, kgo.GzipCompression()},
 		{"enable.idempotence true", with(map[string]string{"enable.idempotence": "true"}), nil, kgo.DisableIdempotentWrite, false},
 		{"enable.idempotence false", with(map[string]string{"enable.idempotence": "false"}), nil, kgo.DisableIdempotentWrite, true},
+		// Spec 7.9 "Kafka option rules", Defaults (M5 review m5s4
+		// raw-batch-oom): with idempotent writes, the records of a call end
+		// with the deadline of the call too.
+		{"enable.idempotence true ends the records with the call", with(map[string]string{"enable.idempotence": "true"}), nil, kgo.AllowIdempotentProduceCancellation, true},
 		{"queue.buffering.max.ms", with(map[string]string{"queue.buffering.max.ms": "250"}), nil, kgo.ProducerLinger, 250 * time.Millisecond},
 		{"linger.ms float", with(map[string]string{"linger.ms": "0.5"}), nil, kgo.ProducerLinger, 500 * time.Microsecond},
 		{"linger.ms 0", with(map[string]string{"linger.ms": "0"}), nil, kgo.ProducerLinger, time.Duration(0)},
@@ -184,6 +188,42 @@ func TestResolvedValues(t *testing.T) {
 	_, err = Parse(kafkaCfg(global, nil), config.KafkaSecrets{})
 	if err == nil || !strings.Contains(err.Error(), "metadata.broker.list: the file:// or base64:// value is not resolved") {
 		t.Errorf("unresolved: %v", err)
+	}
+}
+
+// Spec 7.9 "Kafka option rules" (file:// and base64:// values; M5 review
+// m5s4 kafkacfg-resolved-reference): a resolved value is the value as it
+// is, also when its text starts with file:// or base64://, for example a
+// password file whose content starts with base64://, or a client.id that a
+// base64:// value decodes to file://x. Only a value without its resolved
+// form is "not resolved".
+func TestResolvedValueLikeReference(t *testing.T) {
+	const password = "base64://c2VjcmV0LXBhc3N3b3Jk" // the content of the file
+	global := map[string]string{
+		"bootstrap.servers": "b:1234",
+		"client.id":         "base64://ZmlsZTovL3g=",
+		"security.protocol": "sasl_plaintext",
+		"sasl.mechanism":    "PLAIN",
+		"sasl.username":     "svc",
+		"sasl.password":     "file:///etc/plumbline/secrets/kafka/password",
+	}
+	s := config.KafkaSecrets{Global: map[string]config.Secret{
+		"client.id":     config.NewSecret("file://x"),
+		"sasl.password": config.NewSecret(password),
+	}}
+	st, err := Parse(kafkaCfg(global, nil), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ClientID != "file://x" || st.Password.Value() != password {
+		t.Fatalf("client.id %q, the password is the content of the file: %v", st.ClientID, st.Password.Value() == password)
+	}
+	opts, err := st.Opts(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id := newClient(t, opts).OptValue(kgo.ClientID); id != "file://x" {
+		t.Errorf("client id %v, want file://x", id)
 	}
 }
 

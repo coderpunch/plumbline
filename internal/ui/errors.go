@@ -227,6 +227,6 @@ func (u *UI) tokenRefused(w http.ResponseWriter, r *http.Request) {
 	if retry == nil {
 		return
 	}
-	next := &routeCtx{rt: rc.rt, ps: rc.ps, retried: true}
+	next := &routeCtx{rt: rc.rt, ps: rc.ps, retried: true, placed: rc.placed}
 	u.dispatch(w, retry.WithContext(withRoute(retry.Context(), next)), next.rt, next.ps)
 }

@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // MaxFirst is the largest page of a search: a larger first becomes 10000
@@ -269,7 +273,9 @@ func (*PG) SearchUsages(ctx context.Context, q Querier, s Scope, f UsageFilter, 
 	if withTargets {
 		sql = searchUsagesTargetsSQL
 	}
-	rows, err := q.Query(ctx, sql, org, repo, f.Datasource, f.PackageName,
+	canceled := new(atomic.Bool) // set by cancelRest
+	qctx := context.WithValue(ctx, canceledKey{}, canceled)
+	rows, err := q.Query(qctx, sql, org, repo, f.Datasource, f.PackageName,
 		likePattern(f.PackageNameContains), f.RegistryURL, f.CurrentValue, f.CurrentDigest, f.LockedVersion,
 		f.Abandoned, f.Deprecated, f.ReplacementAvailable, afterName, afterID, first)
 	if err != nil {
@@ -304,15 +310,57 @@ func (*PG) SearchUsages(ctx context.Context, q Querier, s Scope, f UsageFilter, 
 		}
 		if size += u.Bytes(); size > MaxPageBytes && len(page.Items) > 0 {
 			page.HasNext = true
+			cancelRest(ctx, rows, canceled)
 			break
 		}
 		page.Items = append(page.Items, u)
 	}
 	rows.Close()
-	if err := rows.Err(); err != nil {
+	// The end of the statement that cancelRest asked for is no error, as
+	// long as the request goes on.
+	if err := rows.Err(); err != nil && (!CanceledOnPurpose(qctx, err) || ctx.Err() != nil) {
 		return Page[Usage]{}, err
 	}
 	return page, nil
+}
+
+// canceledKey is the context key of the statement of SearchUsages. Its
+// value is an *atomic.Bool that cancelRest sets.
+type canceledKey struct{}
+
+// cancelRest ends the statement of rows after a page that MaxPageBytes cut
+// (Spec 7.7 "Pagination", ADR-039). rows.Close reads the result to its end,
+// and PostgreSQL makes and sends the rows of LIMIT first + 1 one after the
+// other: up to 10000 usages, each with 1 MiB of update targets. The cancel
+// request ends the statement with SQLSTATE query_canceled, and the
+// connection serves the next statement. canceled is set before the request.
+//
+// In a transaction (TxStatus not idle) rows.Close reads the rest, because
+// the cancel would abort the transaction. A failed cancel request is no
+// fault: rows.Close then reads the rest too. pgx then prepares the
+// statement again on its next use on the connection (an error invalidates
+// the cached statement).
+func cancelRest(ctx context.Context, rows pgx.Rows, canceled *atomic.Bool) {
+	c := rows.Conn()
+	if c == nil || c.PgConn().TxStatus() != 'I' {
+		return
+	}
+	canceled.Store(true)
+	_ = c.PgConn().CancelRequest(ctx)
+}
+
+// CanceledOnPurpose reports whether err is the end of a statement of
+// SearchUsages that cancelRest asked for. ctx is the context of the
+// statement, as a pgx tracer gets it. Such an end is no database error:
+// the error tracer of the roles does not count it in
+// plumbline_db_errors_total (Spec 10.4.2).
+func CanceledOnPurpose(ctx context.Context, err error) bool {
+	c, ok := ctx.Value(canceledKey{}).(*atomic.Bool)
+	if !ok || !c.Load() {
+		return false
+	}
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "57014" // query_canceled
 }
 
 // targetArrays holds the target columns of one row of

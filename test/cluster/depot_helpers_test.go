@@ -4,12 +4,12 @@ package cluster
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -92,26 +92,78 @@ func (a api) runJob(t *testing.T, repo string, d time.Duration) jobDetail {
 }
 
 // debugLog returns the log of record of a job: GET /system/v1/jobs/logs/{jobId}
-// gives the uploaded debug LOG_FILE as JSON Lines (Spec 7.3.4).
+// gives the uploaded debug LOG_FILE as JSON Lines (Spec 7.3.4); getJobLog
+// reads it in full.
 func (a api) debugLog(t *testing.T, jobID string) []map[string]any {
 	t.Helper()
-	status, body := a.call(t, http.MethodGet, "/system/v1/jobs/logs/"+jobID, nil)
+	status, lines, body := a.getJobLog(t, jobID)
 	if status != http.StatusOK {
 		t.Fatalf("log of job %s: %d %.300s", jobID, status, body)
 	}
-	var out []map[string]any
-	sc := bufio.NewScanner(bytes.NewReader(body))
-	sc.Buffer(make([]byte, 1<<20), 64<<20)
-	for sc.Scan() {
-		var m map[string]any
-		if json.Unmarshal(sc.Bytes(), &m) == nil {
-			out = append(out, m)
-		}
+	return lines
+}
+
+// envLogMaxBytes is the cap of a job log read (getJobLog): the
+// limits.uploads.logMaxBytes of the deployment (Spec 9.2), as a quantity or
+// a number of bytes; default the initial 128Mi.
+const envLogMaxBytes = "H3X_LOG_MAX_BYTES"
+
+// logClient reads job logs. A log of up to limits.uploads.logMaxBytes (Spec
+// 9.2) can take longer than the 30 s of httpClient over a port-forward. It
+// follows no redirect either.
+var logClient = &http.Client{
+	Timeout:       10 * time.Minute,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// getJobLog is GET /system/v1/jobs/logs/{jobId} (Spec 7.3.4,
+// downloadJobLogs). For 200 it streams the body into readJobLog, which reads
+// the whole log up to H3X_LOG_MAX_BYTES: a longer body stops the test, and
+// the body is never cut (Spec 7.5: a debug log of up to
+// limits.uploads.logMaxBytes). A last line that is no JSON object is the cut
+// line of a run that stopped while it wrote: it is skipped with a log line,
+// but it stops the test for a job with the outcome success, whose log ends
+// with a whole line. For another status it returns the status and the start
+// of the body. The API key is never part of an error message.
+func (a api) getJobLog(t *testing.T, jobID string) (status int, lines []map[string]any, body []byte) {
+	t.Helper()
+	maxBytes, err := logMaxBytes(getenvDefault(envLogMaxBytes, ""))
+	if err != nil {
+		t.Fatalf("%s: %v", envLogMaxBytes, err)
 	}
-	if err := sc.Err(); err != nil {
+	path := "/system/v1/jobs/logs/" + jobID
+	req, err := http.NewRequest(http.MethodGet, a.base+path, nil)
+	if err != nil {
+		t.Fatalf("plumbline-api: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+a.key)
+	resp, err := logClient.Do(req)
+	if err != nil {
+		t.Fatalf("plumbline-api: GET %s: %v", path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		return resp.StatusCode, nil, b
+	}
+	l, err := readJobLog(resp.Body, maxBytes)
+	switch {
+	case errors.Is(err, errLogTooLarge):
+		t.Fatalf("log of job %s: %v; set %s to the limits.uploads.logMaxBytes of the deployment (Spec 9.2)", jobID, err, envLogMaxBytes)
+	case err != nil:
 		t.Fatalf("log of job %s: %v", jobID, err)
 	}
-	return out
+	if l.Skipped > 0 {
+		t.Logf("log of job %s (%d bytes): %d lines that are no JSON object are skipped", jobID, l.Bytes, l.Skipped)
+	}
+	if l.CutLast {
+		if o := a.job(t, jobID).outcome(); o == "success" {
+			t.Fatalf("log of job %s (%d bytes): the last line is no JSON object, but the job has the outcome success, whose log ends with a whole line", jobID, l.Bytes)
+		} else {
+			t.Logf("log of job %s (%d bytes): the last line is cut (outcome %q: the run stopped while it wrote); it is skipped", jobID, l.Bytes, o)
+		}
+	}
+	return http.StatusOK, l.Lines, nil
 }
 
 // msgLines returns the log lines whose field msg equals msg.

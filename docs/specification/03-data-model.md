@@ -2019,6 +2019,9 @@ DELETE FROM plumbline.job_history
 
 -- stdout chunks: 2 days after the end if a debug log exists, else after the log TTL.
 -- A chunk with raw_pending stays until the 7-day bound of the raw stream (Section 7.9).
+-- deleted is the number of rows of the batch: the runner repeats the statement until it is 0.
+-- lost adds to plumbline_events_dropped_total{stream="raw",sink="kafka"} while the raw stream
+-- of the configuration is on (Section 3.6.2, ADR-039).
 WITH gone AS (
     DELETE FROM plumbline.job_log_chunk
      WHERE chunk_id IN (
@@ -2033,7 +2036,7 @@ WITH gone AS (
             LIMIT 1000)
     RETURNING raw_pending
 )
-SELECT count(*) FILTER (WHERE raw_pending) AS lost FROM gone;  -- adds to plumbline_events_dropped_total{stream="raw",sink="kafka"} (ADR-039)
+SELECT count(*) AS deleted, count(*) FILTER (WHERE raw_pending) AS lost FROM gone;
 
 -- Fire records: keep the newest row of each scheduler.
 DELETE FROM plumbline.scheduler_fire f
@@ -2053,14 +2056,18 @@ DELETE FROM plumbline.pool_check c
                  FROM plumbline.pool_check) x
         WHERE x.n > 10);
 
--- Outbox: delete, and count the entries of pending_sinks of the configured sinks (lost events, Section 3.6.2).
+-- Outbox: delete, and return the pending_sinks of each deleted row (lost events, Section 3.6.2).
+-- Each result row is one deleted row, also a delivered row with pending_sinks '{}'. Thus the
+-- runner sees the number of the deleted rows. For each entry that names a sink of the typed stream
+-- of the configuration, it adds 1 to plumbline_events_dropped_total{stream="typed",sink="<entry>"}.
+-- It does not count an entry of a sink that the configuration no longer has (ADR-039).
 WITH gone AS (
     DELETE FROM plumbline.event_outbox
      WHERE id IN (SELECT id FROM plumbline.event_outbox
                    WHERE created_at < now() - interval '7 days' ORDER BY id LIMIT 1000)
     RETURNING pending_sinks
 )
-SELECT count(*) FILTER (WHERE pending_sinks <> '{}') AS lost FROM gone;
+SELECT pending_sinks FROM gone;
 
 -- Removed repositories: history first, then caches, then the repository rows.
 -- repo_cache: $1 = retention.removedRepoCacheDays (initial 30).

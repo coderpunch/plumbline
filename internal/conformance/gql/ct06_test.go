@@ -692,6 +692,11 @@ func (s *suite) requestErrors(t *testing.T) {
 		{"mutation", `{"query":"mutation { x }"}`, "GRAPHQL_VALIDATION_FAILED", false},
 		{"unknown operationName", `{"query":"query A { __typename }","operationName":"B"}`, "GRAPHQL_VALIDATION_FAILED", false},
 		{"variable does not coerce", `{"query":"query($n: Int) { searchUsages(first: $n) { nodes { packageName } } }","variables":{"n":"x"}}`, "GRAPHQL_VALIDATION_FAILED", false},
+		// Int is a 32-bit signed integer (GraphQL spec, "Int"): a value outside
+		// it is a variable that does not coerce or a document that does not
+		// validate, not a page size (Spec 7.7 "Pagination").
+		{"Int variable outside 32 bits", `{"query":"query($n: Int) { searchUsages(first: $n) { nodes { packageName } } }","variables":{"n":2147483648}}`, "GRAPHQL_VALIDATION_FAILED", false},
+		{"Int literal outside 32 bits", `{"query":"{ searchUsages(first: 2147483648) { nodes { packageName } } }"}`, "GRAPHQL_VALIDATION_FAILED", true},
 		{"unknown member", `{"query":"{ __typename }","foo":1}`, pkgindex.CodeBadRequest, false},
 		{"query not a string", `{"query":1}`, pkgindex.CodeBadRequest, false},
 	} {

@@ -25,6 +25,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/dispatch"
+	"github.com/coderpunch/plumbline/internal/events"
 	"github.com/coderpunch/plumbline/internal/jobpod"
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/platform/github"
@@ -96,6 +97,12 @@ type Deps struct {
 	// controller adds to it each token that it mints for a job and each job
 	// API token (Spec 10.6 rule 5, D-8). Optional: nil adds nothing.
 	Redactor *RedactWriter
+	// WrapSink is the test seam of the event sinks of plumbline-api (Spec
+	// 7.9): each sink of events.sinks goes through it once it is built, so
+	// a test can hold the Close of a sink at the stop (Spec 10.1). The
+	// publisher sorts the sinks by Name. nil keeps the sinks. No
+	// configuration key sets it.
+	WrapSink func(events.Sink) events.Sink
 }
 
 // ErrMissingDeps is the error of a role without Config, Log or OpenPool.

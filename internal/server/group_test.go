@@ -92,3 +92,47 @@ func TestShutdownDrainDelay(t *testing.T) {
 		t.Errorf("a metrics-only group waited %v at the stop", took)
 	}
 }
+
+// TestShutdownAtStop: Spec 10.1 ("Then the listeners drain the open
+// requests until server.shutdownGrace after SIGTERM"; M5 review m5s4
+// api-drain-sink-close). ShutdownAt measures the drain delay and the grace
+// from the stop that the role took, not from its own call: a call 700 ms
+// after the stop with the grace 2 s (drain delay 500 ms) starts the drain
+// at once and closes an open request 2 s after the stop.
+func TestShutdownAtStop(t *testing.T) {
+	g := NewGroup(nil)
+	started := make(chan struct{})
+	block := make(chan struct{})
+	defer close(block)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /slow", func(http.ResponseWriter, *http.Request) {
+		close(started)
+		<-block
+	})
+	srv, _ := New(config.RoleWebhook, "127.0.0.1:0", mux, nil)
+	addr, err := g.Listen(ListenerAPI, srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		if resp, err := http.Get("http://" + addr.String() + "/slow"); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	<-started
+	const grace = 2 * time.Second
+	var drainAt time.Time
+	g.OnDrain(func() { drainAt = time.Now() })
+	stop := time.Now().Add(-700 * time.Millisecond)
+	call := time.Now()
+	if err := g.ShutdownAt(stop, grace); err == nil {
+		t.Error("ShutdownAt passed with a request open past the grace")
+	}
+	end := time.Now()
+	if d := drainAt.Sub(call); d > 100*time.Millisecond {
+		t.Errorf("the drain started %v after the call, want at once: the drain delay %v ended before it", d, DrainDelay(grace))
+	}
+	if took := end.Sub(stop); took < grace || took > grace+300*time.Millisecond {
+		t.Errorf("the open request was closed %v after the stop, want the grace %v", took, grace)
+	}
+}

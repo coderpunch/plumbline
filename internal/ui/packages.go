@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/coderpunch/plumbline/internal/apierr"
 	"github.com/coderpunch/plumbline/internal/pkgindex"
@@ -29,26 +30,34 @@ var packageResults = map[string]string{
 	pkgResultInvalid: "The run is refused: datasource and package name are required, and each value must be text.",
 }
 
+// The views of the tables hold cut copies of the values of the package
+// index (short), not the rows of the index (Spec 8.6 "Memory of the
+// pages"): a hostile repository chooses the length and the number of the
+// values, and the page holds its view until it is written.
+
 // packageRow is one distinct package (triple) of the packages table with
-// the link to its usages.
+// the link to its usages. The link has the full values.
 type packageRow struct {
-	pkgindex.PackageSummary
-	UsagesPath string
+	Datasource, PackageName, RegistryURL string // cut
+	UsagesPath                           string
 }
 
 // targetView is one update target of a usage.
 type targetView struct {
-	pkgindex.UpdateTarget
-	To     string // toVersion, else toValue, else toDigest
-	PR     int64  // the pull request number, 0 for none
-	PRLink string // the pull request on the platform, "" without a number or LinkBuilder
+	UpdateType, State string // cut; UpdateType "" for none
+	To                string // toVersion, else toValue, else toDigest; cut
+	PR                int64  // the pull request number, 0 for none
+	PRLink            string // the pull request on the platform, "" without a number or LinkBuilder
 }
 
 // usageRow is one usage of the usages table.
 type usageRow struct {
-	pkgindex.Usage
-	RepoPath string // the Jobs screen of the repository
-	Targets  []targetView
+	Repository, RepoPath                 string // RepoPath: the Jobs screen of the repository
+	BaseBranch, PackageFilePath, Manager string // cut
+	CurrentValue, LockedVersion          string // cut; "" for none
+	IndexedAt                            time.Time
+	Targets                              []targetView // at most maxShownTargets
+	MoreTargets                          int          // the number of the other targets
 }
 
 // packagesData is the data of the Packages screen (Spec 8.6 Packages row).
@@ -119,7 +128,9 @@ func flag(v string) *bool {
 // (searchPackages) with the search form (name: packageNameContains; the
 // flags abandoned, deprecated and replacement). Both tables have
 // ui.pageSize rows with the cursor of Spec 7.2, "First" and "Next" links
-// and no total. The run form posts to the action of the same scope.
+// and no total. The run form posts to the action of the same scope. Both
+// tables show cut copies of the values of the index (Spec 8.6 "Memory of
+// the pages"); the links and the run form keep the full values.
 func (u *UI) packagesScreen(w http.ResponseWriter, r *http.Request, org string) {
 	svc, ok := u.services(w, r)
 	if !ok {
@@ -155,7 +166,8 @@ func (u *UI) packagesScreen(w http.ResponseWriter, r *http.Request, org string) 
 		d.Packages = make([]packageRow, 0, len(page.Items))
 		for _, it := range page.Items {
 			v := url.Values{"datasource": {it.Datasource}, "packageName": {it.PackageName}, "registryUrl": {it.RegistryURL}}
-			d.Packages = append(d.Packages, packageRow{PackageSummary: it, UsagesPath: d.Path + "?" + v.Encode()})
+			d.Packages = append(d.Packages, packageRow{Datasource: short(it.Datasource), PackageName: short(it.PackageName),
+				RegistryURL: short(it.RegistryURL), UsagesPath: d.Path + "?" + v.Encode()})
 		}
 		d.Pager = pagerFor(r, page.Next)
 	}
@@ -178,18 +190,27 @@ func (u *UI) packagesScreen(w http.ResponseWriter, r *http.Request, org string) 
 	u.render(w, r, http.StatusOK, "packages", Page{Title: title, Flash: flash, Data: d})
 }
 
-// usageRowOf returns the view of one usage.
+// usageRowOf returns the view of one usage: each value with at most
+// maxShown characters and at most maxShownTargets update targets (Spec 8.6
+// "Memory of the pages").
 func (u *UI) usageRowOf(it pkgindex.Usage) usageRow {
-	row := usageRow{Usage: it, RepoPath: repoScreen(it.Repository, "jobs")}
-	for _, t := range it.UpdateTargets {
-		tv := targetView{UpdateTarget: t}
+	row := usageRow{Repository: it.Repository, RepoPath: repoScreen(it.Repository, "jobs"),
+		BaseBranch: short(it.BaseBranch), PackageFilePath: short(it.PackageFilePath), Manager: short(it.Manager),
+		CurrentValue: shortOf(it.CurrentValue), LockedVersion: shortOf(it.LockedVersion), IndexedAt: it.IndexedAt}
+	shown := it.UpdateTargets
+	if len(shown) > maxShownTargets {
+		shown = shown[:maxShownTargets]
+		row.MoreTargets = len(it.UpdateTargets) - maxShownTargets
+	}
+	for _, t := range shown {
+		tv := targetView{UpdateType: shortOf(t.UpdateType), State: short(t.State)}
 		switch {
 		case t.ToVersion != nil:
-			tv.To = *t.ToVersion
+			tv.To = short(*t.ToVersion)
 		case t.ToValue != nil:
-			tv.To = *t.ToValue
+			tv.To = short(*t.ToValue)
 		case t.ToDigest != nil:
-			tv.To = *t.ToDigest
+			tv.To = short(*t.ToDigest)
 		}
 		if t.PRNumber != nil {
 			tv.PR = *t.PRNumber

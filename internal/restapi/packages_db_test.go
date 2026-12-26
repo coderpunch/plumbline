@@ -559,12 +559,13 @@ func (f *failAfterAdd) Add(ctx context.Context, tx pgx.Tx, t queue.NewTask) (str
 	return "", false, errors.New("a fault after the task insert")
 }
 
-// TestPackageJobsTaskInTransaction: Spec 7.7 "enqueueSystemPackageJobs
-// writes package-jobs.enqueue with the result ok in the transaction of the
-// task insert" (Spec 8.3; M5 plan G3 item 1): the task insert runs in the
-// transaction of the count and the audit row, so a fault after the insert
-// gives 500 internal and leaves no package-fanout task and no ok row, on
-// the System and the organization route.
+// TestPackageJobsTaskInTransaction: Spec 7.7 "Package job trigger" steps 2
+// and 3 (M5 plan G3 item 1): the task insert runs in the transaction of
+// the count, so a fault after the insert gives 500 internal and leaves no
+// package-fanout task and no ok row, on the System and the organization
+// route. The fault comes before the audit write; the rule that the ok row
+// commits with the task has its own test,
+// TestPackageJobsAuditInTaskTransaction.
 func TestPackageJobsTaskInTransaction(t *testing.T) {
 	e := newEnv(t)
 	orgID, repoID := e.Repo(t, "coderpunch/txn")
@@ -573,12 +574,7 @@ func TestPackageJobsTaskInTransaction(t *testing.T) {
 		o := testOptions(e.API, testConfig("strict"))
 		ft := &failAfterAdd{Tasks: o.Tasks}
 		o.Tasks, o.Packages, o.PackageGraphQL = ft, st, &gqlEngine{}
-		tasksBefore, oksBefore := len(e.pkgTasks(t)), 0
-		for _, a := range e.audits(t, "package-jobs.enqueue") {
-			if a.Result == "ok" {
-				oksBefore++
-			}
-		}
+		tasksBefore, oksBefore := len(e.pkgTasks(t)), e.auditResults(t, "package-jobs.enqueue")[auditOK]
 		wantError(t, do(New(o), "POST", p, "", authBearer), 500, "internal")
 		if ft.nilTx.Load() {
 			t.Fatalf("%s: Tasks.Add ran without the transaction (Spec 7.7)", p)
@@ -586,14 +582,96 @@ func TestPackageJobsTaskInTransaction(t *testing.T) {
 		if n := len(e.pkgTasks(t)); n != tasksBefore {
 			t.Fatalf("%s: %d package-fanout tasks committed after the fault, want 0", p, n-tasksBefore)
 		}
-		oks := 0
-		for _, a := range e.audits(t, "package-jobs.enqueue") {
-			if a.Result == "ok" {
-				oks++
-			}
-		}
-		if oks != oksBefore {
+		if oks := e.auditResults(t, "package-jobs.enqueue")[auditOK]; oks != oksBefore {
 			t.Fatalf("%s: %d ok rows after the fault, want 0", p, oks-oksBefore)
 		}
+	}
+}
+
+// refuseEnqueueOK makes the database refuse each commit of an ok row of
+// package-jobs.enqueue, for the faults of an audit write: with deferred
+// false, a BEFORE INSERT trigger on plumbline.audit_log fails the insert of
+// the row; with deferred true, a deferred constraint trigger fails the
+// commit of the transaction that inserted it. The denied and failed rows
+// still go in.
+func (e *env) refuseEnqueueOK(t *testing.T, deferred bool) {
+	t.Helper()
+	e.Exec(t, `CREATE FUNCTION plumbline.test_refuse_enqueue_ok() RETURNS trigger LANGUAGE plpgsql
+AS $$BEGIN RAISE EXCEPTION 'the ok row of package-jobs.enqueue is refused by the test'; END$$`)
+	when := `FOR EACH ROW WHEN (NEW.action = 'package-jobs.enqueue' AND NEW.result = 'ok')
+EXECUTE FUNCTION plumbline.test_refuse_enqueue_ok()`
+	if deferred {
+		e.Exec(t, `CREATE CONSTRAINT TRIGGER test_refuse_enqueue_ok AFTER INSERT ON plumbline.audit_log
+DEFERRABLE INITIALLY DEFERRED `+when)
+		return
+	}
+	e.Exec(t, `CREATE TRIGGER test_refuse_enqueue_ok BEFORE INSERT ON plumbline.audit_log `+when)
+}
+
+// TestPackageJobsAuditInTaskTransaction: Spec 7.7 "Package job trigger"
+// (Audit: "enqueueSystemPackageJobs writes package-jobs.enqueue with the
+// result ok in the transaction of the task insert, also for 0 matches")
+// and Spec 8.3 (package-jobs.enqueue; Design choice: M5 Q-34). The ok row
+// commits with the task or neither commits. When the insert of the ok row
+// fails, or the commit after it fails, the System REST route answers 500
+// internal and the System scope Run of the Packages screen
+// (Service.EnqueuePackageJobs, Spec 8.6) returns the error. Neither leaves
+// a package-fanout task, and each writes one failed row with the code
+// internal in its own transaction (Spec 8.3 "failed"). With 0 matches the
+// ok row is still part of the transaction: its fault gives 500 too.
+func TestPackageJobsAuditInTaskTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		deferred bool
+	}{
+		{"the insert of the ok row fails", false},
+		{"the commit after the ok row fails", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			orgID, repoID := e.Repo(t, "coderpunch/audit")
+			one := []pkgindex.RepoRef{{ID: repoID, OrgID: orgID, FullName: "coderpunch/audit"}}
+			e.refuseEnqueueOK(t, tc.deferred)
+			sys := uiUser(auth.ActorKindOIDC, true)
+			for _, p := range []struct {
+				name, actor string
+				repos       []pkgindex.RepoRef
+				run         func(t *testing.T, st *pkgStore)
+			}{
+				{"REST", auth.KindServerSecret, one, func(t *testing.T, st *pkgStore) {
+					h := e.pkgHandler("strict", st, &gqlEngine{}, nil, nil)
+					wantError(t, do(h, "POST", "/system/v1beta1/packages/npm/audit-pkg/jobs", "", authBearer), 500, "internal")
+				}},
+				{"Service", sys.Subject, one, func(t *testing.T, st *pkgStore) {
+					n, err := pkgService(e, st).EnqueuePackageJobs(context.Background(), sys, "",
+						pkgindex.TriggerFilter{Datasource: "npm", PackageName: "audit-pkg"}, "ui-req-audit")
+					if err == nil {
+						t.Fatalf("the Run gave %d matches without its ok row, want an error", n)
+					}
+				}},
+				// 0 matches: no task to lose, but the ok row is still required.
+				{"REST with 0 matches", auth.KindServerSecret, nil, func(t *testing.T, st *pkgStore) {
+					h := e.pkgHandler("strict", st, &gqlEngine{}, nil, nil)
+					wantError(t, do(h, "POST", "/system/v1beta1/packages/npm/audit-pkg/jobs", "", authBearer), 500, "internal")
+				}},
+			} {
+				t.Run(p.name, func(t *testing.T) {
+					tasksBefore, before := len(e.pkgTasks(t)), e.auditResults(t, "package-jobs.enqueue")
+					p.run(t, &pkgStore{repos: p.repos})
+					if n := len(e.pkgTasks(t)); n != tasksBefore {
+						t.Fatalf("%d package-fanout tasks committed without their ok row, want 0 (Spec 7.7 Audit)", n-tasksBefore)
+					}
+					after := e.auditResults(t, "package-jobs.enqueue")
+					if after[auditFailed] != before[auditFailed]+1 || after[auditOK] != before[auditOK] {
+						t.Fatalf("audit rows %v, before %v; want one more failed row and no ok row", after, before)
+					}
+					a := e.lastAudit(t, "package-jobs.enqueue")
+					if a.Result != auditFailed || a.target() != "package:npm/audit-pkg" || a.Actor != p.actor ||
+						a.Details["code"] != "internal" {
+						t.Fatalf("failed row %+v (Spec 8.3)", a)
+					}
+				})
+			}
+		})
 	}
 }

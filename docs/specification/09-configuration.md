@@ -1154,7 +1154,7 @@ The `remediate` presets enter the check configuration and the checksum of each p
 
 Plumbline collects all problems first. It then prints one error with one line for each problem and exits with a status that is not 0. These rules hold for the lines (design decision):
 
-- One fault gives one line. A value that cannot be decoded (for example `null`, or a number for a string) or that its type refuses (for example a relative `path`) has only that line. No later rule judges the default that such a key keeps. A rule that looks for a name in a list with such a value gives no line for the name.
+- One fault gives one line. A value that cannot be decoded (for example `null`, or a number for a string) or that its type refuses (for example a relative `path`) has only that line. No later rule judges the default that such a key keeps. A rule that looks for a name in a list with such a value gives no line for the name. A name that no value of the list can match (for example the queue `null`, or a name that the pattern of the list refuses) keeps its line. An entry whose name is listed twice is not known to such a rule.
 - A file that is not a YAML mapping has one line, and no line for a missing key.
 - No line shows a password. The value of a URL, a host or an address that has an `@` is not in the line.
 

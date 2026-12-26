@@ -228,15 +228,24 @@ func Run(ctx context.Context, d rolebase.Deps) error {
 		return err
 	}
 
-	// The stop order of the role: readiness off first, then the workers
-	// stop, then the listeners drain (the deferred p.Shutdown) and the pool
-	// closes (p.Close).
+	// The stop order of the role (Spec 10.1; M5 review m5s4
+	// api-drain-sink-close): readiness off first; then the drain of the
+	// listeners starts with its deadline taken one time, at the stop
+	// (p.StartShutdown), while the workers stop. So the lease release and
+	// the close of the event sinks at the end of pub.Run delay neither the
+	// drain delay, nor the end of the live log streams (OnDrain), nor the
+	// drain. The pool closes last (the deferred p.Close), after both have
+	// ended; the deferred p.Shutdown then only waits.
 	work, stopWork := context.WithCancel(ctx)
 	errc := make(chan error, 4)
 	var wg sync.WaitGroup
-	defer wg.Wait()
-	defer stopWork()
-	defer p.Probes.SetStopping()
+	defer func() {
+		p.Probes.SetStopping()
+		drained := p.StartShutdown()
+		stopWork()
+		wg.Wait()
+		<-drained
+	}()
 	wg.Go(func() { errc <- named("inbox", worker.Run(work)) })
 	wg.Go(func() { errc <- named("tasks", runner.Run(work, taskQueue)) })
 	wg.Go(func() { rolebase.ListenTasks(work, pool, model.ExecutorAPI, runner.Wake, d.Log) })

@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -226,6 +228,10 @@ func TestCodes(t *testing.T) {
 		{[]int{401}, "4xx", 1},
 		{[]int{302}, "3xx", 1},
 		{[]int{307}, "3xx", 1},
+		// An answer with a status outside 200 to 599 is the code network
+		// (M5 Q-55; M5 review m5s4 http-sink-code-other).
+		{[]int{600}, "network", 1},
+		{[]int{999}, "network", 1},
 	}
 	for _, c := range cases {
 		t.Run(c.want+"-"+strconv.Itoa(c.statuses[0]), func(t *testing.T) {
@@ -241,8 +247,50 @@ func TestCodes(t *testing.T) {
 			}
 		})
 	}
-	if StatusCode(100) != events.CodeOther {
-		t.Error("1xx")
+}
+
+// Spec 10.4.7 (M5 Q-55; M5 review m5s4 http-sink-code-other): the code of
+// each status that is not 2xx is in the set of the http sink; a status
+// outside 200 to 599 (an answer that is not HTTP as the sink expects it) is
+// the code network, as an answer whose status Go cannot read.
+func TestStatusCodeSet(t *testing.T) {
+	set := []string{"429", "500", "502", "503", "504", "3xx", "4xx", "5xx", "network", "timeout"}
+	var outside []string
+	for status := range 1000 {
+		if status >= 200 && status <= 299 {
+			continue
+		}
+		if c := StatusCode(status); !slices.Contains(set, c) {
+			outside = append(outside, fmt.Sprintf("%d: %s", status, c))
+		}
+	}
+	if len(outside) > 0 {
+		t.Errorf("%d statuses have a code outside the set of the http sink %v, first %v", len(outside), set, outside[:min(3, len(outside))])
+	}
+	for _, status := range []int{0, 99, 100, 101, 199, 600, 999} {
+		if c := StatusCode(status); c != events.CodeNetwork {
+			t.Errorf("StatusCode(%d) = %q, want network", status, c)
+		}
+	}
+}
+
+// Spec 10.4.7 (M5 Q-55; M5 review m5s4 http-sink-code-other): a batch that
+// the sink cannot encode (data that is not JSON; event_outbox.data is
+// jsonb, so only a caller can give one) fails with the code network of the
+// set, and no request goes out.
+func TestEncodeErrorCode(t *testing.T) {
+	rcv := &receiver{}
+	srv := httptest.NewTLSServer(rcv)
+	defer srv.Close()
+	evs := typed(2)
+	evs[1].Data = json.RawMessage(`{"queue":`)
+	err := newSink(t, srv, nil).PublishTyped(context.Background(), evs)
+	var se *events.SinkError
+	if !errors.As(err, &se) || se.Code != events.CodeNetwork {
+		t.Fatalf("error %v, want a SinkError with the code network", err)
+	}
+	if n := len(rcv.all()); n != 0 {
+		t.Errorf("%d requests, want none", n)
 	}
 }
 

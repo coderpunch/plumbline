@@ -588,6 +588,13 @@ func (g *Governor) HoldLoop(ctx context.Context) error {
 			// The timer changes only with the earliest hold end, so the
 			// reads at each tick and each new hold do not move it.
 			if !next.Equal(armed) {
+				// A hold end that passed while the loop refreshed at a
+				// tick fired the timer without a receive, and Stop drops
+				// that fire. So the loop wakes the dispatcher here (Spec
+				// 6.7 "During a hold").
+				if !armed.IsZero() && !armed.After(g.now()) {
+					g.wake()
+				}
 				timer.Stop()
 				armed = next
 				if !next.IsZero() {

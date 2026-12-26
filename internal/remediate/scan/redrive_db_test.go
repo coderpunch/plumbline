@@ -460,3 +460,38 @@ func TestScanRedriveRecheck(t *testing.T) {
 		})
 	}
 }
+
+// TestScanFirstScanRedrive is Spec 10.4.7 (the value first-scan of
+// plumbline_remediate_scans_total: each ecosystem of the run was a first
+// scan, so step 6 enqueued nothing) with Spec 4.11.3 step 8, which runs in
+// each run (review finding remediate-first-scan-redrive): the index uses
+// only Go, which has no remediate_ecosystem row, and acme/web keeps the
+// mark of an earlier npm match that no remediate job covers. The run counts
+// first-scan, fetches no export, and the re-drive inserts one remediate
+// entry for acme/web.
+func TestScanFirstScanRedrive(t *testing.T) {
+	v := newEnv(t)
+	v.usage("acme/gomod", "go", "golang.org/x/net", "require")
+	v.repo("acme/web")
+	v.e.Exec(`UPDATE plumbline.repo SET vulnerable_at = now() - interval '1 hour' WHERE id = $1`, v.repos["acme/web"])
+	if err := v.run(t); err != nil {
+		t.Fatal(err)
+	}
+	if v.scans(ResultFirstScan) != 1 || v.scans(ResultSuccess) != 0 || len(v.fetch.calls) != 0 {
+		t.Errorf("first-scan %v, success %v, fetches %v: want one first-scan run without a fetch",
+			v.scans(ResultFirstScan), v.scans(ResultSuccess), v.fetch.calls)
+	}
+	if v.e.Int(`SELECT count(*) FROM plumbline.remediate_ecosystem WHERE ecosystem = 'Go'`) != 1 {
+		t.Error("the first scan of Go must write its watermark row")
+	}
+	p, ok := v.pending(t, "acme/web")
+	if !ok || p.reason != string(model.ReasonRemediate) || p.requestedBy != RequestedBy || p.triggerRef != "" {
+		t.Fatalf("pending entry %+v (%v): want the re-drive entry of step 8", p, ok)
+	}
+	if _, ok := v.pending(t, "acme/gomod"); ok {
+		t.Error("the first scan of Go must enqueue nothing")
+	}
+	if v.enqueues(queue.ChangeInserted) != 1 || !strings.Contains(v.redriveLog(), "enqueued=1") {
+		t.Errorf("inserted %v, log %q: want the one re-drive enqueue", v.enqueues(queue.ChangeInserted), v.redriveLog())
+	}
+}

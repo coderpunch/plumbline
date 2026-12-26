@@ -1435,9 +1435,9 @@ The proxy must build the upstream path from the escaped path of the request (Go 
 ### Single flight and the response store
 
 - The single-flight key is `mc:GET:<escaped path>` (Section 6.4). Waiters get a copy of the status, the `Content-Type`, the `Retry-After` header and the body.
-- The upstream request runs on a context that does not end with the client of the first request, bounded by `upstreamTimeout`. Thus the waiters get the answer also when the first client leaves. Only the first request takes a slot of the budget. (Design decision, ADR-039.)
+- The upstream request runs on a context that does not end with the client of the first request, bounded by `upstreamTimeout`. Thus the waiters get the answer also when the first client leaves. Only the first request takes a slot of the budget. A request that waits for a slot of the budget ends when its last client leaves: it leaves the queue of the budget and sends nothing to Mend. A request that is under way goes on without a client, and a new request for the same key joins it. (Design decision, ADR-039.)
 - `depot.mergeConfidence.responseCacheTTL` is `0s` by default: no store.
-- The owner can set a value after a check of the terms of Mend. The proxy then stores only `200` answers, in memory, for at most 60 min (the CLI TTL, `index.ts:L214`). A value above 60 min is a load problem, not a value that the proxy cuts. The store is an LRU of at most 4096 entries and 32 MiB (initial). (Design decision, ADR-039.)
+- The owner can set a value after a check of the terms of Mend. The proxy then stores only `200` answers, in memory, for at most 60 min (the CLI TTL, `index.ts:L214`). A value above 60 min is a load problem, not a value that the proxy cuts. The store is an LRU of at most 4096 entries and 32 MiB (initial). A stored answer keeps the status, the `Content-Type` and the body, but not the `Retry-After`. The size of an entry counts its key, its body and its `Content-Type`. (Design decision, ADR-039.)
 - The proxy stores no negative entries.
 - `plumbline_mc_proxy_coalesced_total` counts only the requests that joined a request in flight. A hit in the store counts only in `plumbline_mc_proxy_requests_total`. (Design decision, ADR-039.)
 
@@ -1459,10 +1459,11 @@ The proxy passes the status of Mend. Thus a job sees the same effect as with a d
 | Another status, for example `400` or `410` | Same status | As the status |
 | No answer after `upstreamTimeout` (initial 30 s, below the 60 s CLI timeout) | `504` `upstream-timeout` | Run stops |
 | Connection or TLS error | `502` `upstream-error` | Run stops |
+| A header block above 64 KiB (initial) | `502` `upstream-error` | Run stops |
 | An address that the guard refuses | `502` `upstream-address-refused` | Run stops |
 | Over the budget after `maxQueueWait` | `429` `budget-exceeded` with `Retry-After` | As `429` |
 
-The answers that the proxy makes itself have the JSON body `{"error":"<code>"}` with the codes of Section 6.6. A status of Mend passes with its status, its `Content-Type`, its `Retry-After` and its body. The proxy reads at most 64 KiB + 1 byte of the body to decide. It does not check the JSON: it never makes up a level. (Design decision, ADR-039.)
+The answers that the proxy makes itself have the JSON body `{"error":"<code>"}` with the codes of Section 6.6. A status of Mend passes with its status, its `Content-Type`, its `Retry-After` and its body. The proxy reads at most 64 KiB (initial) of response headers, as the replica client does, and at most 64 KiB + 1 byte of the body to decide. It does not check the JSON: it never makes up a level. (Design decision, ADR-039.)
 
 The upstream budget of `developer.mend.io` is initial `concurrency: 4`. No source gives a limit of the Mend API. Not measured.
 

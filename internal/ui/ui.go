@@ -79,6 +79,10 @@ type Options struct {
 type UI struct {
 	o  Options
 	rd *renderer
+	// places holds one value for each page in work (takePlace); pageWait
+	// is the longest wait for a place (tests shorten it).
+	places   chan struct{}
+	pageWait time.Duration
 }
 
 // New returns the handler of /ui and /oauth. The role wiring calls it only
@@ -104,7 +108,7 @@ func New(o Options) (http.Handler, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ui: templates: %w", err)
 	}
-	u := &UI{o: o, rd: rd}
+	u := newHandler(o, rd)
 	var h http.Handler = http.HandlerFunc(u.serve)
 	if o.Auth != nil {
 		h = o.Auth.Middleware(h)
@@ -115,6 +119,12 @@ func New(o Options) (http.Handler, error) {
 		wo.FormActionOrigins = o.Auth.FormActionOrigins
 	}
 	return websec.Headers(wo, h), nil
+}
+
+// newHandler returns the UI of o with the places of the pages (Spec 8.6
+// "Memory of the pages").
+func newHandler(o Options, rd *renderer) *UI {
+	return &UI{o: o, rd: rd, places: make(chan struct{}, pagePlaces), pageWait: pageWait}
 }
 
 // perWriteRoutes are the routes that move the write deadline at each write

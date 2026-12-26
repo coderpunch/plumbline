@@ -79,6 +79,8 @@ type Store interface {
 	DropTyped(ctx context.Context, f leader.Fence, sink string, ids []int64, code string) (int64, error)
 	// ReadRaw returns up to limit chunks with raw_pending by chunk_id, with
 	// the organization and repository of the job (job, else job_history).
+	// The read ends with the chunk that reaches rawReadBytes of stored data
+	// (Spec 7.9 "Raw batches").
 	ReadRaw(ctx context.Context, limit int, maxAge time.Duration) ([]Chunk, error)
 	// AckRaw sets raw_pending to false; it returns the number of chunks
 	// that still had it.
@@ -278,18 +280,24 @@ func (s *PGStore) DropTyped(ctx context.Context, f leader.Fence, sink string, id
 func (s *PGStore) ReadRaw(ctx context.Context, limit int, maxAge time.Duration) ([]Chunk, error) {
 	var out []Chunk
 	err := s.readTx(ctx, func(tx pgx.Tx) error {
+		size := 0
 		rows, err := tx.Query(ctx, readRawSQL, limit, maxAge.Seconds())
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
-		for rows.Next() {
+		// The byte bound is cut here: PostgreSQL has no window function
+		// with FOR UPDATE ... SKIP LOCKED. The rows after the cut are not
+		// scanned; the server can send some of them before rows.Close.
+		for size < rawReadBytes && rows.Next() {
 			var c Chunk
 			if err := rows.Scan(&c.ID, &c.JobID, &c.Attempt, &c.Seq, &c.Data, &c.Expired, &c.Org, &c.Repository); err != nil {
 				return err
 			}
 			out = append(out, c)
+			size += len(c.Data)
 		}
+		rows.Close()
 		return rows.Err()
 	})
 	return out, err

@@ -159,15 +159,15 @@ func (s *Sink) PublishRaw(ctx context.Context, lines []events.RawLine) error {
 // sent again (isolate) before any of them counts as poison. Design choice:
 // M5 review kafka-poison-batch.
 //
-// The call ends at the deadline of the call also when the client does not:
-// franz-go does not fail a record whose request went out while it produces
-// idempotently (enable.idempotence true), so ProduceSync can outlive ctx.
-// The call then returns the code timeout, and the records can still arrive
-// later, a duplicate that U-25 allows (Spec 7.9 "Defaults": each publish
-// call keeps a context deadline, so the publisher backs off). The goroutine
-// of the abandoned ProduceSync ends when the client finishes or fails the
-// records, at the latest at Close. Design choice: M5 review
-// kafka-idempotent-ctx.
+// The call ends at the deadline of the call, also when the client does
+// not, and returns the code timeout. The client ends the records of the
+// call with the deadline too: kafkacfg sets
+// AllowIdempotentProduceCancellation with enable.idempotence true (Spec 7.9
+// "Defaults"), so a call that timed out keeps no records in the client,
+// and the batch of the next send does not add to them (Spec 10.2.3; M5
+// review m5s4 raw-batch-oom). A record whose request went out can still
+// arrive, a duplicate that U-25 allows; the publisher backs off. Design
+// choice: M5 review kafka-idempotent-ctx.
 func (s *Sink) produce(ctx context.Context, rs []*kgo.Record) error {
 	if len(rs) == 0 {
 		return nil

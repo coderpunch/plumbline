@@ -720,6 +720,17 @@ The actions use these paths. Each action is a `POST` with the CSRF token (Sectio
 
 The Packages screen calls the service layer of the package operations of [Section 7.7](07-api-reporting-events.md), so it ignores the API switches, as each screen does (ADR-038). The navigation shows the Packages entry for the `system` grant. A user with `org:write` gets a link to `/ui/orgs/{org}/-/packages` from the Repositories screen `/ui/orgs/{org}`. (Design decision, ADR-039.)
 
+### Memory of the pages
+
+The tables of the Packages screen show values that the code of a job wrote into the package index ([Section 7.7](07-api-reporting-events.md)). A hostile repository thus chooses the length and the number of these values ([Section 11.5.2](11-security.md), TM-11). These rules limit the memory of the pages in a `plumbline-api` replica (design decision, ADR-038):
+
+- The tables of the Packages screen show at most 256 characters of each value of the package index (initial). A "…" follows a cut value. The links and the run form of the screen keep the full values. The GraphQL Package API and the REST operations return the full values.
+- The usages table shows at most 10 update targets of one usage (initial). The text "and N more" gives the number of the other update targets.
+- The page holds only the cut values until it is written, not the rows of the index.
+- A replica builds at most 4 pages at the same time (initial). Each `GET` route of the UI takes one of these places after the authorization (step 8 of Section 8.7 "Order of the UI checks"). It keeps the place until the page is written, because the page stays in memory until then. The log download and the live log stream take no place, because they write while they read.
+- A request waits at most 10 s for a place (initial). After this time it gets the `503` page with `Retry-After: 5`.
+- If GitHub refuses a linked token, the route runs one more time (Section 8.5 "GitHub account link"). This second run is inside the first run and uses the place of the first run. A second place could wait for the place of the first run without an end.
+
 ### Settings (EE-192)
 
 | EE variable | Plumbline key | Default |

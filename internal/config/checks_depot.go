@@ -137,15 +137,59 @@ func chk23(in *checkInput) []Problem {
 	if u, err := url.Parse(string(h.AdminURL)); err == nil && !adminHostRe.MatchString(u.Hostname()) {
 		out = append(out, problem("depot.http.adminUrl", "the host %q must be <service>.<namespace>.svc or <service>.<namespace>.svc.cluster.local; the replicas are found in that namespace (Spec 6.6)", u.Hostname()))
 	}
-	out = append(out, remediateDepotProblems(in.cfg)...)
-	if !h.Enabled {
+	out = append(out, remediateDepotProblems(in)...)
+	// A switch that could not be decoded keeps the default true: the rules
+	// "With depot.http.enabled: true" do not judge it (Spec 9.8 "Report").
+	if !h.Enabled || in.undecided("depot.http.enabled") {
 		return out
 	}
 	out = append(out, urlReplaceOrder(h)...)
-	if !osvAllowed(h.Hosts) {
+	if allowlistJudged(in, "github.com") && !osvAllowed(h.Hosts) {
 		out = append(out, problem("depot.http.hosts", "the entry github.com must allow the path %s: each job with depot.http gets it as OSV_OFFLINE_DATABASE_URL (Spec 6.8)", osvOfflinePath))
 	}
 	return out
+}
+
+// allowlistJudged reports whether the CHK-23 rules that look up the entry of
+// host in depot.http.hosts and read its rules and otherPaths (hostAllows) can
+// judge the list (Spec 9.8 "Report"). They cannot when a host of the list
+// could not be decoded, or when the pattern tag or the DNS name rule of
+// CHK-23 refuses it: the lookup then cannot say which entry has the host.
+// The same holds when the host is listed twice (validateKeys has the line).
+// They cannot either when, in the entry of host, the rules list, a rule path
+// or otherPaths could not be decoded, or when its type or the glob of CHK-23
+// refuses it: such a key keeps a value that says nothing about the value of
+// the operator. Each of these faults has its own line. A value of another
+// key (a rule class, a budget, a redirect target, or a key of another entry)
+// does not change what the entry allows, so the rule keeps its line.
+//
+// Design choice: M5 review m5s4 (chk23-undecodable-hosts).
+func allowlistJudged(in *checkInput, host string) bool {
+	hosts, entry := in.cfg.Depot.HTTP.Hosts, -1
+	for i, e := range hosts {
+		if in.undecided(fmt.Sprintf("depot.http.hosts[%d].host", i)) || dnsNameProblem(e.Host) != "" {
+			return false
+		}
+		if e.Host == host {
+			if entry >= 0 {
+				return false
+			}
+			entry = i
+		}
+	}
+	if entry < 0 {
+		return true // the host is not in the list
+	}
+	base := fmt.Sprintf("depot.http.hosts[%d]", entry)
+	if in.undecided(base+".rules") || in.undecided(base+".otherPaths") || in.failed[base+".otherPaths"] {
+		return false
+	}
+	for j, r := range hosts[entry].Rules {
+		if _, err := pathglob.Compile(r.Path); err != nil || in.undecided(fmt.Sprintf("%s.rules[%d].path", base, j)) {
+			return false
+		}
+	}
+	return true
 }
 
 // hostPatternRe is the pattern tag of depot.http.hosts[].host (Spec 9.2).

@@ -24,7 +24,9 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// Querier is satisfied by *pgxpool.Pool, *pgxpool.Conn and pgx.Tx.
+// Querier is satisfied by *pgxpool.Pool, *pgxpool.Conn and pgx.Tx. The
+// callers of Store.SearchUsages give a q without an open transaction (see
+// there).
 type Querier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
@@ -257,6 +259,9 @@ type NameMatch struct {
 type Store interface {
 	// SearchUsages is searchUsages (Spec 7.7 "Filter semantics"); first is
 	// 1 to 10000 and after the keyset of the last row of the page before.
+	// q has no open transaction: a page that MaxPageBytes cuts cancels the
+	// rest of its statement, and in a transaction it reads the rest instead,
+	// because the cancel would abort the transaction.
 	SearchUsages(ctx context.Context, q Querier, s Scope, f UsageFilter, after *UsageKey, first int, withTargets bool) (Page[Usage], error)
 	// SearchPackages is searchPackages: the distinct triples of the usages
 	// that match, ordered by the triple.

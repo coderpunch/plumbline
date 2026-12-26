@@ -86,7 +86,7 @@ const (
 	DefaultSpoolDir = "/var/lib/plumbline/remediate-spool"
 )
 
-// Values of plumbline_remediate_scans_total{result} (Spec 10.4.4; M5 Q-79).
+// Values of plumbline_remediate_scans_total{result} (Spec 10.4.4, 10.4.7).
 const (
 	ResultSuccess   = "success"
 	ResultFirstScan = "first-scan"
@@ -295,9 +295,10 @@ func (h *Handler) Handle(ctx context.Context, r tasks.Run) error {
 		h.countFailed(ctx)
 		return errors.Join(errs...)
 	}
-	// M5 Q-79: first-scan if each scanned ecosystem was a first scan;
-	// success for each other completed run, also a run without an
-	// ecosystem (Design choice: nothing to read is a completed run).
+	// Spec 10.4.7: first-scan if each ecosystem of the run was a first
+	// scan, so step 6 enqueued nothing; the re-drive of step 8 can still
+	// enqueue (Spec 4.11.3). success for each other completed run, also a
+	// run without an ecosystem in use (Spec 4.11.3).
 	if allFirst {
 		h.count(ResultFirstScan)
 	} else {

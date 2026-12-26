@@ -41,6 +41,7 @@ type fakeStore struct {
 	boundsErrs    int      // the next calls of Bounds that fail
 	boundsReads   int      // the calls of Bounds
 	cleanupBounds []Bounds // the bounds of each Cleanup
+	cleanupErrs   []error  // the errors of the next calls of Cleanup
 	calls         []string // the order of the Bounds and Cleanup calls
 }
 
@@ -132,6 +133,9 @@ func (s *fakeStore) ReadRaw(_ context.Context, limit int, _ time.Duration) ([]Ch
 	var out []Chunk
 	for _, id := range ids[:min(limit, len(ids))] {
 		out = append(out, s.chunks[id])
+		if rawSize(out) >= rawReadBytes { // as PGStore.ReadRaw
+			break
+		}
 	}
 	return out, nil
 }
@@ -177,6 +181,11 @@ func (s *fakeStore) Cleanup(_ context.Context, _ leader.Fence, b Bounds, typed [
 	s.cleanups = append(s.cleanups, fmt.Sprintf("%v raw=%v", typed, rawOn))
 	s.cleanupBounds = append(s.cleanupBounds, b)
 	s.calls = append(s.calls, "cleanup")
+	if len(s.cleanupErrs) > 0 {
+		err := s.cleanupErrs[0]
+		s.cleanupErrs = s.cleanupErrs[1:]
+		return Dropped{}, err
+	}
 	return s.dropped, nil
 }
 
@@ -590,6 +599,64 @@ func TestCleanupCounts(t *testing.T) {
 	}
 }
 
+// Spec 7.9 "Configuration changes" and "Pacing" (M5 review m5s4
+// evt-cleanup-retry): a cleanup that fails with an error other than the
+// fence is tried again inside the term, after the wait of a failed send,
+// beside the loops, which do not wait for it; the retry has the same
+// bounds and counts the dropped items. A failed fence in the retry ends
+// the term.
+func TestCleanupRetriedInTerm(t *testing.T) {
+	t.Run("a transient failure", func(t *testing.T) {
+		st := newStore()
+		st.cleanupErrs = []error{errors.New("connection reset")}
+		st.dropped = Dropped{Typed: map[string]int64{"http": 5}}
+		st.bounds = Bounds{Chunk: 42}
+		st.addRows(3, "log")
+		m := newMetrics(t, []string{"log"}, false)
+		p := newPublisher(t, st, config.Events{Sinks: []string{"log"}, Typed: true}, m, &fakeSink{name: "log"})
+		p.bounds = st.bounds
+		p.o.BackoffMin, p.o.BackoffMax = 250*time.Millisecond, 250*time.Millisecond
+		cleanups := func() int { st.mu.Lock(); defer st.mu.Unlock(); return len(st.cleanups) }
+		var sentFirst bool
+		lead(t, p, func() bool {
+			if st.pending("log") == 0 && cleanups() == 1 {
+				sentFirst = true // the loops ran before the retry
+			}
+			return cleanups() == 2
+		})
+		if !sentFirst || st.pending("log") != 0 {
+			t.Errorf("the rows were not sent before the retry of the cleanup (pending %d)", st.pending("log"))
+		}
+		if v := testutil.ToFloat64(m.EventsDropped.WithLabelValues("typed", "http")); v != 5 {
+			t.Errorf("dropped{typed,http} = %v, want 5 (the retry counts)", v)
+		}
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if len(st.cleanups) != 2 || st.cleanupBounds[1] != st.cleanupBounds[0] || st.cleanupBounds[1] != st.bounds {
+			t.Errorf("cleanups %v with bounds %v, want 2 with the bounds of the start", st.cleanups, st.cleanupBounds)
+		}
+	})
+	t.Run("the fence fails in the retry", func(t *testing.T) {
+		st := newStore()
+		st.cleanupErrs = []error{errors.New("connection reset"), leader.ErrNotLeader}
+		p := newPublisher(t, st, config.Events{Sinks: []string{"log"}, Typed: true}, nil, &fakeSink{name: "log"})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); p.Lead(ctx, leader.Term{Take: leader.Take{Fence: fence}}) }()
+		defer func() { cancel(); <-done }()
+		select {
+		case <-done: // the term ended without the cancel of ctx
+		case <-time.After(5 * time.Second):
+			t.Fatal("the term did not end after the fence failed in the retry of the cleanup")
+		}
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if len(st.cleanups) != 2 {
+			t.Errorf("cleanups %v, want 2", st.cleanups)
+		}
+	})
+}
+
 // Spec 7.9 ("events.rawStream and events.typed turn each stream on or
 // off"; "Configuration changes": the take clears raw_pending if the raw
 // stream is off): with the sink kafka and rawStream false, no raw loop
@@ -628,9 +695,12 @@ func TestRawStreamOff(t *testing.T) {
 }
 
 // Spec 7.9 "Publisher" and the run rules ("Pacing": a poll each 1 s
-// without work, waits of 5 s up to 5 minutes; "Raw batches": at most 100
-// chunks; step 1: up to 500 typed rows), FR-EVT-004 (7 days): the initial
-// values of the options.
+// without work, waits of 5 s up to 5 minutes; "Raw batches": at most 20
+// chunks and 8 MiB of stored data, calls of at most 5000 lines that end
+// with the line that reaches 1 MiB; "Call bound": 2 minutes for a sink
+// without its own bound; step 1: up to 500 typed rows), FR-EVT-004 (7
+// days): the initial values of the options and of the bounds (M5 review
+// m5s4 raw-batch-oom and publish-timeout-default-test).
 func TestDefaults(t *testing.T) {
 	p, err := New(Options{Store: newStore(), Lease: &fakeLease{}})
 	if err != nil {
@@ -641,11 +711,15 @@ func TestDefaults(t *testing.T) {
 		got, want any
 	}{
 		{"TypedBatch", p.o.TypedBatch, 500},
-		{"RawBatch", p.o.RawBatch, 100},
+		{"RawBatch", p.o.RawBatch, 20},
 		{"Idle", p.o.Idle, time.Second},
 		{"BackoffMin", p.o.BackoffMin, 5 * time.Second},
 		{"BackoffMax", p.o.BackoffMax, 5 * time.Minute},
 		{"RawMaxAge", p.o.RawMaxAge, 7 * 24 * time.Hour},
+		{"PublishTimeout", p.o.PublishTimeout, 2 * time.Minute},
+		{"rawReadBytes", rawReadBytes, 8 << 20},
+		{"rawCallLines", rawCallLines, 5000},
+		{"rawCallBytes", rawCallBytes, 1 << 20},
 	} {
 		if c.got != c.want {
 			t.Errorf("%s = %v, want %v", c.name, c.got, c.want)
@@ -794,8 +868,11 @@ func TestPublishBoundOfSink(t *testing.T) {
 	if left := <-httpS.left; left > 7*time.Minute || left < 7*time.Minute-5*time.Second {
 		t.Errorf("http call deadline in %v, want 7m (the bound of the sink)", left)
 	}
-	if left := <-logS.left; left > DefaultPublishTimeout || left < DefaultPublishTimeout-5*time.Second {
-		t.Errorf("log call deadline in %v, want %v", left, DefaultPublishTimeout)
+	// Spec 7.9 "Call bound": "For the other sinks it is 2 minutes
+	// (initial)" (the literal, not the constant: M5 review m5s4
+	// publish-timeout-default-test).
+	if left := <-logS.left; left > 2*time.Minute || left < 2*time.Minute-5*time.Second {
+		t.Errorf("log call deadline in %v, want 2m", left)
 	}
 }
 

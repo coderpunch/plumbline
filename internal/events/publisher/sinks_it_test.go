@@ -99,6 +99,14 @@ func kafkaSink(t *testing.T, b *kafkatest.Broker, topic string, publish time.Dur
 // closes it.
 func newKafkaSink(t *testing.T, b *kafkatest.Broker, topic string, publish time.Duration, extra map[string]string) *kafkasink.Sink {
 	t.Helper()
+	s, _ := newKafkaSinkClient(t, b, topic, publish, extra)
+	return s
+}
+
+// newKafkaSinkClient is newKafkaSink that also returns the client of the
+// sink.
+func newKafkaSinkClient(t *testing.T, b *kafkatest.Broker, topic string, publish time.Duration, extra map[string]string) (*kafkasink.Sink, *kgo.Client) {
+	t.Helper()
 	global := map[string]string{"bootstrap.servers": b.Addr}
 	for k, v := range extra {
 		global[k] = v
@@ -109,11 +117,15 @@ func newKafkaSink(t *testing.T, b *kafkatest.Broker, topic string, publish time.
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := kafkasink.New(kafkasink.Options{Opts: opts, KeyCandidates: cfg.PartitionKeyCandidates, PublishTimeout: publish})
+	cl, err := kgo.NewClient(opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s
+	s, err := kafkasink.New(kafkasink.Options{Producer: cl, KeyCandidates: cfg.PartitionKeyCandidates, PublishTimeout: publish})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, cl
 }
 
 // IT-21 (Spec 13.2; Spec 7.9 "Streams", "Kafka sink", "HTTP sink", "Raw
@@ -431,16 +443,18 @@ func TestIT21BrokerOutage(t *testing.T) {
 // IT-21 "an outage" with enable.idempotence true (Spec 7.9 "Defaults":
 // each publish call keeps a context deadline, so the publisher backs off; a
 // broker fault does not stop the API), M5 review kafka-idempotent-ctx: with
-// the broker frozen after a request went out, franz-go does not fail the
-// record, but the call still ends at its bound with the code timeout, and
-// a publisher that stops returns from Run (its loops end and the sinks are
-// closed), so the lease is released at a graceful stop.
+// the broker frozen after a request went out, the call ends at its bound
+// with the code timeout, and a publisher that stops returns from Run (its
+// loops end and the sinks are closed), so the lease is released at a
+// graceful stop. The client ends the records of the call with it too, so
+// each new send of a batch does not add records to the client (Spec 10.2.3;
+// M5 review m5s4 raw-batch-oom).
 func TestIT21IdempotentHungBroker(t *testing.T) {
 	b := kafkatest.Start(t)
 	const topic = "plumbline-hung"
 	b.CreateTopic(t, topic)
 	idem := map[string]string{"enable.idempotence": "true"}
-	s := newKafkaSink(t, b, topic, 5*time.Second, idem)
+	s, cl := newKafkaSinkClient(t, b, topic, 5*time.Second, idem)
 	defer func() { _ = s.Close(context.Background()) }()
 	ev := func(id string) []events.TypedEvent {
 		return []events.TypedEvent{{ID: id, Type: events.TypeJobQueued, SchemaVersion: 1, Time: time.Now(),
@@ -462,6 +476,12 @@ func TestIT21IdempotentHungBroker(t *testing.T) {
 	}
 	if d := time.Since(start); d > 15*time.Second {
 		t.Errorf("the call took %v with a bound of 5s", d)
+	}
+	for deadline := time.Now().Add(5 * time.Second); cl.BufferedProduceRecords() > 0; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Errorf("the client keeps %d records 5 s after the end of the call", cl.BufferedProduceRecords())
+			break
+		}
 	}
 
 	st := newStore()

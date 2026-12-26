@@ -297,8 +297,8 @@ func (st Settings) crossChecks(g []entry, idem, acks *entry) error {
 
 // collect returns the entries of one map in the order of config.KafkaKeys
 // with their resolved values. It refuses an unknown key, a key and its
-// alias both set, a location key with file:// or base64://, and a value
-// that is still a file:// or base64:// reference.
+// alias both set, a location key with file:// or base64://, and a file://
+// or base64:// value that has no resolved value.
 func collect(path string, topic bool, raw map[string]string, resolved map[string]config.Secret) ([]entry, error) {
 	var errs []error
 	byName := map[string]string{} // KafkaKey name -> key as written
@@ -332,10 +332,12 @@ func collect(path string, topic bool, raw map[string]string, resolved map[string
 			errs = append(errs, fmt.Errorf("%s: takes a plain absolute path; file:// and base64:// are refused here", p))
 			continue
 		}
+		// A resolved value is used as it is, also when its text starts with
+		// file:// or base64:// (a file content or a decoded value is not a
+		// reference again; M5 review m5s4 kafkacfg-resolved-reference).
 		if r, ok := resolved[k]; ok && !key.Location {
 			v = r.Value()
-		}
-		if isReference(v) {
+		} else if isReference(v) {
 			errs = append(errs, fmt.Errorf("%s: the file:// or base64:// value is not resolved", p))
 			continue
 		}
@@ -387,7 +389,14 @@ func (st Settings) Opts(o Options) ([]kgo.Opt, error) {
 		kgo.ProducerLinger(st.Linger),
 		kgo.RequiredAcks(acks(st.Acks)),
 	}
-	if !st.Idempotence {
+	if st.Idempotence {
+		// The records of a call end with the deadline of the call (Spec 7.9
+		// "Kafka option rules", Defaults). Without this option, franz-go
+		// keeps a record whose request went out until the broker answers,
+		// and each new send of the batch adds its records (Spec 10.2.3). Such
+		// a record can still arrive later, a duplicate that U-25 allows.
+		opts = append(opts, kgo.AllowIdempotentProduceCancellation())
+	} else {
 		opts = append(opts, kgo.DisableIdempotentWrite())
 	}
 	if st.MessageTimeout > 0 {

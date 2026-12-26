@@ -1,7 +1,9 @@
 package charts
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -174,6 +176,17 @@ func TestM5RenderRules(t *testing.T) {
 		{"mc upstream stub in cluster", m5Depot("--set", "depotHttp.secretMounts.mergeConfidenceKey=plumbline-mc",
 			"--set", "config.depot.mergeConfidence.upstream=https://mend-stub.plumbline-spike.svc:8443/",
 			"--set-json", `depotHttp.egressEndpoints=[{"namespace":"plumbline-spike","matchLabels":{"app.kubernetes.io/name":"plumbline-test-fakes"},"ports":[8443]}]`), nil},
+		// An empty port after the ":" is the default port of the scheme, as
+		// the URL parser and the HTTP client of Go read it (m5s4
+		// chart-empty-port): the entry of the host covers it.
+		{"http sink empty port", m5API(append(m5Events(`{"sinks":["http"],"http":{"url":"https://hooks.example.com:/e"}}`),
+			"--set", eventsHTTP, "--set", "api.egressHosts={hooks.example.com}")...), nil},
+		{"http sink empty port in cluster", m5API(append(m5Events(`{"sinks":["http"],"http":{"url":"https://receiver.events.svc:/e"}}`),
+			"--set", eventsHTTP, "--set-json", `api.egressEndpoints=[{"namespace":"events","matchLabels":{"app":"receiver"},"ports":[443]}]`)...), nil},
+		{"http sink empty port, entry of another port", m5API(append(m5Events(`{"sinks":["http"],"http":{"url":"https://hooks.example.com:/e"}}`),
+			"--set", eventsHTTP, "--set", "api.egressHosts={hooks.example.com:8443}")...), []string{"covers hooks.example.com:443,"}},
+		{"mc upstream empty port", m5Depot("--set", "depotHttp.secretMounts.mergeConfidenceKey=plumbline-mc",
+			"--set", "config.depot.mergeConfidence.upstream=https://developer.mend.io:/"), nil},
 		{"mc off upstream not checked", inlineDepot("--set", "networkPolicies.enabled=true", "--set", "config.depot.mergeConfidence.upstream=https://mc.example.com/"), nil},
 		// Merge Confidence: mount of the key, also without policies.
 		{"mc without key mount", m5Depot(), []string{"depotHttp.secretMounts.mergeConfidenceKey", "depotHttp.extraSecretMounts", "/etc/plumbline/mc", "Spec 10.9.4"}},
@@ -222,6 +235,132 @@ func TestM5RenderRules(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), secretValue) {
 				t.Errorf("refusal %q holds a secret value (Spec 10.9.4)", err)
+			}
+		})
+	}
+	urlAuthorityCases(t)
+}
+
+// urlKeys are the three URL values of the render rules of Spec 10.9.4 that
+// the chart reads through plumbline.urlOrigin: each with the host that the
+// values below cover and a render of the value u.
+var urlKeys = []struct {
+	key, host string
+	render    func(u string) []string
+}{
+	{"config.events.http.url", "hooks.example.com", func(u string) []string {
+		return m5API(append(m5Events(`{"sinks":["http"],"http":{"url":`+jsonString(u)+`}}`),
+			"--set", eventsHTTP, "--set", "api.egressHosts={hooks.example.com}")...)
+	}},
+	{"config.logStore.s3.endpoint", "s3.example", func(u string) []string {
+		return append(append([]string{}, s3Base...), "--set", "config.logStore.s3.url=s3://logs/p,config.logStore.s3.forcePathStyle=true",
+			"--set", "api.egressHosts={s3.example}", "--set-json", "config.logStore.s3.endpoint="+jsonString(u))
+	}},
+	{"config.depot.mergeConfidence.upstream", "developer.mend.io", func(u string) []string {
+		return m5Depot("--set", "depotHttp.secretMounts.mergeConfidenceKey=plumbline-mc",
+			"--set-json", "config.depot.mergeConfidence.upstream="+jsonString(u))
+	}},
+}
+
+// jsonString is s as a JSON string, for --set-json; the marshal of a
+// string does not fail.
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+// keyOnly is the start of the refusal of plumbline.urlOrigin for key.
+func keyOnly(key string) string {
+	return key + " has no host name or IP address with an optional port after the scheme"
+}
+
+// urlAuthorityCases is the part of TestM5RenderRules for an authority that
+// is not a host name or an IP address with an optional port (Spec 10.9.4:
+// "the render fails with a message that names only the key, because the
+// value may hold credentials"; m5s4 chart-urlorigin-host-class). The
+// characters below are no part of a host name, and the URL parser of Go
+// refuses each of them in a host, with the value in its error. In a user
+// part whose password starts with digits before a "/", the authority ends
+// in the password, so that value is the user name and the start of the
+// password. The brackets hold only an IPv6 address: Go refuses [1:2] and
+// [1.2.3.4] too. Each refusal names only the key and holds no part of the
+// value.
+func urlAuthorityCases(t *testing.T) {
+	bad := []string{`\`, "{", "}", "|", "^", "`", "%zz", "%41", "<", `"`, "!", "~"}
+	for _, k := range urlKeys {
+		var values []string
+		for _, c := range bad {
+			values = append(values,
+				"https://zqho"+c+"st."+k.host+"/e",
+				"https://zq"+c+"ops:4815/x@"+k.host+"/e")
+		}
+		values = append(values, "https://[1:2]/e", "https://[1.2.3.4]:443/e", "https://[zqsecret]/e",
+			"https://[1::2::3]/e", "https://[::1:2:3:4:5:6:7:8]/e", "https://[::ffff:01.2.3.4]/e",
+			// Design choice: an IPv6 zone is refused too; no egress rule of
+			// the chart can cover a link-local address.
+			"https://[fe80::1%25zqeth0]/e")
+		for _, v := range values {
+			t.Run(k.key+" "+v, func(t *testing.T) {
+				t.Parallel() // each case is its own helm process
+				_, err := render(t, mainChart, k.render(v)...)
+				if err == nil || !strings.Contains(err.Error(), keyOnly(k.key)) {
+					t.Fatalf("render error %v, want the refusal that names only %s (Spec 10.9.4)", err, k.key)
+				}
+				for _, part := range []string{"zq", "4815", k.host, "1:2]", "1.2.3.4", "1::2", "ffff", "fe80", "https://"} {
+					if strings.Contains(v, part) && strings.Contains(err.Error(), part) {
+						t.Errorf("the refusal holds %q, a part of the value (Spec 10.9.4): %v", part, err)
+					}
+				}
+			})
+		}
+	}
+	// An IPv6 address in brackets and a host name pass the check of the
+	// authority; the egress rule then names the host and port: no egress
+	// list covers an IP address, and the host is lowercase (the egressHosts
+	// schema has only lowercase names).
+	for _, c := range []struct{ url, want string }{
+		{"https://[::1]/e", "covers ::1:443,"},
+		{"https://[::ffff:10.1.2.3]:8443/e", "covers ::ffff:10.1.2.3:8443,"},
+		{"https://[1:2:3:4:5:6:7::]/e", "covers 1:2:3:4:5:6:7:::443,"},
+		{"https://[FE80::A:1.2.3.4]:/e", "covers fe80::a:1.2.3.4:443,"},
+		{"https://u:p@[2001:db8::1]:9000/e", "covers 2001:db8::1:9000,"},
+		{"https://hooks_x.example.com/e", "covers hooks_x.example.com:443,"},
+	} {
+		t.Run("http sink "+c.url, func(t *testing.T) {
+			_, err := render(t, mainChart, urlKeys[0].render(c.url)...)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("render error %v, want the egress refusal with %q", err, c.want)
+			}
+		})
+	}
+	if _, err := render(t, mainChart, urlKeys[0].render("https://HOOKS.Example.COM/e")...); err != nil {
+		t.Errorf("an upper case host that the entry covers: %v", err)
+	}
+}
+
+// TestURLOriginMatchesGo keeps the IP literal rule of plumbline.urlOrigin
+// equal to the URL parser of Go (Spec 10.9.4; m5s4
+// chart-urlorigin-host-class): a bracket passes the check exactly when Go
+// parses the URL and the address has no zone, and a host name that passes
+// the check also parses. So no value that the check lets pass can fail a
+// later parse with the value in its error.
+func TestURLOriginMatchesGo(t *testing.T) {
+	for _, authority := range []string{
+		"[::]", "[::1]", "[1::]", "[1:2:3:4:5:6:7:8]", "[1:2:3:4:5:6:7::]", "[::2:3:4:5:6:7:8]", "[1:2:3:4:5:6:7:8::]",
+		"[::1:2:3:4:5:6:7:8]", "[1:2:3:4:5:6:1.2.3.4]", "[1:2:3:4:5::1.2.3.4]", "[1:2:3:4:5:6::1.2.3.4]", "[::1.2.3.4]",
+		"[::ffff:255.255.255.255]", "[::ffff:256.1.1.1]", "[::ffff:01.2.3.4]", "[::ffff:1.2.3]", "[1:2]", "[1.2.3.4]",
+		"[12345::]", "[0000:0000::0:0]", "[1::2::3]", "[:1::]", "[1::2:]", "[1:2:3:4:5:6:7]", "[g::1]", "[]",
+		"[fe80::1%25eth0]", "[::1]:", "[::1]:8443", "[::1]x", "hooks.example.com", "hooks.example.com:", "10.1.2.3:9000",
+	} {
+		t.Run(authority, func(t *testing.T) {
+			t.Parallel() // each case is its own helm process
+			u := "https://" + authority + "/e"
+			_, err := render(t, mainChart, urlKeys[0].render(u)...)
+			passed := err == nil || !strings.Contains(err.Error(), keyOnly("config.events.http.url"))
+			pu, perr := url.Parse(u)
+			goOK := perr == nil && !strings.Contains(pu.Host, "%")
+			if passed != goOK {
+				t.Errorf("the chart check passes %v, Go parses without a zone %v (%v)", passed, goOK, perr)
 			}
 		})
 	}

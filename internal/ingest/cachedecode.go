@@ -31,14 +31,18 @@ type Cache struct {
 	// document order, at most MaxBaseBranches+1 (one more key fails the
 	// check of Spec 7.6, so the rest is not kept). ScanBase is the first key
 	// of scan whose value has a packageFiles object with a member: the base
-	// branch of the report (Spec 7.6 "Repository report"). ScanValid is the
-	// first key of scan that passes the branch check of Spec 7.6. Both come
-	// from all keys, also after the cap of ScanKeys: the package index reads
-	// them also when the list of the keys fails its check (indexBaseBranch).
-	HasScan   bool
-	ScanKeys  []string
-	ScanBase  string
-	ScanValid string
+	// branch of the report (Spec 7.6 "Repository report"). ScanBaseFound is
+	// true when scan has such a key, because that key can be "": then the
+	// report has a base branch that fails the branch check (Spec 7.7 "Index
+	// writes"). ScanValid is the first key of scan that passes the branch
+	// check of Spec 7.6. They come from all keys, also after the cap of
+	// ScanKeys: the package index reads them also when the list of the keys
+	// fails its check (indexBaseBranch).
+	HasScan       bool
+	ScanKeys      []string
+	ScanBase      string
+	ScanBaseFound bool
+	ScanValid     string
 
 	// AutomergeOK is false when branches is not a list or when its
 	// automerge branches fail their check (a branch name, at most
@@ -193,7 +197,7 @@ func (s *jsonScanner) cacheScan(c *Cache, depth int) error {
 		if c.ScanValid == "" && pullreq.ValidBranch(key) {
 			c.ScanValid = key
 		}
-		if c.ScanBase != "" {
+		if c.ScanBaseFound {
 			return s.skip(depth)
 		}
 		filled := false
@@ -207,7 +211,7 @@ func (s *jsonScanner) cacheScan(c *Cache, depth int) error {
 			})
 		})
 		if filled {
-			c.ScanBase = key
+			c.ScanBase, c.ScanBaseFound = key, true
 		}
 		return err
 	})

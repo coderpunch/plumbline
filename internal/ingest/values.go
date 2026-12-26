@@ -555,7 +555,8 @@ func scanBranches(c *Cache) (keys []string, base string, ok bool) {
 //     first scan key with package files) if that passes the branch check of
 //     Spec 7.6. If it fails the check, there is no base branch (Spec 7.7: "A
 //     base branch that fails the branch check of Section 7.6 counts as no
-//     base branch").
+//     base branch"). This holds for the key "" too (Cache.ScanBaseFound):
+//     a later key does not take its place.
 //   - If no scan key has package files, it is the first scan key that passes
 //     the branch check, else the report defaultBranch if that passes the
 //     check (Spec 7.7: "no valid cache scan key and no valid report
@@ -570,9 +571,9 @@ func scanBranches(c *Cache) (keys []string, base string, ok bool) {
 func indexBaseBranch(c *Cache, rep Object) string {
 	if c != nil && c.HasScan {
 		switch {
-		case c.ScanBase != "" && pullreq.ValidBranch(c.ScanBase):
+		case c.ScanBaseFound && pullreq.ValidBranch(c.ScanBase):
 			return c.ScanBase
-		case c.ScanBase != "":
+		case c.ScanBaseFound:
 			return ""
 		case c.ScanValid != "":
 			return c.ScanValid

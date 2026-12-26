@@ -150,7 +150,11 @@ func (s *Sink) post(ctx context.Context, evs []events.TypedEvent) error {
 		Events []events.TypedEvent `json:"events"`
 	}{evs})
 	if err != nil {
-		return &events.SinkError{Code: events.CodeOther, Err: err}
+		// Only data that is not JSON fails here (event_outbox.data is jsonb).
+		// The code is network, the code of each failure that has no code of
+		// its own in the set of the http sink: "a batch that the sink cannot
+		// encode" (Spec 10.4.7).
+		return &events.SinkError{Code: events.CodeNetwork, Err: err}
 	}
 	delivery := s.o.NewID()
 	key := []byte(s.o.Secret.Value())
@@ -183,7 +187,10 @@ func (s *Sink) post(ctx context.Context, evs []events.TypedEvent) error {
 
 // StatusCode maps an HTTP status that is not 2xx to the code label of
 // plumbline_events_sink_errors_total (Spec 10.4.7): 429, 500, 502, 503 and
-// 504 as they are, else 3xx, 4xx or 5xx.
+// 504 as they are, else 3xx, 4xx or 5xx. A status outside 200 to 599 (an
+// answer of 1xx, or of 600 to 999) is network, as an answer whose status
+// the client cannot read: the set of the http sink has no code other
+// (Spec 10.4.7: "an answer ... that has a status outside 200 to 599").
 func StatusCode(status int) string {
 	switch status {
 	case 429, 500, 502, 503, 504:
@@ -197,7 +204,7 @@ func StatusCode(status int) string {
 	case status >= 500 && status < 600:
 		return "5xx"
 	}
-	return events.CodeOther
+	return events.CodeNetwork
 }
 
 // redactURL gives the error text without the URL, which can hold a user

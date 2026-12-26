@@ -30,8 +30,11 @@ type Check struct {
 // files of the role that CHK-03 read, by path. failed holds the key paths
 // that already have a problem from the decoder or the type checks, so a
 // check can give no second line for the same fault (UT-01). loader.report
-// does this for each value that no check can judge. A check that looks for a
-// name in another list asks unread first (loader.unread).
+// does this for each value that no check can judge. A check that reads a
+// value of another key asks undecided first (loader.undecided): such a key
+// keeps a default that no rule judges. A check that looks for a name in
+// another list asks unread first (loader.unread), or one of the two flags
+// for the names of queues and of tenants[].orgs (Spec 9.8 "Report").
 type checkInput struct {
 	cfg       *Config
 	role      Role
@@ -42,6 +45,10 @@ type checkInput struct {
 	files     map[string]string
 	failed    map[string]bool
 	unread    func(list string) bool
+	undecided func(path string) bool
+	// queueNamesUnread: loader.queueNamesUnread. tenantOrgsUnread:
+	// loader.tenantOrgsUnread.
+	queueNamesUnread, tenantOrgsUnread bool
 }
 
 func (in *checkInput) devMode() bool { return in.cfg.Process.DevMode }
@@ -85,15 +92,18 @@ var Checks = []Check{
 
 func (l *loader) runChecks() {
 	in := &checkInput{
-		cfg:       l.cfg,
-		role:      l.opts.Role,
-		env:       l.env,
-		readFile:  l.opts.ReadFile,
-		skipFiles: l.opts.SkipSecretFiles,
-		schema:    l.opts.RenovateSchema,
-		files:     map[string]string{},
-		failed:    map[string]bool{},
-		unread:    l.unread,
+		cfg:              l.cfg,
+		role:             l.opts.Role,
+		env:              l.env,
+		readFile:         l.opts.ReadFile,
+		skipFiles:        l.opts.SkipSecretFiles,
+		schema:           l.opts.RenovateSchema,
+		files:            map[string]string{},
+		failed:           map[string]bool{},
+		unread:           l.unread,
+		undecided:        l.undecided,
+		queueNamesUnread: l.queueNamesUnread(),
+		tenantOrgsUnread: l.tenantOrgsUnread(),
 	}
 	for _, p := range l.problems {
 		if !p.Warning && p.Path != "" {
@@ -158,16 +168,19 @@ type secretFile struct {
 
 // roleSecretFiles lists the secret files of the role (Spec 9.3, "Secret
 // files"; ADR-013). The tenant files and the Merge Confidence key are read
-// by CHK-03 and CHK-16 themselves.
-func roleSecretFiles(c *Config, role Role) []secretFile {
+// by CHK-03 and CHK-16 themselves. A switch that could not be decoded keeps
+// its default, and no file is asked for by that default (Spec 9.8
+// "Report"): platform.type, depot.kv.enabled and depot.http.enabled have a
+// default that asks for a file.
+func roleSecretFiles(c *Config, role Role, undecided func(string) bool) []secretFile {
 	var out []secretFile
 	add := func(key string, p Path) { out = append(out, secretFile{key: key, path: p}) }
 	switch role {
 	case RoleController:
-		if c.Platform.Type == "github" {
+		if c.Platform.Type == "github" && !undecided("platform.type") {
 			add("github.appKeyFile", c.GitHub.AppKeyFile)
 		}
-		if c.Depot.KV.Enabled {
+		if c.Depot.KV.Enabled && !undecided("depot.kv.enabled") {
 			add("depot.kv.adminPasswordFile", c.Depot.KV.AdminPasswordFile)
 		}
 		for _, f := range []secretFile{
@@ -194,7 +207,7 @@ func roleSecretFiles(c *Config, role Role) []secretFile {
 		if contains(c.UI.SignInModes, "github") || (len(c.UI.SignInModes) > 0 && c.UI.GitHub.ClientID != "") {
 			add("ui.github.clientSecretFile", c.UI.GitHub.ClientSecretFile)
 		}
-		if c.Depot.HTTP.Enabled {
+		if c.Depot.HTTP.Enabled && !undecided("depot.http.enabled") {
 			add("depot.http.adminTokenFile", c.Depot.HTTP.AdminTokenFile)
 		}
 		// Design choice: M3 Q-75. The api role builds the s3 store and reads
@@ -244,7 +257,7 @@ func chk03(in *checkInput) []Problem {
 	}
 	var out []Problem
 	c := in.cfg
-	for _, f := range roleSecretFiles(c, in.role) {
+	for _, f := range roleSecretFiles(c, in.role, in.undecided) {
 		s, err := readSecretFile(in.readFile, string(f.path))
 		if err != nil {
 			if f.optional && isNotExist(in.readFile, string(f.path)) {
@@ -470,13 +483,16 @@ func chk07(in *checkInput) []Problem {
 		if len(t.PresetRepositories) > 5 {
 			out = append(out, problem(fmt.Sprintf("tenants[%d].presetRepositories", i), "has %d values; at most 5", len(t.PresetRepositories)))
 		}
+		// The owner lookup gives no line while an organization of the tenant
+		// could not be decoded or is refused (Spec 9.8 "Report").
+		orgsUnread := in.unread(fmt.Sprintf("tenants[%d].orgs", i)) || orgRefused(t.Orgs)
 		for j, r := range t.PresetRepositories {
 			p := fmt.Sprintf("tenants[%d].presetRepositories[%d]", i, j)
 			owner, _, _ := strings.Cut(r, "/")
 			switch {
 			case !isRepoName(r):
 				out = append(out, problem(p, "%q must have the form <owner>/<repo>", r))
-			case !containsFold(t.Orgs, owner) && !in.unread(fmt.Sprintf("tenants[%d].orgs", i)):
+			case !containsFold(t.Orgs, owner) && !orgsUnread:
 				out = append(out, problem(p, "the owner %q is not in orgs of the tenant", owner))
 			}
 		}
@@ -572,11 +588,64 @@ func chk09(in *checkInput) []Problem {
 	return append(out, remediatePresetProblems(in.cfg)...)
 }
 
+// queueNameRe is the pattern tag of queues[].name (Spec 9.2); a test keeps
+// the two equal.
+var queueNameRe = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
+
+// neverDeclared reports whether no entry of queues can declare the queue q:
+// main, all and null are reserved, and a declared name matches the pattern
+// of queues[].name (Spec 9.2). A rule that refuses such a queue keeps its
+// line also when a name of queues could not be decoded, because no value of
+// that name makes q a declared queue (Spec 9.8 "Report": only the lookup of
+// the name gives no line).
+func neverDeclared(q string) bool {
+	return q == QueueMain || q == QueueAll || q == QueueNull || !queueNameRe.MatchString(q)
+}
+
+// queueNamesUnread reports whether a name of the queues section could not be
+// decoded or does not match the pattern of queues[].name (Spec 9.2): a rule
+// that looks for a name in queues then gives no line for the name (Spec 9.8
+// "Report"). The other keys of an entry hold no name, so a value of them
+// that could not be decoded hides no line.
+func (l *loader) queueNamesUnread() bool {
+	if l.undecided("queues") {
+		return true
+	}
+	for i, q := range l.cfg.Queues {
+		if l.undecided(fmt.Sprintf("queues[%d].name", i)) || !queueNameRe.MatchString(q.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// tenantOrgsUnread reports whether an organization of tenants[].orgs could
+// not be decoded or is not an organization name (Spec 9.2): a rule that
+// looks for an organization in the tenants then gives no line for it (Spec
+// 9.8 "Report"). The other keys of a tenant hold no organization.
+func (l *loader) tenantOrgsUnread() bool {
+	if l.undecided("tenants") {
+		return true
+	}
+	for i, t := range l.cfg.Tenants {
+		if l.undecided(fmt.Sprintf("tenants[%d].orgs", i)) || orgRefused(t.Orgs) {
+			return true
+		}
+	}
+	return false
+}
+
+// orgRefused reports whether orgs holds a value that is not an organization
+// name; validateKeys gives its line (Spec 9.2).
+func orgRefused(orgs []string) bool {
+	return slices.ContainsFunc(orgs, func(o string) bool { return !isOrgName(o) })
+}
+
 // CHK-10: an exec pool does not have depot.kv: rw. Its queues list has only
 // queues of the queues section, not main and not all (TM-23).
 func chk10(in *checkInput) []Problem {
 	var out []Problem
-	declared, unread := map[string]bool{}, in.unread("queues")
+	declared := map[string]bool{}
 	for _, q := range in.cfg.Queues {
 		declared[q.Name] = true
 	}
@@ -588,7 +657,7 @@ func chk10(in *checkInput) []Problem {
 			out = append(out, problem(fmt.Sprintf("pools[%d].depot.kv", i), "an exec pool must set ro or off (ADR-009, Q6)"))
 		}
 		for j, q := range p.Queues {
-			if (!declared[q] && !unread) || q == QueueMain || q == QueueAll {
+			if neverDeclared(q) || (!declared[q] && !in.queueNamesUnread) {
 				out = append(out, problem(fmt.Sprintf("pools[%d].queues[%d]", i, j), "an exec pool can list only queues of the queues section, not main and not all; got %q (TM-23)", q))
 			}
 		}
@@ -925,10 +994,13 @@ func chk18(in *checkInput) []Problem {
 	return out
 }
 
-// CHK-19: assignments use declared queues, or main for a repository.
+// CHK-19: assignments use declared queues, or main for a repository. A
+// queue that no entry can declare is refused whatever the queues section
+// holds (EE-052, EE-053; neverDeclared); only the lookup of a declared name
+// waits for the names of queues (Spec 9.8 "Report").
 func chk19(in *checkInput) []Problem {
 	var out []Problem
-	declared, unread := map[string]bool{}, in.unread("queues")
+	declared := map[string]bool{}
 	for _, q := range in.cfg.Queues {
 		declared[q.Name] = true
 	}
@@ -953,7 +1025,7 @@ func chk19(in *checkInput) []Problem {
 		if !isOrgName(org) {
 			out = append(out, problem(p, "%q is not an organization name", org))
 		}
-		if q := a.Orgs[org]; !declared[q] && !unread {
+		if q := a.Orgs[org]; neverDeclared(q) || (!declared[q] && !in.queueNamesUnread) {
 			out = append(out, problem(p, "queue %q must be a declared queue, not main, all or null (EE-052)", q))
 		}
 	}
@@ -962,7 +1034,7 @@ func chk19(in *checkInput) []Problem {
 		if !isRepoName(repo) {
 			out = append(out, problem(p, "%q must have the form <org>/<repo>", repo))
 		}
-		if q := a.Repos[repo]; !declared[q] && q != QueueMain && !unread {
+		if q := a.Repos[repo]; q != QueueMain && (neverDeclared(q) || (!declared[q] && !in.queueNamesUnread)) {
 			out = append(out, problem(p, "queue %q must be a declared queue or main (EE-053)", q))
 		}
 	}

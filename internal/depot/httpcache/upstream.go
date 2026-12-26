@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,7 +22,9 @@ import (
 // Errors of the upstream client. Each maps to one code of Spec 6.6.
 var (
 	// ErrAddressRefused: the address guard refused the upstream address
-	// (upstream-address-refused).
+	// (upstream-address-refused). The dial step of GuardedDialerWith
+	// returns it for each list, also for the reduced guard of the Merge
+	// Confidence upstream.
 	ErrAddressRefused = errors.New("httpcache: the upstream address is internal or a metadata address")
 	// errRedirectNotAllowed: a redirect to a host that the entry does not
 	// allow, or not to https (redirect-not-allowed).
@@ -34,9 +37,9 @@ var (
 
 // refusedPrefixes are the internal ranges of Spec 6.6 "Upstream address
 // guard" (the lists of Renovate spec Section 5.8). They cover the cloud
-// metadata addresses of that section: 169.254.169.254, 169.254.170.2 and
-// 169.254.170.23 in 169.254.0.0/16, 100.100.100.200 in 100.64.0.0/10 and
-// fd00:ec2::254 in fc00::/7.
+// metadata addresses of that section (metadataAddrs): 169.254.169.254,
+// 169.254.170.2 and 169.254.170.23 in 169.254.0.0/16, 100.100.100.200 in
+// 100.64.0.0/10 and fd00:ec2::254 in fc00::/7.
 var refusedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("10.0.0.0/8"),
@@ -53,8 +56,26 @@ var refusedPrefixes = []netip.Prefix{
 }
 
 // metadataNames are the cloud metadata host names of Renovate spec Section
-// 5.8. The guard refuses them before the DNS lookup.
+// 5.8. The dial step of each guard refuses them before the DNS lookup.
 var metadataNames = map[string]bool{"metadata.google.internal": true, "metadata.packet.net": true}
+
+// metadataAddrs are the cloud metadata addresses of Renovate spec Section
+// 5.8. Both guards refuse them (MetadataAddr).
+var metadataAddrs = []netip.Addr{
+	netip.MustParseAddr("169.254.169.254"),
+	netip.MustParseAddr("fd00:ec2::254"),
+	netip.MustParseAddr("169.254.170.2"),
+	netip.MustParseAddr("169.254.170.23"),
+	netip.MustParseAddr("100.100.100.200"),
+}
+
+// MetadataAddr reports whether ip is a cloud metadata address of Renovate
+// spec Section 5.8 (Spec 6.6 "Upstream address guard"). The mirror guard
+// and the reduced guard of the Merge Confidence upstream both refuse it. An
+// IPv4 address in IPv6 form counts as IPv4, and an IPv6 zone is dropped.
+func MetadataAddr(ip netip.Addr) bool {
+	return slices.Contains(metadataAddrs, ip.WithZone("").Unmap())
+}
 
 // RefusedAddr reports whether the guard refuses ip (Spec 6.6). An IPv4
 // address in IPv6 form is checked as IPv4. The IPv6 zone is dropped first:
@@ -62,7 +83,7 @@ var metadataNames = map[string]bool{"metadata.google.internal": true, "metadata.
 // /etc/hosts answer keeps the zone (fe80::1%eth0 is in fe80::/10).
 func RefusedAddr(ip netip.Addr) bool {
 	ip = ip.WithZone("").Unmap()
-	if !ip.IsValid() {
+	if !ip.IsValid() || MetadataAddr(ip) {
 		return true
 	}
 	for _, p := range refusedPrefixes {
@@ -73,19 +94,22 @@ func RefusedAddr(ip netip.Addr) bool {
 	return false
 }
 
-// guardControl is the Control of the net.Dialer: it runs in the dial step
-// with the address that the DNS answer gave, so a DNS answer that changes
-// between a check and the connection cannot pass (Spec 6.6).
-func guardControl(_, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return ErrAddressRefused
+// guardControlWith returns the Control of the net.Dialer for the list
+// refused: it runs in the dial step with the address that the DNS answer
+// gave, so a DNS answer that changes between a check and the connection
+// cannot pass (Spec 6.6).
+func guardControlWith(refused func(netip.Addr) bool) func(network, address string, c syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return ErrAddressRefused
+		}
+		ip, err := netip.ParseAddr(host)
+		if err != nil || refused(ip) {
+			return ErrAddressRefused
+		}
+		return nil
 	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil || RefusedAddr(ip) {
-		return ErrAddressRefused
-	}
-	return nil
 }
 
 // UpstreamOptions configure the upstream client of Spec 6.6.
@@ -170,11 +194,21 @@ func NewUpstream(o UpstreamOptions) *Upstream {
 // check its proxy).
 func (u *Upstream) Transport() *http.Transport { return u.base }
 
-// GuardedDialer is the default dialer of the upstream client: a net.Dialer
-// with timeout and the address guard in its Control step. It refuses the
-// metadata host names before the lookup.
+// GuardedDialer is the default dialer of the upstream client: the dial
+// step of GuardedDialerWith with the list of the mirror guard (RefusedAddr).
 func GuardedDialer(timeout time.Duration, resolver *net.Resolver) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	d := &net.Dialer{Timeout: timeout, Resolver: resolver, Control: guardControl}
+	return GuardedDialerWith(timeout, resolver, RefusedAddr)
+}
+
+// GuardedDialerWith is the dial step of the address guard of Spec 6.6 with
+// the list refused: a net.Dialer with timeout and the list in its Control
+// step. It refuses the metadata host names and a refused address literal
+// before the lookup. A refusal is ErrAddressRefused. The reduced guard of
+// the Merge Confidence upstream uses this step with its own list (Spec 6.6:
+// "The same dial step applies it"; M5 Q-88), so the two guards differ only
+// in the list.
+func GuardedDialerWith(timeout time.Duration, resolver *net.Resolver, refused func(netip.Addr) bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := &net.Dialer{Timeout: timeout, Resolver: resolver, Control: guardControlWith(refused)}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, _, err := net.SplitHostPort(addr)
 		if err != nil || metadataNames[strings.ToLower(strings.TrimSuffix(host, "."))] {
@@ -182,7 +216,7 @@ func GuardedDialer(timeout time.Duration, resolver *net.Resolver) func(ctx conte
 		}
 		// An address literal needs no DNS answer: refuse it at once. A name
 		// goes through the Control step with each address of its answer.
-		if ip, err := netip.ParseAddr(host); err == nil && RefusedAddr(ip) {
+		if ip, err := netip.ParseAddr(host); err == nil && refused(ip) {
 			return nil, ErrAddressRefused
 		}
 		return d.DialContext(ctx, network, addr)

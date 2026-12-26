@@ -19,6 +19,7 @@ import (
 	"github.com/99designs/gqlgen/graphql"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/vektah/gqlparser/v2"
 	"github.com/vektah/gqlparser/v2/ast"
 	"github.com/vektah/gqlparser/v2/gqlerror"
 	"github.com/vektah/gqlparser/v2/lexer"
@@ -862,18 +863,29 @@ func TestPageSize(t *testing.T) {
 	for _, c := range []struct {
 		arg  string
 		want int
-	}{{"", 50}, {"(first: null)", 50}, {"(first: 1)", 1}, {"(first: 10000)", 10000}, {"(first: 10001)", 10000}, {"(first: 2000000000)", 10000}} {
+	}{{"", 50}, {"(first: null)", 50}, {"(first: 1)", 1}, {"(first: 10000)", 10000}, {"(first: 10001)", 10000}, {"(first: 2000000000)", 10000},
+		{"(first: 2147483647)", 10000}} {
 		a := e.do(call{query: "{ searchUsages" + c.arg + " { nodes { packageName } } }"})
 		if a.code != 200 || len(a.errs) > 0 || e.store.lastFirst != c.want {
 			t.Fatalf("%q: %d %s, store first %d, want %d", c.arg, a.code, a.body, e.store.lastFirst, c.want)
 		}
 	}
-	for _, arg := range []string{"0", "-1"} {
+	// The largest Int as a variable (GraphQL input coercion: 32 bits).
+	a := e.do(call{query: "query($n: Int) { searchUsages(first: $n) { nodes { packageName } } }", vars: map[string]any{"n": 2147483647}})
+	if a.code != 200 || len(a.errs) > 0 || e.store.lastFirst != 10000 {
+		t.Fatalf("variable 2147483647: %d %s, store first %d", a.code, a.body, e.store.lastFirst)
+	}
+	for _, c := range []call{
+		{query: "{ searchPackages(first: 0) { nodes { datasource } } }"},
+		{query: "{ searchPackages(first: -1) { nodes { datasource } } }"},
+		{query: "{ searchPackages(first: -2147483648) { nodes { datasource } } }"},
+		{query: "query($n: Int) { searchPackages(first: $n) { nodes { datasource } } }", vars: map[string]any{"n": -2147483648}},
+	} {
 		e.store.calls = 0
-		a := e.do(call{query: "{ searchPackages(first: " + arg + ") { nodes { datasource } } }"})
+		a := e.do(c)
 		e.checkShape(a)
 		if a.code != 200 || a.code0() != CodeBadUserInput || string(a.data) != "null" || e.store.calls != 0 {
-			t.Fatalf("first %s: %d %s (store calls %d)", arg, a.code, a.body, e.store.calls)
+			t.Fatalf("%s %v: %d %s (store calls %d)", c.query, c.vars, a.code, a.body, e.store.calls)
 		}
 	}
 }
@@ -1021,6 +1033,15 @@ func TestStatusTable(t *testing.T) {
 		{"variable does not coerce", call{query: "query($n: Int) { searchPackages(first: $n) { nodes { datasource } } }", vars: map[string]any{"n": "x"}}, "GRAPHQL_VALIDATION_FAILED", 400, "error", false},
 		{"Int variable from a numeric string", call{query: "query($n: Int) { searchPackages(first: $n) { nodes { datasource } } }", vars: map[string]any{"n": "5"}}, "GRAPHQL_VALIDATION_FAILED", 400, "error", false},
 		{"Int variable from a fraction", call{body: `{"query":"query($n: Int) { searchPackages(first: $n) { nodes { datasource } } }","variables":{"n":5.5}}`}, "GRAPHQL_VALIDATION_FAILED", 400, "error", false},
+		// Int is a signed 32-bit integer (GraphQL input coercion): a variable
+		// outside the range does not coerce, a literal outside it fails a rule
+		// of the validation of the document, also as a default value.
+		{"Int variable above 32 bits", call{query: "query($n: Int) { searchPackages(first: $n) { nodes { datasource } } }", vars: map[string]any{"n": int64(2147483648)}}, "GRAPHQL_VALIDATION_FAILED", 400, "error", false},
+		{"Int variable below 32 bits", call{query: "query($n: Int) { searchPackages(first: $n) { nodes { datasource } } }", vars: map[string]any{"n": int64(-3000000000)}}, "GRAPHQL_VALIDATION_FAILED", 400, "error", false},
+		{"Int variable of 64 bits", call{query: "query($n: Int) { searchPackages(first: $n) { nodes { datasource } } }", vars: map[string]any{"n": int64(9223372036854775807)}}, "GRAPHQL_VALIDATION_FAILED", 400, "error", false},
+		{"Int literal above 32 bits", call{query: "{ searchPackages(first: 2147483648) { nodes { datasource } } }"}, "GRAPHQL_VALIDATION_FAILED", 200, "error", false},
+		{"Int literal below 32 bits", call{query: "{ searchPackages(first: -2147483649) { nodes { datasource } } }"}, "GRAPHQL_VALIDATION_FAILED", 200, "error", false},
+		{"Int default value above 32 bits", call{query: "query($n: Int = 3000000000) { searchPackages(first: $n) { nodes { datasource } } }"}, "GRAPHQL_VALIDATION_FAILED", 200, "error", false},
 		{"String variable from a number", call{query: "query($p: String) { searchPackages(packageNameContains: $p) { nodes { datasource } } }", vars: map[string]any{"p": 12}}, "GRAPHQL_VALIDATION_FAILED", 400, "error", false},
 		{"String variable from a boolean", call{query: "query($p: String) { searchPackages(packageNameContains: $p) { nodes { datasource } } }", vars: map[string]any{"p": true}}, "GRAPHQL_VALIDATION_FAILED", 400, "error", false},
 		{"Boolean variable from a string", call{query: "query($d: Boolean) { searchPackages(deprecated: $d) { nodes { datasource } } }", vars: map[string]any{"d": "true"}}, "GRAPHQL_VALIDATION_FAILED", 400, "error", false},
@@ -1176,6 +1197,11 @@ func TestCoerces(t *testing.T) {
 	}{
 		{named("Int"), json.Number("5"), true},
 		{named("Int"), json.Number("-5"), true},
+		{named("Int"), json.Number("2147483647"), true},
+		{named("Int"), json.Number("-2147483648"), true},
+		{named("Int"), json.Number("2147483648"), false},
+		{named("Int"), json.Number("-2147483649"), false},
+		{named("Int"), json.Number("9223372036854775807"), false},
 		{named("Int"), json.Number("5.5"), false},
 		{named("Int"), "5", false},
 		{named("Int"), true, false},
@@ -1195,6 +1221,7 @@ func TestCoerces(t *testing.T) {
 		{named("Int"), nil, true},
 		{list(named("Int")), []any{json.Number("1"), json.Number("2")}, true},
 		{list(named("Int")), []any{json.Number("1"), "2"}, false},
+		{list(named("Int")), []any{json.Number("1"), json.Number("2147483648")}, false},
 		{list(named("Int")), json.Number("1"), true},
 		{list(named("Int")), "1", false},
 		{list(list(named("String"))), []any{[]any{"a"}, []any{json.Number("1")}}, false},
@@ -1202,6 +1229,48 @@ func TestCoerces(t *testing.T) {
 	} {
 		if got := coerces(c.typ, c.v) == ""; got != c.ok {
 			t.Errorf("%s with %#v: ok %v, want %v", c.typ, c.v, got, c.ok)
+		}
+	}
+}
+
+// UT-14 (Spec 7.7 "Request errors": a failed rule of the validation of the
+// document): validate refuses an Int literal outside the signed 32-bit
+// range in each place of a value, also a default value, a list element and
+// a field of an input object, and only for the type Int. A literal outside
+// 64 bits gets only the error of ValuesOfCorrectType.
+func TestIntRangeRule(t *testing.T) {
+	schema := gqlparser.MustLoadSchema(&ast.Source{Input: `
+type Query { f(i: Int, l: [Int], o: In, fl: Float, id: ID): Int }
+input In { x: Int }`})
+	for _, c := range []struct {
+		query string
+		errs  int
+	}{
+		{"{ f(i: 2147483647) }", 0},
+		{"{ f(i: -2147483648) }", 0},
+		{"{ f(i: 2147483648) }", 1},
+		{"{ f(i: -2147483649) }", 1},
+		{"{ f(i: 9223372036854775807) }", 1},
+		{"{ f(i: 9223372036854775808) }", 1}, // ValuesOfCorrectType alone
+		{"{ f(l: [1, 2147483648, -2147483649]) }", 2},
+		{"{ f(o: {x: 3000000000}) }", 1},
+		{"query($n: Int = 3000000000) { f(i: $n) }", 1},
+		{"query($n: [Int] = [3000000000]) { f(l: $n) }", 1},
+		{"{ f(fl: 3000000000, id: 3000000000) }", 0},
+	} {
+		doc, err := parser.ParseQuery(&ast.Source{Input: c.query})
+		if err != nil {
+			t.Fatal(err)
+		}
+		errs := validate(schema, doc)
+		if len(errs) != c.errs {
+			t.Errorf("%s: %d errors, want %d: %v", c.query, len(errs), c.errs, errs)
+		}
+		for _, e := range errs {
+			if !strings.HasPrefix(e.Message, "Int cannot represent non 32-bit signed integer value: ") ||
+				e.Extensions["code"] != "GRAPHQL_VALIDATION_FAILED" {
+				t.Errorf("%s: %s %v", c.query, e.Message, e.Extensions)
+			}
 		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/coderpunch/plumbline/internal/restapi"
@@ -236,6 +237,7 @@ type routeCtx struct {
 	rt      *route
 	ps      Params
 	retried bool
+	placed  bool // the request holds a place of the pages (dispatch)
 }
 
 type routeKey struct{}
@@ -277,11 +279,30 @@ func (u *UI) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 // dispatch runs step 8 (authorization: the 403 page) and step 9 (the
-// handler) of Spec 8.7 "Order of the UI checks".
+// handler) of Spec 8.7 "Order of the UI checks". After the authorization,
+// a page takes one of the places of the pages and keeps it until its
+// handler returns, which is after the page is written (Spec 8.6 "Memory of
+// the pages"); a request that gets no place in time gets the 503 page with
+// Retry-After. The second run of a route after a refused token
+// (tokenRefused) runs inside the first one and uses its place: a second
+// place could wait for the first one forever.
 func (u *UI) dispatch(w http.ResponseWriter, r *http.Request, rt *route, ps Params) {
-	if u.authorize(w, r, rt, ps) {
-		rt.serve(u, w, r, ps)
+	if !u.authorize(w, r, rt, ps) {
+		return
 	}
+	rc := routeFrom(r.Context())
+	if isPage(rt) && (rc == nil || !rc.placed) {
+		if !u.takePlace(r.Context()) {
+			w.Header().Set("Retry-After", strconv.Itoa(pageRetryAfter))
+			u.errorPageWith(w, r, http.StatusServiceUnavailable, tooManyPages, "")
+			return
+		}
+		defer u.leavePlace()
+		if rc != nil {
+			rc.placed = true
+		}
+	}
+	rt.serve(u, w, r, ps)
 }
 
 // authorize checks the grant of the route (Spec 8.4, Spec 8.6 "The server

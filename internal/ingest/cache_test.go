@@ -115,6 +115,7 @@ type cacheView struct {
 	HasScan           bool
 	ScanKeys          []string
 	ScanBase          string
+	ScanBaseFound     bool
 	ScanValid         string
 	AutomergeOK       bool
 	Automerge         []string
@@ -125,8 +126,8 @@ type cacheView struct {
 }
 
 func viewOf(c *Cache) cacheView {
-	return cacheView{c.HasScan, c.ScanKeys, c.ScanBase, c.ScanValid, c.AutomergeOK, c.Automerge, c.HasConfigFileName,
-		c.ConfigFileName, c.pullRequests, c.prFailed}
+	return cacheView{c.HasScan, c.ScanKeys, c.ScanBase, c.ScanBaseFound, c.ScanValid, c.AutomergeOK, c.Automerge,
+		c.HasConfigFileName, c.ConfigFileName, c.pullRequests, c.prFailed}
 }
 
 // refView reads payload with the whole-tree decoder (Decode) and the rules
@@ -153,8 +154,8 @@ func refView(payload []byte) (cacheView, error) {
 				w.ScanValid = m.Key
 			}
 			bo, _ := m.Value.(Object)
-			if pf, _ := bo.Object("packageFiles"); len(pf) > 0 && w.ScanBase == "" {
-				w.ScanBase = m.Key
+			if pf, _ := bo.Object("packageFiles"); len(pf) > 0 && !w.ScanBaseFound {
+				w.ScanBase, w.ScanBaseFound = m.Key, true
 			}
 		}
 	}
@@ -251,6 +252,9 @@ var cacheCorpus = []string{
 	`{"scan":{"first":{"packageFiles":{"npm":[]}},` + strings.Repeat(`"k":{"packageFiles":{"x":1}},`, MaxBaseBranches+5) + `"z":{}}}`,
 	`{"scan":{` + strings.Repeat(`"a..b":{},`, MaxBaseBranches+5) + `"late":{},"later":{}}}`,
 	`{"scan":{"a..b":{},"":{},".x":{},"ok":{}}}`,
+	// The key "" with package files is the base branch of the report.
+	`{"scan":{"":{"packageFiles":{"npm":[{}]}},"main":{"packageFiles":{"x":1}}}}`,
+	`{"scan":{"":{"packageFiles":{}},"main":{"packageFiles":{"x":1}},"":{"packageFiles":{"y":1}}}}`,
 	`{"branches":{}}`,
 	`{"branches":null}`,
 	`{"branches":[1,"x",null,[],{"automerge":true,"branchName":"renovate/a"},{"automerge":"true","branchName":"renovate/b"},

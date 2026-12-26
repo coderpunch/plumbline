@@ -81,6 +81,36 @@ func TestDefaultsAndRecording(t *testing.T) {
 	}
 }
 
+// TestHTTP2: StartHTTP2 serves the same fake over HTTP/2, with the same
+// answers and the same records, also for an answer with large headers (the
+// header block cap of the proxy, Spec 6.12, is tested over both
+// protocols).
+func TestHTTP2(t *testing.T) {
+	s := StartHTTP2(t, "/")
+	big := strings.Repeat("7", 70<<10)
+	s.Set("api/mc/json/npm/big/1/2", Answer{RetryAfter: big})
+	for path, retry := range map[string]string{"/api/mc/availability": "", "/api/mc/json/npm/big/1/2": big} {
+		resp, body, err := get(t, s, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.ProtoMajor != 2 || resp.StatusCode != 200 || resp.Header.Get("Retry-After") != retry {
+			t.Errorf("%s: %s %d, Retry-After of %d bytes", path, resp.Proto, resp.StatusCode, len(resp.Header.Get("Retry-After")))
+		}
+		if path == "/api/mc/availability" && body != DefaultAvailability {
+			t.Errorf("%s: body %q", path, body)
+		}
+	}
+	for _, r := range s.Requests() {
+		if r.Proto != "HTTP/2.0" {
+			t.Errorf("%s: recorded proto %q", r.RequestURI, r.Proto)
+		}
+	}
+	if s.Count() != 2 {
+		t.Errorf("%d requests", s.Count())
+	}
+}
+
 // TestProgrammedAnswers: status, body, headers, padding, prefix match, and
 // a body without a Content-Type (the HTTP server of the fake must not sniff
 // one, so a test can check that the proxy adds none; Spec 6.12 "Status

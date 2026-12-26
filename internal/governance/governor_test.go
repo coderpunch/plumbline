@@ -561,6 +561,62 @@ VALUES ($1, $2, '{"resources":{"core":{"limit":5000,"used":10,"remaining":4990,"
 	waitFor(t, "the wake at the end of the hold of beta", func() bool { return wakes.Load() > before })
 }
 
+// slowLimiter holds the first GET /rate_limit until release, so that the end
+// of a hold passes while HoldLoop refreshes the held organizations.
+type slowLimiter struct {
+	platform.RateLimiter
+	release time.Time
+	calls   atomic.Int32
+}
+
+func (l *slowLimiter) RateLimit(ctx context.Context, inst platform.InstallationRef) (platform.RateLimitSnapshot, error) {
+	if l.calls.Add(1) == 1 {
+		select {
+		case <-ctx.Done():
+			return platform.RateLimitSnapshot{}, ctx.Err()
+		case <-time.After(time.Until(l.release)):
+		}
+	}
+	return l.RateLimiter.RateLimit(ctx, inst)
+}
+
+// TestHoldLoopEndDuringRefresh (Spec 6.7 "During a hold": a timer at the
+// earliest rate_hold_until wakes the dispatcher; review m5s4 integration):
+// the hold of acme ends while the loop refreshes acme at a tick. The read
+// after the refresh finds no hold and stops the timer, which drops its
+// fire; the loop still wakes the dispatcher, once.
+func TestHoldLoopEndDuringRefresh(t *testing.T) {
+	en := newEnv(t)
+	en.e.Exec(`UPDATE plumbline.org SET rate_hold_until = now() + interval '2 seconds' WHERE id = $1`, en.acme)
+	lim := &slowLimiter{RateLimiter: en.limiter, release: en.hold(en.acme).Add(500 * time.Millisecond)}
+	var wakes atomic.Int32
+	g := en.governor(defaults(), func(o *Options) {
+		o.Limiter = lim
+		o.Wake = func() { wakes.Add(1) }
+	})
+	g.every = 100 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- g.HoldLoop(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("HoldLoop: %v", err)
+		}
+	}()
+
+	waitFor(t, "the wake at the end of the hold", func() bool { return wakes.Load() >= 1 })
+	if lim.calls.Load() == 0 {
+		t.Fatal("the loop sent no GET /rate_limit for the held acme")
+	}
+	// Three more ticks: the end of one hold gives one wake.
+	time.Sleep(3 * g.every)
+	if n := wakes.Load(); n != 1 {
+		t.Errorf("%d wakes for the end of one hold, want 1", n)
+	}
+}
+
 // TestHoldDisabledClearsStoredHolds (Spec 6.7 "Switches": holdEnabled false
 // turns off the low hold and the secondary hold, the EE behavior; M2 Q-54):
 // a hold that was written before the switch was turned off does not hold

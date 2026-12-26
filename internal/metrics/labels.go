@@ -66,9 +66,10 @@ const (
 )
 
 // RemediateScanResults are the values of the label result of
-// plumbline_remediate_scans_total (Spec 10.4.4). Design choice: M5 Q-79:
-// success, first-scan (every ecosystem of the run had its first scan, so
-// nothing could be enqueued) and failed (each failed attempt).
+// plumbline_remediate_scans_total (Spec 10.4.4, 10.4.7): success,
+// first-scan (each ecosystem of the run was a first scan, so step 6
+// enqueued nothing; the re-drive of step 8 can still enqueue, Spec 4.11.3)
+// and failed (each failed attempt).
 var RemediateScanResults = []string{"success", "first-scan", "failed"}
 
 // taskActions are the values of the label action of plumbline_tasks_total
