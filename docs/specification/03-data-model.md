@@ -61,8 +61,10 @@ Each role reads the libpq environment variables, as EE does (EE-092). With an em
 Pool rules:
 
 - The pool closes a connection after 30 minutes of life and after 5 minutes without use. It checks idle connections each 30 seconds. Thus, after a CNPG failover, no connection stays on a demoted primary (ported from `prototype:internal/store/store.go:L95-L99`).
+- Each connection has socket buffers of 128 KiB in each direction (initial). The kernel uses up to two times this value and counts it for the memory limit of the container ([Section 10.2.5](10-operations.md)). Without a value, a buffer grows to about 6 MiB while a large row waits. (Design decision, ADR-040.)
 - At start, a process retries the first connection for 45 seconds. After that, the process exits, and Kubernetes restarts it (ported from `prototype:internal/app/app.go:L238-L255`).
 - Each process has one connection outside the pool for `LISTEN`. It opens this connection again after an error and after 30 minutes. After each new `LISTEN`, the process polls one time, because it can miss a notification during the gap. (Design decision. The prototype has no `LISTEN`, Section 3.3.13.)
+- The driver keeps the last parameters and the last rows of a connection in memory, also while the connection is idle. A value can have more than 25 MiB. Thus, the pool counts the bytes of the protocol messages above 8 KiB that a connection carried in its life, in both directions. Above 1 MiB together (initial), the pool closes the connection when it comes back. An idle connection then keeps at most about 2 MiB. A connection that a process holds, for `LISTEN` or for an advisory lock, stays open. (Design decision, ADR-040.)
 - One Plumbline instance uses one database. Two instances on one database claim the jobs of each other (`prototype:docs/components/queue-and-persistence.md`, "Operational constraints").
 
 ### 3.1.2 Database options that Plumbline does not use by default
@@ -78,7 +80,7 @@ type PasswordProvider interface {
 }
 ```
 
-Sources: ADR-003, ADR-016, OD-1, OD-4, Q1; P2 §3.1; P1 §3.1; P3 §3.1; r1 EE-091 to EE-093; Renovate spec Section 6.4, Section 7.7; renovate-ce-ee/docs/configuration-options.md:L501-L514; prototype:internal/config/config.go:L99-L102; prototype:internal/store/store.go:L84-L110; prototype:internal/app/app.go:L230-L270; h3xinfra:playbooks/10-keycloak/README.md:L54-L57; docs/runbook-network-policy-rollout.md:L66; r2 §9.
+Sources: ADR-003, ADR-016, ADR-040, OD-1, OD-4, Q1; P2 §3.1; P1 §3.1; P3 §3.1; r1 EE-091 to EE-093; Renovate spec Section 6.4, Section 7.7; renovate-ce-ee/docs/configuration-options.md:L501-L514; prototype:internal/config/config.go:L99-L102; prototype:internal/store/store.go:L84-L110; prototype:internal/app/app.go:L230-L270; h3xinfra:playbooks/10-keycloak/README.md:L54-L57; docs/runbook-network-policy-rollout.md:L66; r2 §9.
 
 ## 3.2 PostgreSQL schema
 
@@ -135,7 +137,7 @@ Writers and readers: C = `plumbline_controller`, A = `plumbline_api`, W = `plumb
 | `pool_state` | Current checksum, image and image state of each pool (migration 0002, Section 3.2.14) | C | C, A | `Pools` of the extension API | Row deleted when the pool leaves the configuration | Yes |
 | `job_log_chunk` | stdout of jobs, zstd chunks | C; A (`raw_pending`) | A | Feeds the log API | 2 days or log TTL | Excluded |
 | `job_artifact` | Metadata of debug logs and reports | A; C (delete of deleted rows) | A | `JobReport.logLocation`, `LogsNotFound` | Data: log TTL. Row: history TTL. | Yes |
-| `job_artifact_part` | Data of `postgres` artifacts, 1 MiB parts | A | A | Feeds the log API | Log TTL | Excluded |
+| `job_artifact_part` | Data of `postgres` artifacts, 256 KiB parts | A | A | Feeds the log API | Log TTL | Excluded |
 | `repo_cache` | depot-state: repository cache files, two generations | A; C (delete) | A | None | Two generations; 30 days after removal | Excluded |
 | `repo_report` | Last report data of each repository | A | A | `RenovateDashboard`, `LibYearsWithContext`, `PostRunRepositoryInfo` | With the repository | Yes |
 | `org_aggregate` | Totals of each organization | A (ingest); C (finalize, `rollup-repair`) | A | `OrgReport`, `RenovateRepositoryStatuses` | With the organization | Yes |
@@ -711,7 +713,7 @@ CREATE TABLE job_artifact_part (
 
 - `job_log_chunk.seq` counts across the attempts of a job: the first chunk of a retry has the next value after the last chunk of the job ([Section 5.11](05-execution.md)). The `UNIQUE` constraint stays true, and the live log `id` names one line of the job ([Section 7.4](07-api-reporting-events.md)). (Design decision, ADR-038.)
 - A report always goes to the `postgres` store. Only the debug log follows the log store setting (Section 3.5.2).
-- The 1 MiB part size comes from P2 §3.2. It lets `plumbline-api` stream an upload into the database without a full copy in memory.
+- A part has 256 KiB (initial); the last part of an artifact can be smaller. The parts let `plumbline-api` stream an upload into the database, and a log out of it, without a full copy in memory. The limit of 1 MiB in the `CHECK` comes from P2 §3.2. The database client reads a row into a buffer of up to two times the size of the row, and the connection keeps this buffer. Thus with parts of 1 MiB a log download holds up to 7 MiB, and with 256 KiB at most 4 MiB (Section 3.5.5). (Design decision, ADR-040.)
 
 ### 3.2.10 DDL: depot-state
 
@@ -1521,28 +1523,51 @@ SELECT pg_notify('plumbline_inbox', '');
 
 A command tag `INSERT 0 0` means a duplicate delivery. The webhook answers `202` in both cases ([Section 4.5](04-discovery-scheduling.md)).
 
-The inbox worker of `plumbline-api` maps one delivery in one transaction. The row lock holds the row until the commit:
+The role sends the `INSERT` through the protocol level of the driver, with the values in the binary format. The usual call of the driver keeps the last parameters of a statement in the idle connection: a body of up to 25 MiB for each connection of the pool. The protocol level keeps nothing. (Design decision, ADR-040.)
+
+The inbox worker of `plumbline-api` maps one delivery at a time. It claims the row, counts the attempt in a transaction of its own, and maps the row in a second transaction. All statements use one connection. The parameters of each statement start at `$1`:
 
 ```sql
-SELECT delivery_id, event, body, received_at
-  FROM plumbline.webhook_inbox
- WHERE processed_at IS NULL AND attempts < $1
- ORDER BY received_at
- LIMIT 1
-   FOR UPDATE SKIP LOCKED;
+-- The claim: the oldest open row that no other worker has.
+SELECT delivery_id, event, received_at
+  FROM (SELECT delivery_id, event, received_at
+          FROM plumbline.webhook_inbox
+         WHERE processed_at IS NULL
+         ORDER BY received_at
+         LIMIT 16) oldest
+ WHERE pg_try_advisory_lock(1886153058, hashtext(delivery_id))
+ LIMIT 1;
+-- The attempt. $2 is the maximum (initial 3), $3 is the error of a row that has no attempt left.
+UPDATE plumbline.webhook_inbox
+   SET attempts     = LEAST(attempts + 1, $2),
+       error        = CASE WHEN attempts < $2 THEN error ELSE $3 END,
+       result       = CASE WHEN attempts < $2 THEN NULL ELSE 'failed' END,
+       processed_at = CASE WHEN attempts < $2 THEN NULL ELSE now() END
+ WHERE delivery_id = $1 AND processed_at IS NULL
+RETURNING result IS NOT NULL;
+-- The map.
+BEGIN;
+SELECT body FROM plumbline.webhook_inbox
+ WHERE delivery_id = $1 AND processed_at IS NULL
+   FOR UPDATE;
 -- Parse the body. Map the event (Section 4.5). Run the enqueue of Section 3.3.2 for each job.
 UPDATE plumbline.webhook_inbox
-   SET processed_at = now(), action = $6, result = $2, jobs_enqueued = $3, error = $7
- WHERE delivery_id = $4;
+   SET processed_at = now(), action = $5, result = $2, jobs_enqueued = $3, error = $4,
+       attempts = attempts - 1
+ WHERE delivery_id = $1;
 UPDATE plumbline.platform
-   SET last_valid_webhook_at = GREATEST(coalesce(last_valid_webhook_at, '-infinity'), $5)
+   SET last_valid_webhook_at = GREATEST(coalesce(last_valid_webhook_at, '-infinity'), $1)
  WHERE id = 1;
 COMMIT;
+SELECT pg_advisory_unlock_all();
 ```
 
-- `$6` is the top-level field `action` of the body, or `NULL` if the event has none. `$7` is `NULL` for a mapped event.
+- The advisory lock belongs to the session. It holds the row from the claim to the end of the map, also between the two transactions, and it ends when the process ends. Thus, another replica never takes a row in its last attempt for a row that has no attempt left. The first key is the ASCII text `plib`. The second key is a hash of the delivery ID. 16 rows are more than there are replicas. (Design decision, ADR-040.)
+- The count of an attempt commits before the worker reads the body. Thus, a row that stops the process does not come back after each start for ever. After its last attempt it gets `result = 'failed'` and the error `the worker stopped in the middle of the last attempt`, and the worker takes the next row. (Design decision, ADR-040.)
+- `attempts` counts only the attempts that gave no result. A row with a result gives its attempt back. A stop of the worker is no attempt: the worker gives the attempt back in a new transaction ([Section 4.5.2](04-discovery-scheduling.md)).
+- `action` is the top-level field `action` of the body, cut at 256 bytes, or `NULL` if the event has none. `error` is `NULL` for a mapped event.
 - A body that is not JSON, or that has no object at the top, is not a failure of the mapper. The worker sets `result = 'ignored'`, `error = 'invalid-json'` and `jobs_enqueued = 0`, and it does not try the row again (ADR-029).
-- If the mapper fails, the worker rolls back. Then it adds 1 to `attempts` and stores the error in a new transaction. After 3 attempts (initial `$1`), it sets `result = 'failed'` and `processed_at = now()`.
+- If the mapper fails, the worker rolls back. Then it stores the error in a new transaction. After the last attempt, this transaction also sets `result = 'failed'` and `processed_at = now()`.
 
 ### 3.3.12 Go interfaces
 
@@ -1695,7 +1720,7 @@ COMMIT;
 - A `claimed` row has no values yet in the columns that the step "Secret and Pod created" writes (Section 3.3.6). Thus, the statement resets only the columns of the claim.
 - If a follow-up entry exists, the `UPDATE` changes no row, or it fails with a unique violation of `job_one_pending`. The controller then rolls back and runs case B of Section 3.3.8 with the outcome `infra-failure`. The follow-up entry takes over, and its `attempts` value is 0. This is the only release that writes a history row. (Design decision.)
 
-Sources: ADR-004, ADR-008, ADR-013, ADR-015, ADR-021, ADR-022, ADR-026, ADR-029, ADR-037, OD-1; ADR-039; P2 §3.3, §4.6, §4.8, §4.9; P1 §4.3, §4.5; P3 §4.4; r1 EE-044 to EE-049, EE-055, U-14, U-15, U-17, U-23, U-24; J §3.4; prototype:internal/store/store.go:L1-L360; prototype:internal/pgqueue/pgqueue.go:L1-L331; prototype:internal/store/store_test.go:L61-L404; prototype:docs/components/queue-and-persistence.md; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-notify.html (accessed 2026-11-28).
+Sources: ADR-004, ADR-008, ADR-013, ADR-015, ADR-021, ADR-022, ADR-026, ADR-029, ADR-037, OD-1; ADR-039, ADR-040; P2 §3.3, §4.6, §4.8, §4.9; P1 §4.3, §4.5; P3 §4.4; r1 EE-044 to EE-049, EE-055, U-14, U-15, U-17, U-23, U-24; J §3.4; prototype:internal/store/store.go:L1-L360; prototype:internal/pgqueue/pgqueue.go:L1-L331; prototype:internal/store/store_test.go:L61-L404; prototype:docs/components/queue-and-persistence.md; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-notify.html (accessed 2026-11-28).
 
 ## 3.4 Leader lease and fire records SQL
 
@@ -1861,7 +1886,7 @@ The setting `logStore.type` (environment `PLUMBLINE_LOG_STORE`) selects the stor
 
 | Type | Settings | Writer rule | EE row |
 | --- | --- | --- | --- |
-| `postgres` (default) | None | zstd stream in parts of 1 MiB in `job_artifact_part` | Not in EE. Default because the cluster has no S3 store (ADR-003). |
+| `postgres` (default) | None | zstd stream in parts of 256 KiB (initial) in `job_artifact_part` | Not in EE. Default because the cluster has no S3 store (ADR-003). |
 | `s3` | `PLUMBLINE_LOG_HISTORY_S3` = `s3://<bucket>/<prefix>` (EE format); `PLUMBLINE_S3_FORCE_PATH_STYLE` (default `false`); `AWS_REGION`, `AWS_ENDPOINT_URL_S3`; the key files `PLUMBLINE_S3_ACCESS_KEY_ID_FILE` and `PLUMBLINE_S3_SECRET_ACCESS_KEY_FILE`, only in `plumbline-api` | Plain text object at the key of Section 3.5.3. The bucket must exist. | EE-099: covered (M3) |
 | `filesystem` | `PLUMBLINE_LOG_HISTORY_DIR` (default `/var/lib/plumbline/logs`) | Plain text file at the key of Section 3.5.3, under the directory | EE-098: partial |
 
@@ -1920,6 +1945,8 @@ Rules for each store:
 | `s3` | One `PutObject` for each log, with `Content-Length` and `Content-Type: text/plain; charset=utf-8`, without a multipart upload. The store reads the upload body two times: pass 1 computes the length, the cut at the cap and the SHA-256, and pass 2 sends the object. The spool of the job API gives the second pass. (Design decision, ADR-037.) The object becomes visible only after a complete upload. If the final database transaction fails, the object stays, and the cleanup of `writing` rows deletes it (Section 3.6.3). |
 | `filesystem` | Write to `<key>.tmp-<random>`. Call `fsync`. Then rename the file to the key. Directories get mode `0750`, files `0640`. |
 
+Each zstd stream that `plumbline-api` stores has a window of 1 MiB (initial): a debug log, a report and a repository cache (Section 3.2.10). The encoder, and later each reader, holds one window until the transfer ends, and a client can make a transfer slow. (Design decision, ADR-040.)
+
 ### 3.5.5 Read rules and expired logs
 
 The log endpoints ([Section 7.3](07-api-reporting-events.md)) select the log of the last attempt in this order:
@@ -1932,6 +1959,12 @@ The log endpoints ([Section 7.3](07-api-reporting-events.md)) select the log of 
 | --- | --- |
 | `job_history.completed_at` is older than the log TTL, or the artifact has `state = 'deleted'` | `log expired` (U-27) |
 | The job exists, but no log arrived and no chunks exist | `log not found` |
+
+A download of a log holds at most 4 MiB (initial) in `plumbline-api`, for a log of each size and also when the client is slow (design decision, ADR-040):
+
+- The reader of the stores `postgres` and of the stdout chunks holds one part of at most 256 KiB (initial) and one zstd window. It reads each part with its own statement, so a slow client holds no database connection. It reads a larger chunk in more than one part.
+- The reader accepts a zstd window of up to 8 MiB (initial), the window of the default encoder. Such a download holds up to 10 MiB, but Plumbline stores no log with a window above 1 MiB. A stream with a window above 8 MiB is an error.
+- The `s3` client accepts at most 1 MiB (initial) of an object before the client of the download reads it (the HTTP/2 receive window of a stream).
 
 Job rows live 120 days and logs live 30 days by default (EE-102, EE-103). Thus, a job list can show jobs without a log. The message `log expired` tells the user why (U-27).
 
@@ -1955,7 +1988,7 @@ type Store interface {
 }
 ```
 
-Sources: ADR-003, ADR-016, ADR-020, ADR-023, ADR-037; P2 §5.12; P1 §3.1; P3 §3.2; r1 EE-097 to EE-100, U-26, U-27; r3 §5.12, T10; Renovate spec Section 5.10, Section 6.14, Section 7.7; renovate-ce-ee/docs/configuration-options.md:L356-L395; OA (openapi-enterprise.yaml:L2846-L2885); renovate/lib/logger/index.ts:L22-L25; renovate/lib/logger/bunyan.ts:L56-L61.
+Sources: ADR-003, ADR-016, ADR-020, ADR-023, ADR-037, ADR-040; P2 §5.12; P1 §3.1; P3 §3.2; r1 EE-097 to EE-100, U-26, U-27; r3 §5.12, T10; Renovate spec Section 5.10, Section 6.14, Section 7.7; renovate-ce-ee/docs/configuration-options.md:L356-L395; OA (openapi-enterprise.yaml:L2846-L2885); renovate/lib/logger/index.ts:L22-L25; renovate/lib/logger/bunyan.ts:L56-L61.
 
 ## 3.6 Retention and cleanup
 

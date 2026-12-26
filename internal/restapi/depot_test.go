@@ -145,7 +145,7 @@ func TestParsePurge(t *testing.T) {
 		{`[1]`, false, "", nil},
 		// Spec 6.6 "Admin API and deletion": "exactly one of the keys url
 		// and host ... both keys or no key gives 400 invalid-body". A key
-		// whose value is null is a key (finding m2r1-admin-G3-R1-02).
+		// whose value is null is a key.
 		{`{"url": null, "host": "nodejs.org"}`, false, "", nil},
 		{`{"host": "nodejs.org", "url": null}`, false, "", nil},
 		{`{"url": "https://nodejs.org/x", "host": null}`, false, "", nil},
@@ -370,7 +370,7 @@ func purgeURLOfBody(t *testing.T, n int, escaped bool) string {
 // and that a retry can work. Each depot-http replica refuses a purge body
 // above depotwire.MaxPurgeBody (Spec 6.6), so the API refuses a url whose
 // forwarded body is larger with 400 invalid-body before any replica call,
-// and measures the encoded body, not the url (finding m2r3-admin-M2R3-DA-01).
+// and measures the encoded body, not the url.
 func TestDepotPurgeBodyLimit(t *testing.T) {
 	f := &fakeDepot{purge: []depotwire.ReplicaResult{
 		{Replica: "depot-http-0", Deleted: i64(0)}, {Replica: "depot-http-1", Deleted: i64(0)},

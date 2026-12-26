@@ -221,11 +221,11 @@ func TestCatalogueMatchesSpec(t *testing.T) {
 	for _, r := range rows {
 		names[r.name] = true
 	}
-	// Spec 10.4: 104 metric names; plumbline_events_dropped_total,
+	// Spec 10.4: 105 metric names; plumbline_events_dropped_total,
 	// plumbline_tasks_total, plumbline_task_duration_seconds and the two
 	// retention metrics (D-14) are in two tables (Spec 10.4.4 and Spec 10.4.5).
-	if len(names) != 104 || len(rows) != 109 {
-		t.Fatalf("parsed %d names in %d rows, want 104 in 109", len(names), len(rows))
+	if len(names) != 105 || len(rows) != 110 {
+		t.Fatalf("parsed %d names in %d rows, want 105 in 110", len(names), len(rows))
 	}
 	for role, sections := range roleSections {
 		t.Run(role, func(t *testing.T) {
@@ -435,7 +435,7 @@ func TestZeroInitFromRoleStart(t *testing.T) {
 			// M5 Q-54: only the valid (stream, sink) pairs: typed x the
 			// typed sinks, raw x kafka with the raw stream on (Spec
 			// 10.4.7). Spec 10.5.2: the api counts typed poison drops, so
-			// typed x each configured sink exists with 0 too (m5s1).
+			// typed x each configured sink exists with 0 too.
 			{"plumbline_events_dropped_total", map[string]string{"stream": "raw", "sink": "kafka"}, 1, 0},
 			{"plumbline_events_dropped_total", map[string]string{"stream": "typed", "sink": "kafka"}, 1, 0},
 			{"plumbline_events_dropped_total", map[string]string{"stream": "typed", "sink": "webhook"}, 1, 0},

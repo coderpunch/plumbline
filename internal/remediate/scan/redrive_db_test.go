@@ -16,13 +16,12 @@ import (
 	"github.com/coderpunch/plumbline/internal/remediate/osvtest"
 )
 
-// The tests of the re-drive (Spec 4.11.3 step 8, ADR-039; review finding
-// remediate-reason-merge): the upsert of Spec 3.3.2 keeps the reason of a
-// pending entry with a higher priority, so a remediate enqueue that merges
-// into a pending pr-update (90), onboarding-update (100),
-// dependency-dashboard (110), rebase-request (120), api-request or web-ui
-// (130) entry gives a job without the remediate overlay (Spec 5.4.2 layer
-// 5), and its ingest keeps vulnerable_at (Spec 7.6).
+// The tests of the re-drive (Spec 4.11.3 step 8, ADR-039): the upsert of Spec
+// 3.3.2 keeps the reason of a pending entry with a higher priority, so a
+// remediate enqueue that merges into a pending pr-update (90),
+// onboarding-update (100), dependency-dashboard (110), rebase-request (120),
+// api-request or web-ui (130) entry gives a job without the remediate overlay
+// (Spec 5.4.2 layer 5), and its ingest keeps vulnerable_at (Spec 7.6).
 
 // entry is the pending job row of a repository.
 type entry struct {
@@ -137,8 +136,8 @@ func (v *env) marked(t *testing.T, repo string) bool {
 	return v.e.Int(`SELECT count(*) FROM plumbline.repo WHERE id = $1 AND vulnerable_at IS NOT NULL`, v.repos[repo]) == 1
 }
 
-// TestScanRedriveMergedBefore is the review finding remediate-reason-merge
-// with Spec 3.3.2 and Spec 4.11.3 step 8: a pending pr-update entry (90) of
+// TestScanRedriveMergedBefore is Spec 3.3.2 with Spec 4.11.3 step 8 for a
+// merge before the scan: a pending pr-update entry (90) of
 // the repository absorbs the remediate enqueue of the match, because the
 // higher priority keeps its reason; the claim then takes a job with the
 // reason pr-update, which gets no remediate overlay (Spec 5.4.2 layer 5)
@@ -217,8 +216,8 @@ func TestScanRedriveMergedBefore(t *testing.T) {
 	}
 }
 
-// TestScanRedriveMergedAfter is the review finding remediate-reason-merge
-// for a merge after the scan: the remediate entry of the match waits when a
+// TestScanRedriveMergedAfter is Spec 3.3.2 with Spec 4.11.3 step 8 for a
+// merge after the scan: the remediate entry of the match waits when a
 // pr-update entry (90) arrives, and the merge gives it the reason pr-update
 // (Spec 3.3.2). While that entry is pending, the re-drive enqueue of the
 // next run merges into it as well (one pending entry for each repository,
@@ -464,7 +463,7 @@ func TestScanRedriveRecheck(t *testing.T) {
 // TestScanFirstScanRedrive is Spec 10.4.7 (the value first-scan of
 // plumbline_remediate_scans_total: each ecosystem of the run was a first
 // scan, so step 6 enqueued nothing) with Spec 4.11.3 step 8, which runs in
-// each run (review finding remediate-first-scan-redrive): the index uses
+// each run: the index uses
 // only Go, which has no remediate_ecosystem row, and acme/web keeps the
 // mark of an earlier npm match that no remediate job covers. The run counts
 // first-scan, fetches no export, and the re-drive inserts one remediate

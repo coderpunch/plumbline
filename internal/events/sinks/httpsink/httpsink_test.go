@@ -89,7 +89,7 @@ func newSink(t *testing.T, srv *httptest.Server, mod func(*Options)) *Sink {
 // receiverSignature is the check of a receiver that follows Spec 7.9 "HTTP
 // sink": sha256=<hex of HMAC-SHA256(key, timestamp + "." + body)>. It is
 // written here without Sign, so that a change of the format in Sign fails
-// the tests (M5 review httpsink-signature-test).
+// the tests.
 func receiverSignature(key, timestamp string, body []byte) string {
 	m := hmac.New(sha256.New, []byte(key))
 	m.Write([]byte(timestamp + "." + string(body)))
@@ -229,7 +229,7 @@ func TestCodes(t *testing.T) {
 		{[]int{302}, "3xx", 1},
 		{[]int{307}, "3xx", 1},
 		// An answer with a status outside 200 to 599 is the code network
-		// (M5 Q-55; M5 review m5s4 http-sink-code-other).
+		// (M5 Q-55).
 		{[]int{600}, "network", 1},
 		{[]int{999}, "network", 1},
 	}
@@ -249,7 +249,7 @@ func TestCodes(t *testing.T) {
 	}
 }
 
-// Spec 10.4.7 (M5 Q-55; M5 review m5s4 http-sink-code-other): the code of
+// Spec 10.4.7 (M5 Q-55): the code of
 // each status that is not 2xx is in the set of the http sink; a status
 // outside 200 to 599 (an answer that is not HTTP as the sink expects it) is
 // the code network, as an answer whose status Go cannot read.
@@ -274,7 +274,7 @@ func TestStatusCodeSet(t *testing.T) {
 	}
 }
 
-// Spec 10.4.7 (M5 Q-55; M5 review m5s4 http-sink-code-other): a batch that
+// Spec 10.4.7 (M5 Q-55): a batch that
 // the sink cannot encode (data that is not JSON; event_outbox.data is
 // jsonb, so only a caller can give one) fails with the code network of the
 // set, and no request goes out.
@@ -325,8 +325,7 @@ func TestTimeoutAndNetwork(t *testing.T) {
 // the retry rule fit" (3 attempts; a Retry-After of up to 60 s replaces the
 // wait; events.http.timeout applies to each attempt). The value is exact:
 // the rule is never cut by the deadline of the publisher, also with a long
-// events.http.timeout, and the deadline is not longer than the spec states
-// (M5 review m5s3 httpsink-bound-test).
+// events.http.timeout, and the deadline is not longer than the spec states.
 func TestPublishBound(t *testing.T) {
 	for _, c := range []struct {
 		timeout time.Duration // events.http.timeout; 0 gives the initial 10 s

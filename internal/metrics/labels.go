@@ -17,6 +17,7 @@ var Roles = []string{"webhook", "api", "controller", "depot-http"}
 var (
 	dbErrorKinds   = []string{"connect", "query", "serialization"} // Spec 10.4.2
 	enqueueResults = []string{"inserted", "updated", "unchanged"}  // Spec 10.4.2, EE-045
+	refusedReasons = []string{RefusedTotal, RefusedAddress}        // Spec 10.4.2, Spec 7.1
 
 	// Spec 10.4.3.
 	webhookResults = []string{"accepted", "duplicate", "bad-signature", "too-large", "bad-request", "unavailable"}
@@ -52,6 +53,14 @@ var (
 
 	// Spec 10.4.6.
 	purgeScopes = []string{"url", "host"}
+)
+
+// The values of the label reason of plumbline_http_connections_refused_total
+// (Spec 10.4.2): the limit of the listener or the limit of one client address
+// (Spec 7.1 "Connection limits").
+const (
+	RefusedTotal   = "total"
+	RefusedAddress = "address"
 )
 
 // The values of the labels stream and sink of the event metrics (Spec

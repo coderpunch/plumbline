@@ -57,10 +57,10 @@ type payload struct {
 	} `json:"repository"`
 
 	// push
-	Ref     string       `json:"ref"`
-	After   string       `json:"after"`
-	Deleted bool         `json:"deleted"`
-	Commits []commitJSON `json:"commits"`
+	Ref     string          `json:"ref"`
+	After   string          `json:"after"`
+	Deleted bool            `json:"deleted"`
+	Commits json.RawMessage `json:"commits"` // see pushCommits
 
 	// pull_request
 	PullRequest *struct {
@@ -106,25 +106,8 @@ type payload struct {
 	} `json:"check_suite"`
 
 	// status
-	State    string `json:"state"`
-	Branches []struct {
-		Name string `json:"name"`
-	} `json:"branches"`
-}
-
-// commitJSON keeps the presence of the file lists: a nil pointer is an
-// absent or null list (Spec 4.5.3 Commit.HasFileLists).
-type commitJSON struct {
-	Added    *[]string `json:"added"`
-	Modified *[]string `json:"modified"`
-	Removed  *[]string `json:"removed"`
-}
-
-func deref(p *[]string) []string {
-	if p == nil {
-		return nil
-	}
-	return *p
+	State    string          `json:"state"`
+	Branches json.RawMessage `json:"branches"` // see branchNames
 }
 
 func actor(a *accountJSON) platform.Actor {
@@ -153,16 +136,17 @@ func str(p *string) string {
 	return *p
 }
 
-// Parse decodes the fields of one delivery that Map reads (Spec 4.5.2
-// step 1, Spec 4.5.3). A body that is not a JSON object gives ErrInvalidJSON.
+// Parse reads the fields of one delivery that Map reads (Spec 4.5.2 step 1,
+// Spec 4.5.3). A body that is not a JSON object gives ErrInvalidJSON. The
+// event has no part of body, so the caller can use its memory again.
 func (Mapper) Parse(d platform.Delivery, body []byte) (platform.Event, error) {
 	trimmed := bytes.TrimLeft(body, " \t\r\n")
 	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(body) {
 		return platform.Event{}, ErrInvalidJSON
 	}
-	var p payload
-	if err := json.Unmarshal(body, &p); err != nil {
-		return platform.Event{}, fmt.Errorf("github: decoding the %s payload: %w", d.Event, err)
+	p, err := readPayload(trimmed)
+	if err != nil {
+		return platform.Event{}, fmt.Errorf("github: reading the %.64s payload: %w", d.Event, err)
 	}
 	e := platform.Event{
 		Name:       d.Event,
@@ -190,16 +174,8 @@ func (Mapper) Parse(d platform.Delivery, body []byte) (platform.Event, error) {
 	}
 	switch d.Event {
 	case EventPush:
-		push := &platform.PushEvent{Ref: p.Ref, After: p.After, Deleted: p.Deleted}
-		for _, c := range p.Commits {
-			push.Commits = append(push.Commits, platform.Commit{
-				Added:        deref(c.Added),
-				Modified:     deref(c.Modified),
-				Removed:      deref(c.Removed),
-				HasFileLists: c.Added != nil || c.Modified != nil || c.Removed != nil,
-			})
-		}
-		e.Push = push
+		commits, ok := pushCommits(p.Commits)
+		e.Push = &platform.PushEvent{Ref: p.Ref, After: p.After, Deleted: p.Deleted, Commits: commits, FilesDropped: !ok}
 	case EventPullRequest:
 		if p.PullRequest != nil {
 			pr := &platform.PullRequestEvent{
@@ -252,11 +228,11 @@ func (Mapper) Parse(d platform.Delivery, body []byte) (platform.Event, error) {
 			e.CheckSuite = &platform.CheckSuiteEvent{HeadBranch: p.CheckSuite.HeadBranch, Conclusion: p.CheckSuite.Conclusion}
 		}
 	case EventStatus:
-		st := &platform.StatusEvent{State: p.State}
-		for _, b := range p.Branches {
-			st.Branches = append(st.Branches, b.Name)
+		branches, err := branchNames(p.Branches)
+		if err != nil {
+			return platform.Event{}, fmt.Errorf("github: reading the status payload: %w", err)
 		}
-		e.Status = st
+		e.Status = &platform.StatusEvent{State: p.State, Branches: branches}
 	case EventRepository:
 		e.RepoChange = &platform.RepoChangeEvent{DefaultBranchChanged: p.Changes != nil && p.Changes.DefaultBranch != nil}
 	}

@@ -90,8 +90,9 @@ const (
 	KindReport   = "report"
 )
 
-// PartSize is the size of one job_artifact_part row: 1 MiB (Spec 3.2.9, P2 §3.2).
-const PartSize = 1 << 20
+// PartSize is the size of one job_artifact_part row, and of one read of a
+// larger stored value (Spec 3.2.9, Spec 3.5.5).
+const PartSize = 256 << 10
 
 // DefaultFilesystemDir is the default of PLUMBLINE_LOG_HISTORY_DIR (Spec 3.5.2).
 const DefaultFilesystemDir = "/var/lib/plumbline/logs"

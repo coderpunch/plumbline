@@ -18,8 +18,7 @@ import (
 // rules", Trust): without a ca value the roots are nil (the system roots); a
 // ca file that changes gives a new pool with the new CA, without a restart;
 // a file that no longer loads keeps the last good pool and logs the error
-// once, with the file name (Spec 11.8.2). M5 review m5s3
-// kafka-tls-roots-reload.
+// once, with the file name (Spec 11.8.2).
 func TestClientRoots(t *testing.T) {
 	for _, c := range []*config.ClientHTTPSConfig{nil, {}} {
 		roots, err := ClientRoots(c, nil)

@@ -83,11 +83,10 @@ func putLog(r *running, token string) (*io.PipeWriter, <-chan upload) {
 // accepting new connections for the drain delay ... Then the listeners
 // drain the open requests until server.shutdownGrace after SIGTERM ... At
 // the start of the drain, plumbline-api ends each open live log stream"),
-// with an event sink whose Close blocks (M5 review m5s4
-// api-drain-sink-close; m5-decisions.md "Drain": the role takes the
-// deadline of the drain one time, at the stop; the drain of the listeners
-// does not wait for the close of the sinks; the pool still closes last).
-// With server.shutdownGrace 4s, so a drain delay of 1s:
+// with an event sink whose Close blocks: the role takes the deadline of the
+// drain one time, at the stop; the drain of the listeners does not wait for
+// the close of the sinks; the pool still closes last. With
+// server.shutdownGrace 4s, so a drain delay of 1s:
 //   - readiness is off at once, and a new connection is still served;
 //   - the live log stream ends at the drain delay after the stop;
 //   - an open log upload still completes in the drain;

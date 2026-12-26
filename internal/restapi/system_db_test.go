@@ -248,7 +248,7 @@ func TestEnqueueRepoJob(t *testing.T) {
 		{"not JSON", `{"repository":`, 400, "invalid-body", ""},
 		{"wrong type", `{"repository":"coderpunch/h3xinfra","checkedBranches":"main"}`, 400, "invalid-body", ""},
 		// Spec 7.2 "a field fails the schema": OA AddJobRequest gives
-		// checkedBranches type array without null (M3 review M3R2-API-01).
+		// checkedBranches type array without null.
 		{"branches null", `{"repository":"coderpunch/h3xinfra","checkedBranches":null}`, 400, "invalid-body", MessageBranchesNotArray},
 		// Spec 7.2 "Extension fields": AddJobRequest has additionalProperties
 		// false, and JSON Schema keys are case-sensitive.
@@ -296,7 +296,7 @@ func TestEnqueueRepoJob(t *testing.T) {
 	// job.enqueue row of a bad checkedBranches list carries repo:<org>/<repo>
 	// (the stored full_name, else the spelling of the request if a repo row
 	// can have it, else NULL). Spec 7.3.2: the 400 comes before the 404 of
-	// an unknown repository (M3 review finding SW-02).
+	// an unknown repository.
 	branchFailed := 0
 	for mode, h := range e.handlers() {
 		for _, tc := range []struct{ repo, target string }{
@@ -444,7 +444,7 @@ func TestEnqueueRepoJobPublic(t *testing.T) {
 		wantError(t, do(h, "POST", path, `null`, authBearer), 400, "invalid-body")
 		wantError(t, do(h, "POST", path, `[]`, authBearer), 400, "invalid-body")
 		// Spec 7.2: OA EnqueueJobOptions gives checkedBranches type array
-		// without null (M3 review M3R2-API-01).
+		// without null.
 		if b := wantError(t, do(h, "POST", path, `{"checkedBranches":null}`, authBearer), 400, "invalid-body"); b.Message != MessageBranchesNotArray {
 			t.Fatalf("%s: null checkedBranches: message %q", mode, b.Message)
 		}

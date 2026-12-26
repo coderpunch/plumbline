@@ -20,7 +20,7 @@ const RawMinLevel = 30
 // end. A line that has the top-level member org more than one time keeps
 // the first one; each further one is removed with the comma before it, so
 // the line grows by one organization name at most (Spec 7.9 "Streams",
-// Spec 10.2.3; M5 review m5s4 raw-batch-oom). All other bytes of the line
+// Spec 10.2.3). All other bytes of the line
 // stay as they are.
 func PrepareRawLine(line []byte, org string) (out []byte, ok bool) {
 	line = bytes.TrimRight(line, "\r\n")
@@ -124,7 +124,7 @@ func numberAtLeast(n json.Number, min int64) bool {
 
 // MaxRawKey is the longest record key of a raw line in bytes (Spec 7.9 "Raw
 // key", initial 4096). The code of a job writes the line, so it chooses the
-// length of the value (M5 review m5s4 raw-batch-oom).
+// length of the value.
 const MaxRawKey = 4096
 
 // RawKey returns the record key of a raw line (Spec 7.9 "Streams", "Raw

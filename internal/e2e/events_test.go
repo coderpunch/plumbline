@@ -157,10 +157,10 @@ func eventsFleet(t *testing.T, sinks string, o fleetOptions) (*fleet, *eventRece
 // days (not one of 6 days), and does not count it, because the
 // configuration has no raw stream (Spec 3.6.2, M5 Q-40, C-16). The cleanup
 // of the configuration changes at a take changes only the items that
-// existed when the replica started (Spec 7.9 "Configuration changes", M5
-// review m5s3 events-cleanup-rollout): the take of the survivor leaves the
-// raw chunks with raw_pending of the test, which came after its start, and
-// a replica that starts after them drops them at its take with
+// existed when the replica started (Spec 7.9 "Configuration changes"): the
+// take of the survivor leaves the raw chunks with raw_pending of the test,
+// which came after its start, and a replica that starts after them drops
+// them at its take with
 // {stream="raw",sink="kafka"}. The 7-day skip of the publisher with the
 // raw stream on is in IT-21 (TestIT21SinksFleet).
 func TestIT20EventOutboxAndPublisher(t *testing.T) {

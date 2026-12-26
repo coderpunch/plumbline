@@ -65,7 +65,7 @@ jobs:
     # GitHub-hosted runner ubuntu-24.04. No job uses a moving runner label.
     # Each job of this file has the same rule (TestRunnerRule).
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
@@ -167,8 +167,10 @@ jobs:
         run: go vet -tags cluster ./test/cluster/
       # The tag integration selects the level pg; this job has the
       # PostgreSQL service, so it runs the go and the pg tests (Section 13.1.5).
+      # The default limit of go test is 10 min for each package. With the race
+      # detector, internal/ingest took 7.6 min on this runner in M4.
       - name: go test -race (levels go and pg)
-        run: go test -race -count=1 -tags integration ./...
+        run: go test -race -count=1 -timeout 20m -tags integration ./...
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 

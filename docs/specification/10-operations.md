@@ -92,6 +92,7 @@ Failover targets (no measurement exists; [Section 13](13-testing-milestones.md) 
 | The Mend Merge Confidence API fails (only when the owner enables it) | The CLI aborts a run on a timeout, a `403` or a `5xx` (Renovate spec Section 5.12). | The `depot-http` proxy passes the status through (OD-4, ADR-024). | The owner turns Merge Confidence off, or waits for Mend. | `PlumblineMergeConfidenceErrors` |
 | An event sink is down or refuses the events | Events wait in `event_outbox` and in the raw stream. | Jobs never wait for a sink (EE-195 fix). The publisher retries each sink with a backoff, mostly in `id` order ([Section 7.9](07-api-reporting-events.md)). After 7 days, the cleanup deletes the waiting events and counts them. | Automatic when the sink comes back. Section 10.10.11. | `PlumblineEventsBacklog`, `PlumblineEventsDropped` |
 | The OSV export cannot be read (`depot-http` error, an archive above the cap, schema below 3) | No `remediate` job for new advisories | The `remediate-scan` task fails and keeps the stored watermarks. The next run reads from them ([Section 4.11](04-discovery-scheduling.md)). | Section 10.10.23. | `PlumblineRemediateScanFailed` |
+| Clients open more connections than a listener allows | Other clients of that listener can get a closed connection without an HTTP answer. | The role keeps its memory bound and stays up. An address without an open connection still gets one ([Section 7.1](07-api-reporting-events.md), ADR-040). | Automatic when the clients close connections. Section 10.10.24. | `PlumblineConnectionsRefused` |
 | A bad Renovate CLI version | The jobs of a pool fail. | The canary pool gets each new version first (ADR-007). | Set the old digest again (Section 10.7.3). | `PlumblineJobFailureRatioHigh` |
 
 ### 10.1.3 Periodic tasks (U-19)
@@ -210,7 +211,8 @@ Effective concurrency for coderpunch: the 8 repositories are in one tenant, `cod
 | `plumbline-controller` replicas | 2 | One leader. A third replica adds no capacity in v1. |
 | Task workers in each API replica | 4 (initial) | Raise it if `plumbline_task_queue_size` grows. |
 | Memory of the decoded reports in each API replica | 2 times the memory limit of one report entry: 128 MiB (initial) | The ingest of the 4 task workers holds the decoded report entries in this budget. A higher `limits.uploads.reportMaxBytes` makes the budget larger. Each task worker also uses memory outside the budget ([Section 7.6](07-api-reporting-events.md), step 2). The largest part comes at the end of the ingest: about 44 MiB for the pull requests of the repository cache, less than 64 MiB for the conversion of the entry for the dashboard and the stored values, about 4 MiB for the kept facts of the debug log and less than 8 MiB for the index write of step 8, about 120 MiB in all. The earlier stages use less: at most 64 MiB for the decode of one debug log line and 16 MiB for its text (the buffer of the line does not grow above 16 MiB); during the decode of the repository cache, the stored copy and the envelope (each at most about `depot.state.maxBytes`, 32 MiB), then the envelope and at most about 48 MiB for its pull requests. (Design decision, ADR-037.) |
-| Memory limit of the `plumbline-api` container | 1536 MiB (initial) | The memory budgets and the memory outside them must stay below the soft memory limit of the Go runtime (90 %, about 1382 MiB). With the initial values, the sum is about 1276 MiB: the upload budget of 512 MiB ([Section 7.5](07-api-reporting-events.md)), the report budget of 128 MiB, 4 task workers with about 120 MiB each outside the budget, and 4 GraphQL requests with a memory budget of about 39 MiB each ([Section 7.7](07-api-reporting-events.md)). The rest, about 106 MiB, is for the Go runtime, the other requests and the database connections. A higher `limits.uploads.reportMaxBytes`, `depot.state.maxBytes` or `api.graphql.maxCost`, or more task workers, needs a higher limit: the operator sets the limit above the new sum. Not measured in the pilot. (Design decision, ADR-037, ADR-039.) |
+| Memory limit of the `plumbline-api` container | 2048 MiB (initial) | Above the sum of Section 10.2.5. The request stays at 256 MiB: the peak comes only with hostile input or with many clients at the same time. Not measured in the pilot. (Design decision, ADR-037, ADR-039, ADR-040.) |
+| Reports that one API replica ingests at the same time | 2 (initial, a release constant) | The other task workers stay free for the other tasks. A report that waits stays in the queue of the tasks ([Section 7.6](07-api-reporting-events.md)). (Design decision, ADR-040.) |
 | Disk of the OSV scan in each API replica | 512 MiB (`remediateArchiveMaxBytes`, a release constant) | The `remediate-scan` task spools one OSV export (`<ecosystem>/all.zip`) to a dedicated emptyDir `remediate-spool` with `sizeLimit` 512Mi, not to `/tmp`. The task checks the cap on `Content-Length` before the copy and again during the copy, and removes the file on each path. A larger export fails the task with a log line that names the ecosystem ([Section 4.11](04-discovery-scheduling.md)). The advisory lock of the scan lets one replica spool at a time. The npm export had 225,880,772 bytes on 2026-12-25. Thus the `ephemeral-storage` limit of the `plumbline-api` container is 1Gi (initial): the spool and `/tmp` (64Mi) with room for the logs. (Design decision, ADR-039.) |
 | Live log streams in each API replica | 50 (initial) | The streams of `/plumbline/v1` and of `/ui` together. A stream above the cap gets `503` with `too-many-streams` ([Section 7.4](07-api-reporting-events.md)). One reader for each job serves all streams of that job in the replica. (Design decision, ADR-038.) |
 | Soft memory limit of the Go runtime | 90 % of the memory limit of the container | Each Plumbline role process (`plumbline serve`) sets it at the start from the cgroup file `memory.max` (cgroup v2) or `memory.limit_in_bytes` (cgroup v1). The variable `GOMEMLIMIT` overrides it. Thus the garbage collector works before the kernel stops the container at its memory limit. (Design decision, ADR-037.) |
@@ -279,7 +281,66 @@ min by (nodename) (
 histogram_quantile(0.95, sum by (le, class) (rate(plumbline_job_peak_disk_bytes_bucket[7d])))
 ```
 
-Sources: ADR-038; ADR-004, ADR-006, ADR-009, ADR-025, ADR-027; ADR-039; Q16; r1 EE-013, EE-044, EE-090, EE-099; r2 §4, §9; r3 §2.1, §4.4, §5.5, §5.10, §5.14; P2 §3.3, §8.2, §8.4; context.md; Sections 5.2, 5.8, 6.7, 9.2, 12.6.3; h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L51; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/locals.tf:L66, L80-L100; private `origin/main` `ed707d8` `terraform/layers/22-monitoring/node-health-rules.yaml:L50-L70`; `renovate/lib/util/http/rate-limits.ts:L7-L24` (default concurrency 16); Kubernetes documentation of topology spread constraints, `nodeTaintsPolicy` (https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/, accessed 2026-11-28).
+### 10.2.5 Memory of the roles (ADR-040)
+
+The garbage collector frees only memory that no part of a role uses. Thus each part of a role that can hold more than about 3 MiB has a bound, and the sum of the bounds of a role stays at least 40 MiB below the soft memory limit of the Go runtime (90 % of the memory limit of its container, Section 10.2.3). The table gives the live memory of each part at its worst input, not at a normal load. The code of a job, a user with a slow client, a webhook or an upstream can choose this input. (Design decision, ADR-040.)
+
+| Role | Part | Bound | MiB |
+| --- | --- | --- | --- |
+| `plumbline-api` | Uploads and restores of the jobs | The upload budget. A reservation covers all copies of the body ([Section 7.5](07-api-reporting-events.md)). | 512 |
+| `plumbline-api` | Statistics of the jobs | One upload for each of 50 attempts, 0.36 MiB each (Section 7.5) | 18 |
+| `plumbline-api` | Decoded reports | The report budget ([Section 7.6](07-api-reporting-events.md), step 2) | 128 |
+| `plumbline-api` | Ingest outside the report budget | 100 MiB for each of 2 reports (Section 7.6) | 200 |
+| `plumbline-api` | Other tasks | 2 workers: at most 60 MiB for the OSV scan ([Section 4.11](04-discovery-scheduling.md)), one scan at a time, and 40 MiB for each other task | 100 |
+| `plumbline-api` | Webhook inbox | One worker with one stored body ([Section 4.5](04-discovery-scheduling.md)) | 50 |
+| `plumbline-api` | GraphQL | 4 operations with about 40 MiB each ([Section 7.7](07-api-reporting-events.md)) | 160 |
+| `plumbline-api` | Large REST answers | 4 places with 20 MiB each ([Section 7.1](07-api-reporting-events.md)) | 80 |
+| `plumbline-api` | Pages of the Web UI | 4 places with 30 MiB each ([Section 8.6](08-auth-rbac-ui.md)) | 120 |
+| `plumbline-api` | Downloads of job logs | 8 places with 4 MiB each, for the REST API and the Web UI together ([Section 7.4](07-api-reporting-events.md)) | 32 |
+| `plumbline-api` | Live log | 50 streams with 1.1 MiB each, and 4 reads of a chunk with 2.3 MiB each (Section 7.4) | 64 |
+| `plumbline-api` | Request bodies | 16 places on the ports 8080 and 8443 (Section 7.1) | 20 |
+| `plumbline-api` | Event publisher | One loop for the raw lines and one for the typed events ([Section 7.9](07-api-reporting-events.md)) | 49 |
+| `plumbline-api` | Database connections | 16 connections with 2 MiB each ([Section 3.1](03-data-model.md)) | 32 |
+| `plumbline-api` | Open connections | The connection limits of Section 7.1, each connection with a header of the largest size | 165 |
+| `plumbline-api` | Small parts | The cache and the lookups of the permissions, the encoder of the uploads, and the small routes | 27 |
+| `plumbline-api` | Process without load | Measured | 17 |
+| `plumbline-controller` | Log captures | The rows of all captures that wait for the database, 64 MiB together, and the buffers of 50 captures ([Section 5.11](05-execution.md)) | 90 |
+| `plumbline-controller` | Receive windows of the log streams | 50 jobs with 256 KiB each (Section 5.11) | 13 |
+| `plumbline-controller` | Tasks | One worker: an App Sync with the redelivery list ([Section 4.6](04-discovery-scheduling.md)), or the purge of a cache namespace ([Section 6.2](06-depot.md)) | 40 |
+| `plumbline-controller` | Image check | One image index at a time ([Section 5.3.2](05-execution.md)) | 16 |
+| `plumbline-controller` | Secrets of the jobs | One pass over the Secrets of 50 jobs, and 6 job starts | 58 |
+| `plumbline-controller` | Answers of the platform | 3 answers at a time with 12 MiB each | 36 |
+| `plumbline-controller` | Repositories of one schedule fire | The design ceiling of Section 10.2.3 | 20 |
+| `plumbline-controller` | Database connections | 8 connections with 2 MiB each (Section 3.1) | 16 |
+| `plumbline-controller` | Purge of the queue | The events of the jobs that one purge moves into the history ([Section 3.3.9](03-data-model.md)), at the design ceiling | 9 |
+| `plumbline-controller` | Small parts | The caches of the Kubernetes objects, the rate budgets and the probe of the depot | 12 |
+| `plumbline-controller` | Open connections | The connection limits of Section 7.1 | 10 |
+| `plumbline-controller` | Process without load | Measured | 15 |
+| `plumbline-webhook` | Bodies with all their copies | The body budget: 66 MiB, and one copy of a body for each of 4 database connections ([Section 4.5.1](04-discovery-scheduling.md)) | 119 |
+| `plumbline-webhook` | Open connections | The connection limits of Section 7.1 | 55 |
+| `plumbline-webhook` | Process without load | Measured | 12 |
+| `depot-http` | Receive windows of the upstream answers | 56 slots with 1.1 MiB each ([Section 6.6](06-depot.md)) | 62 |
+| `depot-http` | Headers of the upstream answers | 56 slots with a header of at most 16 KiB (Section 6.6) | 41 |
+| `depot-http` | Index of the cache and the marks | The index budget of 64 MiB (Section 6.6) | 65 |
+| `depot-http` | Copies from and to the disk | Section 6.6 | 24 |
+| `depot-http` | Merge Confidence proxy | The stored answers, and 4 calls at a time ([Section 6.12](06-depot.md)) | 44 |
+| `depot-http` | Open connections | The connection limits of Section 7.1 | 109 |
+| `depot-http` | Process without load | Measured | 15 |
+
+The sums of the table, and the socket buffers of the kernel with the values of Section 7.1 and Section 3.1 (arithmetic, in MiB):
+
+| Role | Sum of the parts | Soft limit | Socket buffers | Memory limit of the container |
+| --- | --- | --- | --- | --- |
+| `plumbline-api` | 1774 | 1843 | 85 | 2048 |
+| `plumbline-controller` | 335 | 460 | 9 | 512 |
+| `plumbline-webhook` | 186 | 230 | 21 | 256 |
+| `depot-http` | 360 | 460 | 38 | 512 |
+
+- The socket buffers are outside the soft limit. They must fit into the other 10 % of the container.
+- A higher `limits.uploads.*`, `depot.state.maxBytes` or `api.graphql.maxCost`, or a release with more task workers, makes a sum larger. The operator then raises the memory limit of the container by the same amount.
+- A test compares both tables with the connection limits of the code and with the memory limits of the chart. A test of each part sends hostile input and measures the live memory.
+
+Sources: ADR-038; ADR-004, ADR-006, ADR-009, ADR-025, ADR-027; ADR-037, ADR-039, ADR-040; Q16; r1 EE-013, EE-044, EE-090, EE-099; r2 §4, §9; r3 §2.1, §4.4, §5.5, §5.10, §5.14; P2 §3.3, §8.2, §8.4; context.md; Sections 5.2, 5.8, 6.7, 9.2, 12.6.3; h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L51; h3xinfra-private@ed707d8:terraform/layers/34-gha-runners/locals.tf:L66, L80-L100; private `origin/main` `ed707d8` `terraform/layers/22-monitoring/node-health-rules.yaml:L50-L70`; `renovate/lib/util/http/rate-limits.ts:L7-L24` (default concurrency 16); Kubernetes documentation of topology spread constraints, `nodeTaintsPolicy` (https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/, accessed 2026-11-28).
 
 ## 10.3 Performance targets
 
@@ -328,6 +389,7 @@ Sources: ADR-005; r3 §4.4, §7; P1 §4.3, §8.3; P2 §8.3; P3 §8.3; Section 13
 | `plumbline_config_info` | gauge (1) | `role`, `config_sha256` | SHA-256 of the configuration file that the role read at start. All roles must show the same value ([Section 12.2.6](12-h3xinfra-deployment.md)). |
 | `plumbline_http_requests_total` | counter | `role`, `listener`, `route`, `method`, `code` | HTTP requests. `route` is the route template, not the path. `method` is `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS` or `other`; a client cannot add a value (Section 10.4.1). |
 | `plumbline_http_request_duration_seconds` | histogram | `role`, `listener`, `route`, `method` | HTTP request time |
+| `plumbline_http_connections_refused_total` | counter | `role`, `listener`, `reason` | Connections above the connection limit of a listener ([Section 7.1](07-api-reporting-events.md)). The role closed them before it read a request. `reason` is `total` or `address`. |
 | `plumbline_db_pool_connections` | gauge | `role`, `state` | Database connections (`idle`, `used`) |
 | `plumbline_db_errors_total` | counter | `role`, `kind` | Database errors (`connect`, `query`, `serialization`) |
 | `plumbline_schema_version` | gauge | `role` | Schema version that the role reads from `schema_migrations` |
@@ -654,6 +716,7 @@ The thresholds and `for` values are initial. The owner sets the final values (P2
 | `PlumblineSuspectPush` | The Plumbline bot pushed to a default branch without a merged pull request of the bot, in the last 1 h (TM-28, Section 11.5, ADR-034). The alert fires on the first push. It is the detection for the direct push path. The ruleset of Section 11.5 closes the pull request path: a change of a workflow file needs a review of the owner. | critical | Section 10.10.18 |
 | `PlumblineWrapperInputRefused` | The wrapper of a job refused its input with exit code 80, in the last 15 min ([Section 5.9](05-execution.md), ADR-035). | warning | Section 10.10.19 |
 | `PlumblineRemediateScanFailed` | 3 or more failed OSV scans in 3 h and no completed scan in the same 3 h ([Section 4.11](04-discovery-scheduling.md), ADR-039). | warning | Section 10.10.23 |
+| `PlumblineConnectionsRefused` | A listener of a role closed more than 10 connections above its limit in 15 min ([Section 7.1](07-api-reporting-events.md), ADR-040). | warning | Section 10.10.24 |
 
 These current alerts of the cluster also cover Plumbline. Plumbline adds no copy of them:
 
@@ -679,7 +742,7 @@ The chart writes the namespace of `depot-http` into the expression of `Plumbline
 Alerts on the first event (design decision):
 
 - An alert of the form `increase(<counter>[w]) > 0` needs two samples of the series. A series that starts with the value 1 does not fire it.
-- The counters of these alerts have fixed label sets, so each series exists with 0 from the start (Section 10.4.1): `PlumblineJobInfraFailuresRepeated`, `PlumblineJobPodCreateDenied`, `PlumblineTokenRevokeFailed`, `PlumblineJobApiAuthFailures`, `PlumblineSuspectPush`, `PlumblineWrapperInputRefused` and `PlumblineRemediateScanFailed`.
+- The counters of these alerts have fixed label sets, so each series exists with 0 from the start (Section 10.4.1): `PlumblineJobInfraFailuresRepeated`, `PlumblineJobPodCreateDenied`, `PlumblineTokenRevokeFailed`, `PlumblineJobApiAuthFailures`, `PlumblineSuspectPush`, `PlumblineWrapperInputRefused`, `PlumblineRemediateScanFailed` and `PlumblineConnectionsRefused`.
 - `PlumblineMergeConfidenceErrors` reads a counter with the open label `code`. `PlumblineEventsDropped` reads a counter whose series exist with 0 for the valid pairs of the configuration (Section 10.4.7), but the cleanup of a configuration change (Section 7.9) counts the items of a sink that is no longer configured, and of the raw stream after `rawStream` is off, in a series that first appears with that count. Both alerts use the first-event form: the value of a series that did not exist one window before, else the increase.
 
 ```promql
@@ -921,6 +984,12 @@ spec:
           annotations:
             summary: The OSV scan of Plumbline failed 3 times in 3 h
             description: 'No remediate job starts for new advisories. Runbook: Section 10.10.23.'
+        - alert: PlumblineConnectionsRefused
+          expr: sum by (role, listener) (increase(plumbline_http_connections_refused_total[15m])) > 10
+          labels: {severity: warning}
+          annotations:
+            summary: The listener {{ $labels.listener }} of the role {{ $labels.role }} closed connections above its limit
+            description: 'A client that gets a closed connection sees no HTTP answer. Runbook: Section 10.10.24.'
 ```
 
 Sources: ADR-009, ADR-013, ADR-015, ADR-022, ADR-025, ADR-026, ADR-034, ADR-035, ADR-036, ADR-039; OD-4; r1 EE-043, EE-057; r3 §5.5; P1 §10.4; P2 §10.5; P3 §10.5; Renovate spec Section 10.1; Sections 6.9, 6.10, 12.2.6, 12.7.1; `terraform/layers/22-monitoring/gha-runners-rules.yaml:L1-L12`, `cnpg-replication-rules.yaml`, `cnpg-monitoring.tf:L1-L40`, `postgres-backup-rules.yaml`, `backup-rules.yaml`, `platform-health-rules.yaml`, `node-health-rules.yaml`; `tests/monitoring/backup.test.yaml`; ServiceMonitor `jobLabel` default (https://docs.okd.io/4.12/rest_api/monitoring_apis/servicemonitor-monitoring-coreos-com-v1.html, accessed 2026-11-28).
@@ -1680,6 +1749,18 @@ Actions:
 3. A `depot-http` error (`403`, `502`, `504`) means that the allowlist does not allow `/<ECOSYSTEM>/all.zip` of the OSV export host, or that the upstream fails. Check CHK-23 and Section 10.10.9.
 4. An archive above the cap fails the run. The cap, `remediateArchiveMaxBytes`, is a release constant ([Section 4.11.3](04-discovery-scheduling.md)); no configuration key sets it. Record the size of the export. A release that raises the constant also raises the `sizeLimit` of `remediate-spool` and the `ephemeral-storage` limit of `plumbline-api` (Section 10.2.3).
 5. The next run reads from the stored watermark of each ecosystem, so a failed run loses no advisory inside the lookback (Section 4.11.3). (Design decision, ADR-039.)
+
+### 10.10.24 Refused connections (`PlumblineConnectionsRefused`)
+
+Signal: `plumbline_http_connections_refused_total` grows. The role closed connections above the limit of a listener ([Section 7.1](07-api-reporting-events.md)). The client got no HTTP answer, so no request metric shows it.
+
+Actions:
+
+1. Read the labels. `reason="address"`: one client address holds too many connections. `reason="total"`: all clients of the listener together.
+2. Find the address in the log of the role: the line "a connection above the connection limit was closed", at most one each minute for each listener.
+3. If the address is a job Pod (`job-api` or `mirror`), read the log of that job. Look for code that the repository or a dependency ran. Cancel the job, and follow [Section 11.5](11-security.md) if the cause is not a Plumbline bug.
+4. For `api` and `https` of `plumbline-api`, the address is the gateway. Look for many open log pages (each live log stream holds a connection, Section 10.2.3) and for clients that read slowly in the access log of the gateway.
+5. The limits are release constants; no configuration key sets them. A further replica of the role adds connections. A release that raises a limit also changes the memory table of Section 10.2.5. (Design decision, ADR-040.)
 
 Sources: ADR-005, ADR-008, ADR-009, ADR-015, ADR-016, ADR-019, ADR-022, ADR-025, ADR-026, ADR-027, ADR-034, ADR-035, ADR-037, ADR-038, ADR-039; r2 §7.4, §9; r3 §9; P1 §4.1, §13.1; P2 §9.4 (S5); Sections 6.3, 6.5, 6.10, 7.4, 12.2.4, 12.2.6; `renovate/lib/util/merge-confidence/index.ts:L284-L298`; `terraform/layers/22-monitoring/platform-health-rules.yaml`; `valkey-cli` variable `VALKEYCLI_AUTH` (https://valkey.io/topics/cli/, accessed 2026-11-28).
 

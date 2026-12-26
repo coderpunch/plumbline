@@ -98,7 +98,7 @@ func TestLookupKafkaKey(t *testing.T) {
 
 // TestKafkaLingerMs is Spec 7.9 ("queue.buffering.max.ms / linger.ms: 0 to
 // 900000", a float in librdkafka): one parser serves CHK-15 and the sink, so
-// the two cannot differ (M5 review chk15-linger-float).
+// the two cannot differ.
 func TestKafkaLingerMs(t *testing.T) {
 	for _, tc := range []struct {
 		v    string

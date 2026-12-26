@@ -181,8 +181,7 @@ const reloadWait = 1500 * time.Millisecond
 // restart."): when the ca file of the client HTTPS options changes to a
 // bundle with a new CA, the next broker connection of the running client
 // trusts a broker of the new CA, and still the old one; with
-// ssl.ca.location its CA stays trusted after the change (M5 review m5s3
-// kafka-tls-roots-reload).
+// ssl.ca.location its CA stays trusted after the change.
 func TestTrustReloadsClientHTTPSCA(t *testing.T) {
 	for _, withLocation := range []bool{false, true} {
 		t.Run(map[bool]string{false: "client HTTPS ca only", true: "with ssl.ca.location"}[withLocation], func(t *testing.T) {

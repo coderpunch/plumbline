@@ -244,9 +244,8 @@ func (f failAfterFence) WithFence(ctx context.Context, fe leader.Fence, fn func(
 }
 
 // Spec 7.9 "Configuration changes" and Spec 10.4 (each item counts one
-// time in plumbline_events_dropped_total), M5 review
-// cleanup-counts-before-commit: a cleanup batch that rolls back counts
-// nothing; the next cleanup removes and counts the rows one time.
+// time in plumbline_events_dropped_total): a cleanup batch that rolls back
+// counts nothing; the next cleanup removes and counts the rows one time.
 func TestPGCleanupRollbackCountsNothing(t *testing.T) {
 	e := newPG(t)
 	ctx := context.Background()
@@ -299,7 +298,7 @@ func TestPGFence(t *testing.T) {
 }
 
 // Spec 7.9 "Publisher" step 1 (ordered by id; the order is not strict only
-// for a late commit), M5 review publisher-skip-locked-order: the read takes
+// for a late commit): the read takes
 // no row lock, so a row that the read or the ack of the loop of another
 // sink holds is still read in id order; a row that commits late (lower id
 // than a sent row) is still sent, because pending_sinks names the sink.
@@ -360,9 +359,9 @@ func TestPGReadNotSkippedAndLateCommit(t *testing.T) {
 }
 
 // Spec 3.2 (event_outbox_open), Spec 7.9 "Publisher" and "Pacing" (a read
-// each 1 s for each sink), Spec 3.6 (7 days of delivered rows), M5 review
-// publisher-partial-index: the read of a sink uses the partial index of the
-// open rows, not a walk over the delivered rows.
+// each 1 s for each sink), Spec 3.6 (7 days of delivered rows): the read of a
+// sink uses the partial index of the open rows, not a walk over the delivered
+// rows.
 func TestPGReadUsesOpenIndex(t *testing.T) {
 	e := newPG(t)
 	ctx := context.Background()
@@ -454,10 +453,10 @@ func TestPGRaw(t *testing.T) {
 	}
 }
 
-// Spec 7.9 "Raw batches", Spec 10.2.3 (ADR-039; M5 review m5s4
-// raw-batch-oom): a read ends with the chunk that reaches 8 MiB of stored
-// data, because a chunk can hold one line of 1 MiB that does not compress.
-// The next read starts after the acknowledged chunks.
+// Spec 7.9 "Raw batches", Spec 10.2.3 (ADR-039): a read ends with the chunk
+// that reaches 8 MiB of stored data, because a chunk can hold one line of 1
+// MiB that does not compress. The next read starts after the acknowledged
+// chunks.
 func TestPGRawReadBytes(t *testing.T) {
 	e := newPG(t)
 	ctx := context.Background()
@@ -555,11 +554,10 @@ func TestPGCleanup(t *testing.T) {
 	}
 }
 
-// Spec 7.9 "Configuration changes", Spec 3.4.7 (M5 review m5s3
-// events-cleanup-rollout): the cleanup changes only the rows with created_at
-// before Bounds.Start and the chunks up to Bounds.Chunk; the zero bounds
-// change nothing; Bounds reads the clock of the database and the highest
-// chunk_id.
+// Spec 7.9 "Configuration changes", Spec 3.4.7: the cleanup changes only the
+// rows with created_at before Bounds.Start and the chunks up to Bounds.Chunk;
+// the zero bounds change nothing; Bounds reads the clock of the database and
+// the highest chunk_id.
 func TestPGCleanupBounds(t *testing.T) {
 	e := newPG(t)
 	ctx := context.Background()
@@ -625,14 +623,14 @@ func (b boundsSignal) Bounds(ctx context.Context) (Bounds, error) {
 	return got, err
 }
 
-// Spec 7.9 "Configuration changes", Spec 3.4.7, FR-EVT-002 (M5 review m5s3
-// events-cleanup-rollout): during a rollout, a replica that still runs the
-// old configuration takes the lease after writers of the new configuration
-// (the sink kafka added, with the raw stream) wrote rows and chunks. The
-// cleanup of its take removes kafka and clears raw_pending only in the
-// items that existed when the old replica started, and counts only those;
-// the rows and chunks of the new writers keep kafka and raw_pending. The
-// old configuration has the sink http (loops), or no sink (cleanup only).
+// Spec 7.9 "Configuration changes", Spec 3.4.7, FR-EVT-002: during a rollout,
+// a replica that still runs the old configuration takes the lease after
+// writers of the new configuration (the sink kafka added, with the raw
+// stream) wrote rows and chunks. The cleanup of its take removes kafka and
+// clears raw_pending only in the items that existed when the old replica
+// started, and counts only those; the rows and chunks of the new writers keep
+// kafka and raw_pending. The old configuration has the sink http (loops), or
+// no sink (cleanup only).
 func TestPGOldConfigurationTakeKeepsNewItems(t *testing.T) {
 	for _, c := range []struct {
 		name  string

@@ -804,7 +804,7 @@ flowchart LR
 
 For each request, the role does these steps:
 
-1. Read the body up to 25 MiB. A larger body gets `413`. A request whose `Content-Length` is above 25 MiB gets `413` before the read. GitHub caps payloads at 25 MB (P2 §4.4; prototype:internal/httpserver/httpserver.go:L32). Before the read, the request takes a part of the body budget: its `Content-Length`, or 25 MiB if the length is not known. The body budget is 64 MiB for each process. If the request cannot get its part within 2 s, it gets `503` and no row. (Design decision: the read comes before the signature check, so the budget limits the memory that a client without the secret can use.)
+1. Read the body up to 25 MiB. A larger body gets `413`. A request whose `Content-Length` is above 25 MiB gets `413` before the read. GitHub caps payloads at 25 MB (P2 §4.4; prototype:internal/httpserver/httpserver.go:L32). Before the read, the request takes its bytes from the body budget (below).
 2. Check `X-Hub-Signature-256`: the prefix `sha256=` and the hex HMAC-SHA256 of the raw body, with a constant-time comparison. A bad or absent signature gets `401` (prototype:internal/httpserver/httpserver.go:L34-L47).
 3. Read the headers `X-GitHub-Event` and `X-GitHub-Delivery`. If a header is absent or empty, answer `400`. Do not parse the body (ADR-029).
 4. Insert one row: delivery ID, platform, event and the raw body as bytes (`webhook_inbox.body`), with `ON CONFLICT (delivery_id) DO NOTHING`. The column `action` stays `NULL`. Send `NOTIFY plumbline_inbox` in the same transaction (I-06). [Section 3.3](03-data-model.md) gives the statement.
@@ -812,6 +812,13 @@ For each request, the role does these steps:
 6. If the insert fails, answer `503`. GitHub then shows the delivery as failed, and App Sync can ask for a redelivery (Section 4.2.6).
 
 The role reads no field of the body. It refuses a request only for its size (`413`), its signature (`401`), a header (`400`) or a full body budget (`503`). A body that is not JSON still gets `202` and an inbox row. The inbox worker handles it (Section 4.5.2). GitHub wants a `2XX` answer within 10 seconds (P1 §4.3). The insert is the only work of the request, so the answer is fast. (Inference.)
+
+The body budget is the number of body bytes that one process has in memory at the same time. The read of a body comes before the signature check, so a client without the secret can make the role hold bodies. These rules bound the memory (design decision, ADR-040; all values are initial):
+
+- A request takes its `Content-Length` from the budget before the read. It takes 25 MiB if the length is not known. It gives the bytes back after its answer.
+- The budget has two parts: 16 MiB for the bodies of up to 1 MiB, and 50 MiB for all other bodies and for those without a known length. Most deliveries are small. Thus, a few slow requests with large bodies do not stop them.
+- If the bytes are not free, the request waits at most 2 s. At most 16 requests wait at the same time. A request that gets no bytes gets `503` with `Retry-After: 5` and no row.
+- The buffer of a body has its full size from the start, and the insert makes one more copy of the body ([Section 3.3.11](03-data-model.md)). The pool of the role has 4 connections. Thus, all bodies with their copies need about 118 MiB at most.
 
 | Setting | Default | Rule | Source |
 | --- | --- | --- | --- |
@@ -822,23 +829,27 @@ EE has the public default secret `renovate` (EE-038). Plumbline has no default s
 
 ### 4.5.2 Inbox map in `plumbline-api`
 
-The `inbox-map` workers of `plumbline-api` claim inbox rows with `FOR UPDATE SKIP LOCKED`, the oldest first. `LISTEN plumbline_inbox` wakes them. A poll each 5 s is the fallback (I-06). For each row, a worker does these steps:
+The `inbox-map` workers of `plumbline-api` claim inbox rows with an advisory lock, the oldest first ([Section 3.3.11](03-data-model.md)). `LISTEN plumbline_inbox` wakes them. A poll each 5 s is the fallback (I-06). For each row, a worker does these steps:
 
 1. Parse the body with `EventMapper.Parse`. Write the top-level field `action` into the column `action`. If the body is not JSON, or its top level is not an object, write `result = ignored` with the error `invalid-json` and stop (ADR-029).
 2. Check each repository name with the prototype rule `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`, with no dot-only segment (prototype:internal/hook/hook.go:L193-L218). On GitLab, a name can have more than two segments: the rule is `^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$` (Section 4.1.7, ADR-032). A bad name gives an `ActionIgnore`.
-3. Find the repository by its platform ID. Then build the `RepoView` (Section 4.5.3).
+3. Find the repository by its platform ID. Then build the `RepoView` (Section 4.5.3). Read `repo.package_files` only for a `push`: no other event needs this list, and it can be long.
 4. Call `EventMapper.Map`. Run each action that it returns, in one transaction with the update of the row.
 5. Write `processed_at` and `result`: `mapped` if an enqueue or a task insert ran, else `ignored`. Set `platform.last_valid_webhook_at` to the `received_at` of the row if that is newer.
 
-A worker that stops in the middle leaves the row claimable. The next worker repeats it. The enqueue upsert and the task dedup key make a repeat safe (Section 4.7.2, 4.10.1). Another parse error, a map error or a database error rolls back. After 3 attempts (initial), the row gets `result = failed` (Section 3.3). The gauge `plumbline_webhook_inbox_backlog` counts the open rows (Section 10.4).
+A worker that stops in the middle leaves the row claimable. The next worker repeats it. The enqueue upsert and the task dedup key make a repeat safe (Section 4.7.2, 4.10.1). Another parse error, a map error or a database error rolls back. After 3 attempts (initial), the row gets `result = failed` (Section 3.3). A normal stop of the worker is no attempt. A row that ends the process without a normal stop uses an attempt each time, because the worker counts it before it reads the body (design decision, ADR-040). The gauge `plumbline_webhook_inbox_backlog` counts the open rows (Section 10.4).
+
+Memory (design decision, ADR-040): a body has up to 25 MiB. Each worker has only one such body in memory at a time: the map of a row and the repeat of the checks at the start (below) wait for each other. The worker parses the body in the read buffer of the database connection, without a copy. It keeps only the fields of the event, with the limits of Section 4.5.3. It stores at most 256 bytes of the field `action`, and a log line has at most 256 bytes of a text that a payload chooses.
 
 Suspect push (ADR-034, TM-28 of [Section 11.5](11-security.md)): a suspect push is a `push` event on the default branch with the Plumbline bot as the sender. Its `after` commit is not the merge commit of a merged pull request of the bot. The worker counts it in the counter `plumbline_suspect_push_total` and logs the repository, the commit and the delivery ID ([Section 10.4](10-operations.md)). The count does not change the map result of the event. The worker decides in this way (design decision):
 
 - The push is not suspect if `webhook_inbox` has a `pull_request` `closed` delivery of the same repository with `merged: true`, a bot pull request, and a `pull_request.merge_commit_sha` equal to `after` of the push.
-- The inbox has no SQL access to body fields (ADR-029). Thus, the worker selects the rows with `event = 'pull_request'`, `action = 'closed'` and a `received_at` at most 10 minutes (initial) before or after the push. It parses the body of each row in memory and compares the fields.
+- The inbox has no SQL access to body fields (ADR-029). Thus, the worker selects the rows with `event = 'pull_request'`, `action = 'closed'` and a `received_at` at most 10 minutes (initial) before or after the push. It parses the body of each row in memory and compares the fields. It reads no body above 1 MiB (initial). GitHub allows 65,536 characters in the text of a pull request, so the genuine bodies are smaller. A larger row explains no push, and a warning gives the number of these rows. (Design decision, ADR-040.)
 - The two deliveries can arrive in each order. Thus, the worker does the check when it maps the push. If it finds no such delivery, it does the check one more time after 60 s (initial). Only a miss of the second check counts.
 - The second check is a timer in the memory of the worker. At its start, a worker repeats the check for each such push that it mapped in the last 5 minutes (initial). A restart can thus count one push two times. The alert needs only the first count.
-- At most 2 checks read and parse the `pull_request` rows at the same time. The other checks wait. The worker does not drop a check. The worker reads and parses the rows one at a time. At its start, the worker starts each repeated check after a random delay of less than 60 s (initial). Thus, the checks of a burst do not all occur at the same time (design decision).
+- One read of the `pull_request` rows runs at a time, and it reads and parses the rows one at a time. The other checks wait. The checks that wait share the next read if their pushes are in the same 10 minutes. A check does not join a read that already started, because this read can miss a new row. Thus, a burst of automerges does not read the same rows again for each push. (Design decision, ADR-040.)
+- The worker does not drop a check. At most 1000 checks (initial) are open at the same time. At this limit the map waits for the end of a check, and the log has a warning. An open check keeps only short values: it reads the automerge branches of the repository from the database when it needs them. An error of the database is no miss: the worker does the check again after 60 s. (Design decision, ADR-040.)
+- At its start, the worker reads the pushes of the last 5 minutes in the background, one at a time. It repeats this step after an error. It starts each repeated check after a random delay of less than 60 s (initial). Thus, the checks of a burst do not all occur at the same time (design decision).
 - A repository with branch automerge gives such pushes in normal work (Section 4.5.6). The runbook of the alert covers this case ([Section 10.5](10-operations.md)).
 
 The map runs in `plumbline-api`, not in the controller. Thus, the holder of the App key never parses a webhook payload (ADR-013). The API role reads the bot identity from the `platform` row that the controller writes.
@@ -1003,6 +1014,9 @@ type PushEvent struct {
 	After   string // SHA of the head commit after the push (suspect push rule, Section 4.5.2)
 	Deleted bool
 	Commits []Commit // at most 2048 in one payload
+	// FilesDropped is true if the file lists are above a limit. Commits is
+	// then one commit without file lists.
+	FilesDropped bool
 }
 
 type Commit struct {
@@ -1044,6 +1058,17 @@ type StatusEvent struct {
 type RepoChangeEvent struct{ DefaultBranchChanged bool }
 ```
 
+Limits of a payload (initial; design decision, ADR-040): a payload has up to 25 MiB (Section 4.5.1), and the users of GitHub choose its texts and the number of its files. `Parse` reads only the members that `Event` needs, and it looks at the size of a value before it copies the value:
+
+| Values | Limit | Above the limit |
+| --- | --- | --- |
+| The file names of a push, all commits together | 100,000 names and 4 MiB of JSON text | The push counts as a push without file lists, so it starts a run (row 19 of Section 4.5.4). A warning names the delivery. |
+| The commits of a push | 2048, the limit of GitHub | The same |
+| The branches of a `status` | 100 names and 2 MiB of JSON text. GitHub sends at most 10 names. | A parse error (Section 4.5.2) |
+| All other members together | 2 MiB of JSON text. The largest genuine ones are the two bodies of an edited pull request: 65,536 characters each, with at most 12 bytes of JSON for one character. | A parse error |
+
+A file list with a wrong type also counts as absent. An error of `Parse` names the member, never its value. `Map` compares the names of a push with the exact names of list C through a set. Thus, its time does not grow with the number of the package files of a repository.
+
 ### 4.5.4 GitHub event map (U-03)
 
 No EE source documents the map from event to reason (U-03). This table is the Plumbline map. It ports the prototype map (prototype:internal/hook/hook.go:L304-L461) with the refinements of ADR-021. The "Prototype" column gives the prototype result. The last column says if Plumbline keeps or changes it.
@@ -1070,7 +1095,7 @@ The rules of Section 4.5.7 apply before this table. They cover unknown, not enab
 | 16 | `push` | Tag ref, or `deleted: true` | No job | No job | Keep |
 | 17 | `push` | Base branch; a changed path is a configuration file | One job | `renovate-config-commit` (40) | Keep; reason assigned |
 | 18 | `push` | Base branch; a changed path is a package file; `pushTrigger` is not `config` | One job | `main-commit` (40) | Keep, with the report files |
-| 19 | `push` | Base branch; 2048 commits or more, or a commit without file lists | One job (fail open) | `main-commit` (40) | Keep |
+| 19 | `push` | Base branch; 2048 commits or more, a commit without file lists, or file lists above a limit of Section 4.5.3 | One job (fail open) | `main-commit` (40) | Keep |
 | 20 | `push` | Base branch; other paths | No job; one job in mode `any` | No job; `main-commit` (40) in mode `any` | Keep |
 | 21 | `push` | Onboarding branch; sender is not the bot; bot identity known | One job | `onboarding-update` (100) | Change: reason |
 | 22 | `push` | Bot branch; sender is not the bot; bot identity known | One job | `pr-update` (90) | Keep |
@@ -1104,7 +1129,7 @@ Notes on the table:
 - The App needs the events Security Advisory, Check run, Check suite, Issues, Pull request, Push, Repository and Status (EE-004; [Section 12.8](12-h3xinfra-deployment.md)). The `installation` and `installation_repositories` events reach each GitHub App without a subscription. GitHub documents for both: "All GitHub Apps receive this event by default. You cannot manually subscribe to this event." (GitHub webhook events page, accessed 2026-11-28.)
 - Rows 2 to 15 use App Sync, not the payload, for the state (Section 4.2.1).
 - Row 9: the prototype states that an installation with "All repositories" sends no `installation_repositories` event for a new repository (prototype:internal/hook/hook.go:L59-L66). Verify this in M0.
-- Row 19: the push payload holds at most 2048 commits (P2 §4.4; prototype:internal/hook/hook.go:L170-L191). A payload without a complete file list gives `main-commit`, a safe over-trigger, with no compare call (ADR-021). M0 checks if each commit lists its files ([Section 13.2](13-testing-milestones.md)).
+- Row 19: the push payload holds at most 2048 commits (P2 §4.4; prototype:internal/hook/hook.go:L170-L191). A payload without a complete file list gives `main-commit`, a safe over-trigger, with no compare call (ADR-021). File lists above a limit of Section 4.5.3 do the same (ADR-040). M0 checks if each commit lists its files ([Section 13.2](13-testing-milestones.md)).
 - Row 25 follows the prototype. After a merge by the bot, a run rebases the other bot pull requests (prototype:internal/hook/hook.go:L308-L314).
 - Rows 38 and 41 serve the owner's configurations. They use `platformAutomerge: false`, and four repositories require the `ci-ok` check (Renovate spec Section 10.2). A run after a suite that passes can merge inside the window. The CLI checks `automergeSchedule` itself (P1 §4.3, inference).
 - Row 41: a `status` payload lists up to 10 branches that contain the commit (prototype:internal/hook/hook.go:L398-L402). The rule can miss a branch after the tenth. The scheduler covers it.
@@ -1192,7 +1217,7 @@ OD-1 tells Plumbline to port the webhook map of the prototype. This table gives 
 | Installation jobs (one run over all repositories) | L426-L436 | Change: `app-sync` and one job for each repository |
 | Tests | hook_test.go | Port all cases. Change the expected reasons. Add cases for the new rows. |
 
-The prototype answers `500` when an enqueue fails (prototype:internal/httpserver/httpserver.go:L180-L189). Plumbline answers `503` only when the inbox insert fails or the body budget stays full for 2 s (Section 4.5.1). The map runs later (Section 4.5.1).
+The prototype answers `500` when an enqueue fails (prototype:internal/httpserver/httpserver.go:L180-L189). Plumbline answers `503` only when the inbox insert fails or the request gets no part of the body budget (Section 4.5.1). The map runs later (Section 4.5.1).
 
 ### 4.5.10 GitLab and Bitbucket Data Center event maps (M7, U-03)
 
@@ -1288,7 +1313,7 @@ Notes on the Bitbucket Data Center map:
 
 (Inference: the header names and the payload fields of both maps come from the public webhook documentation of the two platforms. No file of this repository gives them. The adapter suite of M7 checks them against real payloads, [Section 13.2](13-testing-milestones.md).)
 
-Sources: ADR-004, ADR-012, ADR-013, ADR-021, ADR-026, ADR-028, ADR-029, ADR-032, ADR-034, ADR-037; OD-1; r1 EE-004, EE-036 to EE-043, U-03, U-42, §4; P2 §4.4; P1 §4.3; P3 §4.3; J §3.3; Renovate spec Section 2.23, Renovate spec Section 3.17, Renovate spec Section 6.5, Renovate spec Section 6.8, Renovate spec Section B.3; OA:L2744-L2748; prototype:internal/hook/hook.go, prototype:internal/hook/hook_test.go, prototype:internal/httpserver/httpserver.go:L32-L47, L155-L190, prototype:internal/config/config.go:L312-L382; mog:src/webhook/renovateCheckbox.go:L9-L59; renovate/lib/config/app-strings.ts:L6-L15; renovate/lib/config/options/index.ts:L346-L353, L2471-L2476; renovate/lib/instrumentation/types.ts:L53-L84; renovate/lib/util/cache/repository/types.ts:L68-L134; renovate/lib/modules/manager/types.ts:L138, L170-L171; https://docs.github.com/en/webhooks/webhook-events-and-payloads (25 MB cap, default `installation` events, 2048 commits for `push`, 10 branches for `status`) and https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks (2XX within 10 seconds), accessed 2026-11-28.
+Sources: ADR-004, ADR-012, ADR-013, ADR-021, ADR-026, ADR-028, ADR-029, ADR-032, ADR-034, ADR-037, ADR-040; OD-1; r1 EE-004, EE-036 to EE-043, U-03, U-42, §4; P2 §4.4; P1 §4.3; P3 §4.3; J §3.3; Renovate spec Section 2.23, Renovate spec Section 3.17, Renovate spec Section 6.5, Renovate spec Section 6.8, Renovate spec Section B.3; OA:L2744-L2748; prototype:internal/hook/hook.go, prototype:internal/hook/hook_test.go, prototype:internal/httpserver/httpserver.go:L32-L47, L155-L190, prototype:internal/config/config.go:L312-L382; mog:src/webhook/renovateCheckbox.go:L9-L59; renovate/lib/config/app-strings.ts:L6-L15; renovate/lib/config/options/index.ts:L346-L353, L2471-L2476; renovate/lib/instrumentation/types.ts:L53-L84; renovate/lib/util/cache/repository/types.ts:L68-L134; renovate/lib/modules/manager/types.ts:L138, L170-L171; https://docs.github.com/en/webhooks/webhook-events-and-payloads (25 MB cap, default `installation` events, 2048 commits for `push`, 10 branches for `status`) and https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks (2XX within 10 seconds), accessed 2026-11-28.
 
 ## 4.6 Job reasons and priorities
 

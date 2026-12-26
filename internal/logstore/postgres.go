@@ -2,16 +2,14 @@ package logstore
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/klauspost/compress/zstd"
 )
 
 // Postgres is the store postgres of Spec 3.5.2: a zstd stream in parts of
-// 1 MiB in job_artifact_part. It is the default store of debug logs and
+// PartSize bytes in job_artifact_part. It is the default store of debug logs and
 // the only store of reports (Spec 3.2.9).
 type Postgres struct {
 	db DB
@@ -52,7 +50,7 @@ func (p *Postgres) PutTx(ctx context.Context, tx pgx.Tx, artifactID int64, r io.
 		return PutResult{}, err
 	}
 	pw := &partWriter{ctx: ctx, tx: tx, id: artifactID}
-	enc, err := zstd.NewWriter(pw, zstd.WithEncoderConcurrency(1))
+	enc, err := NewZstdWriter(pw)
 	if err != nil {
 		return PutResult{}, err
 	}
@@ -81,12 +79,14 @@ func (p *Postgres) Open(ctx context.Context, artifactID int64, _ string) (io.Rea
 	if !exists {
 		return nil, ErrNotFound
 	}
-	dec, err := zstd.NewReader(&partReader{ctx: ctx, db: p.db, id: artifactID},
-		zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxDecoderMemory))
-	if err != nil {
-		return nil, err
-	}
-	return dec.IOReadCloser(), nil
+	no := 0
+	return ReadParts(func() (part []byte, err error) {
+		err = p.db.QueryRow(ctx,
+			`SELECT data FROM plumbline.job_artifact_part WHERE artifact_id = $1 AND part_no = $2`,
+			artifactID, no).Scan(&part)
+		no++
+		return part, err
+	})
 }
 
 // Delete implements Store.
@@ -94,10 +94,6 @@ func (p *Postgres) Delete(ctx context.Context, artifactID int64, _ string) error
 	_, err := p.db.Exec(ctx, `DELETE FROM plumbline.job_artifact_part WHERE artifact_id = $1`, artifactID)
 	return err
 }
-
-// maxDecoderMemory bounds the window of a zstd frame that a decoder accepts.
-// The writers of this package use the default window (8 MiB at most).
-const maxDecoderMemory = 64 << 20
 
 // partWriter cuts the compressed stream into rows of PartSize bytes.
 type partWriter struct {
@@ -131,39 +127,4 @@ func (w *partWriter) flush(last bool) error {
 		w.buf = append(w.buf[:0], w.buf[n:]...)
 	}
 	return nil
-}
-
-// partReader reads the parts of one artifact in part_no order, one row at a
-// time.
-type partReader struct {
-	ctx  context.Context
-	db   DB
-	id   int64
-	next int
-	cur  []byte
-	done bool
-}
-
-func (r *partReader) Read(b []byte) (int, error) {
-	for len(r.cur) == 0 {
-		if r.done {
-			return 0, io.EOF
-		}
-		var data []byte
-		err := r.db.QueryRow(r.ctx,
-			`SELECT data FROM plumbline.job_artifact_part WHERE artifact_id = $1 AND part_no = $2`,
-			r.id, r.next).Scan(&data)
-		if errors.Is(err, pgx.ErrNoRows) {
-			r.done = true
-			continue
-		}
-		if err != nil {
-			return 0, err
-		}
-		r.next++
-		r.cur = data
-	}
-	n := copy(b, r.cur)
-	r.cur = r.cur[n:]
-	return n, nil
 }

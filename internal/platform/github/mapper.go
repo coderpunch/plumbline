@@ -261,10 +261,9 @@ func (in *mapInput) isConfigFile(f string) bool {
 		slices.Contains(in.cfg.ConfigFileNames, f)
 }
 
-// isPackageFile is list C of Spec 4.5.3.
-func (in *mapInput) isPackageFile(f string) bool {
-	return slices.Contains(in.view.PackageFiles, f) ||
-		matchesAny(PackageFilePatterns, f) || matchesAny(in.cfg.PushExtraPatterns, f)
+// packageFiles is list C of Spec 4.5.3.
+func (in *mapInput) packageFiles() *fileMatcher {
+	return newFileMatcher(in.view.PackageFiles, PackageFilePatterns, in.cfg.PushExtraPatterns)
 }
 
 // table applies the rows of Spec 4.5.4 and returns the actions and the row
@@ -381,7 +380,7 @@ func (in *mapInput) push() ([]platform.Action, int) {
 		if touches(p.Commits, in.isConfigFile) {
 			return in.enqueue(model.ReasonRenovateConfigCommit, RulePushConfig), 17
 		}
-		if in.cfg.PushTrigger != platform.PushTriggerConfig && touches(p.Commits, in.isPackageFile) {
+		if in.cfg.PushTrigger != platform.PushTriggerConfig && touches(p.Commits, in.packageFiles().match) {
 			return in.enqueue(model.ReasonMainCommit, RulePushPackageFiles), 18
 		}
 		if incompleteFileLists(p.Commits) {

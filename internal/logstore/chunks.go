@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/coderpunch/plumbline/internal/queue"
@@ -251,22 +251,22 @@ SELECT seq, attempt, data FROM plumbline.job_log_chunk
 	}
 	defer rows.Close()
 	var (
-		out  []StoredChunk
-		dec  *zstd.Decoder
-		data []byte
+		out   []StoredChunk
+		dec   *zstd.Decoder
+		frame pgtype.DriverBytes // no copy: valid up to the next row
 	)
 	for rows.Next() {
 		var c StoredChunk
-		if err := rows.Scan(&c.Seq, &c.Attempt, &data); err != nil {
+		if err := rows.Scan(&c.Seq, &c.Attempt, &frame); err != nil {
 			return nil, err
 		}
 		if dec == nil {
-			if dec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxDecoderMemory)); err != nil {
+			if dec, err = newZstdReader(nil); err != nil {
 				return nil, err
 			}
 			defer dec.Close()
 		}
-		if c.Lines, err = dec.DecodeAll(data, nil); err != nil {
+		if c.Lines, err = dec.DecodeAll(frame, nil); err != nil {
 			return nil, fmt.Errorf("logstore: chunk does not decode: %w", err)
 		}
 		out = append(out, c)
@@ -283,84 +283,26 @@ func HasChunks(ctx context.Context, db DB, jobID uuid.UUID, attempt int) (bool, 
 	return ok, err
 }
 
-// chunkPage is the number of chunk rows that one read of ChunkReader takes.
-const chunkPage = 16
+// chunkPartSQL reads the next part of the chunks of an attempt after the
+// first $4 bytes of the chunk $3.
+const chunkPartSQL = `
+SELECT seq, substring(data FROM CASE seq WHEN $3 THEN $4 ELSE 0 END + 1 FOR $5)
+  FROM plumbline.job_log_chunk
+ WHERE job_id = $1 AND attempt = $2 AND seq >= $3 AND (seq > $3 OR length(data) > $4)
+ ORDER BY seq LIMIT 1`
 
 // OpenChunks returns the stdout of an attempt: the lines of its chunks in
-// seq order (Spec 3.5.5 rule 2). It reads the rows in pages, so it never
-// holds all chunks in memory.
+// seq order (Spec 3.5.5 rule 2). The chunks are zstd frames, so together
+// they are one zstd stream.
 func OpenChunks(ctx context.Context, db DB, jobID uuid.UUID, attempt int) (io.ReadCloser, error) {
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxDecoderMemory))
-	if err != nil {
-		return nil, err
-	}
-	return &chunkReader{ctx: ctx, db: db, job: jobID, attempt: attempt, after: -1, dec: dec}, nil
-}
-
-type chunkReader struct {
-	ctx     context.Context
-	db      DB
-	job     uuid.UUID
-	attempt int
-	after   int
-	dec     *zstd.Decoder
-	frames  [][]byte
-	cur     []byte
-	done    bool
-}
-
-func (r *chunkReader) Read(b []byte) (int, error) {
-	for len(r.cur) == 0 {
-		if len(r.frames) > 0 {
-			raw, err := r.dec.DecodeAll(r.frames[0], nil)
-			if err != nil {
-				return 0, fmt.Errorf("logstore: chunk does not decode: %w", err)
-			}
-			r.frames = r.frames[1:]
-			r.cur = raw
-			continue
+	seq, off := -1, 0
+	return ReadParts(func() (part []byte, err error) {
+		last := seq
+		err = db.QueryRow(ctx, chunkPartSQL, jobID, attempt, last, off, PartSize).Scan(&seq, &part)
+		if seq != last {
+			off = 0
 		}
-		if r.done {
-			return 0, io.EOF
-		}
-		if err := r.page(); err != nil {
-			return 0, err
-		}
-	}
-	n := copy(b, r.cur)
-	r.cur = r.cur[n:]
-	return n, nil
-}
-
-func (r *chunkReader) page() error {
-	rows, err := r.db.Query(r.ctx, `
-SELECT seq, data FROM plumbline.job_log_chunk
- WHERE job_id = $1 AND attempt = $2 AND seq > $3
- ORDER BY seq LIMIT $4`, r.job, r.attempt, r.after, chunkPage)
-	if err != nil {
-		return err
-	}
-	n := 0
-	for rows.Next() {
-		var data []byte
-		if err := rows.Scan(&r.after, &data); err != nil {
-			rows.Close()
-			return err
-		}
-		r.frames = append(r.frames, data)
-		n++
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return err
-	}
-	if n < chunkPage {
-		r.done = true
-	}
-	return nil
-}
-
-func (r *chunkReader) Close() error {
-	r.dec.Close()
-	return nil
+		off += len(part)
+		return part, err
+	})
 }

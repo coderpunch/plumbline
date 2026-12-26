@@ -23,7 +23,7 @@ func TestPrepareRawLine(t *testing.T) {
 		{"float level", `{"level":30.5}`, `{"level":30.5,"org":"coderpunch"}`},
 		{"org replaced", `{"org":"evil","level":40,"msg":"m"}`, `{"org":"coderpunch","level":40,"msg":"m"}`},
 		{"escaped org key replaced", `{"o\u0072g":{"a":1},"level":40}`, `{"o\u0072g":"coderpunch","level":40}`},
-		// Spec 7.9 "Streams" (M5 review m5s4 raw-batch-oom): the first org
+		// Spec 7.9 "Streams": the first org
 		// keeps its place, each further org goes with the comma before it.
 		{"a second org is removed", `{"org":"a","level":30,"org":"b"}`, `{"org":"coderpunch","level":30}`},
 		{"a run of orgs is removed", `{"level":30,"org":1,"org":[2], "o\u0072g" : {"x":3},"msg":"m","org":4 }`, `{"level":30,"org":"coderpunch","msg":"m" }`},
@@ -59,7 +59,7 @@ func TestPrepareRawLine(t *testing.T) {
 	}
 }
 
-// Spec 7.9 "Streams", Spec 10.2.3 (ADR-039; M5 review m5s4 raw-batch-oom):
+// Spec 7.9 "Streams", Spec 10.2.3 (ADR-039):
 // the code of a job writes the line, so the line must not grow with the
 // number of its members org: it grows by one organization name at most.
 func TestPrepareRawLineSize(t *testing.T) {
@@ -94,9 +94,8 @@ func TestPrepareRawLineSize(t *testing.T) {
 // has gives the key; strings as they are, numbers and booleans as JSON
 // text, null, objects and arrays count as absent. The EE example value
 // " no_such_key, repository" keys by repository. A value longer than
-// MaxRawKey (4096 bytes) counts as absent too (M5 review m5s4
-// raw-batch-oom): its length counts after the decode, in which a byte that
-// is not UTF-8 becomes the 3 bytes of U+FFFD.
+// MaxRawKey (4096 bytes) counts as absent too: its length counts after the
+// decode, in which a byte that is not UTF-8 becomes the 3 bytes of U+FFFD.
 func TestRawKey(t *testing.T) {
 	if MaxRawKey != 4096 {
 		t.Errorf("MaxRawKey = %d, want 4096 (Spec 7.9 \"Raw key\", initial)", MaxRawKey)
@@ -174,9 +173,8 @@ func TestErrorCode(t *testing.T) {
 	}
 }
 
-// Spec 7.9 "Poison items" and "Failure records", Spec 10.4.7 (M5 review
-// kafka-poison-code): each poison item has its own code; without Codes,
-// Code is the code of each item.
+// Spec 7.9 "Poison items" and "Failure records", Spec 10.4.7: each poison
+// item has its own code; without Codes, Code is the code of each item.
 func TestPoisonCodes(t *testing.T) {
 	cases := []struct {
 		pe    *PoisonError

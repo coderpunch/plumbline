@@ -626,7 +626,7 @@ func TestIN09DeclaredObjectsRefused(t *testing.T) {
 // before the error check, so that the denied row (403 before the handler)
 // and the failed row of a body error (400 before the lookup) carry the
 // stored name, as the ok row does. Without a row the target has the
-// spelling of the request (M3 review finding SW-01).
+// spelling of the request.
 func TestAssignmentTargetStoredName(t *testing.T) {
 	e := newEnv(t)
 	e.Repo(t, "CoderPunch/A")

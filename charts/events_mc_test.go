@@ -109,8 +109,7 @@ func TestM5RenderRules(t *testing.T) {
 		{"kafka literal secret never in a message", append(noPolicies(), m5Events(`{"sinks":["kafka"],"kafka":{"producerGlobalConfig":{"metadata.broker.list":"k1:9092","sasl.password":"`+secretValue+`","ssl.key.location":"/etc/k/key.pem"}}}`)...),
 			[]string{"ssl.key.location"}},
 		// The message never holds a secret value: a value after file:// or an
-		// ssl.*.location value that is not an absolute path is not printed
-		// (m5s1 chart-kafka-secret-msg).
+		// ssl.*.location value that is not an absolute path is not printed.
 		{"kafka file value not a path never in a message", append(noPolicies(), m5Events(`{"sinks":["kafka"],"kafka":{"producerGlobalConfig":{"metadata.broker.list":"k1:9092","sasl.password":"file://`+secretValue+`"}}}`)...),
 			[]string{"config.events.kafka.producerGlobalConfig.sasl.password", "file://<absolute path>", "Spec 10.9.4"}},
 		{"kafka location value not a path never in a message", append(noPolicies(), m5Events(`{"sinks":["kafka"],"kafka":{"producerGlobalConfig":{"metadata.broker.list":"k1:9092","ssl.key.location":"-----BEGIN PRIVATE KEY----- `+secretValue+`"}}}`)...),
@@ -118,8 +117,7 @@ func TestM5RenderRules(t *testing.T) {
 		{"kafka file value with whitespace never in a message", append(noPolicies(), append(m5Events(`{"sinks":["kafka"],"kafka":{"producerGlobalConfig":{"metadata.broker.list":"k1:9092","sasl.password":"file:///etc/kafka/`+secretValue+` x"}}}`),
 			"--set-json", `api.extraSecretMounts=[{"secret":"kafka","mountPath":"/etc/kafka"}]`)...),
 			[]string{"config.events.kafka.producerGlobalConfig.sasl.password"}},
-		// A path with .. lies under a mount only after path cleaning
-		// (m5s1 chart-mount-dotdot).
+		// A path with .. lies under a mount only after path cleaning.
 		{"kafka file value leaves the mount", append(noPolicies(), append(m5Events(`{"sinks":["kafka"],"kafka":{"producerGlobalConfig":{"metadata.broker.list":"k1:9092","sasl.password":"file:///etc/kafka/../other/p"}}}`),
 			"--set-json", `api.extraSecretMounts=[{"secret":"kafka","mountPath":"/etc/kafka"}]`)...),
 			[]string{"config.events.kafka.producerGlobalConfig.sasl.password", "/etc/kafka/../other/p", "api.extraSecretMounts", "Spec 10.9.4"}},
@@ -129,7 +127,7 @@ func TestM5RenderRules(t *testing.T) {
 		{"kafka file value with dot stays under the mount", append(noPolicies(), append(m5Events(`{"sinks":["kafka"],"kafka":{"producerGlobalConfig":{"metadata.broker.list":"k1:9092","sasl.password":"file:///etc/kafka/./sub/../password"}}}`),
 			"--set-json", `api.extraSecretMounts=[{"secret":"kafka","mountPath":"/etc/kafka"}]`)...), nil},
 		// toFQDNs never matches an IP address, so an egressHosts entry at an
-		// IP address covers nothing (m5s1 chart-egress-ip; Spec 10.9.4 "Host
+		// IP address covers nothing (Spec 10.9.4 "Host
 		// names", Spec 12.4.5).
 		{"http sink at an IP address", m5API(append(m5Events(`{"sinks":["http"],"http":{"url":"https://10.1.2.3/e"}}`),
 			"--set", eventsHTTP, "--set", "api.egressHosts={10.1.2.3}")...),
@@ -144,9 +142,9 @@ func TestM5RenderRules(t *testing.T) {
 			[]string{"depotHttp.egressHosts", "10.1.2.5", "IP address", "depotHttp.egressEndpoints"}},
 		// A URL value never shows its user information: the chart reads the
 		// host after the last "@" of the authority, as the URL parser of Go
-		// does, and a refusal names the host and port only (Spec 9.3; m5s3
-		// chart-s3-ip-secret). When a "/" or "#" of a password ends the
-		// authority early, the render fails and names only the key.
+		// does, and a refusal names the host and port only (Spec 9.3). When a
+		// "/" or "#" of a password ends the authority early, the render fails
+		// and names only the key.
 		{"http sink url with user information", m5API(append(m5Events(`{"sinks":["http"],"http":{"url":"https://u:`+secretValue+` x@hooks.example.com/e"}}`),
 			"--set", eventsHTTP)...), []string{"hooks.example.com:443", "config.events.http.url"}},
 		{"http sink url with a slash in the password", m5API(append(m5Events(`{"sinks":["http"],"http":{"url":"https://u:`+secretValue+`/x@hooks.example.com/e"}}`),
@@ -158,9 +156,9 @@ func TestM5RenderRules(t *testing.T) {
 		{"mc upstream with a hash in the password", m5Depot("--set", "depotHttp.secretMounts.mergeConfidenceKey=plumbline-mc",
 			"--set-json", `config.depot.mergeConfidence.upstream="https://u:`+secretValue+`#x@developer.mend.io/"`),
 			[]string{"config.depot.mergeConfidence.upstream has no host name or IP address with an optional port", "Spec 10.9.4"}},
-		// The rules apply only when the component renders (Spec 10.9.4; m5s1
-		// chart-component-tests): api off with sinks that no egress entry
-		// covers, no HMAC mount and an unmounted file:// value.
+		// The rules apply only when the component renders (Spec 10.9.4): api
+		// off with sinks that no egress entry covers, no HMAC mount and an
+		// unmounted file:// value.
 		{"api off skips the sink rules", m5API(append(m5Events(`{"sinks":["http","kafka"],"http":{"url":"https://hooks.example.com/e"},"kafka":{"producerGlobalConfig":{"metadata.broker.list":"k1.example.com:9093","sasl.password":"file:///etc/kafka/password"}}}`),
 			"--set", "api.enabled=false")...), nil},
 		// depot-http off with Merge Confidence on: no key mount and an
@@ -177,8 +175,8 @@ func TestM5RenderRules(t *testing.T) {
 			"--set", "config.depot.mergeConfidence.upstream=https://mend-stub.plumbline-spike.svc:8443/",
 			"--set-json", `depotHttp.egressEndpoints=[{"namespace":"plumbline-spike","matchLabels":{"app.kubernetes.io/name":"plumbline-test-fakes"},"ports":[8443]}]`), nil},
 		// An empty port after the ":" is the default port of the scheme, as
-		// the URL parser and the HTTP client of Go read it (m5s4
-		// chart-empty-port): the entry of the host covers it.
+		// the URL parser and the HTTP client of Go read it: the entry of the
+		// host covers it.
 		{"http sink empty port", m5API(append(m5Events(`{"sinks":["http"],"http":{"url":"https://hooks.example.com:/e"}}`),
 			"--set", eventsHTTP, "--set", "api.egressHosts={hooks.example.com}")...), nil},
 		{"http sink empty port in cluster", m5API(append(m5Events(`{"sinks":["http"],"http":{"url":"https://receiver.events.svc:/e"}}`),
@@ -202,7 +200,7 @@ func TestM5RenderRules(t *testing.T) {
 		// applies whatever the configuration source: with
 		// config.existingConfigMap no role check sees the lists, and IN-17
 		// compares only depotHttp.egressHosts with depot.http.hosts (Spec
-		// 10.9.4, Spec 12.4.5; m5s3 chart-ip-existingcm).
+		// 10.9.4, Spec 12.4.5).
 		{"existing ConfigMap, api egress entry at an IP address", m5API("--set", existingConfigMap, "--set", "api.egressHosts={hooks.example.com,10.1.2.3}"),
 			[]string{"api.egressHosts", "10.1.2.3", "IP address", "api.egressEndpoints", "Spec 10.9.4"}},
 		{"existing ConfigMap, depot-http egress entry at an IP address", m5API("--set", existingConfigMap, "--set", "depotHttp.enabled=true",
@@ -277,7 +275,7 @@ func keyOnly(key string) string {
 // urlAuthorityCases is the part of TestM5RenderRules for an authority that
 // is not a host name or an IP address with an optional port (Spec 10.9.4:
 // "the render fails with a message that names only the key, because the
-// value may hold credentials"; m5s4 chart-urlorigin-host-class). The
+// value may hold credentials"). The
 // characters below are no part of a host name, and the URL parser of Go
 // refuses each of them in a host, with the value in its error. In a user
 // part whose password starts with digits before a "/", the authority ends
@@ -339,11 +337,10 @@ func urlAuthorityCases(t *testing.T) {
 }
 
 // TestURLOriginMatchesGo keeps the IP literal rule of plumbline.urlOrigin
-// equal to the URL parser of Go (Spec 10.9.4; m5s4
-// chart-urlorigin-host-class): a bracket passes the check exactly when Go
-// parses the URL and the address has no zone, and a host name that passes
-// the check also parses. So no value that the check lets pass can fail a
-// later parse with the value in its error.
+// equal to the URL parser of Go (Spec 10.9.4): a bracket passes the check
+// exactly when Go parses the URL and the address has no zone, and a host name
+// that passes the check also parses. So no value that the check lets pass can
+// fail a later parse with the value in its error.
 func TestURLOriginMatchesGo(t *testing.T) {
 	for _, authority := range []string{
 		"[::]", "[::1]", "[1::]", "[1:2:3:4:5:6:7:8]", "[1:2:3:4:5:6:7::]", "[::2:3:4:5:6:7:8]", "[1:2:3:4:5:6:7:8::]",

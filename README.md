@@ -15,7 +15,8 @@ Plumbline is not an official Renovate product. It is not a Mend product.
 
 Milestone M5 (package index, events, `remediate` and Merge Confidence) is
 in progress. The milestone records are in [docs/milestones](docs/milestones):
-M2 to M5. ADR-039 records the M5 implementation decisions of 2026-12-25.
+M2 to M5. ADR-039 records the M5 implementation decisions of 2026-12-25,
+and ADR-040 the memory bounds of the roles.
 
 ## Specification
 

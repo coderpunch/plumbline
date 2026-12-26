@@ -162,7 +162,7 @@ func TestReadPartBytes(t *testing.T) {
 
 // TestReadEntryCountExact: Spec 4.11.3 "Data source": the central
 // directory has at most remediateArchiveMaxEntries records, for each length
-// of their names (review finding osv-dir-count): with names of the length
+// of their names: with names of the length
 // of the export (21 bytes), an archive with exactly the cap is read, and
 // one record more fails with ErrTooManyEntries, its count in the message
 // and no entry read before. The cap of 50,000 is far above the slack of a
@@ -307,9 +307,9 @@ func (g *genArchive) fill() bool {
 }
 
 // TestReadReleaseCap: Spec 4.11.3 "Data source" with the release constant
-// remediateArchiveMaxEntries (2,000,000), Spec 10.2.3 (the memory of the
-// api replica) and the review findings osv-dir-count and osv-dir-heap. An
-// export with exactly 2,000,000 records whose names have the length of the
+// remediateArchiveMaxEntries (2,000,000), and Spec 10.2.5 (the memory of
+// the api replica). An export with exactly 2,000,000 records whose names
+// have the length of the
 // names of the export passes the count (a byte budget of 46 bytes for each
 // record refused it), and the live heap stays at 1 to 8 MiB above the base
 // while its first parts are read (archive/zip alone holds about 460 MiB for

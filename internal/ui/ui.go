@@ -26,6 +26,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/livelog"
 	"github.com/coderpunch/plumbline/internal/logstore"
+	"github.com/coderpunch/plumbline/internal/places"
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/restapi"
 	"github.com/coderpunch/plumbline/internal/ui/websec"
@@ -79,10 +80,8 @@ type Options struct {
 type UI struct {
 	o  Options
 	rd *renderer
-	// places holds one value for each page in work (takePlace); pageWait
-	// is the longest wait for a place (tests shorten it).
-	places   chan struct{}
-	pageWait time.Duration
+	// places bounds the pages in memory (Spec 8.6 "Memory of the pages").
+	places *places.Places
 }
 
 // New returns the handler of /ui and /oauth. The role wiring calls it only
@@ -124,7 +123,7 @@ func New(o Options) (http.Handler, error) {
 // newHandler returns the UI of o with the places of the pages (Spec 8.6
 // "Memory of the pages").
 func newHandler(o Options, rd *renderer) *UI {
-	return &UI{o: o, rd: rd, places: make(chan struct{}, pagePlaces), pageWait: pageWait}
+	return &UI{o: o, rd: rd, places: places.New(pagePlaces, pageWait)}
 }
 
 // perWriteRoutes are the routes that move the write deadline at each write

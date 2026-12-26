@@ -276,7 +276,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 
 // TestMergeConfidenceResponseStoreRole is Spec 6.12 "Single flight and the
 // response store" and Spec 11.12.2 rule 8 at the role level (OD-4,
-// FR-SUB-011; m5s3 mc-role-wiring-test): the role passes
+// FR-SUB-011): the role passes
 // depot.mergeConfidence.responseCacheTTL to the proxy. With the default 0s
 // the proxy stores no answer, so the same lookup twice in a row reaches Mend
 // twice. With 10m the second lookup is an answer of the store: it counts in
@@ -323,7 +323,7 @@ func TestMergeConfidenceResponseStoreRole(t *testing.T) {
 // TestMergeConfidenceDatasourcesRole is Spec 7.8 "Proxy contract"
 // ("Datasources | depot.mergeConfidence.datasources ... The proxy refuses
 // another datasource with 404") and Spec 6.12 "Paths" at the role level
-// (FR-SUB-008; m5s4 mc-datasources-wiring-test): the role passes the
+// (FR-SUB-008): the role passes the
 // configured list to the proxy, not the release default. With [npm] an npm
 // lookup reaches Mend; a pypi and a maven lookup, both in the release
 // default, get the plain 404 and count as refused, and the Mend key does
@@ -354,7 +354,7 @@ func TestMergeConfidenceDatasourcesRole(t *testing.T) {
 }
 
 // TestMergeConfidenceBudgetRole is Spec 6.12 "Configuration" and Spec
-// 11.12.2 rule 11 at the role level (m5s3 mc-role-wiring-test): the role
+// 11.12.2 rule 11 at the role level: the role
 // passes depot.mergeConfidence.budget and maxQueueWait to the proxy. With
 // concurrency 1 a second lookup does not reach Mend while the first one is
 // in flight. It waits up to maxQueueWait for the slot: with 2s it gets its
@@ -423,7 +423,7 @@ func TestMergeConfidenceBudgetRole(t *testing.T) {
 }
 
 // TestMergeConfidenceUpstreamTimeoutRole is Spec 6.12 "Status
-// pass-through" at the role level (m5s3 mc-role-wiring-test): the role
+// pass-through" at the role level: the role
 // passes depot.mergeConfidence.upstreamTimeout to the proxy, so a Mend
 // server that sends no answer gives 504 upstream-timeout after that time
 // (300ms here), well before the deadline of the test client.
@@ -444,12 +444,12 @@ func TestMergeConfidenceUpstreamTimeoutRole(t *testing.T) {
 }
 
 // TestMergeConfidenceConnectTimeoutRole pins the design choice of
-// depothttprole (Spec 6.12 gives no connect timeout; m5s3
-// mc-role-wiring-test): depot.http.upstreamConnectTimeout bounds the TCP
-// connection and the TLS handshake to Mend. A Mend address that accepts the
-// connection and never answers the handshake gives 502 upstream-error
-// (Spec 6.12 "Status pass-through": connection or TLS error) after that
-// time (200ms here), not 504 after upstreamTimeout (5s).
+// depothttprole (Spec 6.12 gives no connect timeout):
+// depot.http.upstreamConnectTimeout bounds the TCP connection and the TLS
+// handshake to Mend. A Mend address that accepts the connection and never
+// answers the handshake gives 502 upstream-error (Spec 6.12 "Status
+// pass-through": connection or TLS error) after that time (200ms here), not
+// 504 after upstreamTimeout (5s).
 func TestMergeConfidenceConnectTimeoutRole(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

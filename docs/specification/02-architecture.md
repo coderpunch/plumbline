@@ -94,7 +94,7 @@ The only component on the internet route. It has these tasks:
 - It accepts `POST /webhook` and refuses a body larger than 25 MiB. GitHub caps payloads at 25 MB.
 - It checks the HMAC signature in `X-Hub-Signature-256` with a constant-time comparison.
 - It inserts the raw delivery into `webhook_inbox`, with `X-GitHub-Delivery` as a unique key. The row holds the event header and the body as bytes (ADR-029). A repeated delivery does nothing.
-- It answers `202` immediately. It does not parse the JSON body. It refuses a request only for a bad header, size or signature.
+- It answers `202` immediately. It does not parse the JSON body. It refuses a request only for a bad header, size or signature, or when its body budget is in use.
 
 It holds only the webhook secret. It has no Kubernetes rights. Its database role can only insert into `webhook_inbox` and read the column `delivery_id`, because `ON CONFLICT` needs that read (Section 2.3.5). [Section 4.5](04-discovery-scheduling.md) gives the intake rules.
 
@@ -398,7 +398,7 @@ sequenceDiagram
   W->>DB: INSERT webhook_inbox, delivery ID is unique
   W-->>G: 202
   DB-->>A: NOTIFY plumbline_inbox
-  A->>DB: claim the inbox row with SKIP LOCKED
+  A->>DB: claim the inbox row with an advisory lock, count the attempt
   A->>A: map the event to a reason, bot loop guard
   A->>DB: enqueue upsert, not_before is now plus 10 s
   DB-->>C: NOTIFY plumbline_jobs
@@ -408,6 +408,7 @@ sequenceDiagram
 | Condition at the intake | Answer | Effect |
 | --- | --- | --- |
 | Body larger than 25 MiB | `413` | No row |
+| Body budget in use ([Section 4.5.1](04-discovery-scheduling.md)) | `503` with `Retry-After` | No row. The controller redelivers it later (Section 2.4.8). |
 | Signature absent or wrong | `401` | No row; metric |
 | Header `X-GitHub-Event` or `X-GitHub-Delivery` absent | `400` | No row |
 | Delivery ID seen before | `202` | No new row |
@@ -670,10 +671,11 @@ Sources: design.md Part C.1, Part C.2; ADR-009, ADR-010, ADR-012, ADR-013, ADR-0
 | ADR-037 | M3 implementation decisions: CT-04 covers 30 operations, hand-written REST types, the RBAC failure codes, the audit and `404` rules of the worker queue API, counts from `org_aggregate`, the operation IDs and `isStale` rules of the extension API, the ingest guards and limits, the report memory limits, the `s3` store rules, migration 0002, the start check CHK-26 | — | [Section 3.2](03-data-model.md), [Section 3.5](03-data-model.md), [Section 7.2](07-api-reporting-events.md), [Section 7.3](07-api-reporting-events.md), [Section 7.4](07-api-reporting-events.md), [Section 7.6](07-api-reporting-events.md), [Section 7.11](07-api-reporting-events.md), [Section 8.1](08-auth-rbac-ui.md), [Section 8.3](08-auth-rbac-ui.md), [Section 8.4](08-auth-rbac-ui.md), [Section 9.8](09-configuration.md), [Section 10.2](10-operations.md), [Section 11.5](11-security.md) |
 | ADR-038 | M4 implementation decisions: the sign-in paths, the UI answers and the order of the UI checks, the auth cookie, the session rules (new ID at a link, roles from the stored groups, a mode that is no longer configured), the audit causes, the return path rule, the live log stream rules (contract 1.3.0, `seq` across attempts, the stream cap), the screen and action rules, the TLS file rules, the chart values of the UI, the modules of M4 | — | [Section 7.1](07-api-reporting-events.md), [Section 7.4](07-api-reporting-events.md), [Section 8.1](08-auth-rbac-ui.md), [Section 8.3](08-auth-rbac-ui.md), [Section 8.4](08-auth-rbac-ui.md), [Section 8.5](08-auth-rbac-ui.md), [Section 8.6](08-auth-rbac-ui.md), [Section 8.7](08-auth-rbac-ui.md), [Section 10.9](10-operations.md), [Section 11.8](11-security.md), [Section 12.4](12-h3xinfra-deployment.md) |
 | ADR-039 | M5 implementation decisions: the package index write rules and limits, the GraphQL transport, cost and error rules, the package job trigger, the typed event writers and the publisher rules, the Kafka option rules, the reading of FR-EVT-008, the OSV scan with one watermark for each ecosystem and migration 0003, the remediate settings for each tenant, the Merge Confidence proxy rules and the reduced address guard, the start checks of CHK-15, CHK-16 and the remediate part of CHK-23, the chart render rules for sinks, the modules of M5 | — | [Section 3.2](03-data-model.md), [Section 4.11](04-discovery-scheduling.md), [Section 6.12](06-depot.md), [Section 7.7](07-api-reporting-events.md), [Section 7.9](07-api-reporting-events.md), [Section 8.6](08-auth-rbac-ui.md), [Section 9.8](09-configuration.md), [Section 10.4](10-operations.md), [Section 10.9](10-operations.md), [Section 11.7](11-security.md) |
+| ADR-040 | Bounded memory of the roles: a bound and a row in one memory table for each part of a role that can hold more than about 5 MiB, the places for the units of work at the same time, the limits of the listeners and their connections with HTTP/1.1 only, the size of a stored JSON value as PostgreSQL writes it, the limits of the log capture, of the index of the HTTP cache and of a database connection, the memory limit of 2048 MiB for `plumbline-api` | — | [Section 7.1](07-api-reporting-events.md), [Section 10.2](10-operations.md), [Section 11.5](11-security.md) |
 
 ADR-025 to ADR-034 record the defaults of the specification review of 2026-11-28. The owner can change each of them. For ADR-027, ADR-032 and ADR-034, the owner chose the long-term option after the review.
 
-Sources: ADR-001 to ADR-039; OD-1 to OD-4; design.md Part A, Part F; owner-decisions.md.
+Sources: ADR-001 to ADR-040; OD-1 to OD-4; design.md Part A, Part F; owner-decisions.md.
 
 ## 2.7 Technology stack
 

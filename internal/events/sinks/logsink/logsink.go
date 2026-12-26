@@ -68,7 +68,7 @@ type line struct {
 // the stdout writer is shared with every log line of the role. A call that
 // ends at its deadline also returns a SinkError with the code write, the
 // only code of the log sink (Spec 10.4.7); the publisher counts nothing
-// when its own term ends (M5 review m5s3 logsink-ctx-error).
+// when its own term ends.
 func (s *Sink) PublishTyped(ctx context.Context, evs []events.TypedEvent) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

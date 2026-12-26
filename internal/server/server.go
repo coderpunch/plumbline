@@ -23,16 +23,7 @@ type Limits struct {
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
 	IdleTimeout       time.Duration
-	// MaxHeaderBytes bounds the request header.
-	//
-	// Design choice: Spec 7.1 gives no header limit; each listener uses the
-	// net/http default of 1 MiB explicitly, so the value does not change with
-	// a Go release.
-	MaxHeaderBytes int
 }
-
-// MaxHeaderBytes is the header limit of each listener (see Limits).
-const MaxHeaderBytes = 1 << 20
 
 // LimitsFor returns the limits of the table of Spec 7.1. The values of a role
 // apply to each listener of that role.
@@ -42,7 +33,7 @@ const MaxHeaderBytes = 1 << 20
 //	plumbline-api                     10 s        60 s  none   90 s
 //	depot-http                        10 s        none  none   90 s
 func LimitsFor(role config.Role) (Limits, error) {
-	l := Limits{ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: MaxHeaderBytes}
+	l := Limits{ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
 	switch role {
 	case config.RoleWebhook, config.RoleController:
 		// The prototype values (OD-1, prototype:cmd/renovate-orchestrator/main.go:L69-L75).
@@ -59,11 +50,16 @@ func LimitsFor(role config.Role) (Limits, error) {
 	return l, nil
 }
 
-// New returns an http.Server for one listener of role with the limits of
-// LimitsFor. errorLog receives the server errors at level warn; nil
+// New returns an http.Server for one listener of role: the time limits of
+// LimitsFor, the header limit and the connection limit of ListenerLimitsFor,
+// and HTTP/1.1 only. errorLog receives the server errors at level warn; nil
 // keeps the standard logger.
-func New(role config.Role, addr string, h http.Handler, errorLog *slog.Logger) (*http.Server, error) {
+func New(role config.Role, listener, addr string, h http.Handler, errorLog *slog.Logger) (*http.Server, error) {
 	l, err := LimitsFor(role)
+	if err != nil {
+		return nil, err
+	}
+	m, err := ListenerLimitsFor(role, listener)
 	if err != nil {
 		return nil, err
 	}
@@ -74,8 +70,12 @@ func New(role config.Role, addr string, h http.Handler, errorLog *slog.Logger) (
 		ReadTimeout:       l.ReadTimeout,
 		WriteTimeout:      l.WriteTimeout,
 		IdleTimeout:       l.IdleTimeout,
-		MaxHeaderBytes:    l.MaxHeaderBytes,
+		MaxHeaderBytes:    m.MaxHeaderBytes,
+		Protocols:         new(http.Protocols),
 	}
+	// Spec 7.1: one connection carries one request at a time, so the
+	// connection limit is also the limit of the request headers in memory.
+	s.Protocols.SetHTTP1(true)
 	if errorLog != nil {
 		s.ErrorLog = slog.NewLogLogger(errorLog.Handler(), slog.LevelWarn)
 	}

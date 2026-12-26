@@ -207,14 +207,12 @@ func TestDownloadJobLogsPublic(t *testing.T) {
 		wantError(t, get(h, "/api/v1/repos/coderpunch/live/-/jobs/nope"), 400, "invalid-parameter")
 		// Spec 8.1: the order is route, API switch, authentication,
 		// authorization, handler; the jobId check is handler work, so a
-		// caller without a scope on the repository gets 403 (M3 review
-		// finding G3-R1-04).
+		// caller without a scope on the repository gets 403.
 		wantError(t, get(one, "/api/v1/repos/coderpunch/live/-/jobs/not-a-uuid"), 403, "")
 		wantError(t, get(one, "/api/v1/repos/coderpunch/live/-/jobs/"), 403, "")
 		// Spec 7.3.4: an absent path parameter gets 400 with the message
 		// "Missing jobId or orgRepo path params" (OA:L843-L854); an absent
-		// orgRepo has no organization to authorize (M3 review finding
-		// G3-R1-01).
+		// orgRepo has no organization to authorize.
 		for _, tc := range []struct {
 			h    http.Handler
 			path string

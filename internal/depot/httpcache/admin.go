@@ -152,7 +152,7 @@ const (
 // then the path and the method. It sets Request.Pattern to the route
 // (server.PatternRoute).
 //
-// Spec 6.6 "Admin API and deletion" (review finding m2r4-http-DH-R4-01):
+// Spec 6.6 "Admin API and deletion":
 // the admin listener starts before the index load, and the headless Service
 // publishes the replicas that are not ready. A purge during the load would
 // answer 200 {"deleted":0} for an entry that the load indexes again, so the

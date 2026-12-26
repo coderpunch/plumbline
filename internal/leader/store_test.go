@@ -372,7 +372,7 @@ func TestWithFenceCallTimeout(t *testing.T) {
 				t.Errorf("the call ended after %s, want about %s", d, limit)
 			}
 			deadline := time.Now().Add(5 * time.Second)
-			for e.Int(`SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep(3)' AND state = 'active'`) != 0 {
+			for e.Int(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'SELECT pg_sleep(3)' AND state = 'active'`) != 0 {
 				if time.Now().After(deadline) {
 					t.Fatal("the statement still runs after the call timeout")
 				}

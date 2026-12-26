@@ -448,7 +448,7 @@ type ForwardProxy struct {
 // PUT /job/v1/repo-cache that the API and the job both apply (Spec 7.5,
 // Spec 5.3: PLUMBLINE_CACHE_MAX_BYTES).
 //
-// Design choice: M2 review round 5; a cap of 0 bytes stops the load (min
+// Design choice: a cap of 0 bytes stops the load (min
 // 1), so neither side of the cap replaces the configured value.
 type DepotState struct {
 	Enabled        bool          `yaml:"enabled" env:"PLUMBLINE_DEPOT_STATE_ENABLED"`
@@ -533,7 +533,7 @@ type SizeClass struct {
 
 // Uploads is `limits.uploads` (Spec 9.2, Spec 7.5): the caps that the API
 // and the job both apply. As for depot.state.maxBytes, a cap of 0 bytes
-// stops the load (Design choice: M2 review round 5).
+// stops the load.
 type Uploads struct {
 	LogMaxBytes    Quantity `yaml:"logMaxBytes" min:"1"`
 	ReportMaxBytes Quantity `yaml:"reportMaxBytes" min:"1"`

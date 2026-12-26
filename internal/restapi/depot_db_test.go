@@ -98,7 +98,7 @@ func (f cancelDepot) Purge(ctx context.Context, req depotwire.PurgeRequest) (int
 // an error), Spec 7.4 (one audit row for each call): the replicas deleted
 // their entries, so a request context that ends after the fan-out must not
 // turn the row into failed. The row is ok with the deleted sum, and it is
-// the only row (M2R4-DA-02).
+// the only row.
 func TestDepotPurgeClientGoneAfterFanOut(t *testing.T) {
 	e := newEnv(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -458,7 +458,7 @@ VALUES ($1, $2, '\x00', 1, 1, $3, gen_random_uuid())`
 	// The roll back waits on the row lock of the repo row.
 	deadline := time.Now().Add(10 * time.Second)
 	for e.Int(t, `SELECT count(*) FROM pg_stat_activity
- WHERE wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE%'`) == 0 {
+ WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE%'`) == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("the roll back does not wait for the upload")
 		}

@@ -162,8 +162,6 @@ func chk23(in *checkInput) []Problem {
 // the operator. Each of these faults has its own line. A value of another
 // key (a rule class, a budget, a redirect target, or a key of another entry)
 // does not change what the entry allows, so the rule keeps its line.
-//
-// Design choice: M5 review m5s4 (chk23-undecodable-hosts).
 func allowlistJudged(in *checkInput, host string) bool {
 	hosts, entry := in.cfg.Depot.HTTP.Hosts, -1
 	for i, e := range hosts {

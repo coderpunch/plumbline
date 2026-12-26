@@ -27,10 +27,6 @@ import (
 	"github.com/coderpunch/plumbline/internal/uiauth"
 )
 
-// APIOptions are the inputs of the handler of port 8080 (Spec 7.3, Spec
-// 7.4). Run fills them from the role; the conformance tests fill them with
-// their scratch database and the fake GitHub, so that CT-04 and CT-05 run
-// the wiring of the role (Design choice: M3 Q-5).
 // s3ResponseHeaderTimeout is the ResponseHeaderTimeout of the transport of
 // the s3 log store: the time from the end of a request to the S3 answer.
 //
@@ -41,6 +37,15 @@ import (
 // transfer included (jobapi.DefaultLogWriteTimeout).
 const s3ResponseHeaderTimeout = 30 * time.Second
 
+// s3ReceiveWindow is the largest number of bytes that S3 can send over
+// HTTP/2 for one download before the client of the download reads them
+// (Spec 3.5.5). The default of net/http is 4 MiB.
+const s3ReceiveWindow = 1 << 20
+
+// APIOptions are the inputs of the handler of port 8080 (Spec 7.3, Spec
+// 7.4). Run fills them from the role; the conformance tests fill them with
+// their scratch database and the fake GitHub, so that CT-04 and CT-05 run
+// the wiring of the role (Design choice: M3 Q-5).
 type APIOptions struct {
 	Config *config.Config // the loaded configuration of the role api; required
 	Pool   *pgxpool.Pool  // the pool of plumbline-api; required
@@ -147,6 +152,7 @@ func BuildAPI(o APIOptions) (*API, error) {
 		// Spec 10.1.2 "The s3 log store is down": an S3 endpoint that
 		// accepts the connection and sends no answer ends each request.
 		base.ResponseHeaderTimeout = s3ResponseHeaderTimeout
+		base.HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: s3ReceiveWindow}
 		transport = wrap(base)
 	}
 	stores, err := logstore.NewStores(cfg.LogStore, o.Pool, logstore.StoresOptions{

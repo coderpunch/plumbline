@@ -21,9 +21,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/coderpunch/plumbline/internal/places"
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/queue"
 )
@@ -32,19 +34,27 @@ import (
 // 25 MB (prototype:internal/httpserver/httpserver.go:L32).
 const MaxBodyBytes = 25 << 20
 
-// DefaultBodyBudget is the number of request body bytes that one process
-// holds in memory at the same time (Spec 11.5.1 TM-03).
+// The body budget is the number of request body bytes that one process holds
+// in memory at the same time (Spec 4.5.1 step 1, Spec 11.5.1 TM-03). It has
+// two parts.
 //
 // Design choice: the body read comes before the signature check (Spec
 // 4.5.1), so a client without the secret can make the role hold bodies.
 // The cap of 25 MiB limits one body, the budget limits all bodies together.
-// Spec 12 gives plumbline-webhook a memory limit of 256Mi. A held body can
-// have one more copy in the buffer of the database driver during the
-// insert, and the garbage collector can let the heap grow to about twice
-// the live bytes before it frees the bodies of ended requests. A quarter
-// of the limit keeps these inside it, and two bodies at the cap fit at
-// the same time. GitHub deliveries are mostly much smaller.
-const DefaultBodyBudget = 64 << 20
+// The insert makes one copy of a body, the write buffer of the database
+// driver (insertRow), and the pool has 4 connections (Spec 3.1.1). So the
+// bodies and their copies need at most 66 + 2 x 25 + 2 x 1 = 118 MiB, and the
+// role has 256Mi (Spec 10.2.3, Spec 12).
+const (
+	// DefaultBodyBudget is the part for the bodies above smallBody and for
+	// those without a Content-Length: two bodies at the cap.
+	DefaultBodyBudget = 2 * MaxBodyBytes
+	// smallBudget is the part for the bodies up to smallBody. GitHub
+	// deliveries are mostly much smaller, so a few slow requests with large
+	// bodies do not stop them.
+	smallBudget = 16 << 20
+	smallBody   = 1 << 20
+)
 
 // DefaultBudgetWait is the longest wait of a request for its part of the
 // body budget.
@@ -56,8 +66,21 @@ const DefaultBodyBudget = 64 << 20
 // the change later.
 const DefaultBudgetWait = 2 * time.Second
 
+// maxWaiting is the number of requests that wait for the body budget at the
+// same time (Spec 4.5.1 step 1). The next one gets 503 at once, so a flood
+// does not keep all connections of the listener busy for the wait.
+const maxWaiting = 16
+
+// busyRetryAfter is the Retry-After, in seconds, of the 503 for a body budget
+// that is in use (Spec 4.5.1 step 1).
+const busyRetryAfter = "5"
+
 // maxDeliveryID is the CHECK of webhook_inbox.delivery_id (Spec 3.2.8).
 const maxDeliveryID = 128
+
+// maxLogText is the longest value of a header in a log line. The client
+// chooses the value.
+const maxLogText = 256
 
 // InsertTimeout bounds the inbox insert. GitHub wants a 2XX answer within
 // 10 seconds (Spec 4.5.1, P1 §4.3).
@@ -131,9 +154,8 @@ type Options struct {
 	Health *Health
 	// Log receives the rejections and the insert errors; nil discards them.
 	Log *slog.Logger
-	// BodyBudget is the number of body bytes that the handler holds at the
-	// same time; 0 gives DefaultBodyBudget. It must be at least
-	// MaxBodyBytes.
+	// BodyBudget is the part of the body budget for large bodies; 0 gives
+	// DefaultBodyBudget. It must be at least MaxBodyBytes.
 	BodyBudget int64
 	// BudgetWait is the longest wait for the body budget; 0 gives
 	// DefaultBudgetWait.
@@ -148,7 +170,9 @@ type Handler struct {
 	platform   string
 	deliveries *prometheus.CounterVec
 	log        *slog.Logger
-	budget     *semaphore.Weighted // the body budget (reserve)
+	large      *semaphore.Weighted // the two parts of the body budget (reserve)
+	small      *semaphore.Weighted
+	waiting    *places.Places // the requests that wait for the body budget
 	budgetWait time.Duration
 }
 
@@ -172,7 +196,8 @@ func New(o Options) (*Handler, error) {
 	}
 	peeker, _ := o.Verifier.(platform.DeliveryPeeker)
 	return &Handler{verifier: o.Verifier, peeker: peeker, db: o.DB, platform: o.Platform, deliveries: o.Deliveries, log: log,
-		budget: semaphore.NewWeighted(o.BodyBudget), budgetWait: o.BudgetWait}, nil
+		large: semaphore.NewWeighted(o.BodyBudget), small: semaphore.NewWeighted(smallBudget),
+		waiting: places.New(maxWaiting, 0), budgetWait: o.BudgetWait}, nil
 }
 
 // Mux returns the routes of port 8080 of plumbline-webhook (Spec 7.1):
@@ -201,6 +226,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		h.log.Warn("webhook refused: the body memory budget is in use",
 			"delivery_id", truncate(peek.ID, maxDeliveryID), "event", event, "content_length", r.ContentLength)
+		w.Header().Set("Retry-After", busyRetryAfter)
 		h.answer(w, http.StatusServiceUnavailable, event, ResultUnavailable, "intake busy")
 		return
 	}
@@ -244,7 +270,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// if the insert fails. No database error text in the answer (Spec 2.8.3).
 	inserted, err := h.insert(r.Context(), d, body)
 	if err != nil {
-		h.log.Error("webhook inbox insert failed", "delivery_id", d.ID, "event", d.Event, "error", err.Error())
+		h.log.Error("webhook inbox insert failed", "delivery_id", d.ID, "event", truncate(d.Event, maxLogText), "error", err.Error())
 		h.answer(w, http.StatusServiceUnavailable, event, ResultUnavailable, "inbox unavailable")
 		return
 	}
@@ -252,35 +278,50 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !inserted {
 		result = ResultDuplicate
 	}
-	h.log.Debug("webhook accepted", "delivery_id", d.ID, "event", d.Event, "duplicate", !inserted)
+	h.log.Debug("webhook accepted", "delivery_id", d.ID, "event", truncate(d.Event, maxLogText), "duplicate", !inserted)
 	h.count(event, result)
 	writeJSON(w, http.StatusAccepted, struct{}{})
 }
 
-// reserve takes the part of the body budget for a body of the declared
-// length n (Spec 11.5.1 TM-03): n bytes, or MaxBodyBytes for a body without
-// a Content-Length. It waits at most budgetWait. ok is false if the budget
-// stays in use; release gives the part back after the request.
+// reserve takes the bytes of a body of the declared length n from the body
+// budget (Spec 4.5.1 step 1): n bytes, or MaxBodyBytes for a body without a
+// Content-Length. While the budget is in use, the request waits at most
+// budgetWait, and at most maxWaiting requests wait at the same time. ok is
+// false for a request that gets no bytes; release gives them back after the
+// request.
 func (h *Handler) reserve(ctx context.Context, n int64) (release func(), ok bool) {
 	if n < 0 {
 		n = MaxBodyBytes
 	}
-	ctx, cancel := context.WithTimeout(ctx, h.budgetWait)
-	defer cancel()
-	if err := h.budget.Acquire(ctx, n); err != nil {
-		return nil, false
+	budget := h.large
+	if n <= smallBody {
+		budget = h.small
 	}
-	return func() { h.budget.Release(n) }, true
+	if !budget.TryAcquire(n) {
+		if !h.waiting.Take(ctx) {
+			return nil, false
+		}
+		defer h.waiting.Leave()
+		ctx, cancel := context.WithTimeout(ctx, h.budgetWait)
+		defer cancel()
+		if err := budget.Acquire(ctx, n); err != nil {
+			return nil, false
+		}
+	}
+	return func() { budget.Release(n) }, true
 }
 
-// readBody reads the body up to MaxBodyBytes. A body with a Content-Length
-// gets one buffer of that size, so the read makes no larger copies than
-// the part of the budget that reserve took.
+// readBody reads the body up to MaxBodyBytes. The buffer has its full size
+// from the start, also for a body without a Content-Length: a buffer that
+// grows holds its old and its new bytes at the same time, more than reserve
+// took from the budget.
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
-	var buf bytes.Buffer
-	if r.ContentLength >= 0 {
-		buf.Grow(int(r.ContentLength) + bytes.MinRead)
+	n := r.ContentLength
+	if n < 0 {
+		n = MaxBodyBytes
 	}
+	var buf bytes.Buffer
+	buf.Grow(int(n) + bytes.MinRead)
 	_, err := buf.ReadFrom(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
 	return buf.Bytes(), err
 }
@@ -295,7 +336,7 @@ func (h *Handler) insert(ctx context.Context, d platform.Delivery, body []byte) 
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
-	tag, err := tx.Exec(ctx, insertSQL, d.ID, h.platform, d.Event, body)
+	rows, err := insertRow(ctx, tx.Conn(), []byte(d.ID), []byte(h.platform), []byte(d.Event), body)
 	if err != nil {
 		return false, err
 	}
@@ -305,7 +346,51 @@ func (h *Handler) insert(ctx context.Context, d platform.Delivery, body []byte) 
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
-	return tag.RowsAffected() == 1, nil
+	return rows == 1, nil
+}
+
+// insertRow runs insertSQL on conn, inside the transaction of insert. values
+// are its parameters in the binary format, which for a text is its bytes. It
+// returns the number of new rows.
+//
+// Design choice (Spec 3.3.11, ADR-040): it uses the protocol level of the
+// driver. Exec of pgx keeps the last parameters of a statement in the idle
+// connection, up to 25 MiB for each connection of the pool. ExecParams keeps
+// nothing, and its write buffer is the only copy of the body. The room for
+// all messages of the statement comes first: without it, a body can fill the
+// buffer to its end, and then the few bytes after the body make a second,
+// larger copy.
+func insertRow(ctx context.Context, conn *pgx.Conn, values ...[]byte) (int64, error) {
+	n := room(len(insertSQL) + 256) // the bytes of the messages around the values
+	for _, v := range values {
+		n += room(len(v))
+	}
+	conn.PgConn().Frontend().Send(n)
+	res := conn.PgConn().ExecParams(ctx, insertSQL, values, nil, []int16{pgx.BinaryFormatCode}, nil).Read()
+	if res.Err != nil {
+		// pgx does not see this statement, so the role counts its error
+		// through the tracer of the pool (Spec 10.4.2).
+		if t := conn.Config().Tracer; t != nil {
+			tctx := t.TraceQueryStart(ctx, conn, pgx.TraceQueryStartData{SQL: insertSQL})
+			t.TraceQueryEnd(tctx, conn, pgx.TraceQueryEndData{Err: res.Err})
+		}
+		if pgconn.SafeToRetry(res.Err) {
+			// The statement did not start, so the empty write buffer is still
+			// in the connection.
+			_ = conn.Close(ctx)
+		}
+	}
+	return res.CommandTag.RowsAffected(), res.Err
+}
+
+// room is a message of 0 bytes. Its encoding gives the write buffer of a
+// connection room for the next messages.
+type room int
+
+func (room) Frontend()           {}
+func (room) Decode([]byte) error { return nil }
+func (n room) Encode(dst []byte) ([]byte, error) {
+	return slices.Grow(dst, int(n)), nil
 }
 
 func (h *Handler) answer(w http.ResponseWriter, status int, event, result, msg string) {

@@ -41,7 +41,7 @@ type Dropped struct {
 
 // Bounds limit the cleanup of the configuration changes to the items that
 // existed when the replica started (Spec 7.9 "Configuration changes", Spec
-// 3.4.7; M5 review m5s3 events-cleanup-rollout). A writer that runs a newer
+// 3.4.7). A writer that runs a newer
 // configuration starts after each replica that still runs the old one, so
 // its rows and chunks are outside the bounds of such a replica, and the
 // cleanup of that replica never removes a new sink or clears a new
@@ -103,9 +103,7 @@ type Store interface {
 // later ids first. The predicate pending_sinks <> '{}' changes no result (a
 // row that names the sink is never empty), but it lets the planner use the
 // partial index event_outbox_open of Spec 3.2 instead of a walk over the
-// delivered rows of the 7-day retention. (Design choice: M5 review
-// m5s1 publisher-skip-locked-order and publisher-partial-index; the spec
-// text of 7.9 changes with it, ADR-039.)
+// delivered rows of the 7-day retention (design choice, ADR-039).
 const (
 	readTypedSQL = `SELECT id, type, schema_version, event_key, payload, created_at
   FROM plumbline.event_outbox

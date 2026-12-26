@@ -10,8 +10,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -22,6 +25,41 @@ import (
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/queue"
 )
+
+// TestReadBody checks the body read of an upload (Spec 7.5): the limit, an
+// error of the client, and that the body is in memory one time only. A
+// buffer that grows holds the bytes two times for some milliseconds, above
+// the reservation.
+func TestReadBody(t *testing.T) {
+	const max = 4 << 20
+	for _, c := range []struct {
+		n   int
+		err error
+	}{{0, nil}, {1, nil}, {max - 1, nil}, {max, nil}, {max + 1, ErrTooLarge}, {max + 2, ErrTooLarge}} {
+		want := noise(c.n)
+		r := iotest.HalfReader(bytes.NewReader(want))
+		if got, err := readBody(r, max); !errors.Is(err, c.err) || (err == nil && !bytes.Equal(got, want)) {
+			t.Errorf("body of %d bytes: %d bytes, %v", c.n, len(got), err)
+		}
+	}
+	gone := errors.New("the client left")
+	if _, err := readBody(io.MultiReader(strings.NewReader("{"), iotest.ErrReader(gone)), max); !errors.Is(err, gone) {
+		t.Errorf("a client that left: %v", err)
+	}
+	r := bytes.NewReader(noise(max))
+	start := allocated()
+	_, err := readBody(r, max)
+	if n := allocated() - start; err != nil || n > max+max/8 {
+		t.Errorf("a body of %d bytes takes %d bytes, %v", max, n, err)
+	}
+}
+
+// allocated returns the bytes that the process allocated since its start.
+func allocated() int64 {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.TotalAlloc)
+}
 
 // TestTokenHash checks the job API token of Spec 7.5: 256 random bits as
 // base64url text; the stored hash is the SHA-256 of the bits; a text that
@@ -209,6 +247,52 @@ func TestCheckStats(t *testing.T) {
 	}
 }
 
+// TestDecodeStats checks the decode of the stats body (Spec 7.5 "Upload
+// rules"): the rules of the strict decode also hold for the list of disks,
+// the list ends at 16 disks, and the message of a refusal is short.
+func TestDecodeStats(t *testing.T) {
+	disks := func(n int) string {
+		return `{"disks":[{"target":"/tmp"}` + strings.Repeat(`,{"usedPercent":7}`, n-1) + `]}`
+	}
+	for _, c := range []struct {
+		name, body string
+		disks      int    // of an accepted body
+		msg        string // of a refused one
+	}{
+		{"no disks", `{"exitCode":3}`, 0, ""},
+		{"null", `{"disks":null}`, 0, ""},
+		{"empty", `{"disks": [ ] }`, 0, ""},
+		{"16 disks", disks(16), 16, ""},
+		{"17 disks", disks(17), 0, "more than 16 disks"},
+		{"the last list counts", `{"disks":[{},{},{}],"disks":[{"target":"/x"}]}`, 1, ""},
+		{"text", `{"disks":"[]"}`, 0, "disks must be a list"},
+		{"object", `{"disks":{}}`, 0, "disks must be a list"},
+		{"null element", `{"disks":[{},null]}`, 0, "disks[1]: "},
+		{"list element", `{"disks":[[]]}`, 0, "disks[0]: "},
+		{"wrong type", `{"disks":[{"usedPercent":"7"}]}`, 0, "field usedPercent must be int"},
+		{"unknown name", `{"disks":[{"mount":"/"}]}`, 0, `unknown field "mount"`},
+		{"other case", `{"disks":[{"Target":"/"}]}`, 0, `unknown field "Target"`},
+		{"long name", `{"` + strings.Repeat("x", 60000) + `":1}`, 0, "unknown field"},
+		{"long name of a disk", `{"disks":[{"` + strings.Repeat("\\u0001", 9000) + `":1}]}`, 0, "disks[0]: "},
+	} {
+		st, err := decodeStats([]byte(c.body))
+		if c.msg == "" {
+			if err != nil || len(st.Disks) != c.disks {
+				t.Errorf("%s: %+v %v", c.name, st, err)
+			}
+			continue
+		}
+		var ib invalidBody
+		if !errors.As(err, &ib) || !strings.Contains(ib.msg, c.msg) || len(ib.msg) > 256 {
+			t.Errorf("%s: %.300v", c.name, err)
+		}
+	}
+	st, err := decodeStats([]byte(`{"exitCode":143,"sigterm":true,"disks":[{"source":"/dev/vda","target":"/tmp","sizeBytes":10,"usedBytes":5,"usedPercent":50}]}`))
+	if want := (JobStats{ExitCode: 143, Sigterm: true, Disks: []DiskUse{{"/dev/vda", "/tmp", 10, 5, 50}}}); err != nil || !reflect.DeepEqual(st, want) {
+		t.Errorf("%+v %v", st, err)
+	}
+}
+
 // TestMethodListExact checks Spec 7.5 "Endpoints": each upload path takes
 // PUT, the repository cache also GET. Every other method, also one that is a
 // part of an allowed name ("PU", "T", "GE", "E"), gets 405 with the Allow
@@ -369,7 +453,7 @@ func TestLogWriteBound(t *testing.T) {
 // and release returns the rest once.
 func TestReservationShrink(t *testing.T) {
 	s := &Service{uploadMem: semaphore.NewWeighted(100), uploadMemSize: 100}
-	r, err := s.reserve(context.Background(), 80)
+	r, err := s.reserveMemory(context.Background(), 80)
 	if err != nil {
 		t.Fatal(err)
 	}

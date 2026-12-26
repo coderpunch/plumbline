@@ -84,6 +84,9 @@ func httpsProcess(t *testing.T, cfg *config.Config) (*Process, map[string]string
 		return nil, nil, err
 	}
 	t.Cleanup(func() { p.Shutdown(); p.Close() })
+	// Only the two roles with public listeners have limits for them (Spec 7.1).
+	p.Role = config.RoleWebhook
+	p.Group.LimitConns(p.Role, func(string, string) {})
 	p.SetReadyCheck(func(context.Context) (int, string) { return http.StatusOK, "ready" })
 	mux := http.NewServeMux()
 	p.Probes.Register(mux, false)

@@ -362,8 +362,8 @@ func (w *stallWriter) Write(p []byte) (int, error) {
 // 10.4.7 (the code of the log sink is write): when stdout blocks past the
 // deadline of the call, the failure counts in
 // plumbline_events_sink_errors_total{sink="log",code="write"} and the
-// failure record holds write, never timeout (M5 review m5s3
-// logsink-ctx-error). The next call writes the rows again (U-25).
+// failure record holds write, never timeout. The next call writes the rows
+// again (U-25).
 func TestLogSinkDeadlineIsWriteError(t *testing.T) {
 	st := newStore()
 	st.addRows(3, "log")
@@ -421,10 +421,9 @@ func TestTypedPoison(t *testing.T) {
 	}
 }
 
-// Spec 7.9 "Poison items" and "Failure records", Spec 10.4.7 (M5 review
-// kafka-poison-code): each poison item counts in
-// plumbline_events_sink_errors_total with its own code, and each dropped
-// row gets its own code as last_error.
+// Spec 7.9 "Poison items" and "Failure records", Spec 10.4.7: each poison
+// item counts in plumbline_events_sink_errors_total with its own code, and
+// each dropped row gets its own code as last_error.
 func TestPoisonCodesPerItem(t *testing.T) {
 	poison := &events.PoisonError{Code: "invalid_record", Index: []int{0, 2, 3},
 		Codes: []string{"invalid_record", "message_too_large", "invalid_record"}}
@@ -599,12 +598,11 @@ func TestCleanupCounts(t *testing.T) {
 	}
 }
 
-// Spec 7.9 "Configuration changes" and "Pacing" (M5 review m5s4
-// evt-cleanup-retry): a cleanup that fails with an error other than the
-// fence is tried again inside the term, after the wait of a failed send,
-// beside the loops, which do not wait for it; the retry has the same
-// bounds and counts the dropped items. A failed fence in the retry ends
-// the term.
+// Spec 7.9 "Configuration changes" and "Pacing": a cleanup that fails with an
+// error other than the fence is tried again inside the term, after the wait
+// of a failed send, beside the loops, which do not wait for it; the retry has
+// the same bounds and counts the dropped items. A failed fence in the retry
+// ends the term.
 func TestCleanupRetriedInTerm(t *testing.T) {
 	t.Run("a transient failure", func(t *testing.T) {
 		st := newStore()
@@ -699,8 +697,7 @@ func TestRawStreamOff(t *testing.T) {
 // chunks and 8 MiB of stored data, calls of at most 5000 lines that end
 // with the line that reaches 1 MiB; "Call bound": 2 minutes for a sink
 // without its own bound; step 1: up to 500 typed rows), FR-EVT-004 (7
-// days): the initial values of the options and of the bounds (M5 review
-// m5s4 raw-batch-oom and publish-timeout-default-test).
+// days): the initial values of the options and of the bounds.
 func TestDefaults(t *testing.T) {
 	p, err := New(Options{Store: newStore(), Lease: &fakeLease{}})
 	if err != nil {
@@ -854,7 +851,7 @@ func (b *boundSink) PublishTyped(ctx context.Context, evs []events.TypedEvent) e
 }
 
 // Spec 7.9 "HTTP sink" (3 attempts, Retry-After waits of up to 60 s, each
-// attempt with events.http.timeout), M5 review http-sink-publish-timeout:
+// attempt with events.http.timeout):
 // a sink with its own bound gets a call deadline of that bound, not the
 // fixed PublishTimeout; another sink keeps PublishTimeout.
 func TestPublishBoundOfSink(t *testing.T) {
@@ -869,8 +866,7 @@ func TestPublishBoundOfSink(t *testing.T) {
 		t.Errorf("http call deadline in %v, want 7m (the bound of the sink)", left)
 	}
 	// Spec 7.9 "Call bound": "For the other sinks it is 2 minutes
-	// (initial)" (the literal, not the constant: M5 review m5s4
-	// publish-timeout-default-test).
+	// (initial)" (the literal, not the constant).
 	if left := <-logS.left; left > 2*time.Minute || left < 2*time.Minute-5*time.Second {
 		t.Errorf("log call deadline in %v, want 2m", left)
 	}
@@ -1033,12 +1029,11 @@ func TestRunSinksEmptyWaitsForTheLease(t *testing.T) {
 	}
 }
 
-// Spec 7.9 "Configuration changes", Spec 3.4.7 (M5 review m5s3
-// events-cleanup-rollout): Run reads the bounds of the cleanup one time,
-// before the first take. While the read fails, the process reads again
-// after the wait of a failed send and takes no lease. The cleanup of each
-// take of the process gets these bounds, also at a later take after the
-// lease went to another replica; with sinks [] the one cleanup gets them.
+// Spec 7.9 "Configuration changes", Spec 3.4.7: Run reads the bounds of the
+// cleanup one time, before the first take. While the read fails, the process
+// reads again after the wait of a failed send and takes no lease. The cleanup
+// of each take of the process gets these bounds, also at a later take after
+// the lease went to another replica; with sinks [] the one cleanup gets them.
 func TestRunBoundsTheCleanup(t *testing.T) {
 	want := Bounds{Start: time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC), Chunk: 42}
 	for _, c := range []struct {

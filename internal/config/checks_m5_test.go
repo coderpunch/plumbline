@@ -58,8 +58,7 @@ func TestCHK15Values(t *testing.T) {
 		{"linger range", "      linger.ms: \"900001\"\n", "", g + "linger.ms", "from 0 to 900000", "900001"},
 		{"linger negative", "      queue.buffering.max.ms: \"-5\"\n", "", g + "queue.buffering.max.ms", "from 0 to 900000", "-5"},
 		// Spec 7.9: the range is that of librdkafka, which types the key as a
-		// float; the check and the sink share config.KafkaLingerMs (M5 review
-		// chk15-linger-float).
+		// float; the check and the sink share config.KafkaLingerMs.
 		{"linger fraction range", "      queue.buffering.max.ms: \"900000.5\"\n", "", g + "queue.buffering.max.ms", "a number from 0 to 900000", "900000.5"},
 		{"linger negative fraction", "      linger.ms: \"-0.1\"\n", "", g + "linger.ms", "a number from 0 to 900000", "-0.1"},
 		{"linger text", "      linger.ms: \"abc-linger\"\n", "", g + "linger.ms", "a number from 0 to 900000", "abc-linger"},
@@ -84,7 +83,7 @@ func TestCHK15Values(t *testing.T) {
 		{"ssl with plaintext", "      security.protocol: plaintext\n      ssl.ca.location: /etc/kafka/ca.pem\n", "", g + "security.protocol", "ssl.ca.location need the protocol ssl or sasl_ssl", ""},
 		{"ssl without protocol", "      ssl.ca.location: /etc/kafka/ca.pem\n", "", g + "security.protocol", "need the protocol ssl or sasl_ssl", ""},
 		{"idempotence acks", "      enable.idempotence: \"true\"\n", "      acks: \"1\"\n", g + "enable.idempotence", "request.required.acks", ""},
-		// The pair rules of the sink (Spec 7.9 "Kafka option rules"; M5 review kafka-crosschecks-chk15).
+		// The pair rules of the sink (Spec 7.9 "Kafka option rules").
 		{"certificate without key", "      security.protocol: ssl\n      ssl.certificate.location: /etc/kafka/c.pem\n", "", g + "ssl.certificate.location", "needs ssl.key.location", "/etc/kafka/c.pem"},
 		{"key without certificate", "      security.protocol: sasl_ssl\n      sasl.mechanisms: PLAIN\n      sasl.username: u\n      sasl.password: file:///run/kafka/p\n      ssl.key.location: /etc/kafka/k.pem\n", "", g + "ssl.key.location", "needs ssl.certificate.location", "/etc/kafka/k.pem"},
 		{"key password without key", "      security.protocol: ssl\n      ssl.key.password: file:///run/kafka/kp\n", "", g + "ssl.key.password", "needs ssl.key.location", "/run/kafka/kp"},
@@ -134,8 +133,8 @@ func TestCHK15Values(t *testing.T) {
 		{"ssl mTLS", "      security.protocol: ssl\n      ssl.certificate.location: /etc/kafka/c.pem\n      ssl.key.location: /etc/kafka/k.pem\n      ssl.key.password: file:///run/kafka/kp\n", ""},
 		{"base64 protocol", "      security.protocol: " + b64("ssl") + "\n", ""},
 		// Spec 9.8 CHK-15 refuses ssl.* keys with plaintext only; with
-		// sasl_plaintext librdkafka ignores them, as EE (EE-197; M5 review
-		// chk15-sasl-plaintext-ssl). The pair rules hold only with TLS.
+		// sasl_plaintext librdkafka ignores them, as EE (EE-197). The pair
+		// rules hold only with TLS.
 		{"sasl_plaintext with ssl.ca.location", strings.Replace(saslSSL, "sasl_ssl", "sasl_plaintext", 1) + "      ssl.ca.location: /etc/kafka/ca.pem\n", ""},
 		{"sasl_plaintext with a certificate alone", strings.Replace(saslSSL, "sasl_ssl", "sasl_plaintext", 1) + "      ssl.certificate.location: /etc/kafka/c.pem\n", ""},
 		{"linger fraction", "      queue.buffering.max.ms: \"1.25\"\n", ""},
@@ -158,7 +157,7 @@ func TestCHK15Values(t *testing.T) {
 // form of a Kafka map as one JSON string is refused (Spec 9.2, Spec 9.4
 // C.12), and the broker list in that string is not "missing". A value that
 // the environment sets does not come from the file (Spec 9.1), so a fault of
-// that value keeps its own CHK-15 line. (M5 review chk15-failed-map.)
+// that value keeps its own CHK-15 line.
 func TestCHK15RefusedValue(t *testing.T) {
 	const eeSecret = "ee-literal-password"
 	eeJSON := `'{"metadata.broker.list":"k.events.svc:9092","sasl.password":"` + eeSecret + `"}'`
@@ -341,8 +340,8 @@ func TestKafkaResolution(t *testing.T) {
 	})
 	t.Run("sasl_plaintext with ssl.ca.location", func(t *testing.T) {
 		// Spec 9.8 CHK-15 (ssl.* refused with plaintext only) and Spec 7.9:
-		// with sasl_plaintext the ssl.* keys load and the sink ignores them
-		// (M5 review chk15-sasl-plaintext-ssl); CHK-03 still reads the path.
+		// with sasl_plaintext the ssl.* keys load and the sink ignores them;
+		// CHK-03 still reads the path.
 		f := api(strings.Replace(saslSSL, "sasl_ssl", "sasl_plaintext", 1)+"      ssl.ca.location: /etc/kafka/ca.pem\n", "",
 			map[string]string{"/run/kafka/password": "pw-plain\n", "/etc/kafka/ca.pem": "CA PEM\n"})
 		cfg := f.mustLoad(t)

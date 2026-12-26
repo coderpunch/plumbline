@@ -625,6 +625,13 @@ func ClientCertSource(c *config.ClientHTTPSConfig) (*CertSource, error) {
 // registry reads of the image check.
 const ClientTimeout = 30 * time.Second
 
+// MaxResponseHeaderBytes is the limit of the header of one answer that a
+// role reads as a client (Spec 7.1 "Connection limits", initial 64 KiB). The
+// default of net/http is 10 MiB, and a header of many short fields needs
+// about twelve times its length in memory: the server of an http sink or of
+// the log store must not choose how much memory a role needs.
+const MaxResponseHeaderBytes = 64 << 10
+
 // HTTPClient returns the outbound client of a role with the TLS of
 // ClientTLS. The proxy variables HTTP_PROXY, HTTPS_PROXY and NO_PROXY apply
 // (Spec 9.3, EE-012).
@@ -650,7 +657,8 @@ func HTTPClient(c *config.ClientHTTPSConfig, log *slog.Logger) (*http.Client, er
 // timeouts) stay. Without a ca file value it is base itself. HTTPClient uses
 // it, and depot-http for its own upstream transport (Spec 6.6). A ca file
 // that does not load keeps the last good roots, and log gets the error
-// (Spec 11.8.2; nil logs nothing).
+// (Spec 11.8.2; nil logs nothing). A base without a limit for the header of
+// an answer gets MaxResponseHeaderBytes.
 func ReloadingTransport(c *config.ClientHTTPSConfig, log *slog.Logger) (func(base *http.Transport) http.RoundTripper, error) {
 	tc, ca, err := clientTLS(c, log)
 	if err != nil {
@@ -658,6 +666,9 @@ func ReloadingTransport(c *config.ClientHTTPSConfig, log *slog.Logger) (func(bas
 	}
 	return func(base *http.Transport) http.RoundTripper {
 		base.TLSClientConfig = tc
+		if base.MaxResponseHeaderBytes == 0 {
+			base.MaxResponseHeaderBytes = MaxResponseHeaderBytes
+		}
 		if ca == nil || !ca.hasFile() {
 			return base
 		}

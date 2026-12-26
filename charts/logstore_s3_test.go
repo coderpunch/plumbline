@@ -49,7 +49,7 @@ func apiPolicyFQDNs(t *testing.T, docs []object) map[string]string {
 // neither (toFQDNs needs a DNS answer), so the render fails and names
 // config.logStore.s3.endpoint and the IP host. A refusal never shows the
 // value of the endpoint: user information in it is a credential (Spec 9.3,
-// Spec 10.9.4 "never a secret value"; m5s3 chart-s3-ip-secret).
+// Spec 10.9.4 "never a secret value").
 func TestS3EgressHosts(t *testing.T) {
 	const (
 		ipEndpoint  = "config.logStore.s3.url=s3://logs/p,config.logStore.s3.endpoint=https://10.0.0.5:9000,config.logStore.s3.forcePathStyle=true"
@@ -127,8 +127,8 @@ func TestS3EgressHosts(t *testing.T) {
 		{"aws", []string{"--set", "config.logStore.s3.url=s3://logs/p,config.logStore.s3.region=eu-central-1,api.egressHosts[0]=logs.s3.eu-central-1.amazonaws.com"},
 			map[string]string{"logs.s3.eu-central-1.amazonaws.com": "443"}},
 		// An empty port after the ":" is the default port of the scheme, as
-		// the URL parser of Go and the S3 client read it (m5s4
-		// chart-empty-port): the entry without a port takes it.
+		// the URL parser of Go and the S3 client read it: the entry without a
+		// port takes it.
 		{"endpoint empty port", []string{"--set", "config.logStore.s3.url=s3://logs/p,config.logStore.s3.endpoint=https://s3.example:,config.logStore.s3.forcePathStyle=true,api.egressHosts[0]=s3.example"},
 			map[string]string{"s3.example": "443"}},
 		{"http endpoint empty port", []string{"--set", "config.logStore.s3.url=s3://logs/p,config.logStore.s3.endpoint=http://s3.example:,config.logStore.s3.forcePathStyle=true,api.egressHosts[0]=s3.example"},

@@ -70,8 +70,7 @@ type Sink struct {
 	publish    time.Duration
 	close      time.Duration
 	// sem orders the calls of the two loops: a call holds a weight of 1
-	// while it produces, isolate holds semAll (M5 review
-	// kafka-poison-batch).
+	// while it produces, isolate holds semAll.
 	sem *semaphore.Weighted
 }
 
@@ -156,18 +155,16 @@ func (s *Sink) PublishRaw(ctx context.Context, lines []events.RawLine) error {
 // record of the batch with the same error (also each record of a request
 // that is too large), so a valid record that only shared a batch with a bad
 // one gets a poison code as well. The records with a poison code are thus
-// sent again (isolate) before any of them counts as poison. Design choice:
-// M5 review kafka-poison-batch.
+// sent again (isolate) before any of them counts as poison.
 //
 // The call ends at the deadline of the call, also when the client does
 // not, and returns the code timeout. The client ends the records of the
 // call with the deadline too: kafkacfg sets
 // AllowIdempotentProduceCancellation with enable.idempotence true (Spec 7.9
 // "Defaults"), so a call that timed out keeps no records in the client,
-// and the batch of the next send does not add to them (Spec 10.2.3; M5
-// review m5s4 raw-batch-oom). A record whose request went out can still
-// arrive, a duplicate that U-25 allows; the publisher backs off. Design
-// choice: M5 review kafka-idempotent-ctx.
+// and the batch of the next send does not add to them (Spec 10.2.3). A record
+// whose request went out can still arrive, a duplicate that U-25 allows; the
+// publisher backs off.
 func (s *Sink) produce(ctx context.Context, rs []*kgo.Record) error {
 	if len(rs) == 0 {
 		return nil
@@ -219,7 +216,7 @@ const semAll = 1 << 20
 // alone, with their codes. A record that fails with another error, or the
 // end of the deadline, fails the call with a SinkError.
 //
-// Design choice (M5 review kafka-poison-batch): halves instead of one call
+// Design choice: halves instead of one call
 // for each record, so that a topic whose max.message.bytes is below the
 // batch size of the client needs about two calls for each batch the broker
 // takes, not one for each record, and a large raw batch still ends within
@@ -265,7 +262,7 @@ func (s *Sink) isolate(ctx context.Context, rs []*kgo.Record, failed []int) (map
 func (s *Sink) send(ctx context.Context, rs []*kgo.Record, idx []int) ([]int, map[int]string, error) {
 	// ProduceSync returns the results in the order in which the records
 	// complete, not in the order of the call; ProduceResult.Record is the
-	// pointer of the call (M5 review kafka-result-order).
+	// pointer of the call.
 	recs := make([]*kgo.Record, len(idx))
 	index := make(map[*kgo.Record]int, len(idx))
 	for j, i := range idx {

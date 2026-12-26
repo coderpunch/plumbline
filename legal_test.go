@@ -114,7 +114,7 @@ func TestNoticeM5Modules(t *testing.T) {
 			}
 		}
 	}
-	// The module that gqlgen/graphql/handler/extension links (M5 review).
+	// The module that gqlgen/graphql/handler/extension links.
 	if ms := "github.com/go-viper/mapstructure/v2"; linked[ms] != "" && !listed[ms] {
 		t.Errorf("the binary links %s, but the M5 table has no row for it", ms)
 	}

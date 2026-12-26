@@ -21,9 +21,8 @@ import (
 // 6.6 "Readiness" and Spec 10.1.4 ("the cache volume is mounted and
 // writable"): when the cache volume is full, /readyz on port 8443 (the
 // controller probe of the depot-http gate) and on port 9090 (kubelet) stays
-// 200 and the mirror serves a miss without a store (review finding
-// m2r5-failure-FP5-01). The cache volume is a small tmpfs; the test skips
-// where it may not mount one.
+// 200 and the mirror serves a miss without a store. The cache volume is a
+// small tmpfs; the test skips where it may not mount one.
 func TestFullDiskStaysReady(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("mounting a tmpfs needs root")

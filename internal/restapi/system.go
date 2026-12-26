@@ -267,7 +267,7 @@ const (
 //
 // Design choice: the check is local to the two enqueue operations, as in
 // decodeQueueBody; apierr.DecodeStrictBytes keeps null for the fields of
-// other bodies (M3 review M3R2-API-01).
+// other bodies.
 func nullBranches(body []byte) bool {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {

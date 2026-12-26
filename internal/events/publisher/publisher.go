@@ -185,7 +185,7 @@ func (p *Publisher) Run(ctx context.Context) error {
 
 // readBounds reads the bounds of the cleanup one time, when the process
 // starts and before its first take (Spec 7.9 "Configuration changes", Spec
-// 3.4.7; M5 review m5s3 events-cleanup-rollout): the cleanup of each take of
+// 3.4.7): the cleanup of each take of
 // this process changes only the rows and chunks that existed then. A
 // replica that still runs the old configuration during a rollout started
 // before each writer of the new configuration, so it never removes a new
@@ -403,7 +403,7 @@ func (p *Publisher) sendTyped(ctx context.Context, f leader.Fence, s events.Sink
 			p.published(events.StreamTyped, s.Name(), int64(len(good)))
 		}
 		// Each item counts, and records last_error, with its own code
-		// (Spec 7.9 "Failure records"; M5 review kafka-poison-code).
+		// (Spec 7.9 "Failure records").
 		codes, items := poison.ByCode()
 		for _, code := range codes {
 			bad := make([]int64, len(items[code]))
@@ -492,7 +492,7 @@ func (p *Publisher) rawLoop(ctx context.Context, f leader.Fence) error {
 }
 
 // The bounds of the raw stream (Spec 7.9 "Raw batches", Spec 10.2.3;
-// ADR-039; M5 review m5s4 raw-batch-oom). The code of a job writes the
+// ADR-039). The code of a job writes the
 // lines, so no bound depends on the text of a line. The memory of a call
 // grows with its lines: the kafka sink holds a record with its headers for
 // each line, about 700 bytes besides the text, and a chunk of 256 KiB can
@@ -578,7 +578,6 @@ func (p *Publisher) sendRaw(ctx context.Context, f leader.Fence, chunks []Chunk)
 			}
 			// A full call goes out when the next line is due, so a chunk
 			// whose last line ends a call is complete with that call.
-			// Design choice: M5 review m5s4 raw-batch-oom.
 			if call.full() {
 				if ok, err := p.publishRaw(ctx, f, &call); !ok {
 					return false, err

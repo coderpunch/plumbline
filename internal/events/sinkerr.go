@@ -35,7 +35,7 @@ func (e *SinkError) Unwrap() error { return e.Err }
 // MESSAGE_TOO_LARGE and INVALID_RECORD). The publisher counts them as
 // dropped and clears their pending entry; the other items count as
 // published. Each item counts, and records last_error, with its own code
-// (Spec 7.9 "Failure records", Spec 10.4.7; M5 review kafka-poison-code).
+// (Spec 7.9 "Failure records", Spec 10.4.7).
 type PoisonError struct {
 	Code  string   // the code of the first item (Error, ErrorCode)
 	Index []int    // indexes into the batch of the call, ascending

@@ -298,6 +298,9 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 			`plumbline_config_info{config_sha256="abc",role="webhook"} 1`,
 			`plumbline_http_requests_total{code="202",listener="api",method="POST",role="webhook",route="/webhook"} 1`,
 			fmt.Sprintf(`plumbline_schema_version{role="webhook"} %d`, store.SchemaVersion), "go_goroutines", "process_cpu_seconds_total",
+			// The zero series of each open listener (Spec 7.1 "Connection limits").
+			`plumbline_http_connections_refused_total{listener="api",reason="total",role="webhook"} 0`,
+			`plumbline_http_connections_refused_total{listener="metrics",reason="address",role="webhook"} 0`,
 		} {
 			if !strings.Contains(m, want) {
 				t.Errorf("metrics of plumbline-webhook have no %s", want)
@@ -324,6 +327,7 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 			m := waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_task_queue_size{executor="api",type="internal"}`)
 			for _, want := range []string{`role="api"`, `plumbline_queue_size{queue_type="requested"} 0`, "plumbline_tasks_total", "plumbline_auth_requests_total", "plumbline_webhook_inbox_backlog ",
 				`plumbline_tls_certificate_expiry_timestamp_seconds{endpoint="job-api",role="api"}`,
+				`plumbline_http_connections_refused_total{listener="job-api",reason="address",role="api"} 0`,
 				`plumbline_queue_max_wait{queue_type="schedule-hot"} 0`,
 				`plumbline_worker_queue_size{queue="main",schedule="requested",status="pending"} 0`,
 				`plumbline_worker_queue_max_wait{queue="main",schedule="schedule-all"} 0`,
@@ -401,6 +405,7 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 		waitBody(t, r.url("metrics", "/readyz"), 200, "ready")
 		m := waitBody(t, r.url("metrics", "/metrics"), 200, `plumbline_db_table_bytes{table="job"}`)
 		for _, want := range []string{`plumbline_build_info{`, `role="controller"`, `plumbline_leader_epoch{lease="controller"}`,
+			`plumbline_http_connections_refused_total{listener="metrics",reason="total",role="controller"} 0`,
 			`plumbline_leader{lease="controller"} 1`,
 			`plumbline_dispatch_total{pool="default",result="claimed"} 0`, `plumbline_scheduler_fires_total`,
 			// D-2, D-3, D-7 and D-12 (Spec 10.4.2, Spec 10.4.5).
@@ -409,10 +414,10 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 			// rollup-repair of the controller.
 			`plumbline_tasks_total{action="rollup-repair",result="retried",type="internal"} 0`,
 			`plumbline_scheduler_fires_total{result="fired",scheduler="rollup-repair"} 0`,
-			// M5 (Spec 4.11.3; m5s3 remediate-cron-test): the controller
-			// registers the scheduler remediate-scan also while the
-			// remediate scheduler is off, as here; the take zero-inits the
-			// series of each name of the scheduler (Spec 10.4.5).
+			// M5 (Spec 4.11.3): the controller registers the scheduler
+			// remediate-scan also while the remediate scheduler is off, as
+			// here; the take zero-inits the series of each name of the
+			// scheduler (Spec 10.4.5).
 			`plumbline_scheduler_fires_total{result="fired",scheduler="remediate-scan"} 0`,
 			`plumbline_job_wrapper_input_refused_total{pool="default"} 0`,
 			`plumbline_github_requests_total{code="200",endpoint="/app",role="controller"} 1`} {

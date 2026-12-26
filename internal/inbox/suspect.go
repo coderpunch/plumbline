@@ -2,14 +2,17 @@ package inbox
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/coderpunch/plumbline/internal/platform"
+	"github.com/coderpunch/plumbline/internal/queue"
 )
 
 // Suspect push (Spec 4.5.2, ADR-034, TM-28): a push to the default branch
@@ -17,7 +20,9 @@ import (
 // commit of a merged pull request of the bot. The count does not change the
 // map result.
 
-// pushCandidate is a bot push to the default branch, before the check.
+// pushCandidate is a bot push to the default branch, before the check. It is
+// small, because up to maxWaitingChecks of them wait: it has no automerge
+// branches, because the check itself reads them.
 type pushCandidate struct {
 	deliveryID string
 	receivedAt time.Time
@@ -26,7 +31,6 @@ type pushCandidate struct {
 	after      string
 	bot        platform.Bot
 	prefixes   []string // branch prefixes of Spec 4.5.3
-	automerge  []string // repo_report.automerge_branches
 }
 
 // suspectCandidate returns the push if it is a push of the bot to the
@@ -46,8 +50,7 @@ func suspectCandidate(r row, ev platform.Event, bot platform.Bot, view platform.
 	}
 	return &pushCandidate{
 		deliveryID: r.deliveryID, receivedAt: r.receivedAt, repoID: ev.Repo.PlatformID,
-		repoName: ev.Repo.FullName, after: p.After, bot: bot, prefixes: prefixes,
-		automerge: view.AutomergeBranches,
+		repoName: cut(ev.Repo.FullName), after: cut(p.After), bot: bot, prefixes: prefixes,
 	}
 }
 
@@ -60,88 +63,205 @@ func isBot(bot platform.Bot, a platform.Actor) bool {
 	return bot.Login != "" && a.Login != "" && strings.EqualFold(bot.Login, a.Login)
 }
 
-// botPR is the term "Bot pull request" of Spec 4.5.3.
-func (c pushCandidate) botPR(pr *platform.PullRequestEvent) bool {
-	if isBot(c.bot, pr.Author) {
-		return true
-	}
-	if pr.HeadRef == "" {
-		return false
-	}
-	for _, p := range c.prefixes {
-		if p != "" && strings.HasPrefix(pr.HeadRef, p) {
-			return true
-		}
-	}
-	return slices.Contains(c.automerge, pr.HeadRef)
+// botPR is the term "Bot pull request" of Spec 4.5.3 without the automerge
+// branches (automerges).
+func (c *pushCandidate) botPR(pr *platform.PullRequestEvent) bool {
+	return isBot(c.bot, pr.Author) || slices.ContainsFunc(c.prefixes, func(p string) bool {
+		return p != "" && strings.HasPrefix(pr.HeadRef, p)
+	})
 }
 
-// mergeCandidatesSQL selects the pull_request closed rows near the push
-// (Spec 4.5.2). The inbox has no SQL access to body fields (ADR-029), so the
-// worker parses each body in memory.
-const mergeCandidatesSQL = `SELECT delivery_id, event, body
+// mergeCandidatesSQL selects the pull_request closed rows near the pushes of
+// a time slot that starts at $1 (Spec 4.5.2). The inbox has no SQL access to
+// body fields (ADR-029), so the worker parses each body in memory. The body
+// is NULL above maxMergeBody.
+const mergeCandidatesSQL = `SELECT delivery_id, received_at, CASE WHEN octet_length(body) <= $3 THEN body END
   FROM plumbline.webhook_inbox
  WHERE event = 'pull_request' AND action = 'closed'
    AND received_at BETWEEN $1::timestamptz - make_interval(secs => $2)
-                       AND $1::timestamptz + make_interval(secs => $2)`
+                       AND $1::timestamptz + 2 * make_interval(secs => $2)`
 
-// suspectChecks bounds the checks that read and parse the pull_request rows
-// of the window at the same time. Each check reads all such rows of the
-// window, so a burst of bot pushes (automerge of many pull requests, or the
-// repeat at a start) would otherwise hold many connections of the api pool
-// and the bodies of many windows in memory together.
-// Design choice: the spec gives no limit; 2 keeps the load of a burst low,
-// and the other checks wait in their goroutines (a check is never dropped,
-// so no suspect push is lost).
-const suspectChecks = 2
+const (
+	// suspectChecks bounds the reads of mergeCandidatesSQL that run at the
+	// same time (Spec 4.5.2). A read holds a connection of the api pool and
+	// one body in memory, and all checks that wait share the next read. They
+	// wait in their goroutines: a check is never dropped, so no suspect push
+	// is lost.
+	suspectChecks = 1
+	// maxMergeBody is the largest body of a closed pull request that a check
+	// reads (Spec 4.5.2). GitHub allows 65,536 characters in the text of a
+	// pull request, and a closed one has no old text, so a genuine body has
+	// less. A row above the limit explains no push: the push then counts as
+	// suspect, which is the safe direction.
+	maxMergeBody = 1 << 20
+	// maxWaitingChecks bounds the checks that are not finished, each with its
+	// goroutine and its timer (Spec 4.5.2). Above it the map waits for the end
+	// of a check. A check ends about 60 s after its push, so this is a rate of
+	// 16 bot pushes each second, far above the automerges of a large instance.
+	maxWaitingChecks = 1000
+)
+
+// mergeRead is one read of the pull_request closed rows for all checks that
+// wait for it.
+//
+// Design choice (ADR-040): a check needs all rows of its window. With a read
+// for each check, a burst of 300 automerges reads 300 pull requests 600
+// times, and a job with many large pull requests makes each check slow. Then
+// the checks and the map wait (maxWaitingChecks).
+type mergeRead struct {
+	pushes    []pushCandidate
+	explained []bool // for each push
+	err       error
+	done      chan struct{} // closed at the end of the read
+}
 
 // explained reports whether the inbox has a pull_request closed delivery of
 // the same repository with merged true, a bot pull request and a
-// merge_commit_sha equal to the after commit of the push. It holds one slot
-// of w.checks, and it reads and parses one row at a time, so that only one
-// body of the window is in memory at a time.
+// merge_commit_sha equal to the after commit of the push. The push joins the
+// next read of its time slot: a read that already started can miss a delivery
+// that is in the inbox now.
 func (w *Worker) explained(ctx context.Context, c pushCandidate) (bool, error) {
+	slot := c.receivedAt.Truncate(w.t.SuspectWindow)
+	w.readsMu.Lock()
+	rd := w.reads[slot.UnixNano()]
+	first := rd == nil
+	if first {
+		rd = &mergeRead{done: make(chan struct{})}
+		w.reads[slot.UnixNano()] = rd
+	}
+	i := len(rd.pushes)
+	rd.pushes = append(rd.pushes, c)
+	w.readsMu.Unlock()
+	if first {
+		w.readMerges(ctx, slot, rd)
+	}
 	select {
-	case w.checks <- struct{}{}:
+	case <-rd.done:
+		return rd.err == nil && rd.explained[i], rd.err
 	case <-ctx.Done():
 		return false, ctx.Err()
 	}
-	defer func() { <-w.checks }()
-	rows, err := w.mergeQuery(ctx, mergeCandidatesSQL, c.receivedAt, w.t.SuspectWindow.Seconds())
+}
+
+// readMerges runs rd when no other read runs (suspectChecks). More checks join
+// until then.
+func (w *Worker) readMerges(ctx context.Context, slot time.Time, rd *mergeRead) {
+	defer close(rd.done)
+	select {
+	case w.checks <- struct{}{}:
+		defer func() { <-w.checks }()
+	case <-ctx.Done():
+		rd.err = ctx.Err()
+	}
+	w.readsMu.Lock()
+	delete(w.reads, slot.UnixNano())
+	w.readsMu.Unlock()
+	if rd.err != nil {
+		return
+	}
+	rd.err = w.findMerges(ctx, slot, rd)
+	if rd.err != nil && ctx.Err() == nil {
+		w.log.Warn("inbox: suspect push checks failed, retry", "checks", len(rd.pushes),
+			"retry_in", w.t.SuspectRecheck, "error", rd.err.Error())
+	}
+}
+
+// findMerges fills rd.explained. It reads and parses one row at a time, so
+// that only one body is in memory.
+func (w *Worker) findMerges(ctx context.Context, slot time.Time, rd *mergeRead) error {
+	rd.explained = make([]bool, len(rd.pushes))
+	rows, err := w.mergeQuery(ctx, mergeCandidatesSQL, slot, w.t.SuspectWindow.Seconds(), maxMergeBody)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer rows.Close()
-	var id, event string
-	var body []byte
-	for rows.Next() {
-		if err := rows.Scan(&id, &event, &body); err != nil {
-			return false, err
+	var (
+		id       string
+		at       time.Time
+		body     pgtype.DriverBytes // the read buffer of the connection, no copy
+		tooLarge int
+	)
+	for left := len(rd.pushes); left > 0 && rows.Next(); {
+		if err := rows.Scan(&id, &at, &body); err != nil {
+			return err
 		}
-		ev, err := w.o.Mapper.Parse(platform.Delivery{ID: id, Event: event}, body)
+		if body == nil {
+			tooLarge++
+			continue
+		}
+		ev, err := w.o.Mapper.Parse(platform.Delivery{ID: id, Event: "pull_request"}, body)
 		if err != nil {
 			continue // a row that does not parse explains nothing
 		}
 		pr := ev.PullRequest
-		if ev.Repo == nil || ev.Repo.PlatformID != c.repoID || pr == nil || !pr.Merged {
+		if ev.Repo == nil || pr == nil || !pr.Merged {
 			continue
 		}
-		if pr.MergeCommit == c.after && c.botPR(pr) {
-			return true, nil
+		var automerge *bool // the answer of automerges, once for each row
+		for i := range rd.pushes {
+			c := &rd.pushes[i]
+			if rd.explained[i] || c.repoID != ev.Repo.PlatformID || c.after != pr.MergeCommit ||
+				at.Sub(c.receivedAt).Abs() > w.t.SuspectWindow {
+				continue
+			}
+			if !c.botPR(pr) {
+				if automerge == nil {
+					ok, err := w.automerges(ctx, c.repoID, pr.HeadRef)
+					if err != nil {
+						return err
+					}
+					automerge = &ok
+				}
+				if !*automerge {
+					continue
+				}
+			}
+			rd.explained[i] = true
+			left--
 		}
 	}
-	return false, rows.Err()
+	if tooLarge > 0 {
+		w.log.Warn("inbox: a suspect push check did not read the closed pull requests above the limit of Spec 4.5.2",
+			"rows", tooLarge, "limit_bytes", maxMergeBody, "delivery_id", rd.pushes[0].deliveryID)
+	}
+	return rows.Err()
+}
+
+// automerges reports whether branch is in repo_report.automerge_branches of
+// the repository. The caller holds a connection of the pool, so the timeout
+// makes sure that connections do not wait for each other for ever.
+func (w *Worker) automerges(ctx context.Context, repoID int64, branch string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, queue.WriteTimeout)
+	defer cancel()
+	repo, err := w.loadRepo(ctx, w.o.Pool, repoID, false)
+	return branch != "" && slices.Contains(repo.view.AutomergeBranches, branch), err
 }
 
 // startSuspectCheck runs the check of a bot push in the background: after
 // delay, at once if delay is 0, and one more time after 60 s if the first
 // check found no merge. Only a miss of the second check counts (Spec 4.5.2).
 // The timers live in the memory of the worker and stop when ctx ends; Run
-// waits for them at its end.
+// waits for them at its end. While maxWaitingChecks checks are not finished,
+// it waits for one of them.
 func (w *Worker) startSuspectCheck(ctx context.Context, c pushCandidate, delay time.Duration) {
+	select {
+	case w.waiting <- struct{}{}:
+		w.full.Store(false)
+	default:
+		if !w.full.Swap(true) {
+			w.log.Warn("inbox: many pushes of the bot wait for their suspect push check; the map waits too",
+				"checks", maxWaitingChecks, "repo", c.repoName, "delivery_id", c.deliveryID)
+		}
+		select {
+		case w.waiting <- struct{}{}:
+		case <-ctx.Done():
+			return // the repeat at the next start covers it
+		}
+	}
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
+		defer func() { <-w.waiting }()
 		if delay > 0 && !sleep(ctx, delay) {
 			return
 		}
@@ -191,38 +311,107 @@ func (w *Worker) suspectCheck(ctx context.Context, c pushCandidate) {
 			w.log.Warn("suspect push: the bot pushed to the default branch without a merged bot pull request",
 				"repo", c.repoName, "commit", c.after, "delivery_id", c.deliveryID)
 			return
-		case ctx.Err() != nil:
-			return
 		}
-		w.log.Warn("inbox: suspect push check failed, retry", "repo", c.repoName, "delivery_id", c.deliveryID,
-			"retry_in", w.t.SuspectRecheck, "error", err.Error())
 	}
 }
 
-// recentPushesSQL selects the pushes that a worker mapped in the last 5
-// minutes (Spec 4.5.2: "At its start, a worker repeats the check").
-const recentPushesSQL = `SELECT delivery_id, event, body, received_at
+// recentPushesSQL selects a page of the pushes that a worker mapped between
+// two times (Spec 4.5.2: "At its start, a worker repeats the check"). The rows
+// of the past do not change, so OFFSET finds the next page.
+const recentPushesSQL = `SELECT delivery_id, event, received_at
   FROM plumbline.webhook_inbox
  WHERE event = 'push' AND result IN ('mapped', 'ignored')
-   AND processed_at > now() - make_interval(secs => $1)`
+   AND processed_at > $1::timestamptz - make_interval(secs => $2) AND processed_at <= $1
+ ORDER BY processed_at DESC, delivery_id
+ LIMIT $3 OFFSET $4`
+
+// recentPage is the number of pushes in a page of recentPushesSQL.
+const recentPage = 1000
 
 // recheckRecentPushes starts the check for each bot push to the default
 // branch that was mapped in the last 5 minutes. A restart can thus count one
-// push two times; the alert needs only the first count (Spec 4.5.2).
+// push two times; the alert needs only the first count (Spec 4.5.2). It
+// reads the bodies in the background and one at a time, so that many large
+// pushes do not delay the map. An error drops no push: the step is repeated
+// after SuspectRecheck.
 // Design choice: each check starts after a random delay of less than the
 // recheck time (60 s), so that the checks of a burst, and their second
 // checks, do not all fall due at the same time.
 func (w *Worker) recheckRecentPushes(ctx context.Context) {
-	cands, err := w.recentCandidates(ctx)
-	if err != nil {
-		if ctx.Err() == nil {
-			w.log.Warn("inbox: reading the recent pushes failed", "error", err.Error())
+	began := time.Now()
+	w.wg.Add(1)
+	go func() {
+		defer w.wg.Done()
+		var start time.Time // began by the clock of the database
+		for offset := 0; ; {
+			n, err := w.recheckPage(ctx, began, &start, offset)
+			if offset += n; err == nil && n < recentPage || ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				w.log.Warn("inbox: reading the recent pushes failed, retry",
+					"retry_in", w.t.SuspectRecheck, "error", err.Error())
+				sleep(ctx, w.t.SuspectRecheck)
+			}
 		}
-		return
+	}()
+}
+
+// recheckPage starts the checks of one page of recentPushesSQL. n is the
+// number of pushes before the first error. The first page sets start.
+func (w *Worker) recheckPage(ctx context.Context, began time.Time, start *time.Time, offset int) (n int, err error) {
+	bot, err := loadBot(ctx, w.o.Pool)
+	if err != nil {
+		return 0, err
 	}
-	for _, c := range cands {
-		w.startSuspectCheck(ctx, c, recheckJitter(w.t.SuspectRecheck))
+	if start.IsZero() {
+		err := w.o.Pool.QueryRow(ctx, `SELECT now() - make_interval(secs => $1)`, time.Since(began).Seconds()).Scan(start)
+		if err != nil {
+			return 0, err
+		}
 	}
+	rows, err := w.o.Pool.Query(ctx, recentPushesSQL, *start, w.t.SuspectLookback.Seconds(), recentPage, offset)
+	if err != nil {
+		return 0, err
+	}
+	page, err := pgx.CollectRows(rows, func(cr pgx.CollectableRow) (r row, err error) {
+		err = cr.Scan(&r.deliveryID, &r.event, &r.receivedAt)
+		return r, err
+	})
+	if err != nil {
+		return 0, err
+	}
+	for i, r := range page {
+		c, err := w.recentCandidate(ctx, r, bot)
+		if err != nil {
+			return i, err
+		}
+		if c != nil {
+			w.startSuspectCheck(ctx, *c, recheckJitter(w.t.SuspectRecheck))
+		}
+	}
+	return len(page), nil
+}
+
+// recentCandidate reads one push again. The map of the next row can wait for
+// it, so it has the time of one row.
+func (w *Worker) recentCandidate(ctx context.Context, r row, bot platform.Bot) (*pushCandidate, error) {
+	w.body.Lock()
+	defer w.body.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, w.t.RowTimeout)
+	defer cancel()
+	ev, err := w.readEvent(ctx, w.o.Pool, bodySQL, r)
+	if errors.Is(err, errParse) || errors.Is(err, pgx.ErrNoRows) || err == nil && (ev == nil || ev.Repo == nil) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	repo, err := w.loadRepo(ctx, w.o.Pool, ev.Repo.PlatformID, false)
+	if err != nil {
+		return nil, err
+	}
+	return suspectCandidate(r, *ev, bot, repo.view, w.o.Settings.Map), nil
 }
 
 // recheckJitter returns a random delay in [0, d).
@@ -231,41 +420,4 @@ func recheckJitter(d time.Duration) time.Duration {
 		return 0
 	}
 	return rand.N(d)
-}
-
-func (w *Worker) recentCandidates(ctx context.Context) ([]pushCandidate, error) {
-	rows, err := w.o.Pool.Query(ctx, recentPushesSQL, w.t.SuspectLookback.Seconds())
-	if err != nil {
-		return nil, err
-	}
-	recent, err := pgx.CollectRows(rows, func(cr pgx.CollectableRow) (row, error) {
-		var r row
-		err := cr.Scan(&r.deliveryID, &r.event, &r.body, &r.receivedAt)
-		return r, err
-	})
-	if err != nil {
-		return nil, err
-	}
-	bot, err := loadBot(ctx, w.o.Pool)
-	if err != nil {
-		return nil, err
-	}
-	var out []pushCandidate
-	for _, r := range recent {
-		if !isJSONObject(r.body) {
-			continue
-		}
-		ev, err := w.o.Mapper.Parse(platform.Delivery{ID: r.deliveryID, Event: r.event}, r.body)
-		if err != nil || ev.Repo == nil {
-			continue
-		}
-		repo, err := w.loadRepo(ctx, w.o.Pool, ev.Repo.PlatformID)
-		if err != nil {
-			return nil, err
-		}
-		if c := suspectCandidate(r, ev, bot, repo.view, w.o.Settings.Map); c != nil {
-			out = append(out, *c)
-		}
-	}
-	return out, nil
 }

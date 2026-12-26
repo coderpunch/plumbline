@@ -109,6 +109,9 @@ func Start(d *Deps, role config.Role, requiredSchema int) (*Process, error) {
 		p.Probes = server.NewProbesFunc(p.readyCheck)
 	}
 	p.Group.WithProbes(p.Probes)
+	p.Group.LimitConns(role, func(listener, reason string) {
+		common.HTTPConnectionsRefused.WithLabelValues(listener, reason).Inc()
+	})
 	p.bg, p.stop = context.WithCancel(context.Background())
 	// Spec 10.4.2: "client is the client certificate of the client HTTPS
 	// options". Each role has outbound HTTPS (Spec 11.8.3); a certificate
@@ -171,11 +174,12 @@ func (p *Process) Go(fn func(ctx context.Context)) {
 func (p *Process) Listen(listener string, port int, h http.Handler, route server.RouteFunc, tc *tls.Config) error {
 	d := p.Deps
 	h = server.Instrument(listener, p.Common, d.Log, d.Config.Server.RequestLogger, route, server.Headers(d.Version, h))
-	srv, err := server.New(p.Role, d.Addr(listener, port), h, d.Log)
+	srv, err := server.New(p.Role, listener, d.Addr(listener, port), h, d.Log)
 	if err != nil {
 		return err
 	}
 	srv.TLSConfig = tc
+	p.Common.InitListener(listener)
 	addr, err := p.Group.Listen(listener, srv)
 	if err != nil {
 		return err
@@ -379,7 +383,7 @@ func (p *Process) Close() {
 // (Spec 10.1). The returned channel is closed when the listeners have
 // stopped; later calls return the same channel. A role with other work at
 // the stop starts the drain first and stops that work beside it, so the
-// work does not move the drain (M5 review m5s4 api-drain-sink-close).
+// work does not move the drain.
 func (p *Process) StartShutdown() <-chan struct{} {
 	p.drainOnce.Do(func() {
 		p.drained = make(chan struct{})

@@ -1,7 +1,6 @@
 package jobapi
 
 import (
-	"bytes"
 	"errors"
 	"io"
 
@@ -20,8 +19,8 @@ import (
 // initial limits.uploads.logMaxBytes of 128 MiB. A JSON Lines debug log
 // compresses well; one that does not is still bounded: the spool holds at
 // most about max bytes (zstd stores an incompressible block as it is), and
-// the upload reserves logMaxBytes of the upload memory budget for the read
-// (reserveMemory); the write keeps only memBytes plus spoolReadMemory.
+// the upload reserves them with the memory of the encoder for the read
+// (Limits.logMemory); the write keeps only memBytes plus logWorkMemory.
 type spool struct {
 	data      chunks
 	size      int64 // the raw bytes kept, at most max
@@ -30,9 +29,6 @@ type spool struct {
 
 // memBytes is the memory that the spool holds: its chunks.
 func (s *spool) memBytes() int64 { return int64(len(s.data.c)) * spoolChunk }
-
-// spoolWindow bounds the memory of the encoder and the decoder of a spool.
-const spoolWindow = 1 << 20
 
 // spoolChunk is the size of one buffer of chunks.
 const spoolChunk = 256 << 10
@@ -58,22 +54,12 @@ func (w *chunks) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// reader returns the written bytes in order.
-func (w *chunks) reader() io.Reader {
-	rs := make([]io.Reader, len(w.c))
-	for i, c := range w.c {
-		rs[i] = bytes.NewReader(c)
-	}
-	return io.MultiReader(rs...)
-}
-
 // spoolBody reads the first max bytes of r and probes one more byte, as the
 // log store does (the store keeps the first part up to the limit and
 // records the cut, Spec 3.5.4).
 func spoolBody(r io.Reader, max int64) (*spool, error) {
 	var buf chunks
-	enc, err := zstd.NewWriter(&buf, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest),
-		zstd.WithWindowSize(spoolWindow))
+	enc, err := logstore.NewZstdWriter(&buf, zstd.WithEncoderLevel(zstd.SpeedFastest))
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +98,7 @@ func (s *spool) reader() (io.ReadCloser, error) {
 type spoolReader struct {
 	sp   *spool
 	cur  io.Reader
-	decs []*zstd.Decoder
+	decs []io.Closer
 }
 
 var _ logstore.Rewinder = (*spoolReader)(nil)
@@ -121,8 +107,13 @@ func (r *spoolReader) Read(p []byte) (int, error) { return r.cur.Read(p) }
 
 // Rewind implements logstore.Rewinder.
 func (r *spoolReader) Rewind() (io.Reader, error) {
-	dec, err := zstd.NewReader(r.sp.data.reader(), zstd.WithDecoderConcurrency(1),
-		zstd.WithDecoderMaxWindow(spoolWindow))
+	rest := r.sp.data.c
+	dec, err := logstore.ReadParts(func() (part []byte, err error) {
+		if len(rest) > 0 {
+			part, rest = rest[0], rest[1:]
+		}
+		return part, nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +124,7 @@ func (r *spoolReader) Rewind() (io.Reader, error) {
 // Close implements io.Closer.
 func (r *spoolReader) Close() error {
 	for _, d := range r.decs {
-		d.Close()
+		_ = d.Close()
 	}
 	r.decs = nil
 	return nil

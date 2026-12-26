@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/coderpunch/plumbline/internal/pkgindex"
+	"github.com/coderpunch/plumbline/internal/places"
 	"github.com/coderpunch/plumbline/internal/restapi/auth"
 )
 
@@ -64,10 +65,10 @@ func TestPageRoutes(t *testing.T) {
 // action, the log download and the live log stream need no place.
 func TestPagePlaces(t *testing.T) {
 	_, u, _ := newUI(t, Options{Auth: &fakeAuth{p: uiPrincipal(auth.RoleViewer)}, Services: &fakeServices{}})
-	if cap(u.places) != 4 || u.pageWait != 10*time.Second || pageRetryAfter != 5 {
-		t.Fatalf("%d places, wait %v, Retry-After %d; want 4, 10s and 5 (Spec 8.6)", cap(u.places), u.pageWait, pageRetryAfter)
+	if u.places.Len() != 4 || u.places.Wait() != 10*time.Second || pageRetryAfter != 5 {
+		t.Fatalf("%d places, wait %v, Retry-After %d; want 4, 10s and 5 (Spec 8.6)", u.places.Len(), u.places.Wait(), pageRetryAfter)
 	}
-	u.pageWait = 50 * time.Millisecond
+	u.places = places.New(4, 50*time.Millisecond)
 	entered, free := make(chan struct{}), make(chan struct{})
 	rt := blockedRoute(entered, free)
 	done := make(chan int, 4)
@@ -82,8 +83,8 @@ func TestPagePlaces(t *testing.T) {
 		t.Errorf("no free place: %d, Retry-After %q, Cache-Control %q, body %.200q", w.Code, w.Header().Get("Retry-After"),
 			w.Header().Get("Cache-Control"), w.Body.String())
 	}
-	if waited := time.Since(start); waited < u.pageWait {
-		t.Errorf("the request waited %v for a place, want %v", waited, u.pageWait)
+	if waited := time.Since(start); waited < u.places.Wait() {
+		t.Errorf("the request waited %v for a place, want %v", waited, u.places.Wait())
 	}
 	// The real chain (serve) takes the place too.
 	r := httptest.NewRequest(http.MethodGet, "/ui/account", nil)
@@ -110,8 +111,29 @@ func TestPagePlaces(t *testing.T) {
 	if w := dispatchOnce(t.Context(), u, action); w.Code != http.StatusNoContent {
 		t.Errorf("an action waits for a place: %d", w.Code)
 	}
-	// A client that leaves ends its wait.
-	u.pageWait = time.Minute
+	close(free)
+	for range 4 {
+		if c := <-done; c != http.StatusNoContent {
+			t.Errorf("a request with a place: %d", c)
+		}
+	}
+	if n := u.places.Taken(); n != 0 {
+		t.Errorf("%d places are still taken", n)
+	}
+}
+
+// Spec 8.6 "Memory of the pages": a client that leaves ends its wait for a
+// place, and a waiting request gets the place of a finished one.
+func TestPagePlaceWait(t *testing.T) {
+	_, u, _ := newUI(t, Options{Auth: &fakeAuth{p: uiPrincipal(auth.RoleViewer)}})
+	u.places = places.New(4, time.Minute)
+	entered, free := make(chan struct{}), make(chan struct{})
+	rt := blockedRoute(entered, free)
+	done := make(chan int, 4)
+	for range 4 {
+		go func() { done <- dispatchOnce(t.Context(), u, rt).Code }()
+		<-entered
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	left := make(chan struct{})
 	go func() { dispatchOnce(ctx, u, rt); close(left) }()
@@ -121,7 +143,6 @@ func TestPagePlaces(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the request of a client that left still waits for a place")
 	}
-	// A waiting request gets the place of a finished one.
 	next := make(chan int, 1)
 	go func() { next <- dispatchOnce(t.Context(), u, rt).Code }()
 	free <- struct{}{}
@@ -135,8 +156,8 @@ func TestPagePlaces(t *testing.T) {
 			t.Errorf("a request with a place: %d", c)
 		}
 	}
-	if len(u.places) != 0 {
-		t.Errorf("%d places are still taken", len(u.places))
+	if n := u.places.Taken(); n != 0 {
+		t.Errorf("%d places are still taken", n)
 	}
 }
 
@@ -147,9 +168,9 @@ func TestPagePlaces(t *testing.T) {
 func TestPagePlaceOfRetry(t *testing.T) {
 	a := &refusingAuth{fakeAuth: &fakeAuth{p: uiPrincipal(auth.RoleViewer)}}
 	_, u, _ := newUI(t, Options{Auth: a})
-	u.pageWait = 20 * time.Millisecond
-	for range cap(u.places) - 1 {
-		u.places <- struct{}{}
+	u.places = places.New(4, 20*time.Millisecond)
+	for range 3 {
+		u.places.Take(t.Context())
 	}
 	runs := 0
 	rt := &route{method: http.MethodGet, template: "/ui/retry", grant: GrantSession, serve: func(u *UI, w http.ResponseWriter, r *http.Request, _ Params) {
@@ -162,8 +183,8 @@ func TestPagePlaceOfRetry(t *testing.T) {
 	if w := dispatchOnce(t.Context(), u, rt); w.Code != http.StatusNoContent || runs != 2 || a.calls != 1 {
 		t.Errorf("%d after %d runs and %d token refusals, want 204 after 2 runs and 1 refusal", w.Code, runs, a.calls)
 	}
-	if n := len(u.places); n != cap(u.places)-1 {
-		t.Errorf("%d places are taken after the request, want %d", n, cap(u.places)-1)
+	if n := u.places.Taken(); n != 3 {
+		t.Errorf("%d places are taken after the request, want 3", n)
 	}
 }
 

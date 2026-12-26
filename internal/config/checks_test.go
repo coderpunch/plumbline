@@ -948,7 +948,7 @@ func TestChecksWarnings(t *testing.T) {
 	// Spec 9.8 and Spec 6.7 "Switches": monitoringEnabled: false turns off
 	// only the snapshots and the low hold; the secondary hold stays. The
 	// warning must not say that the whole hold has no data, or an operator
-	// turns off the secondary hold too (review finding m2r5-spec-M2R5-SPEC-05).
+	// turns off the secondary hold too.
 	t.Run("hold without monitoring", func(t *testing.T) {
 		f := newFixture(RoleController, minimalYAML+"rateLimits: {github: {holdEnabled: true, monitoringEnabled: false}}\n")
 		one(t, f, "rateLimits.github.holdEnabled", "monitoringEnabled: false")

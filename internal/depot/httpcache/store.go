@@ -221,7 +221,7 @@ func (s *DiskStore) MaxBytes() int64 { return s.maxBytes }
 //
 // A full disk is not a store that is not writable: Spec 6.9 (row
 // "depot-http disk full or write error") serves without a store with no
-// effect on jobs, so readiness stays (review finding m2r5-failure-FP5-01).
+// effect on jobs, so readiness stays.
 // Design choice: the probe writes no data, so it needs no free data block;
 // an ENOSPC or EDQUOT of the create (no free inode or directory block) also
 // counts as writable. A read-only mount (EROFS), a refused permission or a

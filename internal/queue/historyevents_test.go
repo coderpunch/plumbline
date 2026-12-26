@@ -92,8 +92,7 @@ func tracedPool(t *testing.T, url, role string, tr *stmtTracer) *pgxpool.Pool {
 // the transaction of the history insert. A move of n rows writes its events
 // with one INSERT for each queue.HistoryEventBatch rows, not one for each
 // row: the purge of many rows takes a constant number of statements, as
-// without an outbox, and stays inside WriteTimeout (review finding
-// history-outbox-per-row).
+// without an outbox, and stays inside WriteTimeout.
 func TestHistoryEventsBatched(t *testing.T) {
 	s := setupEvents(t)
 	tr := &stmtTracer{}

@@ -809,7 +809,7 @@ credential. When the authority without user information is not a host
 name or an IP address with an optional port (for example a "/" in a
 password ends it early), the render fails, and the message names only the
 key, never the value (Spec 10.9.4).
-Design choice (m5s4 chart-urlorigin-host-class): a host name has only
+Design choice: a host name has only
 letters, digits, ".", "-" and "_". An IP literal in brackets is an IPv6
 address as netip.ParseAddr of Go reads it: groups of 1 to 4 hex digits, one
 "::" for at least one group of zeros, the last 32 bits also as a dotted
@@ -817,7 +817,7 @@ IPv4 address; no IPv4 address alone in brackets and no zone (no egress rule
 of the chart covers a link-local address). Every authority that passes
 also passes the URL parser of Go (TestURLOriginMatchesGo), and no template
 calls urlParse on the value, whose error message prints the whole value.
-Design choice (m5s4 chart-empty-port): a ":" without digits after it is
+Design choice: a ":" without digits after it is
 the default port of the scheme, as Go reads it; the origin drops it.
 Call: include "plumbline.urlOrigin" (dict "url" "https://u:p@h:9000/x" "key" "config.logStore.s3.endpoint")
 gives https://h:9000

@@ -54,6 +54,8 @@ var commonDefs = []def{
 		help: "HTTP requests. route is the route template, not the path. method is GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS or other; a client cannot add a value (Section 10.4.1)."},
 	{name: "plumbline_http_request_duration_seconds", kind: kindHistogram, labels: []string{"role", "listener", "route", "method"},
 		help: "HTTP request time"},
+	{name: "plumbline_http_connections_refused_total", kind: kindCounter, labels: []string{"role", "listener", "reason"},
+		help: "Connections above the connection limit of a listener (Section 7.1). The role closed them before it read a request. reason is total or address."},
 	{name: "plumbline_db_pool_connections", kind: kindGauge, labels: []string{"role", "state"},
 		help: "Database connections (idle, used)"},
 	{name: "plumbline_db_errors_total", kind: kindCounter, labels: []string{"role", "kind"},

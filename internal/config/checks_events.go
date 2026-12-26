@@ -160,7 +160,7 @@ var (
 	kafkaIntRe        = regexp.MustCompile(`^[0-9]{1,10}$`)
 	// kafkaLingerRe is the form of queue.buffering.max.ms: a decimal
 	// number. Design choice: no sign, exponent, hexadecimal form or
-	// missing digit around the point (M5 review chk15-linger-float).
+	// missing digit around the point.
 	kafkaLingerRe = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
 )
 
@@ -172,7 +172,7 @@ const KafkaLingerMaxMs = 900000
 // linger.ms): a decimal number of milliseconds from 0 to 900000, fractions
 // included, because librdkafka types the key as a float (Spec 7.9). The
 // check of CHK-15 and the option map of the sink both use it, so the two
-// cannot differ (M5 review chk15-linger-float).
+// cannot differ.
 func KafkaLingerMs(v string) (time.Duration, bool) {
 	if !kafkaLingerRe.MatchString(v) {
 		return 0, false
@@ -252,7 +252,7 @@ type kafkaEntry struct {
 // A value that could not be decoded keeps the line of the decoder alone
 // (loader.report), for example the EE form of a Kafka map as one JSON
 // string, which Spec 9.4 C.12 does not accept: the broker list is then
-// unknown, not missing. (M5 review chk15-failed-map.)
+// unknown, not missing.
 func chk15(in *checkInput) []Problem {
 	var out []Problem
 	e := in.cfg.Events
@@ -419,9 +419,8 @@ func kafkaCombinations(entries map[string]*kafkaEntry) []Problem {
 	}
 	// Spec 9.8 CHK-15: ssl.* keys with security.protocol plaintext (also
 	// when the key is absent, the librdkafka default) are refused. With
-	// sasl_plaintext librdkafka ignores them, and so does the sink (EE-197;
-	// M5 review chk15-sasl-plaintext-ssl); the pair rules hold only with
-	// the protocol ssl or sasl_ssl.
+	// sasl_plaintext librdkafka ignores them, and so does the sink (EE-197);
+	// the pair rules hold only with the protocol ssl or sasl_ssl.
 	switch protocol {
 	case "plaintext":
 		var set []string
@@ -445,8 +444,8 @@ func kafkaCombinations(entries map[string]*kafkaEntry) []Problem {
 // certificate without its key gives no client certificate (Spec 7.9 "Kafka
 // option rules"). A key with its own problem line takes no part.
 //
-// Design choice: M5 review kafka-crosschecks-chk15 (the check and the
-// option map of the sink refuse the same cases).
+// Design choice: the check and the option map of the sink refuse the same
+// cases.
 func kafkaKeyPairs(get func(string) *kafkaEntry) []Problem {
 	var out []Problem
 	usable := func(k string) bool { e := get("g:" + k); return e.set && !e.bad }

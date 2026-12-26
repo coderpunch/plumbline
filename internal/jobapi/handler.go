@@ -41,7 +41,8 @@ type Handler struct {
 	version string
 	metrics *metrics.API
 	log     *slog.Logger
-	// ReadDeadline and WriteDeadline: Spec 7.1 (initial 300 s and 30 s).
+	// The deadlines of Spec 7.1 (initial 10 s, 300 s and 30 s).
+	tokenDeadline time.Duration
 	readDeadline  time.Duration
 	writeDeadline time.Duration
 	now           func() time.Time
@@ -121,7 +122,8 @@ func NewHandler(svc *Service, version string, m *metrics.API, log *slog.Logger) 
 		log = slog.Default()
 	}
 	return &Handler{svc: svc, version: version, metrics: m, log: log,
-		readDeadline: UploadReadDeadline, writeDeadline: ResponseWriteDeadline, now: time.Now, authLog: &authLogLimit{}}
+		tokenDeadline: TokenReadDeadline, readDeadline: UploadReadDeadline, writeDeadline: ResponseWriteDeadline,
+		now: time.Now, authLog: &authLogLimit{}}
 }
 
 // NewServer returns the http.Server of the job API with the limits of the
@@ -151,21 +153,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	hd.Set("Cache-Control", "no-store")
 
+	// Spec 7.1: each answer has the write deadline, also a refusal before the
+	// authentication. A client that does not read it would hold the connection.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(h.now().Add(h.writeDeadline))
+	// The server reads the rest of a short body before it writes a refusal.
+	// A request without a body keeps the ReadTimeout: its end would cancel
+	// the context of a restore that waits.
+	if r.ContentLength != 0 {
+		_ = rc.SetReadDeadline(h.now().Add(h.tokenDeadline))
+	}
+
 	kind := routeOf(r.URL.Path)
 	if kind == "" {
-		writeStatus(w, r, http.StatusNotFound, "no job API path "+strconv.Quote(r.URL.EscapedPath()))
+		writeStatus(w, r, http.StatusNotFound, "no job API path "+strconv.Quote(cut(r.URL.EscapedPath())))
 		return
 	}
 	if methods := allowedMethods(kind); !slices.Contains(methods, r.Method) {
 		hd.Set("Allow", strings.Join(methods, ", "))
-		writeStatus(w, r, http.StatusMethodNotAllowed, "method "+r.Method+" is not allowed")
+		writeStatus(w, r, http.StatusMethodNotAllowed, "method "+cut(r.Method)+" is not allowed")
 		return
-	}
-
-	rc := http.NewResponseController(w)
-	if r.Method == http.MethodPut {
-		// Spec 7.1: the read deadline of 300 s for the body, in place of the ReadTimeout of 60 s.
-		_ = rc.SetReadDeadline(h.now().Add(h.readDeadline))
 	}
 
 	job, err := h.svc.Authenticate(r.Context(), r.Header.Get("Authorization"))
@@ -184,6 +191,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.getRepoCache(w, r, rc, job)
 		return
 	}
+	// Spec 7.1: only a client with a token gets 300 s for the body. The first
+	// read of the body can write "100 Continue", also after a wait for the
+	// memory budget: a write past its deadline would break the connection.
+	// The time of the answer starts after the body.
+	_ = rc.SetReadDeadline(h.now().Add(h.readDeadline))
+	_ = rc.SetWriteDeadline(h.now().Add(h.readDeadline + h.writeDeadline))
 	n, kept, err := h.put(r, kind, job)
 	_ = rc.SetWriteDeadline(h.now().Add(h.writeDeadline))
 	if err != nil {
@@ -234,8 +247,13 @@ func (h *Handler) put(r *http.Request, kind string, job JobIdentity) (n int64, k
 	lim := h.svc.Limits()
 	switch kind {
 	case KindStats:
+		release, err := h.svc.startUpload(r.Context(), kind, job)
+		if err != nil {
+			return 0, false, err
+		}
+		defer release()
 		body := newUploadBody(r.Body, enc, StatsMaxBytes)
-		data, err := body.readAll()
+		data, err := readBody(body, StatsMaxBytes)
 		if err != nil {
 			return body.n, false, err
 		}
@@ -243,12 +261,8 @@ func (h *Handler) put(r *http.Request, kind string, job JobIdentity) (n int64, k
 			h.log.Warn("job upload: Plumbline-Content-SHA256 does not match the body", "kind", kind,
 				"job_id", job.JobID, "attempt", job.Attempt)
 		}
-		var st JobStats
-		if err := apierr.DecodeStrictBytes(data, &st); err != nil {
-			var ae *apierr.Error
-			if errors.As(err, &ae) {
-				return body.n, false, invalidBody{msg: ae.Message}
-			}
+		st, err := decodeStats(data)
+		if err != nil {
 			return body.n, false, err
 		}
 		return body.n, false, h.svc.PutStats(r.Context(), job, st)
@@ -307,10 +321,10 @@ func (h *Handler) getRepoCache(w http.ResponseWriter, r *http.Request, rc *http.
 func acceptsGzip(values []string) bool {
 	gzipQ, starQ := -1.0, -1.0
 	for _, v := range values {
-		for _, part := range strings.Split(v, ",") {
+		for part := range strings.SplitSeq(v, ",") {
 			name, params, _ := strings.Cut(strings.TrimSpace(part), ";")
 			q := 1.0
-			for _, p := range strings.Split(params, ";") {
+			for p := range strings.SplitSeq(params, ";") {
 				if k, val, ok := strings.Cut(strings.TrimSpace(p), "="); ok && strings.EqualFold(k, "q") {
 					if f, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err == nil {
 						q = f
@@ -401,6 +415,15 @@ func (h *Handler) count(kind, result string) {
 // writeStatus writes an ErrorResponse without a machine code.
 func writeStatus(w http.ResponseWriter, r *http.Request, status int, msg string) {
 	apierr.WriteJSON(w, status, apierr.ErrorResponse{
-		Reason: http.StatusText(status), Message: msg, URL: apierr.RequestURL(r),
+		Reason: http.StatusText(status), Message: msg, URL: cut(apierr.RequestURL(r)),
 	})
+}
+
+// maxEcho bounds a text of a request in an answer or in a log line (Spec
+// 7.5, initial).
+const maxEcho = 256
+
+// cut returns the first maxEcho bytes of a text of a request.
+func cut(s string) string {
+	return strings.ToValidUTF8(s[:min(len(s), maxEcho)], "")
 }

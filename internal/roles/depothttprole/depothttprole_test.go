@@ -590,8 +590,8 @@ func TestDrain(t *testing.T) {
 // "Deletes the entries of the URL ... or the host"; "A replica of the
 // expected set without a DNS record, or without an answer, counts as
 // failed") and "Storage and eviction" ("At start, depot-http loads the index
-// from the metadata files"); review finding m2r4-http-DH-R4-01. The admin
-// listener starts before the index load. During the load each admin call
+// from the metadata files"). The admin listener starts before the index
+// load. During the load each admin call
 // with a valid token gets 503 not-ready: the purge cannot delete the entries
 // that the index does not hold yet, and the stats would be too low. So the
 // extension API counts the replica as failed and the caller sends the call

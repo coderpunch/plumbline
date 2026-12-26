@@ -51,6 +51,7 @@ These rules apply to the table:
 - A handler sets its write deadline through `http.ResponseController`. (Design decision.)
 - "For each write" means that the handler moves the deadline forward before each write. No deadline runs before the first write.
 - The handler of each `PUT` route of the job API sets a read deadline of 300 s (initial) for the request body. One try of an upload lasts at most until the upload deadline of the wrapper, 300 s after the start of the uploads ([Section 5.3](05-execution.md)). The handler sets its write deadline of 30 s after it read the body. The body limits of Section 7.5 apply.
+- The job API sets the write deadline of 30 s before it looks at the path. So a `401`, `404` or `405` answer has it too. A request with a body has a read deadline of 10 s (initial) until the check of the token, because the server reads the rest of a short body before it writes a refusal. The read deadline of 300 s of an upload starts after that check. During the body read of a `PUT` route the write deadline is 330 s: the server writes `100 Continue` at the first read, and an upload can wait for memory before that (Section 7.5). (Design decision, ADR-040.)
 - All other routes of `plumbline-api` keep the `ReadTimeout` of 60 s.
 - `depot-http` has no server limit for the time before the first write. Its request rules bound that time: the budget queue wait and the upstream timeouts (Section 6.6, [Section 6.8](06-depot.md)). Thus a queue wait and a long body are legal.
 - The values of `plumbline-controller` are a design decision. Its port 9090 has only short responses, thus it keeps the prototype values.
@@ -61,8 +62,39 @@ These rules apply to the table:
 | --- | --- | --- |
 | EE API and extension API | 1 MiB (initial) | All request bodies on port 8080 |
 | Job API | Section 7.5 | Port 8444 |
+| `POST /webhook` | 25 MiB for one body, and a body budget for all bodies together ([Section 4.5.1](04-discovery-scheduling.md)) | Ports 8080 and 8443 of `plumbline-webhook` |
 
-A request body above the limit gets `400` with `plumblineCode: body-too-large`. OA documents no `413` for the EE operations. (Design decision.) A UI form above the limit gets the `400` page ([Section 8.7](08-auth-rbac-ui.md)). (Design decision, ADR-038.)
+A request body of the EE API or the extension API above the limit gets `400` with `plumblineCode: body-too-large`. OA documents no `413` for the EE operations. (Design decision.) A UI form above the limit gets the `400` page ([Section 8.7](08-auth-rbac-ui.md)). (Design decision, ADR-038.)
+
+### Connection limits
+
+Each listener has a limit for the header of a request and for its open connections. The server keeps the header of a request in memory before a handler can refuse it, and a header of many short fields takes about 25 times its size. Thus only the size of the header and the number of the connections bound this memory. A job reaches the job API and the mirror before any check of a token. (Design decision, ADR-040.)
+
+| Role | Listener | Port | Header | Open connections | For each client address | Socket buffers (read, write) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `plumbline-webhook` | `api` | 8080 | 8 KiB | 128 | No limit | 32 KiB, 16 KiB |
+| `plumbline-webhook` | `https` | 8443 | 8 KiB | 128 together with `api` | No limit | 32 KiB, 16 KiB |
+| `plumbline-webhook` | `metrics` | 9090 | 8 KiB | 16 | No limit | 16 KiB, 64 KiB |
+| `plumbline-api` | `api` | 8080 | 32 KiB | 128 | No limit | 64 KiB, 64 KiB |
+| `plumbline-api` | `https` | 8443 | 32 KiB | 128 together with `api` | No limit | 64 KiB, 64 KiB |
+| `plumbline-api` | `job-api` | 8444 | 8 KiB | 128 | 16 | 64 KiB, 64 KiB |
+| `plumbline-api` | `metrics` | 9090 | 8 KiB | 16 | No limit | 16 KiB, 64 KiB |
+| `plumbline-controller` | `metrics` | 9090 | 8 KiB | 16 | No limit | 16 KiB, 64 KiB |
+| `depot-http` | `mirror` | 8443 | 8 KiB | 256 | 64 | 16 KiB, 32 KiB |
+| `depot-http` | `admin` | 8445 | 8 KiB | 32 | No limit | 16 KiB, 64 KiB |
+| `depot-http` | `metrics` | 9090 | 8 KiB | 16 | No limit | 16 KiB, 64 KiB |
+
+All values are initial. These rules apply to the table:
+
+- A request with a longer header gets `431`. The Go standard library reads 4 KiB more than the limit before it answers. The listeners of the Web UI have the larger value, because a gateway sends an ID token and a browser sends session cookies.
+- The limits are for one replica. A listener without a row does not start.
+- The server closes a connection above a limit at once and counts it in `plumbline_http_connections_refused_total` ([Section 10.4.2](10-operations.md)). It writes at most one log line each minute for each listener.
+- An address without an open connection still gets one, up to 16 connections above the limit of the listener. So the probes of the kubelet and the first connection of another client get through while a few addresses hold all other places.
+- A gateway has one address for all its clients, so the listeners behind it have no limit for each address. The gateway limits its clients itself.
+- Each listener speaks HTTP/1.1 only. With HTTP/2 one connection carries up to 250 requests with their headers, and the limit of the connections would not bound the memory. A gateway still offers HTTP/2 to browsers. The HTTPS options of EE are for HTTP/1.1 too ([Section 11.8](11-security.md)).
+- A listener with TLS closes a connection whose client sends more than 16 KiB before the end of the TLS handshake. The TLS library accepts a first message of 64 KiB and a client certificate of 256 KiB, and it keeps the buffer of the largest message for the life of the connection. A genuine client sends about 2 KiB, or less than 10 KiB with a client certificate.
+- As a client, a role reads at most 64 KiB of the header of one answer (initial), so the receiver of an `http` sink, the log store or a registry cannot choose how much memory the role needs. `depot-http` has its own value for the upstream registries ([Section 6.6](06-depot.md)).
+- The kernel uses up to two times the value of a socket buffer and counts it for the memory limit of the container, outside the soft limit of the Go runtime ([Section 10.2.5](10-operations.md)). Without a value, a client that does not read an answer makes the write buffer grow to about 4 MiB.
 
 ### API switches
 
@@ -509,7 +541,7 @@ OA documents no `409` for `updateWorkerQueue`, `assignOrgQueue`, `clearOrgQueue`
 2. For a job without that upload: the stdout chunks that the controller captured ([Section 5.11](05-execution.md)).
 3. For an active job: the stdout chunks so far.
 
-The API sends the stored lines without change. The CLI writes `LOG_FILE` as JSON lines at level `debug` by default (`renovate/lib/logger/bunyan.ts:L56`, L75-L85).
+The API sends the stored lines without change. It reads the log in parts and holds at most 4 MiB for each download ([Section 3.5.5](03-data-model.md)). (Design decision, ADR-040.) The CLI writes `LOG_FILE` as JSON lines at level `debug` by default (`renovate/lib/logger/bunyan.ts:L56`, L75-L85).
 
 **`LogsNotFound`.** The body has `message`, `jobId` and `logLocation` (OA:L2846-L2856). `message` is `log not found` if no log exists. It is `log expired` if the retention deleted the log (U-27). `logLocation` is the full address of the last attempt ([Section 3.5.3](03-data-model.md)): `job_artifact.location` of the stored debug log, else the address that the store of the row gives for the key `<org>/<repo>/<YYYYMMDD_HHmmss UTC>_<jobId>.log`, for example `s3://<bucket>/<prefix>/<key>`. For the store `postgres`, the address is the key. (Design decision, ADR-037.)
 
@@ -1048,7 +1080,7 @@ The wrapper of [Section 5.3](05-execution.md) sends the uploads in the order of 
 
 The limits of this table are the job API limits of Plumbline ([Section 9.2](09-configuration.md) uses the same values). The controller writes the same values into the job `env` file as `PLUMBLINE_LOG_MAX_BYTES=134217728`, `PLUMBLINE_REPORT_MAX_BYTES=16777216` and `PLUMBLINE_CACHE_MAX_BYTES=33554432` ([Section 5.2](05-execution.md)). Thus the wrapper and the API apply the same caps. The three values are initial. No source gives the sizes (not measured). Test T10 (r3 §7) measures the sizes of logs and reports in M0. The pilot runs record the repository cache sizes (Section 6.2). The owner sets the final limits from these measurements ([Section 13.3](13-testing-milestones.md)).
 
-The job API uses the `ErrorResponse` body of Section 7.2. A second upload of the same kind replaces the first one. A second concurrent upload of the same kind and attempt gets `409` `upload-in-progress`. The API reads the body before it opens a database connection for the write. A replica sees a concurrent upload of another replica only during the database transactions of that write; the write of a debug log holds no database connection during its request to the log store. A later write replaces an earlier one. The write of a debug log to the log store ends after 30 s plus 1 s for each MiB of the body; then the upload gets `500`. (Design decision.) The counter `plumbline_ingest_total` counts each upload by `kind` and `result`. A `409` refusal, for example `attempt-not-active`, has the result `conflict` ([Section 10.4](10-operations.md)).
+The job API uses the `ErrorResponse` body of Section 7.2. A second upload of the same kind replaces the first one. A second concurrent upload of the same kind and attempt gets `409` `upload-in-progress` before the API reads its body. In each replica, an attempt has one restore of the repository cache at a time. A second one waits until the response of the first one ends. Thus a job cannot fill the memory budget below with restores that it does not read. (Design decision, ADR-040.) The API reads the body before it opens a database connection for the write. A replica sees a concurrent upload of another replica only during the database transactions of that write; the write of a debug log holds no database connection during its request to the log store. A later write replaces an earlier one. The write of a debug log to the log store ends after 30 s plus 1 s for each MiB of the body; then the upload gets `500`. (Design decision.) The counter `plumbline_ingest_total` counts each upload by `kind` and `result`. A `409` refusal, for example `attempt-not-active`, has the result `conflict` ([Section 10.4](10-operations.md)).
 
 ### Content hash
 
@@ -1059,7 +1091,7 @@ Each `PUT` has the header `Plumbline-Content-SHA256` with the lowercase hex SHA-
 
 ### Upload rules
 
-- **Stats.** The body is the JSON that the wrapper writes (Section 5.3). A body that is not a `JobStats` object gets `400` `invalid-body`. `sigterm: true` means that the wrapper got `SIGTERM`, so the log is partial. The API stores the disk data in `job_result.disk_use` and the largest `usedBytes` in `job_result.disk_used_bytes`. It applies the disk warning rule of Section 5.3 (EE-068, U-52).
+- **Stats.** The body is the JSON that the wrapper writes (Section 5.3). A body that is not a `JobStats` object gets `400` `invalid-body`. The list `disks` has at most 16 elements (initial). The decode of a longer list stops at its 17th element, and the upload gets `400` `invalid-body`. (Design decision, ADR-040.) `sigterm: true` means that the wrapper got `SIGTERM`, so the log is partial. The API stores the disk data in `job_result.disk_use` and the largest `usedBytes` in `job_result.disk_used_bytes`. It applies the disk warning rule of Section 5.3 (EE-068, U-52).
 - **Debug log.** The API writes the log to the log store of [Section 3.5](03-data-model.md) under the key of ADR-023. The header `Plumbline-Truncated: true` tells that the wrapper kept only the end of a large file. The API does not refuse a body above the limit. It stores the first part up to the limit and records the cut, as Section 3.5 specifies. The API then sets `job_result.debug_log_present`.
 - **Report.** The API stores the report as a job artifact. It refuses a body that is not JSON with `400` `invalid-body`. It does not parse the report in the request. The ingest task of Section 7.6 parses it.
 - **Repository cache.** The wrapper uploads it only after exit code 0 or a `Repository finished` line, and only without `SIGTERM` (ADR-006). A refused upload never replaces the stored copy. The API applies these checks in this order:
@@ -1068,13 +1100,22 @@ Each `PUT` has the header `Plumbline-Content-SHA256` with the lowercase hex SHA-
   3. No other repository cache upload of the attempt runs. Else `409` `upload-in-progress`.
   4. The size rule and the `Content-Encoding` rule of the table above (`413` `upload-too-large`, `415` `unsupported-encoding`).
   5. The content hash rule (`422` `content-sha256-mismatch`).
-  6. The body is not empty, it is the CLI cache format `{revision, repository, fingerprint, payload, hash}` (`renovate/lib/util/cache/repository/impl/base.ts:L80-L101`), and its `repository` is the repository of the job. Else `400` `invalid-body`.
+  6. The body is not empty, it is the CLI cache format `{revision, repository, fingerprint, payload, hash}` (`renovate/lib/util/cache/repository/impl/base.ts:L80-L101`), and its `repository` is the repository of the job. Else `400` `invalid-body`. The names of the members have their exact case, and the last member of a name counts. The check makes no copy of the file or of a member, because the job selects the number of the members and their sizes. (Design decision, ADR-040.)
 
   Check 1 is a second guard after a retry. The retry revokes the token of the old attempt ([Section 3.3](03-data-model.md)), but an upload can start before the revoke. [Section 6.2](06-depot.md) gives the two generations of `depot-state` (EE-233). After a stored upload, the API sets `job_result.repo_cache_stored`.
 
   In its write transaction, after the second check of checks 1 and 2, the API locks the `repo` row of the job (`FOR SHARE`) and reads the tenant of the organization of the repository. If that tenant is not the `job_token.tenant_id` of the token, the upload gets `409` `attempt-not-active` and the API stores nothing. App Sync locks the `repo` rows before it deletes their `repo_cache` rows at a tenant change, so an upload commits before that delete or reads the new tenant ([Section 6.3](06-depot.md), rule I9; [Section 4.2](04-discovery-scheduling.md)). `GET /job/v1/repo-cache` returns a stored copy only while the repository is in the tenant of the token; else `404` `repo-cache-not-found`. (Design decision.)
 
-A `plumbline-api` replica holds the upload bodies and the restored repository caches of at most 512 MiB in memory at one time. An upload reserves the limit of its kind (two times the limit for a repository cache) before it reads its body. A restore of the repository cache reserves the decoded size and two times the stored size before it reads the stored copy, and keeps the reservation until the response ends. A request waits while the budget is used. (Design decision.) The ingest of the reports has a separate budget of 2 times the memory limit of one decoded report entry (128 MiB, initial) (Section 7.6, step 2). (Design decision, ADR-037.)
+A `plumbline-api` replica uses at most 512 MiB (initial) of memory for the uploads and the restores of the repository cache at one time. An upload reserves its memory before it reads its body. A restore reserves its memory before it reads the stored copy, and keeps the reservation until the response ends. A request waits while the budget is used. (Design decision.) The reservation is the most memory that the request can use, for each body that the checks let pass (design decision, ADR-040):
+
+| Request | Reservation (initial) | Largest use |
+| --- | --- | --- |
+| Debug log | The limit plus 6 MiB. After the body read: the size of the compressed copy plus 6 MiB. | The API keeps the body compressed in memory. A log that does not compress has its full size. |
+| Report | The limit plus 5 MiB | The body and the zstd encoder |
+| Repository cache | 3.25 times the limit plus 5 MiB | The compressed copy and two buffers of the database client; the second buffer is 1/4 larger. Before that, the body and the compressed copy. |
+| Restore | The decoded size plus 4 MiB | The decoded copy and the zstd decoder; then the decoded copy and the gzip writer of the response |
+
+With the initial limits, 3 debug logs or 4 repository caches of the largest size fit into the budget at one time. An upload of stats has no reservation, because it uses less than 1 MiB. A limit that makes a reservation larger than the budget lets such an upload run alone, and its memory is then above the budget. An error text and a log line of the job API hold at most 256 bytes (initial) of a path, a method, a member name or a mount point. (Design decision, ADR-040.) The ingest of the reports has a separate budget of 2 times the memory limit of one decoded report entry (128 MiB, initial) (Section 7.6, step 2). (Design decision, ADR-037.)
 
 ### Cancel and the job API
 
@@ -1154,7 +1195,7 @@ type JobIdentity struct {
 
 The job API has no Merge Confidence path. Merge Confidence goes through `depot-http` (Section 7.8, OD-4).
 
-Sources: r1 EE-063, EE-068, EE-097, EE-112, EE-233, U-13, U-52; r3 §5.3, §7 (T10); renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate/lib/util/compress.ts:L8-L32; ADR-006, ADR-008, ADR-009, ADR-013, ADR-023, ADR-030; I-01, I-02, I-08; P3 §7.2; OD-4; Q14; reconcile.md (job API limits, token grace, attempt rule); Section 3.3, Section 3.8, Section 5.2, Section 5.3, Section 5.10; requirements FR-API-021, FR-API-022, FR-DEPOT-004, FR-DEPOT-005.
+Sources: r1 EE-063, EE-068, EE-097, EE-112, EE-233, U-13, U-52; r3 §5.3, §7 (T10); renovate/lib/util/cache/repository/impl/base.ts:L80-L101; renovate/lib/util/compress.ts:L8-L32; ADR-006, ADR-008, ADR-009, ADR-013, ADR-023, ADR-030, ADR-040; I-01, I-02, I-08; P3 §7.2; OD-4; Q14; reconcile.md (job API limits, token grace, attempt rule); Section 3.3, Section 3.8, Section 5.2, Section 5.3, Section 5.10; requirements FR-API-021, FR-API-022, FR-DEPOT-004, FR-DEPOT-005.
 
 ## 7.6 Result ingest and the reporting model
 

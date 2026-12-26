@@ -33,7 +33,7 @@ func TestShutdownDrainDelay(t *testing.T) {
 	mux := http.NewServeMux()
 	p.Register(mux, false)
 	mux.HandleFunc("GET /hook", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) })
-	srv, _ := New(config.RoleWebhook, "127.0.0.1:0", mux, nil)
+	srv, _ := New(config.RoleWebhook, ListenerAPI, "127.0.0.1:0", mux, nil)
 	addr, err := g.Listen(ListenerAPI, srv)
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +80,7 @@ func TestShutdownDrainDelay(t *testing.T) {
 
 	// Only the metrics listener: no delay.
 	m := NewGroup(nil)
-	msrv, _ := New(config.RoleController, "127.0.0.1:0", http.NotFoundHandler(), nil)
+	msrv, _ := New(config.RoleController, ListenerMetrics, "127.0.0.1:0", http.NotFoundHandler(), nil)
 	if _, err := m.Listen(ListenerMetrics, msrv); err != nil {
 		t.Fatal(err)
 	}
@@ -94,11 +94,11 @@ func TestShutdownDrainDelay(t *testing.T) {
 }
 
 // TestShutdownAtStop: Spec 10.1 ("Then the listeners drain the open
-// requests until server.shutdownGrace after SIGTERM"; M5 review m5s4
-// api-drain-sink-close). ShutdownAt measures the drain delay and the grace
-// from the stop that the role took, not from its own call: a call 700 ms
-// after the stop with the grace 2 s (drain delay 500 ms) starts the drain
-// at once and closes an open request 2 s after the stop.
+// requests until server.shutdownGrace after SIGTERM"). ShutdownAt measures
+// the drain delay and the grace from the stop that the role took, not from
+// its own call: a call 700 ms after the stop with the grace 2 s (drain delay
+// 500 ms) starts the drain at once and closes an open request 2 s after the
+// stop.
 func TestShutdownAtStop(t *testing.T) {
 	g := NewGroup(nil)
 	started := make(chan struct{})
@@ -109,7 +109,7 @@ func TestShutdownAtStop(t *testing.T) {
 		close(started)
 		<-block
 	})
-	srv, _ := New(config.RoleWebhook, "127.0.0.1:0", mux, nil)
+	srv, _ := New(config.RoleWebhook, ListenerAPI, "127.0.0.1:0", mux, nil)
 	addr, err := g.Listen(ListenerAPI, srv)
 	if err != nil {
 		t.Fatal(err)

@@ -50,11 +50,10 @@ func lineIDs(calls [][]events.RawLine) []string {
 	return out
 }
 
-// Spec 7.9 "Raw batches", Spec 10.2.3 (ADR-039; M5 review m5s4
-// raw-batch-oom): the lines of one read go to the sink in calls of at most
-// 5000 lines, and a call ends with the line that reaches 1 MiB. Each line
-// goes out one time, in (job_id, seq) order. A chunk loses raw_pending
-// after the call with its last line.
+// Spec 7.9 "Raw batches", Spec 10.2.3 (ADR-039): the lines of one read go to
+// the sink in calls of at most 5000 lines, and a call ends with the line that
+// reaches 1 MiB. Each line goes out one time, in (job_id, seq) order. A chunk
+// loses raw_pending after the call with its last line.
 func TestRawCallsAreBounded(t *testing.T) {
 	st := newStore()
 	job := uuid.New()
@@ -95,7 +94,7 @@ func TestRawCallsAreBounded(t *testing.T) {
 	}
 }
 
-// Spec 7.9 "Raw batches" (U-25; M5 review m5s4 raw-batch-oom): a chunk
+// Spec 7.9 "Raw batches" (U-25): a chunk
 // loses raw_pending after the call with its last line; after a failed call
 // the publisher sends only the chunks again that are not complete.
 func TestRawFailureKeepsCompleteChunks(t *testing.T) {
@@ -209,16 +208,15 @@ func printable(n int) string {
 	return string(b)
 }
 
-// Spec 10.2.3, Spec 7.9 "Raw batches" (ADR-039; M5 review m5s4
-// raw-batch-oom): the memory of the raw stream does not grow with the
-// content of the lines, which the code of a job writes. Each case is one
-// read of 20 chunks (the batch) with the kafka sink: chunks full of the
-// shortest lines that pass, lines of 1 MiB with many members org, and
-// lines of 1 MiB whose key candidate has bytes that are not UTF-8. A read
-// of lines that do not compress ends at 8 MiB of stored data; the stored
-// data of its chunks counts here too. The live heap at each call of the
-// sink stays below 16 MiB above the base (before the bounds: 270 MiB for
-// 20 chunks of short lines, about 690 bytes for each line).
+// Spec 10.2.3, Spec 7.9 "Raw batches" (ADR-039): the memory of the raw stream
+// does not grow with the content of the lines, which the code of a job
+// writes. Each case is one read of 20 chunks (the batch) with the kafka sink:
+// chunks full of the shortest lines that pass, lines of 1 MiB with many
+// members org, and lines of 1 MiB whose key candidate has bytes that are not
+// UTF-8. A read of lines that do not compress ends at 8 MiB of stored data;
+// the stored data of its chunks counts here too. The live heap at each call
+// of the sink stays below 16 MiB above the base (before the bounds: 270 MiB
+// for 20 chunks of short lines, about 690 bytes for each line).
 func TestRawMemory(t *testing.T) {
 	const (
 		mib   = 1 << 20
@@ -235,6 +233,11 @@ func TestRawMemory(t *testing.T) {
 		{"members org", func() []string {
 			return []string{`{"level":30,"m":"` + strings.Repeat("x", mib/2) + `"` + strings.Repeat(`,"org":1`, mib/2/8) + `}`}
 		}, false, mib / 2},
+		// Each result is short, so one call takes all 20 lines: a result that
+		// keeps the buffer of its input line holds 20 MiB.
+		{"only members org", func() []string {
+			return []string{`{"level":30` + strings.Repeat(`,"org":1`, mib/8-2) + `}`}
+		}, false, 0},
 		{"key", func() []string { return []string{`{"level":30,"repository":"` + strings.Repeat("\xff", mib-32) + `"}`} }, false, mib / 2},
 		{"lines that do not compress", func() []string { return []string{`{"level":30,"m":"` + printable(mib-32) + `"}`} }, true, mib},
 	} {

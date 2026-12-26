@@ -292,12 +292,14 @@ func (u *UI) dispatch(w http.ResponseWriter, r *http.Request, rt *route, ps Para
 	}
 	rc := routeFrom(r.Context())
 	if isPage(rt) && (rc == nil || !rc.placed) {
-		if !u.takePlace(r.Context()) {
+		if !u.places.Take(r.Context()) {
 			w.Header().Set("Retry-After", strconv.Itoa(pageRetryAfter))
 			u.errorPageWith(w, r, http.StatusServiceUnavailable, tooManyPages, "")
 			return
 		}
-		defer u.leavePlace()
+		// The page is in memory until it is written; the write deadline of
+		// guard ends the write to a slow client.
+		defer u.places.Leave()
 		if rc != nil {
 			rc.placed = true
 		}

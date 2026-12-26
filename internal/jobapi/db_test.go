@@ -102,6 +102,11 @@ func value(c prometheus.Counter) float64 {
 
 func sha(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
 
+// identity is what Authenticate returns for the token of j.
+func identity(j logstoretest.Job) JobIdentity {
+	return JobIdentity{JobID: j.ID.String(), Attempt: j.Attempt, RepoID: j.RepoID, FullName: j.FullName, TenantID: "default"}
+}
+
 type req struct {
 	method, path, token string
 	body                []byte
@@ -730,7 +735,7 @@ func TestCancelDuringCacheWrite(t *testing.T) {
 				uploaded <- w
 			}()
 			for deadline := time.Now().Add(10 * time.Second); e.Int(t, `SELECT count(*) FROM pg_stat_activity
- WHERE wait_event_type = 'Lock' AND wait_event = 'relation' AND query LIKE '%INSERT INTO plumbline.repo_cache%'`) == 0; {
+ WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'relation' AND query LIKE '%INSERT INTO plumbline.repo_cache%'`) == 0; {
 				if time.Now().After(deadline) {
 					t.Fatal("timeout: the upload does not wait at its insert")
 				}
@@ -820,7 +825,8 @@ func TestUploadReadDeadline(t *testing.T) {
 func TestServerLimits(t *testing.T) {
 	s := NewServer(":8444", http.NotFoundHandler())
 	if s.ReadHeaderTimeout != 10*time.Second || s.ReadTimeout != 60*time.Second || s.WriteTimeout != 0 ||
-		s.IdleTimeout != 90*time.Second || UploadReadDeadline != 300*time.Second || ResponseWriteDeadline != 30*time.Second {
+		s.IdleTimeout != 90*time.Second || TokenReadDeadline != 10*time.Second || UploadReadDeadline != 300*time.Second ||
+		ResponseWriteDeadline != 30*time.Second {
 		t.Errorf("%+v", s)
 	}
 }
@@ -934,15 +940,15 @@ func TestUploadReadHoldsNoConnection(t *testing.T) {
 	}
 }
 
-// TestUploadMemoryBudget checks the bound of the upload bodies that one
-// process holds in memory (Spec 7.5 upload limits, the memory limit of
-// plumbline-api in the chart): an upload reserves the worst case of its
-// kind before the body read (log: logMaxBytes, report: reportMaxBytes,
-// repository cache: 2 x the cache limit) and waits while the budget is
-// used; the reservation ends with the upload.
+// TestUploadMemoryBudget checks the bound of the memory of the uploads of
+// one process (Spec 7.5 upload limits, the memory limit of plumbline-api in
+// the chart): an upload reserves the worst case of its kind before the body
+// read (Limits.logMemory, reportMemory and cacheMemory) and waits while the
+// budget is used; the reservation ends with the upload.
 func TestUploadMemoryBudget(t *testing.T) {
 	const max = 1000
-	e := newEnvMemory(t, Limits{LogMaxBytes: max, ReportMaxBytes: max, CacheMaxBytes: max}, 2*max)
+	lim := Limits{LogMaxBytes: max, ReportMaxBytes: max, CacheMaxBytes: 2 << 20}
+	e := newEnvMemory(t, lim, 2*lim.logMemory())
 	ctx := context.Background()
 	logData := []byte(`{"level":30,"msg":"x"}` + "\n")
 	type upload struct {
@@ -1008,7 +1014,7 @@ func TestUploadMemoryBudget(t *testing.T) {
 	finish(c)
 	finish(r)
 
-	// A repository cache reserves 2 x the cache limit, the full budget.
+	// A repository cache reserves more than the half of the budget.
 	l := start(KindLog, 4)
 	if !reading(l) {
 		t.Fatal("a log upload does not start with a free budget")
@@ -1143,16 +1149,16 @@ func TestAuthFailureLog(t *testing.T) {
 
 // TestRepoCacheRestoreMemoryBudget checks Spec 7.5 (the memory budget of a
 // plumbline-api replica) and Spec 11.5.4 TM-20 (size caps on the job API):
-// a restore (GET /job/v1/repo-cache) reserves the decoded and the stored
-// size of the cache from the budget before it reads the stored copy, waits
+// a restore (GET /job/v1/repo-cache) reserves the decoded size of the cache
+// and its work memory from the budget before it reads the stored copy, waits
 // while the budget is used, and keeps the reservation until the response
-// body is closed. Thus parallel restores of a job cannot pass the budget.
+// body is closed. Thus parallel restores cannot pass the budget.
 func TestRepoCacheRestoreMemoryBudget(t *testing.T) {
-	const budget = 8000
+	const budget = restoreWorkMemory + 8000
 	e := newEnvMemory(t, Limits{LogMaxBytes: 4000, CacheMaxBytes: 6000}, budget)
 	ctx := context.Background()
 	j := e.ActiveJob(t, "coderpunch/restore-mem")
-	job := JobIdentity{JobID: j.ID.String(), Attempt: j.Attempt, RepoID: j.RepoID, FullName: j.FullName, TenantID: "default"}
+	job := identity(j)
 	free := func() bool { // the full budget is free, and stays free
 		if !e.svc.uploadMem.TryAcquire(budget) {
 			return false
@@ -1168,8 +1174,12 @@ func TestRepoCacheRestoreMemoryBudget(t *testing.T) {
 	if !free() {
 		t.Fatal("a miss keeps a reservation")
 	}
-	file := cacheFile(j.FullName, 1, strings.Repeat("a", 5000)) // raw + 2 x stored > budget/2
+	file := cacheFile(j.FullName, 1, strings.Repeat("a", 5000)) // its restore uses more than the half of the budget
 	expect(t, e.put(PathRepoCache, j.Token, file, nil), 204, "")
+	j2 := e.ActiveJob(t, "coderpunch/restore-mem2")
+	job2 := identity(j2)
+	file2 := cacheFile(j2.FullName, 1, strings.Repeat("b", 5000))
+	expect(t, e.put(PathRepoCache, j2.Token, file2, nil), 204, "")
 
 	first, err := e.svc.GetRepoCache(ctx, job)
 	if err != nil {
@@ -1184,11 +1194,11 @@ func TestRepoCacheRestoreMemoryBudget(t *testing.T) {
 	if err := e.svc.PutLog(short, job, bytes.NewReader([]byte("{}\n")), sha([]byte("{}\n")), false); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("PutLog beside an open restore = %v, want DeadlineExceeded", err)
 	}
-	// A second restore waits while the budget is used; the wait ends with
-	// the context of the request.
+	// The restore of another job waits while the budget is used; the wait
+	// ends with the context of the request.
 	short2, cancel2 := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel2()
-	if _, err := e.svc.GetRepoCache(short2, job); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := e.svc.GetRepoCache(short2, job2); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("GetRepoCache above the budget = %v, want DeadlineExceeded", err)
 	}
 	type result struct {
@@ -1196,7 +1206,7 @@ func TestRepoCacheRestoreMemoryBudget(t *testing.T) {
 		err  error
 	}
 	second := make(chan result, 1)
-	go func() { b, err := e.svc.GetRepoCache(ctx, job); second <- result{b, err} }()
+	go func() { b, err := e.svc.GetRepoCache(ctx, job2); second <- result{b, err} }()
 	select {
 	case <-second:
 		t.Fatal("a parallel restore runs above the budget")
@@ -1219,7 +1229,7 @@ func TestRepoCacheRestoreMemoryBudget(t *testing.T) {
 	if r.err != nil {
 		t.Fatal(r.err)
 	}
-	if got, _ := io.ReadAll(r.body); !bytes.Equal(got, file) {
+	if got, _ := io.ReadAll(r.body); !bytes.Equal(got, file2) {
 		t.Fatal("second restore body")
 	}
 	_ = r.body.Close()
@@ -1228,10 +1238,16 @@ func TestRepoCacheRestoreMemoryBudget(t *testing.T) {
 	}
 
 	// The handler closes the body: parallel GETs end with a free budget.
+	files := map[string][]byte{j.Token: file, j2.Token: file2}
+	for i := range 2 {
+		ji := e.ActiveJob(t, fmt.Sprintf("coderpunch/restore-par%d", i))
+		files[ji.Token] = cacheFile(ji.FullName, 1, strings.Repeat("c", 5000))
+		expect(t, e.put(PathRepoCache, ji.Token, files[ji.Token], nil), 204, "")
+	}
 	var wg sync.WaitGroup
-	for range 4 {
+	for token, file := range files {
 		wg.Go(func() {
-			w := e.do(req{method: http.MethodGet, path: PathRepoCache, token: j.Token,
+			w := e.do(req{method: http.MethodGet, path: PathRepoCache, token: token,
 				hdr: map[string]string{"Accept-Encoding": "identity"}})
 			if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), file) {
 				t.Errorf("GET %d, %d bytes", w.Code, w.Body.Len())

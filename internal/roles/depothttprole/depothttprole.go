@@ -143,7 +143,7 @@ func RunWith(ctx context.Context, d rolebase.Deps, o Options) error {
 	admin, err := httpcache.NewAdmin(httpcache.AdminOptions{
 		Handler: mirror, Tokens: cfg.Secrets.DepotHTTPAdminToken.Lines(), Metrics: m, Log: log,
 		// Spec 6.6: no purge and no stats before the index load (503
-		// not-ready, review finding m2r4-http-DH-R4-01).
+		// not-ready).
 		Ready: store.Loaded,
 	})
 	if err != nil {

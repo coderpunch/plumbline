@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -80,6 +81,26 @@ func TestOpenPoolSettings(t *testing.T) {
 			cfg.MaxConns, cfg.MaxConnLifetime, cfg.MaxConnIdleTime, cfg.HealthCheckPeriod)
 	}
 	if err := store.CheckSchema(ctx, pool, store.RequiredSchemaAPI); err != nil {
+		t.Fatal(err)
+	}
+	// Spec 3.1.1 "Pool rules" (ADR-040): the socket buffers have a fixed
+	// size. The kernel gives the double value back (socket(7)).
+	c, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Release()
+	raw, err := c.Conn().PgConn().Conn().(syscall.Conn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Control(func(fd uintptr) {
+		for name, opt := range map[string]int{"receive": syscall.SO_RCVBUF, "send": syscall.SO_SNDBUF} {
+			if n, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, opt); err != nil || n != 2*store.SocketBuffer {
+				t.Errorf("%s buffer of a database connection: %d (%v), want %d", name, n, err, 2*store.SocketBuffer)
+			}
+		}
+	}); err != nil {
 		t.Fatal(err)
 	}
 }

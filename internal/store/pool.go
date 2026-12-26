@@ -10,12 +10,17 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/multitracer"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -27,6 +32,13 @@ const (
 	MaxConnIdleTime   = 5 * time.Minute
 	HealthCheckPeriod = 30 * time.Second
 )
+
+// SocketBuffer is the size of the socket buffers of each connection (Spec
+// 3.1.1 "Pool rules"). The kernel uses up to two times the value and counts
+// it for the memory limit of the container (Spec 10.2.5, ADR-040). Without a
+// value it lets a buffer grow to about 6 MiB while a large row waits. The
+// database is in the cluster, with a round trip below 1 ms.
+const SocketBuffer = 128 << 10
 
 // DefaultStartRetry is how long Open retries the first connection before it
 // gives up and the process exits (Spec 3.1.1, ported from
@@ -77,9 +89,12 @@ func Open(ctx context.Context, o Options) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
+	tracers := multitracer.New()
 	if t, ok := ctx.Value(tracerKey{}).(pgx.QueryTracer); ok {
-		cfg.ConnConfig.Tracer = t
+		tracers = multitracer.New(t)
 	}
+	tracers.PoolReleaseTracers = append(tracers.PoolReleaseTracers, largeCloser{})
+	cfg.ConnConfig.Tracer = tracers
 	retry := o.StartRetry
 	if retry <= 0 {
 		retry = DefaultStartRetry
@@ -136,9 +151,110 @@ func poolConfig(o Options) (*pgxpool.Config, error) {
 	cfg.MaxConnLifetime = MaxConnLifetime
 	cfg.MaxConnIdleTime = MaxConnIdleTime
 	cfg.HealthCheckPeriod = HealthCheckPeriod
+	dial := cfg.ConnConfig.DialFunc
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		if t, ok := c.(*net.TCPConn); ok && err == nil {
+			// An error means that the connection is gone; the start message
+			// of the protocol tells it.
+			_ = t.SetReadBuffer(SocketBuffer)
+			_ = t.SetWriteBuffer(SocketBuffer)
+		}
+		return c, err
+	}
 	r := &tlsReload{connString: o.ConnString, log: o.Log, last: &cfg.ConnConfig.Config}
-	cfg.BeforeConnect = r.beforeConnect
+	cfg.BeforeConnect = func(ctx context.Context, cc *pgx.ConnConfig) error {
+		watchSize(cc)
+		return r.beforeConnect(ctx, cc)
+	}
 	return cfg, nil
+}
+
+const (
+	// maxCarried is the size of the large messages, all together, after which
+	// a connection does not stay in the pool (Spec 3.1.1 "Pool rules"). pgx
+	// reads a message into a buffer of up to two times its size, so an idle
+	// connection keeps at most about 2 MiB.
+	maxCarried = 1 << 20
+	// smallMessage is the size of the read buffer of pgx. Only a longer
+	// message gets a buffer of its own, and only such a message counts.
+	smallMessage = 8 << 10
+)
+
+// sizeWatch counts the bytes of the large messages that one connection
+// carried in its life, in both directions.
+//
+// pgx keeps the last parameter and the last row for each position of a value
+// in a statement, until a later statement uses the position. Without a rule,
+// each idle connection can keep a webhook body of 25 MiB or a repository
+// cache of 32 MiB.
+//
+// Design choice (ADR-040): the count is for the life of the connection. The
+// values of more than one statement can stay at the same time, so a limit for
+// one message, or for one use of the connection, is not enough. The count is
+// at the messages, not at the arguments of a statement: a tracer of pgx does
+// not see the rows, and it does not see how long an encoded value is.
+type sizeWatch struct {
+	r       io.Reader
+	w       io.Writer
+	carried atomic.Int64
+}
+
+// sizeWatchKey is the key of the sizeWatch in the custom data of a
+// connection.
+const sizeWatchKey = "plumbline.sizeWatch"
+
+// watchSize gives the connection that comes from cc a sizeWatch.
+func watchSize(cc *pgx.ConnConfig) {
+	var w *sizeWatch
+	build := cc.BuildFrontend
+	cc.BuildFrontend = func(rd io.Reader, wr io.Writer) *pgproto3.Frontend {
+		w = &sizeWatch{r: rd, w: wr} // a new one for each host that pgx tries
+		return build(w, w)
+	}
+	cc.AfterConnect = func(_ context.Context, c *pgconn.PgConn) error {
+		c.CustomData()[sizeWatchKey] = w
+		return nil
+	}
+}
+
+// Read gets a buffer for the rest of a message that is longer than the
+// buffer of the connection, so the length of p shows a large message.
+func (s *sizeWatch) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if len(p) > smallMessage {
+		s.carried.Add(int64(n))
+	}
+	return n, err
+}
+
+// Write gets all messages of a statement in one call.
+func (s *sizeWatch) Write(p []byte) (int, error) {
+	if len(p) > smallMessage {
+		s.carried.Add(int64(len(p)))
+	}
+	return s.w.Write(p)
+}
+
+// largeCloser closes a connection that carried more than maxCarried when it
+// comes back to the pool. The pool then removes it. The connection for LISTEN is
+// not in the pool, and a connection that holds an advisory lock is not back
+// yet, so the rule does not close them.
+//
+// Design choice: it is a release tracer, which runs inside Release. With an
+// AfterRelease hook, pgxpool gives each connection back in the background,
+// so a caller that runs one statement after the other uses more than one
+// connection.
+type largeCloser struct{}
+
+func (largeCloser) TraceRelease(_ *pgxpool.Pool, d pgxpool.TraceReleaseData) {
+	w, ok := d.Conn.PgConn().CustomData()[sizeWatchKey].(*sizeWatch)
+	if !ok || w.carried.Load() <= maxCarried {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = d.Conn.Close(ctx)
 }
 
 // tlsReload gives each new connection the TLS settings of the current CA

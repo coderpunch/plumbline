@@ -93,7 +93,7 @@ func TestRepoCacheUploadWaitsForTenantMove(t *testing.T) {
 		uploaded <- w
 	}()
 	for deadline := time.Now().Add(10 * time.Second); e.Int(t, `SELECT count(*) FROM pg_stat_activity
- WHERE wait_event_type = 'Lock' AND query LIKE '%FROM plumbline.repo%FOR SHARE%'`) == 0; {
+ WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FROM plumbline.repo%FOR SHARE%'`) == 0; {
 		if time.Now().After(deadline) {
 			t.Fatal("timeout: the upload does not wait for the lock of the tenant move")
 		}

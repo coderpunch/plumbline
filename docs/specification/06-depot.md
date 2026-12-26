@@ -212,6 +212,8 @@ SELECT data, sha256
  LIMIT 1;
 ```
 
+`plumbline-api` reads `data` in parts of 256 KiB (initial) in one transaction with one snapshot, because a database connection keeps the memory of a large row after the statement. [Section 7.5](07-api-reporting-events.md) gives the memory of a restore. (Design decision, ADR-040.)
+
 The scheduler runs one job for each repository at a time (ADR-004). Thus two jobs never write the same row at the same time. An empty or failed upload never replaces a stored copy (r2 §7.6).
 
 An administrator can roll back one repository with `POST /plumbline/v1/repos/{orgRepo}/-/repo-cache/rollback` of the extension API ([Section 7.4](07-api-reporting-events.md)). The roll back deletes the newest generation. The previous copy is then the current copy. The roll back and the delete lock the `repo` row first. Thus an upload of the same repository waits for them, or they wait for the upload (Section 3.8, ADR-036). Renovate ignores a stored payload whose fingerprint does not match (Renovate spec Section 5.7). Thus a bad copy costs one cold run at most.

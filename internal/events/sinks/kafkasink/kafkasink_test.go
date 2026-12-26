@@ -136,7 +136,7 @@ func TestRawRecords(t *testing.T) {
 	}
 	// Spec 7.9 "Kafka sink" headers, "Streams" (a record header also
 	// carries the organization): each raw record has plumbline-org and
-	// plumbline-repository (M5 review kafka-raw-headers-untested).
+	// plumbline-repository.
 	for i, r := range p.got {
 		if v, _ := header(r, HeaderJobID); v != "j1" {
 			t.Errorf("record %d: job header %q", i, v)
@@ -230,7 +230,7 @@ func TestErrors(t *testing.T) {
 
 // batchProducer is a broker that refuses whole calls, as Kafka refuses a
 // partition batch and franz-go then fails each record of it with the same
-// error (M5 review kafka-poison-batch): a call that holds a record with the
+// error: a call that holds a record with the
 // value "too-large", or whose values exceed limit bytes, fails each record
 // with MESSAGE_TOO_LARGE; else a call that holds a record with the value
 // "nokey" fails each record with INVALID_RECORD (an unkeyed record on a
@@ -305,7 +305,7 @@ func (b *batchProducer) Flush(context.Context) error { return nil }
 func (b *batchProducer) Close()                      {}
 
 // Spec 7.9 "Poison items" (only a record that the broker refuses is
-// skipped), U-25 (at-least-once), M5 review kafka-poison-batch: when the
+// skipped), U-25 (at-least-once): when the
 // broker refuses a batch, the records are sent again in smaller groups down
 // to a single record; a record that is accepted counts as delivered, only a
 // record refused alone is a poison item (with its own code), and a record
@@ -404,10 +404,10 @@ func (p idValues) ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.Produc
 func (p idValues) Flush(ctx context.Context) error { return p.b.Flush(ctx) }
 func (p idValues) Close()                          { p.b.Close() }
 
-// M5 review kafka-poison-batch: the typed and the raw loop share the sink
-// and its client, so the records that the sink sends again to isolate a
-// poison item share no batch with a call of the other loop (else a valid
-// record could fail again with the batch of an oversized one).
+// Spec 7.9 "Poison items": the typed and the raw loop share the sink and its
+// client, so the records that the sink sends again to isolate a poison item
+// share no batch with a call of the other loop (else a valid record could
+// fail again with the batch of an oversized one).
 func TestPoisonResendIsExclusive(t *testing.T) {
 	// The calls of the isolation hold fewer than the 3 records of the
 	// first call of the batch.
@@ -462,10 +462,9 @@ func (b *blockingProducer) Flush(context.Context) error { return nil }
 func (b *blockingProducer) Close()                      {}
 
 // Spec 7.9 "Defaults" ("each publish call keeps a context deadline, so the
-// publisher backs off"; a broker fault does not stop the API), M5 review
-// kafka-idempotent-ctx: a call ends with the code timeout at the call
-// bound, and at once when the caller stops, also when the client ignores
-// the context.
+// publisher backs off"; a broker fault does not stop the API): a call ends
+// with the code timeout at the call bound, and at once when the caller stops,
+// also when the client ignores the context.
 func TestCallEndsAtDeadline(t *testing.T) {
 	b := &blockingProducer{release: make(chan struct{})}
 	defer close(b.release)

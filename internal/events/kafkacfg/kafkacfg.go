@@ -267,7 +267,7 @@ func (st Settings) crossChecks(g []entry, idem, acks *entry) error {
 	tlsOn := st.Protocol == "ssl" || st.Protocol == "sasl_ssl"
 	// Spec 9.8 CHK-15: ssl.* keys are refused with plaintext only; with
 	// sasl_plaintext they are ignored, as in librdkafka (EE-197), and the
-	// pair rules below hold only with TLS (M5 review chk15-sasl-plaintext-ssl).
+	// pair rules below hold only with TLS.
 	for _, e := range g {
 		switch {
 		case strings.HasPrefix(e.key.Name, "sasl.") && !sasled:
@@ -334,7 +334,7 @@ func collect(path string, topic bool, raw map[string]string, resolved map[string
 		}
 		// A resolved value is used as it is, also when its text starts with
 		// file:// or base64:// (a file content or a decoded value is not a
-		// reference again; M5 review m5s4 kafkacfg-resolved-reference).
+		// reference again).
 		if r, ok := resolved[k]; ok && !key.Location {
 			v = r.Value()
 		} else if isReference(v) {

@@ -128,11 +128,10 @@ func TestGetPullRequests(t *testing.T) {
 // 7.3.5 "stored JSON": the stored dashboard after the typed decode (prNo
 // null without a pull request, plumblineResult; a stored null of a field
 // that OA marks nullable, sourceUrl and currentValue, stays null and an
-// absent one stays absent, Spec 7.6 "Dashboard model", M3 review finding
-// G3-R1-03); a repository without a
-// report, a report without a dashboard and a dashboard of a bad shape (an
-// updateType outside the OA enum, a wrong JSON type) give 200 {}; an
-// unknown repository gets 404.
+// absent one stays absent, Spec 7.6 "Dashboard model"); a repository
+// without a report, a report without a dashboard and a dashboard of a bad
+// shape (an updateType outside the OA enum, a wrong JSON type) give 200 {};
+// an unknown repository gets 404.
 func TestGetRepositoryDashboard(t *testing.T) {
 	e := newEnv(t)
 	_, repo := e.Repo(t, "coderpunch/h3xinfra")

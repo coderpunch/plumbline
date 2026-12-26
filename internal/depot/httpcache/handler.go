@@ -339,10 +339,10 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, mr mirrorRequest
 	// The key of the flight and of the mark uncacheable is the key of step 4
 	// (Spec 6.6 "Single flight": one flight for each key). Without stored
 	// variants it is the plain key for each Accept value, so the
-	// revalidation of a plain entry is one flight. Design choice (M2 review
-	// DH-R1-02): an answer of a plain flight that names Accept in Vary is
-	// stored under the variant of the Accept of the leader; a waiter with
-	// another Accept does not take it (below).
+	// revalidation of a plain entry is one flight. Design choice: an answer
+	// of a plain flight that names Accept in Vary is stored under the variant
+	// of the Accept of the leader; a waiter with another Accept does not take
+	// it (below).
 	fk := key
 	// again is the own fetch without validators of a request whose stored
 	// or revalidated entry went before its read (finish).

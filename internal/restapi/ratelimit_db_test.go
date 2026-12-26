@@ -120,9 +120,9 @@ func TestRateLimitSnapshots(t *testing.T) {
 		wantError(t, get(h, base+"?limit=1&sort=usage&stale=false&cursor="+cur), 400, "invalid-cursor")
 		// Spec 7.2 Pagination: a cursor whose usage value is not the
 		// canonical numeric text of Q-48 gets 400 invalid-cursor, also a form
-		// that strconv.ParseFloat takes and PostgreSQL numeric refuses (M3
-		// review finding G3-R1-02). The cursor is unsigned, so a client can
-		// change k[0] of a real cursor and keep f.
+		// that strconv.ParseFloat takes and PostgreSQL numeric refuses. The
+		// cursor is unsigned, so a client can change k[0] of a real cursor
+		// and keep f.
 		raw, err := base64.RawURLEncoding.DecodeString(cur)
 		if err != nil {
 			t.Fatal(err)

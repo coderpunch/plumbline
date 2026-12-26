@@ -13,7 +13,7 @@ import (
 // above the limit gets 400 with plumblineCode body-too-large on each of the
 // extension operations, also on an operation without a request body, in
 // the strict shape of the extension API; the contract file documents the
-// 400 (Spec 7.4; M3 review finding F1).
+// 400 (Spec 7.4).
 func (s *suite) bodyLimitCases(t *testing.T) {
 	big := `{"pad":"` + strings.Repeat("x", int(restapi.BodyLimit)) + `"}`
 	for _, op := range extOperations {

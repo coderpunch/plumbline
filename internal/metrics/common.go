@@ -24,15 +24,16 @@ type Info struct {
 // label role are curried with the role of the process, so a caller gives
 // only the other labels, in the order of the catalogue.
 type Common struct {
-	HTTPRequests        *prometheus.CounterVec // listener, route, method, code
-	HTTPRequestDuration prometheus.ObserverVec // listener, route, method
-	DBPoolConnections   *prometheus.GaugeVec   // state
-	DBErrors            *prometheus.CounterVec // kind
-	SchemaVersion       prometheus.Gauge
-	TLSCertExpiry       *prometheus.GaugeVec   // endpoint
-	JobsEnqueued        *prometheus.CounterVec // reason, result
-	GitHubRequests      *prometheus.CounterVec // endpoint, code
-	Leader              *prometheus.GaugeVec   // lease
+	HTTPRequests           *prometheus.CounterVec // listener, route, method, code
+	HTTPRequestDuration    prometheus.ObserverVec // listener, route, method
+	HTTPConnectionsRefused *prometheus.CounterVec // listener, reason
+	DBPoolConnections      *prometheus.GaugeVec   // state
+	DBErrors               *prometheus.CounterVec // kind
+	SchemaVersion          prometheus.Gauge
+	TLSCertExpiry          *prometheus.GaugeVec   // endpoint
+	JobsEnqueued           *prometheus.CounterVec // reason, result
+	GitHubRequests         *prometheus.CounterVec // endpoint, code
+	Leader                 *prometheus.GaugeVec   // lease
 }
 
 // NewCommon registers the metrics of all roles on reg, with the Go runtime
@@ -52,15 +53,16 @@ func NewCommon(reg prometheus.Registerer, info Info) (*Common, error) {
 	schema := b.gaugeVec("plumbline_schema_version")
 	enqueued := b.counterVec("plumbline_jobs_enqueued_total")
 	m := &Common{
-		HTTPRequests:        b.counterVec("plumbline_http_requests_total").MustCurryWith(role),
-		HTTPRequestDuration: b.histogramVec("plumbline_http_request_duration_seconds").MustCurryWith(role),
-		DBPoolConnections:   dbPool.MustCurryWith(role),
-		DBErrors:            dbErrors.MustCurryWith(role),
-		SchemaVersion:       schema.WithLabelValues(info.Role),
-		TLSCertExpiry:       b.gaugeVec("plumbline_tls_certificate_expiry_timestamp_seconds").MustCurryWith(role),
-		JobsEnqueued:        enqueued.MustCurryWith(role),
-		GitHubRequests:      b.counterVec("plumbline_github_requests_total").MustCurryWith(role),
-		Leader:              b.gaugeVec("plumbline_leader"),
+		HTTPRequests:           b.counterVec("plumbline_http_requests_total").MustCurryWith(role),
+		HTTPRequestDuration:    b.histogramVec("plumbline_http_request_duration_seconds").MustCurryWith(role),
+		HTTPConnectionsRefused: b.counterVec("plumbline_http_connections_refused_total").MustCurryWith(role),
+		DBPoolConnections:      dbPool.MustCurryWith(role),
+		DBErrors:               dbErrors.MustCurryWith(role),
+		SchemaVersion:          schema.WithLabelValues(info.Role),
+		TLSCertExpiry:          b.gaugeVec("plumbline_tls_certificate_expiry_timestamp_seconds").MustCurryWith(role),
+		JobsEnqueued:           enqueued.MustCurryWith(role),
+		GitHubRequests:         b.counterVec("plumbline_github_requests_total").MustCurryWith(role),
+		Leader:                 b.gaugeVec("plumbline_leader"),
 	}
 	database := info.Role != roleDepotHTTP
 	if !database {
@@ -82,6 +84,12 @@ func NewCommon(reg prometheus.Registerer, info Info) (*Common, error) {
 		ZeroInit(m.JobsEnqueued, strs(model.Reasons), enqueueResults)
 	}
 	return m, nil
+}
+
+// InitListener makes the series of the refused connections of a listener with
+// the value 0 (Spec 10.4.1). A role calls it for each listener that it starts.
+func (m *Common) InitListener(listener string) {
+	ZeroInit(m.HTTPConnectionsRefused, []string{listener}, refusedReasons)
 }
 
 // roleDepotHTTP is the value of the label role of depot-http (Roles).

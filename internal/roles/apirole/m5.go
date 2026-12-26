@@ -216,8 +216,9 @@ func mirrorClient(cfg *config.Config, readFile func(string) ([]byte, error), dia
 		ca: replicas.FileCA(string(cfg.Server.InternalCAFile), readFile),
 		base: &http.Transport{
 			Proxy: nil, DialContext: dial, TLSHandshakeTimeout: mirrorHandshakeTimeout,
-			ResponseHeaderTimeout: mirrorHeaderTimeout(cfg.Depot.HTTP),
-			ForceAttemptHTTP2:     true,
+			ResponseHeaderTimeout:  mirrorHeaderTimeout(cfg.Depot.HTTP),
+			MaxResponseHeaderBytes: server.MaxResponseHeaderBytes,
+			ForceAttemptHTTP2:      true,
 		},
 	}
 	return &http.Client{

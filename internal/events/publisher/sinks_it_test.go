@@ -229,7 +229,7 @@ func TestIT21Sinks(t *testing.T) {
 	}
 	// Spec 7.9 "Kafka sink" headers and "Streams" (a record header also
 	// carries the organization): the organization and the repository of
-	// the job on each raw record (M5 review kafka-raw-headers-untested).
+	// the job on each raw record.
 	for i, r := range raw {
 		for k, want := range map[string]string{kafkasink.HeaderJobID: e.jobLive.String(),
 			kafkasink.HeaderOrg: "acme", kafkasink.HeaderRepository: "acme/one"} {
@@ -288,7 +288,7 @@ func TestIT21Sinks(t *testing.T) {
 }
 
 // IT-21, Spec 7.9 "Poison items" (only a record that the broker refuses
-// is skipped), U-25, M5 review kafka-poison-batch: on a topic whose
+// is skipped), U-25: on a topic whose
 // max.message.bytes is below the size of a batch of the client, the broker
 // refuses whole batches; the publisher still delivers each valid event, and
 // only the event that the broker refuses alone is dropped and counted.
@@ -442,13 +442,12 @@ func TestIT21BrokerOutage(t *testing.T) {
 
 // IT-21 "an outage" with enable.idempotence true (Spec 7.9 "Defaults":
 // each publish call keeps a context deadline, so the publisher backs off; a
-// broker fault does not stop the API), M5 review kafka-idempotent-ctx: with
+// broker fault does not stop the API): with
 // the broker frozen after a request went out, the call ends at its bound
 // with the code timeout, and a publisher that stops returns from Run (its
 // loops end and the sinks are closed), so the lease is released at a
 // graceful stop. The client ends the records of the call with it too, so
-// each new send of a batch does not add records to the client (Spec 10.2.3;
-// M5 review m5s4 raw-batch-oom).
+// each new send of a batch does not add records to the client (Spec 10.2.3).
 func TestIT21IdempotentHungBroker(t *testing.T) {
 	b := kafkatest.Start(t)
 	const topic = "plumbline-hung"

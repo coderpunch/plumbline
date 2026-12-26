@@ -248,9 +248,9 @@ func hostileUsage(targets int) pkgindex.Usage {
 	return u
 }
 
-// Spec 8.6 "Memory of the pages" (Spec 11.5.2 TM-11; m5s4 finding
-// ui-packages-memory): the usages table shows at most 256 characters of
-// each value of the package index, with "…" after a cut value, and at most
+// Spec 8.6 "Memory of the pages" (Spec 11.5.2 TM-11): the usages table
+// shows at most 256 characters of each value of the package index, with "…"
+// after a cut value, and at most
 // 10 update targets of one usage, with "and N more". So one usage has at
 // most 48 KiB of HTML for each content of the index, and the page has a
 // bound. The first page is the largest page that the store gives (Spec 7.7

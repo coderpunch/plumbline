@@ -536,7 +536,7 @@ plumbline:
     replicas: 2
     resources:                                   # initial; the pilot measures them
       requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 64Mi}
-      limits: {cpu: "1", memory: 1536Mi, ephemeral-storage: 1Gi}  # above the sums of Section 10.2.3; 1Gi for the OSV spool (ADR-039)
+      limits: {cpu: "1", memory: 2048Mi, ephemeral-storage: 1Gi}  # above the sum of Section 10.2.5; 1Gi for the OSV spool (ADR-039)
     secretMounts:
       pgpass: plumbline-pgpass-api
       apiSecrets: plumbline-api-secrets

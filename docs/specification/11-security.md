@@ -14,7 +14,7 @@ It owns 10 EE parity rows. Section 11.15 lists them.
 This section defines these IDs:
 
 - `TB-9` to `TB-12`: trust boundaries that this section adds to `TB-1` to `TB-8` of [Section 2.3](02-architecture.md).
-- `TM-01` to `TM-40`: the threats of Section 11.5.
+- `TM-01` to `TM-42`: the threats of Section 11.5.
 
 The marks of the design apply: "design decision", "(Inference.)", "initial" and "not measured". The tests T1 to T14 are the tests of r3 §7. V1 to V3 and D1 to D4 are the tests of P3 §10.6. [Section 13.2](13-testing-milestones.md) gives the IDs of the new tests of Section 11.14.
 
@@ -314,7 +314,7 @@ Section 11.14 maps the threats to the tests.
 | --- | --- | --- | --- | --- |
 | TM-01 | S | A forged delivery adds jobs or changes pull request records. | HMAC-SHA256 of the raw body against `X-Hub-Signature-256`, in constant time (prototype:internal/httpserver/httpserver.go:L34-L47). No default secret. The skip switch exists only in development mode (EE-038). | A leaked secret allows load, not code. The caps limit the load. |
 | TM-02 | T, R | An attacker sends a captured delivery again. | `X-GitHub-Delivery` is unique in `webhook_inbox`. GitHub sends the same ID in a redelivery (P1 §4.3; GitHub webhook documentation). | After the 7-day inbox retention, a replay can add one job. |
-| TM-03 | D | A flood of requests or of large bodies | Body cap 25 MiB (`25 << 20` bytes). A `Content-Length` above the cap gets `413` before the read. A body budget of 64 MiB for each process limits the bodies in memory at the same time; a request that waits more than 2 s for the budget gets `503` (Section 4.5.1). GitHub caps payloads at 25 MB and does not send a larger payload (prototype:internal/httpserver/httpserver.go:L32; GitHub documentation). The role only adds a row. One `pending` job for each repository and a 10 s debounce (ADR-004). Alert `PlumblineWebhookInboxBacklog`. | Load on PostgreSQL; a flood can make genuine deliveries get `503`. GitHub does not send them again by itself. App Sync redelivery (Section 4.2.6) and the schedules find the changes later. |
+| TM-03 | D | A flood of requests or of large bodies | Body cap 25 MiB (`25 << 20` bytes). A `Content-Length` above the cap gets `413` before the read. A body budget for each process limits the bodies in memory at the same time: 50 MiB for the large ones and 16 MiB for those of up to 1 MiB. At most 16 requests wait for it, for at most 2 s; each other request gets `503` with `Retry-After` at once (Section 4.5.1, ADR-040). A connection limit and a header limit bound the rest ([Section 7.1](07-api-reporting-events.md), ADR-040). GitHub caps payloads at 25 MB and does not send a larger payload (prototype:internal/httpserver/httpserver.go:L32; GitHub documentation). The role only adds a row. One `pending` job for each repository and a 10 s debounce (ADR-004). Alert `PlumblineWebhookInboxBacklog`. | Load on PostgreSQL; a flood can make genuine deliveries get `503`. Also 2 slow requests with large bodies, or 16 slow ones with 1 MiB each, hold their part of the body budget until the read timeout. GitHub does not send a refused delivery again by itself. App Sync redelivery (Section 4.2.6) and the schedules find the changes later. |
 | TM-04 | E, I | The public route reaches the API (EE-177). | Only `/webhook` on the public route (Section 11.2.3). The role serves only `/webhook`, `/livez` and `/readyz`. It has no Kubernetes rights and only `INSERT` on the inbox (ADR-013). | — |
 | TM-05 | I | An error answer shows internal data. | No database error text in answers (prototype:internal/httpserver/httpserver.go:L88-L89). | — |
 
@@ -346,7 +346,8 @@ Section 11.14 maps the threats to the tests.
 | TM-17 | I | A job reads the cache data of another trust domain. | Section 11.11: one prefix and one ACL key pattern for each trust domain. | — |
 | TM-18 | T | A job makes `depot-http` store false data. | Section 11.11. | — |
 | TM-19 | E | A job uses `depot-http` as an open proxy to internal hosts. | Mirror mode for allowlisted hosts and paths only. `depot-http` refuses internal and metadata addresses (r2 I8). | — |
-| TM-20 | D | A job floods a shared service. | A per-host budget for misses in `depot-http`; size caps on the job API; Valkey `maxmemory` with `allkeys-lru`; network policy (ADR-009, ADR-010). | Other jobs can get slower answers. |
+| TM-20 | D | A job floods a shared service. | A per-host budget for misses in `depot-http`; size caps on the job API; connection limits for each listener and each client address ([Section 7.1](07-api-reporting-events.md)); Valkey `maxmemory` with `allkeys-lru`; network policy (ADR-009, ADR-010). | Other jobs can get slower answers. |
+| TM-41 | D | A job chooses the shape of its uploads, log lines and requests so that a role needs more memory than its container has. The role stops, reads the same rows after the restart and stops again. | Each part of a role that can hold more than about 5 MiB has a bound, and the sum of a role stays below its soft memory limit ([Section 10.2.5](10-operations.md), ADR-040). A test of each part sends hostile input. A refused value never stops the ingest of the other values. | Others can wait or get `503` while the job uses its part of a budget. The task of a report or a webhook that fails three times ends as failed, so it does not come back. |
 | TM-21 | I | A job uses the Merge Confidence proxy for other Mend paths, or a job of a tenant without Merge Confidence uses the proxy. | Two path forms and `GET` only. The proxy never forwards a header of the client (Section 11.12). | Jobs spend the Mend quota of the owner. A job of another tenant can call `/mc/` (Section 11.7). |
 
 ### 11.5.5 TB-5: `plumbline-api` to `plumbline-controller`
@@ -413,6 +414,7 @@ Detection of a direct push for TM-28 (design decision, ADR-034):
 | --- | --- | --- | --- | --- |
 | TM-36 | T | An upstream sends false data, or a network attacker changes it. | TLS with the system roots. Containerbase verifies tool checksums (r3 §6). The owner can delete cache entries. | `depot-http` serves a compromised upstream until the TTL ends. |
 | TM-37 | I | The Mend key leaks. | Section 11.12 | — |
+| TM-42 | D | An upstream sends a very large header, body or list, so that a role needs more memory than its container has. | A limit for the header of each answer (Section 7.1), a receive window and a slot for each answer of `depot-http` ([Section 6.6](06-depot.md)), a cap for the OSV export and its entries ([Section 4.11](04-discovery-scheduling.md)), and the memory table of [Section 10.2.5](10-operations.md) (ADR-040). | The requests that need this upstream fail. |
 
 ### 11.5.11 TB-11: Git and Terraform to the cluster configuration
 
@@ -427,7 +429,7 @@ Detection of a direct push for TM-28 (design decision, ADR-034):
 | --- | --- | --- | --- | --- |
 | TM-40 | I | Event data or logs leak at a sink. | Sinks are off by default (`none` for coderpunch, Q17). TLS; an HMAC signature for `http`; S3 credentials only in the API (EE-099). | The owner of the sink controls its access. |
 
-Sources: ADR-004, ADR-006, ADR-008 to ADR-014, ADR-016, ADR-020, ADR-023, ADR-025, ADR-034; Section 4.5, Section 10.5, Section 12.8, Section 13.2 (SP-20); Q6, Q7, Q15, Q17, Q18; r1 EE-002, EE-038, EE-099, EE-105, EE-164, EE-172, EE-177, U-33, U-34, U-54; r2 §5, §7.6, §8.2; r3 §5.9, §5.11, §6; r4 §2.13; P1 §4.3, §9.5; P2 §3.5, §9.4; P3 §9.3; Renovate spec Sections 5.8, 5.10, 5.14, 10.4; `renovate/lib/config/options/index.ts:L184-L193`, `:L213`, `:L1273-L1290`, `:L3788` (the options that allow code to run are global-only); prototype:internal/httpserver/httpserver.go:L32-L47, L88-L89; GitHub webhook documentation: payload cap 25 MB, the same `X-GitHub-Delivery` in a redelivery, a `2XX` answer within 10 s (https://docs.github.com/en/webhooks/webhook-events-and-payloads and https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks, accessed 2026-11-28).
+Sources: ADR-004, ADR-006, ADR-008 to ADR-014, ADR-016, ADR-020, ADR-023, ADR-025, ADR-034, ADR-040; Section 4.5, Section 7.1, Section 10.2, Section 10.5, Section 12.8, Section 13.2 (SP-20); Q6, Q7, Q15, Q17, Q18; r1 EE-002, EE-038, EE-099, EE-105, EE-164, EE-172, EE-177, U-33, U-34, U-54; r2 §5, §7.6, §8.2; r3 §5.9, §5.11, §6; r4 §2.13; P1 §4.3, §9.5; P2 §3.5, §9.4; P3 §9.3; Renovate spec Sections 5.8, 5.10, 5.14, 10.4; `renovate/lib/config/options/index.ts:L184-L193`, `:L213`, `:L1273-L1290`, `:L3788` (the options that allow code to run are global-only); prototype:internal/httpserver/httpserver.go:L32-L47, L88-L89; GitHub webhook documentation: payload cap 25 MB, the same `X-GitHub-Delivery` in a redelivery, a `2XX` answer within 10 s (https://docs.github.com/en/webhooks/webhook-events-and-payloads and https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks, accessed 2026-11-28).
 
 ## 11.6 What Kata does not protect
 

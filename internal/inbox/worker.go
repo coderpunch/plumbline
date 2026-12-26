@@ -5,6 +5,9 @@
 // transaction that holds the row lock. It also counts suspect pushes
 // (ADR-034) and deletes old inbox rows (Spec 3.6.3).
 //
+// One body at a time is in memory, in the read buffer of its connection
+// (Spec 4.5.2 "Memory", ADR-040).
+//
 // The map runs here, not in the controller, so the holder of the App key
 // never parses a payload (ADR-013).
 package inbox
@@ -17,10 +20,13 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -60,6 +66,10 @@ const (
 	// Design choice: the spec gives no limit; 1024 characters, as
 	// job_history.error_message (Spec 5.9.5).
 	maxErrorText = 1024
+	// maxValueText bounds, in bytes, a text of a payload that the worker
+	// stores as the action, keeps for a check or writes into a log line. The
+	// genuine values are much shorter.
+	maxValueText = 256
 )
 
 // Timing holds the durations and counts of the worker; a zero field takes
@@ -137,8 +147,19 @@ type Worker struct {
 	log  *slog.Logger
 	wake chan struct{}
 	wg   sync.WaitGroup // suspect push checks
-	// checks holds one slot for each running explained (suspectChecks).
-	checks chan struct{}
+	// body is held while a body of up to 25 MiB and its event are in memory:
+	// by the map of a row, and by the repeat of the checks at the start.
+	body sync.Mutex
+	// waiting holds one slot for each suspect push check that is not finished
+	// (maxWaitingChecks); full is true while the map waits for a slot.
+	waiting chan struct{}
+	full    atomic.Bool
+	// checks holds one slot for each read of the closed pull requests that
+	// runs (suspectChecks). reads has the ones that did not start yet, by the
+	// start of their time slot.
+	checks  chan struct{}
+	readsMu sync.Mutex
+	reads   map[int64]*mergeRead
 	// mergeQuery runs mergeCandidatesSQL: Options.Pool.Query; tests inject
 	// a failure.
 	mergeQuery func(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
@@ -161,7 +182,8 @@ func New(o Options) (*Worker, error) {
 		log = slog.New(slog.DiscardHandler)
 	}
 	return &Worker{o: o, t: o.Timing.withDefaults(), log: log, wake: make(chan struct{}, 1),
-		checks: make(chan struct{}, suspectChecks), mergeQuery: o.Pool.Query}, nil
+		waiting: make(chan struct{}, maxWaitingChecks), checks: make(chan struct{}, suspectChecks),
+		reads: map[int64]*mergeRead{}, mergeQuery: o.Pool.Query}, nil
 }
 
 // Run works until ctx ends: LISTEN plumbline_inbox wakes it, a poll each 5 s
@@ -253,37 +275,62 @@ func (w *Worker) Drain(ctx context.Context) (int, error) {
 
 // The SQL of Spec 3.3.11.
 const (
-	claimSQL = `SELECT delivery_id, event, body, received_at
-  FROM plumbline.webhook_inbox
- WHERE processed_at IS NULL AND attempts < $1
- ORDER BY received_at
- LIMIT 1
-   FOR UPDATE SKIP LOCKED`
+	// claimSQL takes the oldest open row that no other worker has. The
+	// advisory lock belongs to the session, so it ends when the process ends.
+	// The first key is "plib" as ASCII, the second is a hash of the delivery
+	// ID. PostgreSQL tries the rows of the inner query one after the other
+	// until a lock is free. 16 rows are more than there are replicas.
+	claimSQL = `SELECT delivery_id, event, received_at
+  FROM (SELECT delivery_id, event, received_at
+          FROM plumbline.webhook_inbox
+         WHERE processed_at IS NULL
+         ORDER BY received_at
+         LIMIT 16) oldest
+ WHERE pg_try_advisory_lock(1886153058, hashtext(delivery_id))
+ LIMIT 1`
+	// attemptSQL counts an attempt before the map. A row that has all its
+	// attempts but no result stopped the process each time: it gets the
+	// result failed.
+	attemptSQL = `UPDATE plumbline.webhook_inbox
+   SET attempts     = LEAST(attempts + 1, $2),
+       error        = CASE WHEN attempts < $2 THEN error ELSE $3 END,
+       result       = CASE WHEN attempts < $2 THEN NULL ELSE 'failed' END,
+       processed_at = CASE WHEN attempts < $2 THEN NULL ELSE now() END
+ WHERE delivery_id = $1 AND processed_at IS NULL
+RETURNING result IS NOT NULL`
+	// openBodySQL locks the row until the commit; bodySQL only reads it.
+	openBodySQL = bodySQL + ` AND processed_at IS NULL FOR UPDATE`
+	bodySQL     = `SELECT body FROM plumbline.webhook_inbox WHERE delivery_id = $1`
 	// doneSQL and lastValidSQL: the two updates of Spec 3.3.11 with the
-	// parameters numbered from $1.
+	// parameters numbered from $1. An attempt with a result does not count.
 	doneSQL = `UPDATE plumbline.webhook_inbox
-   SET processed_at = now(), action = $5, result = $2, jobs_enqueued = $3, error = $4
+   SET processed_at = now(), action = $5, result = $2, jobs_enqueued = $3, error = $4,
+       attempts = attempts - 1
  WHERE delivery_id = $1`
 	lastValidSQL = `UPDATE plumbline.platform
    SET last_valid_webhook_at = GREATEST(coalesce(last_valid_webhook_at, '-infinity'), $1)
  WHERE id = 1`
-	// failSQL: Spec 3.3.11, "it adds 1 to attempts and stores the error in a
-	// new transaction. After 3 attempts, it sets result = 'failed' and
-	// processed_at = now()". The guard keeps a row that another worker
-	// finished in the meantime.
+	// failSQL stores the error of an attempt, and the result failed after the
+	// last one. uncountSQL gives an attempt back. The guard keeps a row whose
+	// commit reached the database although the worker saw an error.
 	failSQL = `UPDATE plumbline.webhook_inbox
-   SET attempts     = attempts + 1,
-       error        = $2,
-       result       = CASE WHEN attempts + 1 >= $3 THEN 'failed' END,
-       processed_at = CASE WHEN attempts + 1 >= $3 THEN now() END
+   SET error        = $2,
+       result       = CASE WHEN attempts >= $3 THEN 'failed' END,
+       processed_at = CASE WHEN attempts >= $3 THEN now() END
+ WHERE delivery_id = $1 AND processed_at IS NULL`
+	uncountSQL = `UPDATE plumbline.webhook_inbox
+   SET attempts = attempts - 1
  WHERE delivery_id = $1 AND processed_at IS NULL`
 )
+
+// errStopped is webhook_inbox.error of a row that stopped the process at its
+// last attempt (Spec 3.3.11).
+const errStopped = "the worker stopped in the middle of the last attempt"
 
 // row is one claimed inbox row.
 type row struct {
 	deliveryID string
 	event      string
-	body       []byte
 	receivedAt time.Time
 }
 
@@ -305,83 +352,183 @@ type outcome struct {
 
 // ProcessOne claims and maps the oldest open row (Spec 3.3.11). ok is false
 // if no row is claimable. A parse, map or database error rolls back; the
-// worker then counts the attempt in a new transaction and returns the error.
-// If ctx ends while the row maps (the worker stops), the row rolls back and
-// stays claimable with its attempts unchanged (Spec 4.5.2).
+// worker then stores the error of the attempt and returns it. If ctx ends
+// while the row maps (the worker stops), the row rolls back and stays
+// claimable with its attempts unchanged (Spec 4.5.2).
 func (w *Worker) ProcessOne(ctx context.Context) (ok bool, err error) {
-	parent := ctx
-	ctx, cancel := context.WithTimeout(ctx, w.t.RowTimeout)
-	defer cancel()
-	tx, err := w.o.Pool.Begin(ctx)
-	if err != nil {
-		return false, err
+	ok, suspect, err := w.processOne(ctx)
+	if suspect != nil {
+		// This can wait for other checks, so it runs after the row and its
+		// connection are free.
+		w.startSuspectCheck(ctx, *suspect, 0)
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	return ok, err
+}
 
-	var r row
-	err = tx.QueryRow(ctx, claimSQL, w.t.MaxAttempts).Scan(&r.deliveryID, &r.event, &r.body, &r.receivedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
+func (w *Worker) processOne(parent context.Context) (ok bool, suspect *pushCandidate, err error) {
+	w.body.Lock()
+	defer w.body.Unlock()
+	ctx, cancel := context.WithTimeout(parent, w.t.RowTimeout)
+	defer cancel()
+	conn, err := w.o.Pool.Acquire(ctx)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
-	out, err := w.mapRow(ctx, tx, r)
-	if err == nil {
-		err = tx.Commit(ctx)
+	defer release(ctx, conn)
+	r, ok, err := w.claim(ctx, conn)
+	if err != nil || !ok {
+		return false, nil, err
 	}
+	out, err := w.mapRow(ctx, conn, r)
 	if err != nil {
-		_ = tx.Rollback(context.WithoutCancel(ctx))
 		if parent.Err() != nil {
 			// Spec 4.5.2: "A worker that stops in the middle leaves the row
 			// claimable. The next worker repeats it." A stop of the worker
 			// is no attempt; the RowTimeout is one.
-			return true, fmt.Errorf("inbox: delivery %s: the worker stops: %w", r.deliveryID, err)
+			w.settle(ctx, conn, uncountSQL, r.deliveryID)
+			return true, nil, fmt.Errorf("inbox: delivery %s: the worker stops: %w", r.deliveryID, err)
 		}
-		w.recordFailure(context.WithoutCancel(ctx), r, err)
-		return true, fmt.Errorf("inbox: delivery %s: %w", r.deliveryID, err)
+		w.settle(ctx, conn, failSQL, r.deliveryID, truncate(err.Error(), maxErrorText), w.t.MaxAttempts)
+		return true, nil, fmt.Errorf("inbox: delivery %s: %w", r.deliveryID, err)
 	}
 	for _, e := range out.enqueues {
 		if w.o.JobsEnqueued != nil {
 			w.o.JobsEnqueued.WithLabelValues(e.reason, e.change).Inc()
 		}
 	}
-	w.log.Debug("inbox: mapped delivery", "delivery_id", r.deliveryID, "event", r.event,
+	w.log.Debug("inbox: mapped delivery", "delivery_id", r.deliveryID, "event", cut(r.event),
 		"result", string(out.result), "jobs", out.jobs, "rule", out.errText)
-	if out.suspect != nil {
-		w.startSuspectCheck(parent, *out.suspect, 0)
-	}
-	return true, nil
+	return true, out.suspect, nil
 }
 
-// recordFailure adds 1 to attempts and stores the error (Spec 3.3.11).
-func (w *Worker) recordFailure(ctx context.Context, r row, cause error) {
-	ctx, cancel := context.WithTimeout(ctx, queue.WriteTimeout)
+// claim takes the oldest open row that no other worker has and counts an
+// attempt for it (Spec 3.3.11).
+//
+// Design choice (ADR-040): the count is a transaction of its own, before the
+// worker reads the body. A row that stops the process thus gets the result
+// failed after its last attempt. With a count after the map, it comes back
+// after each start for ever.
+func (w *Worker) claim(ctx context.Context, conn *pgxpool.Conn) (r row, ok bool, err error) {
+	for {
+		err = conn.QueryRow(ctx, claimSQL).Scan(&r.deliveryID, &r.event, &r.receivedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return row{}, false, nil
+		}
+		if err != nil {
+			return row{}, false, err
+		}
+		failed, err := w.countAttempt(ctx, conn, r)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			// Another worker finished the row after claimSQL read it.
+		case err != nil:
+			return row{}, false, err
+		case failed:
+			w.log.Warn("inbox: a delivery stopped the worker at each attempt; it is failed",
+				"delivery_id", r.deliveryID, "event", cut(r.event), "attempts", w.t.MaxAttempts)
+		default:
+			return r, true, nil
+		}
+	}
+}
+
+// countAttempt runs attemptSQL. A stop of the worker does not cut it, so the
+// worker knows if the attempt counts and can give it back.
+func (w *Worker) countAttempt(ctx context.Context, conn *pgxpool.Conn, r row) (failed bool, err error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queue.WriteTimeout)
 	defer cancel()
-	if _, err := w.o.Pool.Exec(ctx, failSQL, r.deliveryID, truncate(cause.Error(), maxErrorText), w.t.MaxAttempts); err != nil {
-		w.log.Warn("inbox: recording a failed attempt failed", "delivery_id", r.deliveryID, "error", err.Error())
+	err = conn.QueryRow(ctx, attemptSQL, r.deliveryID, w.t.MaxAttempts, errStopped).Scan(&failed)
+	return failed, err
+}
+
+// release gives conn and its advisory locks back. If the unlock fails, it
+// closes conn, which ends the locks too.
+func release(ctx context.Context, conn *pgxpool.Conn) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queue.WriteTimeout)
+	defer cancel()
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_unlock_all()`); err != nil {
+		_ = conn.Conn().Close(ctx)
+	}
+	conn.Release()
+}
+
+// settle updates a row whose map failed: on conn, which has its lock, or on
+// another connection if the error closed conn.
+func (w *Worker) settle(ctx context.Context, conn *pgxpool.Conn, sql, deliveryID string, args ...any) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queue.WriteTimeout)
+	defer cancel()
+	exec := conn.Exec
+	if conn.Conn().IsClosed() {
+		exec = w.o.Pool.Exec
+	}
+	if _, err := exec(ctx, sql, append([]any{deliveryID}, args...)...); err != nil {
+		w.log.Warn("inbox: recording a failed attempt failed", "delivery_id", deliveryID, "error", err.Error())
 	}
 }
 
-// mapRow runs steps 1 to 5 of Spec 4.5.2 in tx.
-func (w *Worker) mapRow(ctx context.Context, tx pgx.Tx, r row) (outcome, error) {
+// errParse marks an error of the parser, as opposed to one of the database.
+var errParse = errors.New("parsing the body")
+
+// readEvent reads the body of a row with openBodySQL or bodySQL and parses
+// it. The event is nil for a body that is not a JSON object.
+//
+// Design choice (ADR-040): the parser reads the body in the read buffer of
+// the connection. A copy needs 25 MiB more.
+func (w *Worker) readEvent(ctx context.Context, q querier, sql string, r row) (*platform.Event, error) {
+	rows, err := q.Query(ctx, sql, r.deliveryID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectExactlyOneRow(rows, func(cr pgx.CollectableRow) (*platform.Event, error) {
+		var body pgtype.DriverBytes
+		if err := cr.Scan(&body); err != nil || !isJSONObject(body) {
+			return nil, err
+		}
+		ev, err := w.o.Mapper.Parse(platform.Delivery{ID: r.deliveryID, Event: r.event}, body)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", errParse, err)
+		}
+		return &ev, nil
+	})
+}
+
+// mapRow maps a claimed row in one transaction.
+func (w *Worker) mapRow(ctx context.Context, conn *pgxpool.Conn, r row) (outcome, error) {
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return outcome{}, err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	out, err := w.mapEvent(ctx, tx, r)
+	if err != nil {
+		return out, err
+	}
+	return out, tx.Commit(ctx)
+}
+
+// mapEvent runs steps 1 to 5 of Spec 4.5.2 in tx.
+func (w *Worker) mapEvent(ctx context.Context, tx pgx.Tx, r row) (outcome, error) {
 	var out outcome
+	ev, err := w.readEvent(ctx, tx, openBodySQL, r)
+	if err != nil {
+		return out, err
+	}
 	// Step 1: a body that is not a JSON object is ignored with invalid-json
 	// and not tried again (ADR-029).
-	if !isJSONObject(r.body) {
+	if ev == nil {
 		out = outcome{result: model.InboxIgnored, errText: model.InboxErrorInvalidJSON}
 		return out, w.finish(ctx, tx, r, out)
 	}
-	ev, err := w.o.Mapper.Parse(platform.Delivery{ID: r.deliveryID, Event: r.event}, r.body)
-	if err != nil {
-		return out, fmt.Errorf("parsing the body: %w", err)
+	if ev.Push != nil && ev.Push.FilesDropped {
+		w.log.Warn("inbox: the file lists of a push are above a limit of Spec 4.5.3 or have a wrong type; it counts as a push without file lists",
+			"delivery_id", r.deliveryID)
 	}
 	out.action = ev.Action
 
 	// Step 3: the repository by its platform ID, then the RepoView.
 	var repo repoRow
 	if ev.Repo != nil {
-		repo, err = w.loadRepo(ctx, tx, ev.Repo.PlatformID)
+		repo, err = w.loadRepo(ctx, tx, ev.Repo.PlatformID, ev.Push != nil)
 		if err != nil {
 			return out, err
 		}
@@ -394,15 +541,15 @@ func (w *Worker) mapRow(ctx context.Context, tx pgx.Tx, r row) (outcome, error) 
 
 	// Spec 7.6 "Pull requests": the bot pull request of the delivery, in
 	// the transaction of the row and before the enqueues.
-	if err := w.writePullRequest(ctx, tx, ev, repo, bot); err != nil {
+	if err := w.writePullRequest(ctx, tx, *ev, repo, bot); err != nil {
 		return out, err
 	}
 
 	// Steps 2 and 4: Map checks the name and gives the actions; run each.
-	acts := w.o.Mapper.Map(ev, repo.view, bot, cfg)
+	acts := w.o.Mapper.Map(*ev, repo.view, bot, cfg)
 	ran, ignoreRule := false, ""
 	for _, a := range acts {
-		did, rule, err := w.apply(ctx, tx, r, ev, repo, a, &out)
+		did, rule, err := w.apply(ctx, tx, r, *ev, repo, a, &out)
 		if err != nil {
 			return out, err
 		}
@@ -423,7 +570,7 @@ func (w *Worker) mapRow(ctx context.Context, tx pgx.Tx, r row) (outcome, error) 
 			out.errText = "no-action"
 		}
 	}
-	out.suspect = suspectCandidate(r, ev, bot, repo.view, cfg)
+	out.suspect = suspectCandidate(r, *ev, bot, repo.view, cfg)
 	return out, w.finish(ctx, tx, r, out)
 }
 
@@ -438,7 +585,7 @@ func (w *Worker) apply(ctx context.Context, tx pgx.Tx, r row, ev platform.Event,
 	case platform.ActionEnqueue:
 		id, name := repo.id, repo.fullName
 		if ev.Repo == nil || a.RepoID != ev.Repo.PlatformID || !repo.view.Known {
-			other, err := w.loadRepo(ctx, tx, a.RepoID)
+			other, err := w.loadRepo(ctx, tx, a.RepoID, false)
 			if err != nil {
 				return false, "", err
 			}
@@ -500,7 +647,7 @@ func (w *Worker) apply(ctx context.Context, tx pgx.Tx, r row, ev platform.Event,
 // (Spec 4.5.8).
 func (w *Worker) finish(ctx context.Context, tx pgx.Tx, r row, out outcome) error {
 	if _, err := tx.Exec(ctx, doneSQL, r.deliveryID, string(out.result), out.jobs,
-		nullText(out.errText), nullText(out.action)); err != nil {
+		nullText(out.errText), nullText(cut(out.action))); err != nil {
 		return fmt.Errorf("updating the inbox row: %w", err)
 	}
 	if _, err := tx.Exec(ctx, lastValidSQL, r.receivedAt); err != nil {
@@ -521,24 +668,27 @@ type repoRow struct {
 //
 // Design choice: a delivery for a removed repository then gives the app-sync
 // of Spec 4.5.7 rule 3, which finds a repository that came back.
+//
+// It reads the package files only for a push (Spec 4.5.2 step 3): the map
+// needs them for no other event, and a job can store 2 MiB of names.
 const repoViewSQL = `SELECT r.id, r.full_name, r.enabled, o.suspended OR o.removed_at IS NOT NULL, r.status,
        r.effective_base_branches, coalesce(r.effective_branch_prefix, ''),
-       coalesce(rr.automerge_branches, '{}'), r.package_files,
+       coalesce(rr.automerge_branches, '{}'), CASE WHEN $2 THEN r.package_files END,
        coalesce(r.config_file_name, ''), coalesce(r.dashboard_issue, 0)
   FROM plumbline.repo r
   JOIN plumbline.org o ON o.id = r.org_id
   LEFT JOIN plumbline.repo_report rr ON rr.repo_id = r.id
  WHERE r.platform_key = $1 AND r.state = 'installed'`
 
-// loadRepo reads the repository with the platform ID. An unknown repository
-// gives a RepoView with Known false.
-func (w *Worker) loadRepo(ctx context.Context, q querier, platformID int64) (repoRow, error) {
+// loadRepo reads the repository with the platform ID, for a push with its
+// package files. An unknown repository gives a RepoView with Known false.
+func (w *Worker) loadRepo(ctx context.Context, q querier, platformID int64, push bool) (repoRow, error) {
 	var (
 		rr     repoRow
 		status string
 	)
 	v := &rr.view
-	err := q.QueryRow(ctx, repoViewSQL, strconv.FormatInt(platformID, 10)).Scan(
+	err := q.QueryRow(ctx, repoViewSQL, strconv.FormatInt(platformID, 10), push).Scan(
 		&rr.id, &rr.fullName, &v.Enabled, &v.OrgSuspended, &status, &v.BaseBranches, &v.BranchPrefix,
 		&v.AutomergeBranches, &v.PackageFiles, &v.ConfigFileName, &v.DashboardIssue)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -555,6 +705,7 @@ func (w *Worker) loadRepo(ctx context.Context, q querier, platformID int64) (rep
 }
 
 type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
@@ -600,12 +751,24 @@ func nullText(s string) *string {
 	return &s
 }
 
+// truncate returns the first n characters of s.
 func truncate(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
+	for i := range s {
+		if n == 0 {
+			return s[:i]
+		}
+		n--
+	}
+	return s
+}
+
+// cut returns the first maxValueText bytes of s, in memory of its own: a part
+// of a long string keeps all of it in memory.
+func cut(s string) string {
+	if len(s) <= maxValueText {
 		return s
 	}
-	return string(r[:n])
+	return strings.Clone(strings.ToValidUTF8(s[:maxValueText], ""))
 }
 
 // Stats are the inbox values of the scrape of plumbline-api (Spec 10.4.4).

@@ -103,9 +103,27 @@ func (b *uploadBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// readAll reads the full decoded body.
-func (b *uploadBody) readAll() ([]byte, error) {
-	return io.ReadAll(b)
+// readBody reads all of r, at most max bytes; more give ErrTooLarge. The
+// buffer has its full size from the start: a buffer that grows holds the
+// bytes two times during each copy, above the reservation of the upload
+// (Spec 7.5).
+func readBody(r io.Reader, max int64) ([]byte, error) {
+	buf := make([]byte, max+1)
+	n := 0
+	for n < len(buf) {
+		m, err := r.Read(buf[n:])
+		n += m
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if int64(n) > max {
+		return nil, ErrTooLarge
+	}
+	return buf[:n], nil
 }
 
 // hashMatches compares the header Plumbline-Content-SHA256 with the

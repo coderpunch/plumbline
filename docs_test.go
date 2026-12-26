@@ -48,8 +48,7 @@ func specSection(t *testing.T, file, head string) string {
 
 // Spec 3.2.11: each `table.column` that a column rule after the DDL of
 // Section 3.2.11 names is a column of that table in the DDL of Section 3.2
-// (M5 review: the rule of M5 Q-18 named package_update_target instead of
-// package_usage).
+// (the rule once named package_update_target instead of package_usage).
 func TestSpecColumnRulesNameDDLColumns(t *testing.T) {
 	ddl := specSection(t, "03-data-model.md", "## 3.2 PostgreSQL schema")
 	columns := map[string]map[string]bool{}
@@ -189,10 +188,10 @@ func mdSection(text, title string) string {
 // for each source. They name the same job reasons, and for each reason they
 // agree on the delay: none, or random(0, spread) with the same spread
 // setting. A bare "spread" in Section 3.3.3 is schedulers.spread (its
-// scheduler fire row). M5 review spec-remediate-not-before: Section 3.3.3
-// gave `remediate` the value now(), but Section 4.7.2, Section 4.11.2 and
-// the scan (internal/remediate/scan) use now + random(0, spread) with the
-// spread of the tenant of the repository.
+// scheduler fire row). Section 3.3.3 once gave `remediate` the value now(),
+// but Section 4.7.2, Section 4.11.2 and the scan (internal/remediate/scan)
+// use now + random(0, spread) with the spread of the tenant of the
+// repository.
 func TestSpecNotBeforeTablesAgree(t *testing.T) {
 	queue := specTable(t, specSection(t, "03-data-model.md", "### 3.3.3 Debounce, start spread and delays"), "Source of the entry")
 	enqueue := specTable(t, specSection(t, "04-discovery-scheduling.md", "### 4.7.2 Enqueue (EE-044, EE-045, EE-047)"), "Producer")
@@ -251,9 +250,8 @@ func TestSpecNotBeforeTablesAgree(t *testing.T) {
 // IT-01 for the new schema (Spec 3.2.15: "IT-01 runs the binary set of M4
 // against schema 3"). Each DROP of the file is in the checklist with the
 // backup check, and the deploy steps of the record check the backup before
-// the update (Spec 3.7.5 step 1) and name the IN-16 review. M5 review
-// m5-in16-record: the M5 record had no IN-16 checklist for 0003, which
-// drops remediate_state.
+// the update (Spec 3.7.5 step 1) and name the IN-16 review. 0003 drops
+// remediate_state, so its record needs the checklist too.
 func TestMilestoneRecordsReviewMigrations(t *testing.T) {
 	b, err := os.ReadFile("docs/specification/03-data-model.md")
 	if err != nil {
@@ -321,8 +319,8 @@ func thousands(n int64) string {
 // refused alone at once, with no attempts, and delivers the other records.
 // A message_too_large code also comes from the batch limit of the client,
 // which the runbook states as the limit of the client of the kafka sink,
-// with every key of Section 7.9 set. M5 review runbook-poison-text: the
-// runbook said that the publisher drops the item "after its attempts".
+// with every key of Section 7.9 set. The runbook must not say that the
+// publisher drops the item "after its attempts".
 func TestSpecRunbookKafkaPoison(t *testing.T) {
 	runbook := norm(specSection(t, "10-operations.md", "### 10.10.11 Event backlog or lost events (`PlumblineEventsBacklog`, `PlumblineEventsDropped`)"))
 	publisher := norm(specSection(t, "07-api-reporting-events.md", "### Publisher"))
@@ -366,9 +364,7 @@ func TestSpecRunbookKafkaPoison(t *testing.T) {
 
 // Spec 3.7.1 (`NNNN_<name>.sql` in internal/migrations/): each migration
 // file name that the specification or a milestone record cites is a file of
-// internal/migrations, and Section 3 names each file. M5 review
-// spec-0001-name: Section 3.2.11 and Section 3.2.12 named
-// `0001_initial.sql`; the file is 0001_init.sql.
+// internal/migrations, and Section 3 names each file.
 func TestSpecMigrationFileNames(t *testing.T) {
 	entries, err := os.ReadDir("internal/migrations")
 	if err != nil {
@@ -549,10 +545,7 @@ func retentionStatements(t *testing.T) map[string]string {
 // batch deletes no row, and for the outbox the pending_sinks of each
 // deleted row, because the retention counts each entry that names a sink
 // of the typed stream of the configuration for that sink, and no entry of
-// a removed sink (Section 3.6.2, ADR-039). M5 review spec-363-lost-sql: the
-// outbox statement of Section 3.6.3 counted the rows with a pending sink,
-// with no sink and with the entries of removed sinks, and the stdout chunk
-// statement gave no number of deleted rows.
+// a removed sink (Section 3.6.2, ADR-039).
 func TestSpecRetentionSQLIsTheCode(t *testing.T) {
 	sec := specSection(t, "03-data-model.md", "### 3.6.3 Cleanup SQL")
 	i := strings.Index(sec, "```sql\n")
@@ -604,9 +597,8 @@ func TestSpecRetentionSQLIsTheCode(t *testing.T) {
 // covered by the "Covered" rule, which also takes an api.egressEndpoints
 // entry for a <service>.<namespace>.svc host; without a known S3 host the
 // render fails only when api.egressHosts and api.egressEndpoints are both
-// empty; an IPv4 endpoint host fails the render. M5 review
-// spec-1245-s3-rule: Section 12.4.5 said that the render fails when
-// api.egressHosts is empty or does not have the S3 host.
+// empty; an IPv4 endpoint host fails the render. Section 12.4.5 says the
+// same.
 func TestSpecS3EgressRuleAgrees(t *testing.T) {
 	row := norm(specRow(t, specSection(t, "10-operations.md", "### 10.9.4 Chart values reference (ADR-027)"), "`api.egressHosts`"))
 	const head = "- `plumbline-api` also gets egress by `toFQDNs` to the entries of `api.egressHosts`"
@@ -646,8 +638,7 @@ func TestSpecS3EgressRuleAgrees(t *testing.T) {
 // Decision bullet names CHK-23 and each setting that the start needs when
 // the remediate scheduler is on for a tenant, and the same bullet records
 // the later option that relaxes the start problem: an index write for
-// remediate whatever the API switches say. M5 review adr039-q68: ADR-039 had
-// no record of the start problem and no later option.
+// remediate whatever the API switches say.
 func TestSpecADR039RemediatePrerequisites(t *testing.T) {
 	row := specRow(t, specSection(t, "09-configuration.md", "## 9.8 Checks at start"), "CHK-23")
 	const on = "When the remediate scheduler is on for any tenant"

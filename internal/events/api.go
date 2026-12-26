@@ -68,7 +68,7 @@ type Sink interface {
 // 7.9 "HTTP sink": 3 attempts, each with events.http.timeout, and waits of
 // up to 60 s for a Retry-After). A value <= 0 keeps the fixed bound.
 //
-// Design choice: M5 review http-sink-publish-timeout; Spec 7.9 gives the
+// Design choice: Spec 7.9 gives the
 // Sink interface verbatim, so the bound is a separate interface.
 type PublishBounder interface {
 	PublishBound() time.Duration

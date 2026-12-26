@@ -24,6 +24,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/coderpunch/plumbline/internal/apierr"
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/ingest"
 	"github.com/coderpunch/plumbline/internal/logstore"
@@ -48,6 +49,7 @@ const (
 	DefaultLogMaxBytes    = 128 << 20
 	DefaultReportMaxBytes = 16 << 20
 	DefaultCacheMaxBytes  = 32 << 20
+	TokenReadDeadline     = 10 * time.Second // before the check of the token
 	UploadReadDeadline    = 300 * time.Second
 	ResponseWriteDeadline = 30 * time.Second
 )
@@ -76,6 +78,35 @@ func LimitsFrom(c *config.Config) Limits {
 	}
 }
 
+// The memory that an upload or a restore uses besides the copies of its
+// body (Spec 7.5, initial). The memory tests measure the live heap for the
+// worst bodies.
+const (
+	// logWorkMemory: the encoder of the spool; then a decoder of the spool
+	// for each of the two reads of Spec 3.5.4, and the encoder and the parts
+	// of the store.
+	logWorkMemory = 6 << 20
+	// uploadWorkMemory: the encoder and the parts of a report or of a
+	// repository cache.
+	uploadWorkMemory = 5 << 20
+	// restoreWorkMemory: the decoder and one part; then the gzip writer of
+	// the response.
+	restoreWorkMemory = 4 << 20
+)
+
+// The reservations of the upload memory budget: the largest live heap of
+// each kind of upload and of a restore, for each body that the checks let
+// pass (Spec 7.5).
+func (l Limits) logMemory() int64    { return l.LogMaxBytes + logWorkMemory }
+func (l Limits) reportMemory() int64 { return l.ReportMaxBytes + uploadWorkMemory }
+
+// cacheMemory: the compressed file is up to as large as the file. The
+// database client copies it once, and it can move the copy into a buffer
+// that is 1/4 larger.
+func (l Limits) cacheMemory() int64 { return l.CacheMaxBytes*13/4 + uploadWorkMemory }
+
+func restoreMemory(rawSize int64) int64 { return rawSize + restoreWorkMemory }
+
 // check refuses a cap that is not positive. The wrapper and the API apply
 // the same caps (Spec 7.5, Spec 5.2): the job gets the configured values
 // (Spec 5.3), so the service never replaces one (M2 review round 5). The
@@ -97,11 +128,6 @@ func (l Limits) check() error {
 	return nil
 }
 
-// maxStoredCacheBytes bounds the decoded size of a stored repository cache
-// at the restore. A stored copy is at most depot.state.maxBytes of the
-// upload time; the bound allows a later, lower limit.
-const maxStoredCacheBytes = 1 << 30
-
 // Service implements JobAPI on PostgreSQL. It runs as the role
 // plumbline_api (Spec 3.2.12).
 type Service struct {
@@ -112,11 +138,10 @@ type Service struct {
 	filters   []diskFilter
 	metrics   *metrics.API // optional
 	log       *slog.Logger
-	zenc      *zstd.Encoder
-	zdec      *zstd.Decoder
+	zenc      *zstd.Encoder // of the repository caches
 
 	mu      sync.Mutex
-	running map[uploadKey]struct{} // the uploads of this process that run
+	running map[uploadKey]chan struct{} // the uploads and restores of this process that run; the end closes the channel
 
 	uploadMem     *semaphore.Weighted // the upload memory budget (reserveMemory)
 	uploadMemSize int64
@@ -142,13 +167,9 @@ type Options struct {
 	LogWriteTimeout time.Duration
 }
 
-// DefaultUploadMemoryBytes is the upload memory budget of one process: the
-// sum of the upload bodies that it holds in memory at one time.
-//
-// Design choice: the spec gives no bound on the uploads that one replica
-// holds at the same time. The chart limit of plumbline-api is 1 GiB; half
-// of it is for the upload bodies, the rest for the REST API, the api task
-// workers (an ingest decodes a report of up to 16 MiB) and the Go heap.
+// DefaultUploadMemoryBytes is the upload memory budget of one process
+// (Spec 7.5, initial): the memory of all uploads and restores that it runs
+// at one time. Section 10.2.5 has the sum of the memory of plumbline-api.
 const DefaultUploadMemoryBytes = 512 << 20
 
 // DefaultLogWriteTimeout is the bound of the store write of an empty debug
@@ -168,14 +189,6 @@ const DefaultLogWriteTimeout = 30 * time.Second
 // allows: 1 MiB/s.
 const logWriteMinRate = 1 << 20
 
-// spoolReadMemory is the upload memory that the write of a debug log uses
-// besides its spool: the zstd decoders of the two reads of the spool
-// (window spoolWindow each, Spec 3.5.4 two passes) and the buffers of the
-// store client.
-//
-// Design choice: 4 x spoolWindow; the spec gives no figure.
-const spoolReadMemory = 4 * spoolWindow
-
 // NewService returns the job API service.
 func NewService(o Options) (*Service, error) {
 	if o.Pool == nil || o.Artifacts == nil || o.Tasks == nil {
@@ -191,11 +204,7 @@ func NewService(o Options) (*Service, error) {
 	if o.Log == nil {
 		o.Log = slog.Default()
 	}
-	enc, err := zstd.NewWriter(nil)
-	if err != nil {
-		return nil, err
-	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(maxStoredCacheBytes))
+	enc, err := logstore.NewZstdWriter(nil)
 	if err != nil {
 		return nil, err
 	}
@@ -206,7 +215,7 @@ func NewService(o Options) (*Service, error) {
 		o.LogWriteTimeout = DefaultLogWriteTimeout
 	}
 	return &Service{pool: o.Pool, artifacts: o.Artifacts, tasks: o.Tasks, limits: o.Limits, filters: filters,
-		metrics: o.Metrics, log: o.Log, zenc: enc, zdec: dec, running: map[uploadKey]struct{}{},
+		metrics: o.Metrics, log: o.Log, zenc: enc, running: map[uploadKey]chan struct{}{},
 		uploadMem: semaphore.NewWeighted(o.UploadMemoryBytes), uploadMemSize: o.UploadMemoryBytes,
 		logWriteTimeout: o.LogWriteTimeout}, nil
 }
@@ -218,30 +227,17 @@ func (s *Service) logWriteBound(size int64) time.Duration {
 	return s.logWriteTimeout + time.Duration(max(size, 0))*time.Second/logWriteMinRate
 }
 
-// reserveMemory reserves n bytes of the upload memory budget before the
-// body read of an upload. n is the worst case of the kind: logMaxBytes for
-// the debug log (the spool, Spec 7.5), reportMaxBytes for the report, and
-// two times the cache limit for the repository cache (the body and its
-// compressed copy). A restore of the repository cache (GetRepoCache)
-// reserves its stored and decoded size from the same budget. The call
-// waits while the budget is used, in the order of the calls, until ctx
-// ends (the upload deadline of Spec 7.1). A
-// reservation above the budget is cut to the budget: that upload then
-// runs alone. release ends the reservation.
+// reserveMemory reserves n bytes of the upload memory budget before the body
+// read of an upload, or before the read of a stored repository cache. n is
+// the worst case of the kind (Limits.logMemory and the functions after it).
+// The call waits while the budget is used, in the order of the calls, until
+// ctx ends (the upload deadline of Spec 7.1). A reservation above the budget
+// is cut to the budget: that upload then runs alone.
 //
 // Design choice: the upload waits and gets no new answer of the job API
 // (Spec 7.5 has no 503); the reservation is the worst case, taken in one
 // step, so two waiting uploads never hold parts of the budget each.
-func (s *Service) reserveMemory(ctx context.Context, n int64) (release func(), err error) {
-	r, err := s.reserve(ctx, n)
-	if err != nil {
-		return nil, err
-	}
-	return r.release, nil
-}
-
-// reserve is reserveMemory with a reservation that can shrink.
-func (s *Service) reserve(ctx context.Context, n int64) (*reservation, error) {
+func (s *Service) reserveMemory(ctx context.Context, n int64) (*reservation, error) {
 	n = min(max(n, 1), s.uploadMemSize)
 	if err := s.uploadMem.Acquire(ctx, n); err != nil {
 		return nil, err
@@ -265,7 +261,7 @@ func (r *reservation) shrink(n int64) {
 
 // release ends the reservation; a second call does nothing.
 func (r *reservation) release() {
-	if r.n > 0 {
+	if r != nil && r.n > 0 {
 		r.sem.Release(r.n)
 		r.n = 0
 	}
@@ -377,15 +373,19 @@ SELECT generation, raw_size_bytes, size_bytes
  WHERE repo_id = $1` + restoreTenant + `
  ORDER BY generation DESC
  LIMIT 1`
-	// restoreSQL reads the generation only with the sizes of restoreSizeSQL:
+	// restoreSQL finds the generation only with the sizes of restoreSizeSQL:
 	// a roll back and a new upload can reuse a generation number with other
 	// sizes (Spec 7.4, Spec 3.8.4); then no row comes back, and the restore
 	// reads the sizes again, so it never holds more than it reserved
 	// (Spec 7.5, M2 plan DS-3).
 	restoreSQL = `
-SELECT data, sha256
+SELECT sha256
   FROM plumbline.repo_cache
  WHERE repo_id = $1 AND generation = $3 AND raw_size_bytes = $4 AND size_bytes = $5` + restoreTenant
+	restorePartSQL = `
+SELECT substring(data FROM $3::int FOR $4::int)
+  FROM plumbline.repo_cache
+ WHERE repo_id = $1 AND generation = $2`
 )
 
 // restoreTries bounds the restarts of a restore whose generation an upload,
@@ -393,22 +393,39 @@ SELECT data, sha256
 // data read.
 const restoreTries = 3
 
+// kindRestore marks the restores in Service.running. It is no upload kind: a
+// restore and an upload of the same attempt can run at the same time.
+const kindRestore = "restore"
+
 // GetRepoCache implements JobAPI: the newest generation of the repository
 // of the token, decoded from zstd, without other change (Spec 6.2). The
 // restore checks the stored SHA-256; a stored copy that does not match is
 // an internal error, never a body.
 //
-// The restore holds the stored and the decoded copy in memory, so it uses
-// the memory budget of the uploads (Spec 7.5, Spec 11.5.4 TM-20): it
-// reads the sizes of the newest generation first, reserves them, and only
-// then reads the stored copy. The reservation ends when the caller closes
-// the returned body, after the response. Like an upload, a restore waits
-// while the budget is used, until ctx ends.
-//
-// Design choice: the reservation is the decoded size plus two times the
-// stored size: pgx reads the bytea into its message buffer and copies it
-// into the scanned slice.
+// The restore holds the decoded copy in memory, so it uses the memory
+// budget of the uploads (Spec 7.5, Spec 11.5.4 TM-20): it reads the sizes
+// of the newest generation first, reserves the memory, and only then reads
+// the stored copy. The reservation ends when the caller closes the returned
+// body, after the response. Like an upload, a restore waits while the
+// budget is used, until ctx ends. An attempt has one restore at a time in
+// this process, so a job cannot use the budget with clients that do not
+// read; one more waits for the end of the first one.
 func (s *Service) GetRepoCache(ctx context.Context, job JobIdentity) (io.ReadCloser, error) {
+	end, busy := s.begin(kindRestore, job)
+	for busy != nil {
+		select {
+		case <-busy:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		end, busy = s.begin(kindRestore, job)
+	}
+	b := &restoreBody{end: end}
+	defer func() {
+		if b.Reader == nil {
+			_ = b.Close()
+		}
+	}()
 	for range restoreTries {
 		var gen, rawSize, size int64
 		err := s.pool.QueryRow(ctx, restoreSizeSQL, job.RepoID, job.TenantID).Scan(&gen, &rawSize, &size)
@@ -419,35 +436,55 @@ func (s *Service) GetRepoCache(ctx context.Context, job JobIdentity) (io.ReadClo
 		if err != nil {
 			return nil, err
 		}
-		free, err := s.reserveMemory(ctx, rawSize+2*size)
-		if err != nil {
+		if b.mem, err = s.reserveMemory(ctx, restoreMemory(rawSize)); err != nil {
 			return nil, err
 		}
 		body, err := s.restore(ctx, job, gen, rawSize, size)
 		if errors.Is(err, pgx.ErrNoRows) {
-			free() // the generation went or changed its sizes: read the newest again
+			b.mem.release() // the generation went or changed its sizes: read the newest again
 			continue
 		}
 		if err != nil {
-			free()
 			return nil, err
 		}
 		s.countCache("hit")
-		return &restoreBody{Reader: body, free: free}, nil
+		b.Reader = body
+		return b, nil
 	}
 	return nil, fmt.Errorf("jobapi: repository cache of repository %d changed during %d restores", job.RepoID, restoreTries)
 }
 
 // restore reads and decodes generation gen of the repository cache with
 // the sizes rawSize and size; another size gives pgx.ErrNoRows.
+//
+// It reads the stored copy in parts (Spec 3.5.5): the connection keeps the
+// buffer of a large row after the restore, outside the reservation. The
+// parts and the row come from one snapshot.
 func (s *Service) restore(ctx context.Context, job JobIdentity, gen, rawSize, size int64) (*bytes.Reader, error) {
-	var data, sum []byte
-	if err := s.pool.QueryRow(ctx, restoreSQL, job.RepoID, job.TenantID, gen, rawSize, size).Scan(&data, &sum); err != nil {
-		return nil, err
-	}
-	raw, err := s.zdec.DecodeAll(data, make([]byte, 0, min(rawSize, maxStoredCacheBytes)))
+	var raw, sum []byte
+	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+	err := pgx.BeginTxFunc(ctx, s.pool, opts, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, restoreSQL, job.RepoID, job.TenantID, gen, rawSize, size).Scan(&sum); err != nil {
+			return err
+		}
+		pos := 1
+		r, err := logstore.ReadParts(func() (part []byte, err error) {
+			err = tx.QueryRow(ctx, restorePartSQL, job.RepoID, gen, pos, logstore.PartSize).Scan(&part)
+			pos += logstore.PartSize
+			return part, err
+		})
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		raw = make([]byte, rawSize)
+		if _, err := io.ReadFull(r, raw); err != nil {
+			return fmt.Errorf("jobapi: read the stored repository cache of repository %d: %w", job.RepoID, err)
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("jobapi: stored repository cache of repository %d does not decode: %w", job.RepoID, err)
+		return nil, err
 	}
 	if got := sha256.Sum256(raw); !bytes.Equal(got[:], sum) {
 		return nil, fmt.Errorf("jobapi: stored repository cache of repository %d does not match its SHA-256", job.RepoID)
@@ -455,18 +492,20 @@ func (s *Service) restore(ctx context.Context, job JobIdentity, gen, rawSize, si
 	return bytes.NewReader(raw), nil
 }
 
-// restoreBody is the body of a restore. Close ends the reservation of the
-// memory budget once.
+// restoreBody is the body of a restore. Close ends the restore of the
+// attempt and its reservation of the memory budget.
 type restoreBody struct {
 	*bytes.Reader
+	mem  *reservation
 	once sync.Once
-	free func()
+	end  func()
 }
 
 func (b *restoreBody) Close() error {
 	b.once.Do(func() {
 		b.Reader = nil // the decoded copy is garbage from here
-		b.free()
+		b.mem.release()
+		b.end()
 	})
 	return nil
 }
@@ -499,6 +538,26 @@ type uploadKey struct {
 	attempt     int
 }
 
+// begin marks the work of a kind and attempt as running in this process;
+// the caller calls end once. While such work runs, begin returns no end, but
+// the channel busy, which the end of that work closes.
+func (s *Service) begin(kind string, job JobIdentity) (end func(), busy <-chan struct{}) {
+	k := uploadKey{kind: kind, jobID: job.JobID, attempt: job.Attempt}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c, ok := s.running[k]; ok {
+		return nil, c
+	}
+	c := make(chan struct{})
+	s.running[k] = c
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.running, k)
+		close(c)
+	}, nil
+}
+
 // startUpload is the rule upload-in-progress (Spec 7.5) before the body
 // read. The read holds no connection of the pool and no transaction: the
 // pool of plumbline-api has 16 connections (Spec 3.1.1) and a read takes up
@@ -511,30 +570,24 @@ type uploadKey struct {
 // upload does (Spec 7.5). withLock refuses an overlapping write; the write
 // of a debug log takes the lock in each of its transactions (uploadDB).
 func (s *Service) startUpload(ctx context.Context, kind string, job JobIdentity) (release func(), err error) {
-	k := uploadKey{kind: kind, jobID: job.JobID, attempt: job.Attempt}
-	s.mu.Lock()
-	if _, ok := s.running[k]; ok {
-		s.mu.Unlock()
+	end, busy := s.begin(kind, job)
+	if busy != nil {
 		return nil, ErrUploadInProgress
 	}
-	s.running[k] = struct{}{}
-	s.mu.Unlock()
-	release = func() {
-		s.mu.Lock()
-		delete(s.running, k)
-		s.mu.Unlock()
-	}
+	defer func() {
+		if release == nil {
+			end()
+		}
+	}()
 	// One statement, one transaction: the lock ends with it.
 	var free bool
 	if err := s.pool.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, lockKey(kind, job)).Scan(&free); err != nil {
-		release()
 		return nil, err
 	}
 	if !free {
-		release()
 		return nil, ErrUploadInProgress
 	}
-	return release, nil
+	return end, nil
 }
 
 // withLock runs fn on one connection that holds the upload lock of kind
@@ -640,11 +693,64 @@ const maxDisks = 16
 // maxDiskText bounds the length of source and target.
 const maxDiskText = 4096
 
+// wireStats is JobStats with the list of disks that has a bound.
+type wireStats struct {
+	ExitCode int      `json:"exitCode"`
+	Sigterm  bool     `json:"sigterm"`
+	Disks    diskList `json:"disks"`
+}
+
+// diskList is the list of the disks of a stats upload. Its decode stops at
+// the first element after maxDisks: a body of 64 KiB can hold more than
+// 20,000 empty elements, and each one takes 80 bytes (Spec 7.5).
+type diskList []DiskUse
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (l *diskList) UnmarshalJSON(b []byte) error {
+	*l = nil
+	if string(b) == "null" {
+		return nil
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	if t, err := d.Token(); err != nil || t != json.Delim('[') {
+		return errors.New("field disks must be a list")
+	}
+	for d.More() {
+		if len(*l) == maxDisks {
+			return errTooManyDisks
+		}
+		var raw json.RawMessage
+		if err := d.Decode(&raw); err != nil {
+			return err
+		}
+		var u DiskUse
+		var ae *apierr.Error
+		if errors.As(apierr.DecodeStrictBytes(raw, &u), &ae) {
+			return fmt.Errorf("disks[%d]: %s", len(*l), ae.Message)
+		}
+		*l = append(*l, u)
+	}
+	return nil
+}
+
+var errTooManyDisks = fmt.Errorf("more than %d disks", maxDisks)
+
+// decodeStats decodes the body of a stats upload. A body that is not a
+// JobStats object gives ErrInvalidBody.
+func decodeStats(data []byte) (JobStats, error) {
+	var w wireStats
+	var ae *apierr.Error
+	if errors.As(apierr.DecodeStrictBytes(data, &w), &ae) {
+		return JobStats{}, invalidBody{msg: cut(ae.Message)}
+	}
+	return JobStats{ExitCode: w.ExitCode, Sigterm: w.Sigterm, Disks: w.Disks}, nil
+}
+
 // checkStats checks a decoded JobStats: a value outside its range makes the
 // body not a JobStats object (400 invalid-body).
 func checkStats(st JobStats) error {
 	if len(st.Disks) > maxDisks {
-		return invalidBody{msg: fmt.Sprintf("more than %d disks", maxDisks)}
+		return invalidBody{msg: errTooManyDisks.Error()}
 	}
 	for i, d := range st.Disks {
 		switch {
@@ -732,7 +838,7 @@ func (s *Service) diskRule(job JobIdentity, st JobStats, used *int64, class *str
 			continue
 		}
 		s.log.Warn("job disk use is above the threshold", "job_id", job.JobID, "attempt", job.Attempt,
-			"target", d.Target, "usedPercent", d.UsedPercent, "threshold", s.limits.DiskWarnThreshold)
+			"target", cut(d.Target), "usedPercent", d.UsedPercent, "threshold", s.limits.DiskWarnThreshold)
 		if s.metrics != nil && class != nil {
 			s.metrics.JobDiskWarnings.WithLabelValues(*class).Inc()
 		}
@@ -788,7 +894,7 @@ func (s *Service) PutLog(ctx context.Context, job JobIdentity, body io.Reader, c
 		return err
 	}
 	defer release()
-	mem, err := s.reserve(ctx, s.limits.LogMaxBytes)
+	mem, err := s.reserveMemory(ctx, s.limits.logMemory())
 	if err != nil {
 		return err
 	}
@@ -800,7 +906,7 @@ func (s *Service) PutLog(ctx context.Context, job JobIdentity, body io.Reader, c
 	// The write keeps only the spool and its reads: the rest of the worst
 	// case goes back to the budget, so a slow store does not hold it from
 	// the other uploads (Spec 10.1.2).
-	mem.shrink(sp.memBytes() + spoolReadMemory)
+	mem.shrink(sp.memBytes() + logWorkMemory)
 	r, err := sp.reader()
 	if err != nil {
 		return err
@@ -818,25 +924,21 @@ func (s *Service) PutLog(ctx context.Context, job JobIdentity, body io.Reader, c
 
 // PutReport implements JobAPI: the report goes to the postgres store as a
 // job artifact. A body that is not JSON gets ErrInvalidBody; the API does
-// not parse the report further (the ingest task does). body must stop with
-// ErrTooLarge above the limit (the handler's reader does).
+// not parse the report further (the ingest task does).
 func (s *Service) PutReport(ctx context.Context, job JobIdentity, body io.Reader, contentSHA256 string) error {
 	release, err := s.startUpload(ctx, KindReport, job)
 	if err != nil {
 		return err
 	}
 	defer release()
-	free, err := s.reserveMemory(ctx, s.limits.ReportMaxBytes)
+	mem, err := s.reserveMemory(ctx, s.limits.reportMemory())
 	if err != nil {
 		return err
 	}
-	defer free()
-	data, err := io.ReadAll(io.LimitReader(body, s.limits.ReportMaxBytes+1))
+	defer mem.release()
+	data, err := readBody(body, s.limits.ReportMaxBytes)
 	if err != nil {
 		return err
-	}
-	if int64(len(data)) > s.limits.ReportMaxBytes {
-		return ErrTooLarge
 	}
 	if !json.Valid(data) {
 		return invalidBody{msg: "the report is not JSON"}
@@ -955,18 +1057,15 @@ func (s *Service) putRepoCache(ctx context.Context, job JobIdentity, body io.Rea
 		return false, err
 	}
 	defer release()
-	free, err := s.reserveMemory(ctx, 2*s.limits.CacheMaxBytes)
+	mem, err := s.reserveMemory(ctx, s.limits.cacheMemory())
 	if err != nil {
 		return false, err
 	}
-	defer free()
-	// Check 4: the encoding and the size (the reader of the handler).
-	data, err := io.ReadAll(io.LimitReader(body, s.limits.CacheMaxBytes+1))
+	defer mem.release()
+	// Check 4: the encoding (the reader of the handler) and the size.
+	data, err := readBody(body, s.limits.CacheMaxBytes)
 	if err != nil {
 		return false, err
-	}
-	if int64(len(data)) > s.limits.CacheMaxBytes {
-		return false, ErrTooLarge
 	}
 	// Check 5.
 	sum := sha256.Sum256(data)
@@ -977,7 +1076,10 @@ func (s *Service) putRepoCache(ctx context.Context, job JobIdentity, body io.Rea
 	if err := checkCacheFile(data, job.FullName); err != nil {
 		return false, err
 	}
-	compressed := s.zenc.EncodeAll(data, nil)
+	// The write holds compressed and its copies (cacheMemory), so it must not
+	// use data.
+	rawSize := len(data)
+	compressed := s.zenc.EncodeAll(data, make([]byte, 0, s.zenc.MaxEncodedSize(rawSize)))
 	err = s.withLock(ctx, KindRepoCache, job, func(conn *pgxpool.Conn) error {
 		return s.inTx(ctx, conn, func(tx pgx.Tx) error {
 			// Checks 1 and 2 again: a retry or a cancel can commit during the body read
@@ -1000,8 +1102,7 @@ func (s *Service) putRepoCache(ctx context.Context, job JobIdentity, body io.Rea
 			if bytes.Equal(newest, sum[:]) {
 				kept = true
 			} else {
-				if _, err := tx.Exec(ctx, cacheInsertSQL, job.RepoID, compressed, int64(len(data)),
-					int64(len(compressed)), sum[:], jobID); err != nil {
+				if err := insertCache(ctx, tx.Conn(), job.RepoID, compressed, rawSize, sum, jobID); err != nil {
 					return err
 				}
 				if _, err := tx.Exec(ctx, cacheTrimSQL, job.RepoID); err != nil {
@@ -1015,6 +1116,25 @@ func (s *Service) putRepoCache(ctx context.Context, job JobIdentity, body io.Rea
 		})
 	})
 	return kept, err
+}
+
+// insertCache runs cacheInsertSQL. It gives the parameters to the wire
+// protocol itself: Exec makes one more copy of a parameter (Spec 7.5). The
+// tracer of the connection gets the result as from Exec.
+func insertCache(ctx context.Context, conn *pgx.Conn, repoID int64, data []byte, rawSize int, sum [sha256.Size]byte, jobID uuid.UUID) error {
+	params := [][]byte{[]byte(strconv.FormatInt(repoID, 10)), data, []byte(strconv.Itoa(rawSize)),
+		[]byte(strconv.Itoa(len(data))), sum[:], jobID[:]}
+	formats := []int16{pgx.TextFormatCode, pgx.BinaryFormatCode, pgx.TextFormatCode,
+		pgx.TextFormatCode, pgx.BinaryFormatCode, pgx.BinaryFormatCode}
+	tracer := conn.Config().Tracer
+	if tracer != nil {
+		ctx = tracer.TraceQueryStart(ctx, conn, pgx.TraceQueryStartData{SQL: cacheInsertSQL})
+	}
+	err := conn.PgConn().ExecParams(ctx, cacheInsertSQL, params, nil, formats, nil).Read().Err
+	if tracer != nil {
+		tracer.TraceQueryEnd(ctx, conn, pgx.TraceQueryEndData{Err: err})
+	}
+	return err
 }
 
 // checkTenant refuses an upload of a job whose repository is now in
@@ -1055,63 +1175,6 @@ func (s *Service) checkActive(ctx context.Context, q querier, jobID uuid.UUID, a
 	}
 	if cancelled {
 		return ErrJobCancelled
-	}
-	return nil
-}
-
-// checkCacheFile is check 6: the body is not empty and it is the CLI cache
-// format {revision, repository, fingerprint, payload, hash}
-// (renovate/lib/util/cache/repository/impl/base.ts:L80-L101): a JSON
-// object, revision an integer, payload a non-empty string, fingerprint and
-// hash strings, and repository the repository of the job (Spec 6.2).
-//
-// Design choice: the repository compare ignores case, because GitHub
-// compares names without case (Spec 7.2 rule 6).
-func checkCacheFile(data []byte, fullName string) error {
-	if len(bytes.TrimSpace(data)) == 0 {
-		return invalidBody{msg: "the repository cache is empty"}
-	}
-	d := json.NewDecoder(bytes.NewReader(data))
-	var rec map[string]json.RawMessage
-	if err := d.Decode(&rec); err != nil || rec == nil {
-		return invalidBody{msg: "the repository cache is not a JSON object"}
-	}
-	if _, err := d.Token(); !errors.Is(err, io.EOF) {
-		return invalidBody{msg: "the repository cache has data after the JSON object"}
-	}
-	// A JSON integer, not a string with digits.
-	if _, err := strconv.ParseInt(string(bytes.TrimSpace(rec["revision"])), 10, 64); err != nil {
-		return invalidBody{msg: "revision is not an integer"}
-	}
-	str := func(name string) (string, error) {
-		var v string
-		raw, ok := rec[name]
-		if !ok {
-			return "", invalidBody{msg: name + " is absent"}
-		}
-		if err := json.Unmarshal(raw, &v); err != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-			return "", invalidBody{msg: name + " is not a string"}
-		}
-		return v, nil
-	}
-	repo, err := str("repository")
-	if err != nil {
-		return err
-	}
-	if !strings.EqualFold(repo, fullName) {
-		return invalidBody{msg: "repository is not the repository of the job"}
-	}
-	payload, err := str("payload")
-	if err != nil {
-		return err
-	}
-	if payload == "" {
-		return invalidBody{msg: "payload is empty"}
-	}
-	for _, name := range []string{"fingerprint", "hash"} {
-		if _, err := str(name); err != nil {
-			return err
-		}
 	}
 	return nil
 }

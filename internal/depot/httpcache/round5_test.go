@@ -12,9 +12,8 @@ import (
 // TestUpstreamInflightUntilBodyClosed is Spec 10.4.6
 // (plumbline_depot_http_upstream_inflight is "Upstream requests in flight")
 // and Spec 6.10 ("Upstream time and load"): an upstream request is in flight
-// until its body is closed, not only until its headers arrive (review
-// finding m2r5-obs-OBS-R5-01). A second Close does not take the gauge below
-// 0.
+// until its body is closed, not only until its headers arrive. A second Close
+// does not take the gauge below 0.
 func TestUpstreamInflightUntilBodyClosed(t *testing.T) {
 	sent := make(chan struct{})
 	finish := make(chan struct{})

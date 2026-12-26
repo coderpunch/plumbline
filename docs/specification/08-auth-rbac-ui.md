@@ -722,7 +722,7 @@ The Packages screen calls the service layer of the package operations of [Sectio
 
 ### Memory of the pages
 
-The tables of the Packages screen show values that the code of a job wrote into the package index ([Section 7.7](07-api-reporting-events.md)). A hostile repository thus chooses the length and the number of these values ([Section 11.5.2](11-security.md), TM-11). These rules limit the memory of the pages in a `plumbline-api` replica (design decision, ADR-038):
+The tables of the Packages screen show values that the code of a job wrote into the package index ([Section 7.7](07-api-reporting-events.md)). A hostile repository thus chooses the length and the number of these values ([Section 11.5.2](11-security.md), TM-11). These rules limit the memory of the pages in a `plumbline-api` replica ([Section 10.2.5](10-operations.md); design decision, ADR-040):
 
 - The tables of the Packages screen show at most 256 characters of each value of the package index (initial). A "…" follows a cut value. The links and the run form of the screen keep the full values. The GraphQL Package API and the REST operations return the full values.
 - The usages table shows at most 10 update targets of one usage (initial). The text "and N more" gives the number of the other update targets.

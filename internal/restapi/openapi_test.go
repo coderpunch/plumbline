@@ -108,7 +108,7 @@ func TestServeOpenAPI(t *testing.T) {
 // 7.2 body-too-large: ServeHTTP applies the body limit to every route
 // (limitBody, TestBodyLimitAllRoutes), so each operation of the contract
 // file documents 400 with the response InvalidBody or BadRequest, whose
-// description names body-too-large (M3 review finding F1).
+// description names body-too-large.
 func TestOpenAPIDocumentsBodyTooLarge(t *testing.T) {
 	doc := loadOpenAPI(t)
 	for p, ops := range doc.Paths {

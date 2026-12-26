@@ -121,6 +121,9 @@ type PushEvent struct {
 	After   string // SHA of the head commit after the push (suspect push rule, Section 4.5.2)
 	Deleted bool
 	Commits []Commit // at most 2048 in one payload
+	// FilesDropped is true if the file lists are above a limit. Commits is
+	// then one commit without file lists.
+	FilesDropped bool
 }
 
 type Commit struct {

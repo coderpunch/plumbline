@@ -34,7 +34,8 @@ import (
 	"github.com/coderpunch/plumbline/internal/webhook"
 )
 
-// TestLimitsFor: the table of Spec 7.1 "HTTP server limits", for each role.
+// TestLimitsFor: the tables of Spec 7.1 "HTTP server limits" and
+// "Connection limits", for each listener of each role.
 func TestLimitsFor(t *testing.T) {
 	s := time.Second
 	cases := []struct {
@@ -47,17 +48,30 @@ func TestLimitsFor(t *testing.T) {
 		{config.RoleDepotHTTP, 10 * s, 0, 0, 90 * s},
 	}
 	for _, c := range cases {
-		srv, err := New(c.role, ":0", http.NotFoundHandler(), nil)
-		if err != nil {
-			t.Fatal(err)
+		if len(listenerLimits[c.role]) == 0 {
+			t.Errorf("%s: no listeners", c.role)
 		}
-		if srv.ReadHeaderTimeout != c.header || srv.ReadTimeout != c.read || srv.WriteTimeout != c.write ||
-			srv.IdleTimeout != c.idle || srv.MaxHeaderBytes != MaxHeaderBytes {
-			t.Errorf("%s: %v %v %v %v %d", c.role, srv.ReadHeaderTimeout, srv.ReadTimeout, srv.WriteTimeout, srv.IdleTimeout, srv.MaxHeaderBytes)
+		for listener, l := range listenerLimits[c.role] {
+			srv, err := New(c.role, listener, ":0", http.NotFoundHandler(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if srv.ReadHeaderTimeout != c.header || srv.ReadTimeout != c.read || srv.WriteTimeout != c.write ||
+				srv.IdleTimeout != c.idle || srv.MaxHeaderBytes != l.MaxHeaderBytes || l.MaxHeaderBytes <= 0 || l.Conns.Total <= 0 {
+				t.Errorf("%s %s: %v %v %v %v %d, %+v", c.role, listener, srv.ReadHeaderTimeout, srv.ReadTimeout, srv.WriteTimeout, srv.IdleTimeout, srv.MaxHeaderBytes, l)
+			}
 		}
 	}
 	if _, err := LimitsFor("worker"); err == nil {
 		t.Error("an unknown role has limits")
+	}
+	for _, c := range []struct {
+		role     config.Role
+		listener string
+	}{{"worker", ListenerMetrics}, {config.RoleController, ListenerAPI}} {
+		if _, err := New(c.role, c.listener, ":0", http.NotFoundHandler(), nil); err == nil {
+			t.Errorf("%s %s: a server without a row in the table of the limits", c.role, c.listener)
+		}
 	}
 	// The server constructors of the role packages agree with the table.
 	wl, _ := LimitsFor(config.RoleWebhook)
@@ -174,7 +188,7 @@ func TestShutdownOrder(t *testing.T) {
 		<-release
 		_, _ = io.WriteString(w, "done")
 	})
-	srv, _ := New(config.RoleController, "127.0.0.1:0", mux, nil)
+	srv, _ := New(config.RoleController, ListenerMetrics, "127.0.0.1:0", mux, nil)
 	addr, err := g.Listen("metrics", srv)
 	if err != nil {
 		t.Fatal(err)
@@ -227,7 +241,7 @@ func TestShutdownOrder(t *testing.T) {
 	block := make(chan struct{})
 	defer close(block)
 	started := make(chan struct{})
-	srv2, _ := New(config.RoleAPI, "127.0.0.1:0", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	srv2, _ := New(config.RoleAPI, ListenerAPI, "127.0.0.1:0", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		close(started)
 		<-block
 	}), nil)
@@ -250,13 +264,13 @@ func probeBody(p *Probes) string {
 // TestListenRefusesPortInUse: a port in use stops the start.
 func TestListenRefusesPortInUse(t *testing.T) {
 	g := NewGroup(nil)
-	srv, _ := New(config.RoleWebhook, "127.0.0.1:0", http.NotFoundHandler(), nil)
+	srv, _ := New(config.RoleWebhook, ListenerAPI, "127.0.0.1:0", http.NotFoundHandler(), nil)
 	addr, err := g.Listen("a", srv)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = g.Shutdown(time.Second) }()
-	srv2, _ := New(config.RoleWebhook, addr.String(), http.NotFoundHandler(), nil)
+	srv2, _ := New(config.RoleWebhook, ListenerAPI, addr.String(), http.NotFoundHandler(), nil)
 	if _, err := g.Listen("b", srv2); err == nil {
 		t.Error("a second listener on the same port started")
 	}

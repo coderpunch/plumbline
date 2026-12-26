@@ -57,7 +57,7 @@ func fillDisk(t *testing.T, dir string) {
 // Spec 6.6 "Readiness" and Spec 10.1.4 ("the cache volume is mounted and
 // writable"): a full disk does not make the store directory not writable,
 // so readiness stays; a miss is served without a store (bypass). A read-only
-// mount is not writable (review finding m2r5-failure-FP5-01).
+// mount is not writable.
 func TestFullDiskStoreStaysWritable(t *testing.T) {
 	dir := mountSmallTmpfs(t, "256k")
 	body := strings.Repeat("b", 64<<10)

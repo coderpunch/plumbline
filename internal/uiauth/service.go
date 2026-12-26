@@ -56,7 +56,7 @@ const IssuerRetryAfter = 30 * time.Second
 // mode github the code exchange and GET /user together. It counts from
 // the start of the callback.
 //
-// Design choice (M4 review rounds 4 and 5): 10 s, the bound of one
+// Design choice: 10 s, the bound of one
 // discovery or JWKS call of oidcdisc. The Middleware runs the session
 // check before a callback, and its identity lookup of a linked token can
 // take up to rbac.CallTimeout (10 s) first. So the mode oidc also ends its
@@ -740,7 +740,7 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 		if unsafe {
 			// Spec 8.7: a body above 1 MiB gets the 400 page. A declared
 			// length is refused here; the reader stops a longer chunked
-			// body. Design choice (M4 review round 4): a 400 refusal of
+			// body. Design choice: a 400 refusal of
 			// the body counts denied, the one result of the request (Spec
 			// 8.1): the session is valid, but the request is refused
 			// before its CSRF token can pass.

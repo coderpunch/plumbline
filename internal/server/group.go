@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/coderpunch/plumbline/internal/config"
 )
 
 // Group runs the listeners of one role and stops them in the stop order of
@@ -18,10 +20,16 @@ type Group struct {
 	probes []*Probes
 	// onDrain runs at the start of the drain (step 3 of Shutdown).
 	onDrain []func()
+	// limits gives the limits of a listener; nil means no limits (tests).
+	limits  func(listener string) (ListenerLimits, error)
+	refused func(listener, reason string)
 
 	mu        sync.Mutex
 	listeners []*listener
-	errc      chan error
+	// counts has the open connections of each listener with limits, by the
+	// name of the listener that they count with (ConnLimit.With).
+	counts map[string]*connCount
+	errc   chan error
 }
 
 type listener struct {
@@ -35,11 +43,19 @@ func NewGroup(log *slog.Logger) *Group {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Group{log: log, errc: make(chan error, 8)}
+	return &Group{log: log, counts: map[string]*connCount{}, errc: make(chan error, 8)}
 }
 
 // WithProbes adds probes whose readiness Shutdown turns off first.
 func (g *Group) WithProbes(p *Probes) { g.probes = append(g.probes, p) }
+
+// LimitConns gives each listener of the group the connection limit of the
+// table of Spec 7.1 for role. refused counts each closed connection with its
+// listener and its reason (total or address).
+func (g *Group) LimitConns(role config.Role, refused func(listener, reason string)) {
+	g.limits = func(listener string) (ListenerLimits, error) { return ListenerLimitsFor(role, listener) }
+	g.refused = refused
+}
 
 // OnDrain adds fn to the start of the drain (step 3 of Shutdown), after the
 // drain delay and before the listeners wait for their open requests:
@@ -52,9 +68,22 @@ func (g *Group) OnDrain(fn func()) { g.onDrain = append(g.onDrain, fn) }
 // TLSConfig gives the certificate (GetCertificate or GetConfigForClient). It
 // returns the bound address.
 func (g *Group) Listen(name string, srv *http.Server) (net.Addr, error) {
+	var limits ListenerLimits
+	if g.limits != nil {
+		var err error
+		if limits, err = g.limits(name); err != nil {
+			return nil, err
+		}
+	}
 	ln, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
 		return nil, fmt.Errorf("listener %s on %s: %w", name, srv.Addr, err)
+	}
+	if g.limits != nil {
+		ln = newLimitListener(ln, name, limits, g.connCount(name, limits.Conns), g.log, g.refused)
+		if srv.TLSConfig != nil {
+			srv.TLSConfig = limitHandshake(srv.TLSConfig)
+		}
 	}
 	l := &listener{name: name, srv: srv, addr: ln.Addr()}
 	g.mu.Lock()
@@ -77,6 +106,22 @@ func (g *Group) Listen(name string, srv *http.Server) (net.Addr, error) {
 	}()
 	g.log.Info("listening", "listener", name, "address", l.addr.String(), "tls", withTLS)
 	return l.addr, nil
+}
+
+// connCount returns the count of the listener name. Two listeners that
+// count together get the same one.
+func (g *Group) connCount(name string, l ConnLimit) *connCount {
+	if l.With != "" {
+		name = l.With
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c := g.counts[name]
+	if c == nil {
+		c = newConnCount()
+		g.counts[name] = c
+	}
+	return c
 }
 
 // Err returns the errors of listeners that stopped serving by themselves.
@@ -116,10 +161,9 @@ func (g *Group) Shutdown(grace time.Duration) error { return g.ShutdownAt(time.N
 //  4. close: a listener whose requests did not end within grace is closed.
 //
 // A stop in the past shortens the delay and the drain by the time since
-// stop, so other work of the role at the stop does not move them (M5
-// review m5s4 api-drain-sink-close: "until server.shutdownGrace after
-// SIGTERM"). Job Pods do not depend on it (U-15). It returns the error of a
-// listener that had to be closed.
+// stop, so other work of the role at the stop does not move them (Spec 10.1:
+// "until server.shutdownGrace after SIGTERM"). Job Pods do not depend on it
+// (U-15). It returns the error of a listener that had to be closed.
 func (g *Group) ShutdownAt(stop time.Time, grace time.Duration) error {
 	ctx, cancel := context.WithDeadline(context.Background(), stop.Add(grace))
 	defer cancel()

@@ -581,7 +581,7 @@ func (l *slowLimiter) RateLimit(ctx context.Context, inst platform.InstallationR
 }
 
 // TestHoldLoopEndDuringRefresh (Spec 6.7 "During a hold": a timer at the
-// earliest rate_hold_until wakes the dispatcher; review m5s4 integration):
+// earliest rate_hold_until wakes the dispatcher):
 // the hold of acme ends while the loop refreshes acme at a tick. The read
 // after the refresh finds no hold and stops the timer, which drops its
 // fire; the loop still wakes the dispatcher, once.

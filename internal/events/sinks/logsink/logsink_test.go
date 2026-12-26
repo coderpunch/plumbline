@@ -89,9 +89,8 @@ func (w *slowWriter) Write(p []byte) (int, error) {
 // `write`") and Spec 7.9 Call bound (each call of a sink has a deadline;
 // 2 minutes for the log sink): a call whose deadline ends, before the first
 // line or between two lines, fails with the code write, never with a code
-// outside the value set of the log sink such as timeout (M5 review m5s3
-// logsink-ctx-error). The lines before the end were written; the retry
-// writes them again (U-25).
+// outside the value set of the log sink such as timeout. The lines before the
+// end were written; the retry writes them again (U-25).
 func TestContextEndIsWriteError(t *testing.T) {
 	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()

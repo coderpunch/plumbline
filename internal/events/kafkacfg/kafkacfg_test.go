@@ -119,9 +119,8 @@ func TestKeyMap(t *testing.T) {
 		{"topic compression inherit", with(map[string]string{"compression.codec": "gzip"}), map[string]string{"compression.codec": "inherit"}, kgo.ProducerBatchCompression, kgo.GzipCompression()},
 		{"enable.idempotence true", with(map[string]string{"enable.idempotence": "true"}), nil, kgo.DisableIdempotentWrite, false},
 		{"enable.idempotence false", with(map[string]string{"enable.idempotence": "false"}), nil, kgo.DisableIdempotentWrite, true},
-		// Spec 7.9 "Kafka option rules", Defaults (M5 review m5s4
-		// raw-batch-oom): with idempotent writes, the records of a call end
-		// with the deadline of the call too.
+		// Spec 7.9 "Kafka option rules", Defaults: with idempotent writes,
+		// the records of a call end with the deadline of the call too.
 		{"enable.idempotence true ends the records with the call", with(map[string]string{"enable.idempotence": "true"}), nil, kgo.AllowIdempotentProduceCancellation, true},
 		{"queue.buffering.max.ms", with(map[string]string{"queue.buffering.max.ms": "250"}), nil, kgo.ProducerLinger, 250 * time.Millisecond},
 		{"linger.ms float", with(map[string]string{"linger.ms": "0.5"}), nil, kgo.ProducerLinger, 500 * time.Microsecond},
@@ -191,12 +190,11 @@ func TestResolvedValues(t *testing.T) {
 	}
 }
 
-// Spec 7.9 "Kafka option rules" (file:// and base64:// values; M5 review
-// m5s4 kafkacfg-resolved-reference): a resolved value is the value as it
-// is, also when its text starts with file:// or base64://, for example a
-// password file whose content starts with base64://, or a client.id that a
-// base64:// value decodes to file://x. Only a value without its resolved
-// form is "not resolved".
+// Spec 7.9 "Kafka option rules" (file:// and base64:// values): a resolved
+// value is the value as it is, also when its text starts with file:// or
+// base64://, for example a password file whose content starts with base64://,
+// or a client.id that a base64:// value decodes to file://x. Only a value
+// without its resolved form is "not resolved".
 func TestResolvedValueLikeReference(t *testing.T) {
 	const password = "base64://c2VjcmV0LXBhc3N3b3Jk" // the content of the file
 	global := map[string]string{
@@ -252,7 +250,7 @@ func TestRefused(t *testing.T) {
 		{"idempotence", map[string]string{"bootstrap.servers": "b:1", "enable.idempotence": "yes"}, nil, config.KafkaSecrets{}, "enable.idempotence: must be true or false"},
 		{"linger range", map[string]string{"bootstrap.servers": "b:1", "linger.ms": "900001"}, nil, config.KafkaSecrets{}, "linger.ms: must be a number from 0 to 900000"},
 		{"linger negative", map[string]string{"bootstrap.servers": "b:1", "queue.buffering.max.ms": "-1"}, nil, config.KafkaSecrets{}, "queue.buffering.max.ms: must be a number"},
-		// Spec 7.9: the parser of CHK-15 (config.KafkaLingerMs, M5 review chk15-linger-float).
+		// Spec 7.9: the parser of CHK-15 (config.KafkaLingerMs).
 		{"linger fraction range", map[string]string{"bootstrap.servers": "b:1", "linger.ms": "900000.5"}, nil, config.KafkaSecrets{}, "linger.ms: must be a number from 0 to 900000"},
 		{"linger exponent", map[string]string{"bootstrap.servers": "b:1", "linger.ms": "1e3"}, nil, config.KafkaSecrets{}, "linger.ms: must be a number from 0 to 900000"},
 		{"linger plus", map[string]string{"bootstrap.servers": "b:1", "linger.ms": "+5"}, nil, config.KafkaSecrets{}, "linger.ms: must be a number from 0 to 900000"},
@@ -517,7 +515,7 @@ func TestSASLAndTLS(t *testing.T) {
 // 7.9: one table, the same cases as CHK-15; EE-197): with sasl_plaintext the
 // ssl.* keys are accepted and ignored, as librdkafka does. The sink dials
 // without TLS, reads no ssl.* file, and the pair rules, which hold with the
-// protocol ssl or sasl_ssl, do not apply (M5 review chk15-sasl-plaintext-ssl).
+// protocol ssl or sasl_ssl, do not apply.
 func TestSSLKeysIgnoredWithSASLPlaintext(t *testing.T) {
 	base := map[string]string{"bootstrap.servers": "b:9092", "security.protocol": "sasl_plaintext", "sasl.mechanisms": "PLAIN",
 		"sasl.username": "u", "sasl.password": "file:///etc/plumbline/secrets/kafka/password"}

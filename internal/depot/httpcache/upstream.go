@@ -359,8 +359,7 @@ func (u *Upstream) once(ctx context.Context, r upstreamRequest, target string, v
 	start := time.Now()
 	// Spec 10.4.6 and Spec 6.10 ("Upstream time and load"): the request is
 	// in flight until its body is closed, as long as it holds the slot of
-	// the per-host concurrency budget (Spec 6.6), not only until its headers
-	// (review finding m2r5-obs-OBS-R5-01).
+	// the per-host concurrency budget (Spec 6.6), not only until its headers.
 	done := func() {}
 	if r.inflight != nil {
 		r.inflight(1)
