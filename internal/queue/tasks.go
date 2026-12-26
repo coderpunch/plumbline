@@ -37,7 +37,7 @@ RETURNING id`
        lease_until = now() + make_interval(secs => $3)
  WHERE t.id = (
        SELECT id FROM plumbline.task
-        WHERE executor = $1 AND not_before <= now()
+        WHERE executor = $1 AND not_before <= now() AND action <> ALL ($4::text[])
           AND (state = 'pending' OR (state = 'running' AND lease_until < now()))
         ORDER BY priority DESC, added_at, id
         LIMIT 1
@@ -205,14 +205,17 @@ func (r taskRow) task() *Task {
 }
 
 // Claim implements Tasks: one task of the executor, or nil if none waits.
-func (t *PGTasks) Claim(ctx context.Context, executor, holder string, lease time.Duration) (*Task, error) {
+func (t *PGTasks) Claim(ctx context.Context, executor, holder string, lease time.Duration, except ...string) (*Task, error) {
 	if !model.TaskExecutor(executor).Valid() || holder == "" || lease <= 0 {
 		return nil, fmt.Errorf("%w: task claim of executor %q", ErrInvalid, executor)
+	}
+	if except == nil {
+		except = []string{} // NULL would exclude each action
 	}
 	var out *Task
 	err := t.run(ctx, ClaimTimeout, func(ctx context.Context, tx pgx.Tx) error {
 		out = nil
-		rows, err := tx.Query(ctx, taskClaimSQL, executor, holder, seconds(lease))
+		rows, err := tx.Query(ctx, taskClaimSQL, executor, holder, seconds(lease), except)
 		if err != nil {
 			return err
 		}

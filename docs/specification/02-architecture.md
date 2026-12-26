@@ -94,7 +94,7 @@ The only component on the internet route. It has these tasks:
 - It accepts `POST /webhook` and refuses a body larger than 25 MiB. GitHub caps payloads at 25 MB.
 - It checks the HMAC signature in `X-Hub-Signature-256` with a constant-time comparison.
 - It inserts the raw delivery into `webhook_inbox`, with `X-GitHub-Delivery` as a unique key. The row holds the event header and the body as bytes (ADR-029). A repeated delivery does nothing.
-- It answers `202` immediately. It does not parse the JSON body. It refuses a request only for a bad header, size or signature, or when its body budget is in use.
+- It answers `202` immediately. It does not parse the JSON body. It refuses a request only for a bad header, size or signature, for a body that does not arrive in 10 s, or when its body budget is in use.
 
 It holds only the webhook secret. It has no Kubernetes rights. Its database role can only insert into `webhook_inbox` and read the column `delivery_id`, because `ON CONFLICT` needs that read (Section 2.3.5). [Section 4.5](04-discovery-scheduling.md) gives the intake rules.
 
@@ -411,6 +411,7 @@ sequenceDiagram
 | Body budget in use ([Section 4.5.1](04-discovery-scheduling.md)) | `503` with `Retry-After` | No row. The controller redelivers it later (Section 2.4.8). |
 | Signature absent or wrong | `401` | No row; metric |
 | Header `X-GitHub-Event` or `X-GitHub-Delivery` absent | `400` | No row |
+| Body that does not arrive in 10 s after the header | `400` | No row; the server closes the connection |
 | Delivery ID seen before | `202` | No new row |
 | Database down | `503` | GitHub shows a failed delivery. The controller redelivers it later (Section 2.4.8). |
 | Valid delivery | `202` | One inbox row |

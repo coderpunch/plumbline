@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,7 +15,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/coderpunch/plumbline/internal/dbtest"
@@ -44,9 +47,10 @@ func backendPID(t *testing.T, q interface {
 }
 
 // TestLargeMessageClosesConnection: Spec 3.1.1 "Pool rules". A connection
-// does not stay in the pool when its large messages had more than 1 MiB
-// together, whatever the statements, the types of the values and the
-// direction are. Messages of at most 8 KiB do not count.
+// does not stay in the pool when the values of its large messages can keep
+// more than 2 MiB together, whatever the statements, the types of the values
+// and the direction are. The read buffer of a row counts with its size, and a
+// byte of a statement counts 6 times. Messages of at most 8 KiB do not count.
 func TestLargeMessageClosesConnection(t *testing.T) {
 	ctx := context.Background()
 	pool := openPool(t, 1)
@@ -67,6 +71,14 @@ func TestLargeMessageClosesConnection(t *testing.T) {
 			var v []byte
 			return pool.QueryRow(ctx, sql, args...).Scan(&id, &v)
 		}
+	}
+	// params runs a statement with n parameters of size bytes each.
+	params := func(n, size int) func() error {
+		sql, args := lengths(n)
+		for i := range args {
+			args[i] = make([]byte, size)
+		}
+		return exec(sql, args...)
 	}
 	batch := func() error {
 		var b pgx.Batch
@@ -101,11 +113,20 @@ func TestLargeMessageClosesConnection(t *testing.T) {
 		{"first of more rows", exec(`SELECT i, repeat('x', $1::int / i)::bytea FROM generate_series(1, 2000) i`, 2*mib), true},
 
 		{"3 parameters, one after the other", times(3, exec(`SELECT length($1::bytea)`, make([]byte, 400<<10))), true},
-		{"3 rows, one after the other", times(3, scan(`SELECT 1, repeat('x', $1::int)::bytea`, 400<<10)), true},
+		{"5 rows, one after the other", times(5, scan(`SELECT 1, repeat('x', $1::int)::bytea`, 400<<10)), true},
 		{"100 parameters of 16 KiB", times(100, exec(`SELECT length($1::bytea)`, make([]byte, 16<<10))), true},
 		{"100 rows of 32 KiB", exec(`SELECT i, repeat('x', $1::int)::bytea FROM generate_series(1, 100) i`, 32<<10), true},
+		{"40 parameters of 9 KiB", times(40, exec(`SELECT length($1::bytea)`, make([]byte, 9<<10))), true},
+		{"300 rows of 9 KiB", exec(`SELECT i, repeat('x', $1::int)::bytea FROM generate_series(1, 300) i`, 9<<10), true},
+		{"12 parameters in one statement", params(12, 85<<10), true},
+		{"16 parameters in one statement", params(16, 63<<10), true},
+		{"32 parameters in one statement", params(32, 31<<10), true},
+		{"parameters above the limit", params(4, 88<<10), true},
+		{"a row and a parameter", func() error {
+			return errors.Join(scan(`SELECT 1, repeat('x', $1::int)::bytea`, mib-1024)(), params(1, 180<<10)())
+		}, true},
 
-		{"parameter below the limit", exec(`SELECT length($1::bytea), $2::text, $3::int`, make([]byte, mib-1024), text[:128], 7), false},
+		{"parameters below the limit", params(4, 85<<10), false},
 		{"row below the limit", scan(`SELECT 1, repeat('x', $1::int)::bytea`, mib-1024), false},
 		{"many small rows", exec(`SELECT i, repeat('x', $1::int)::bytea FROM generate_series(1, 4000) i`, 1024), false},
 		{"many small parameters", times(200, exec(`SELECT length($1::bytea)`, make([]byte, 7<<10))), false},
@@ -123,69 +144,107 @@ func TestLargeMessageClosesConnection(t *testing.T) {
 	}
 }
 
+// lengths gives a statement with n parameters of the type bytea and no row,
+// and the list for its arguments.
+func lengths(n int) (sql string, args []any) {
+	sql = `SELECT 1 WHERE length($1::bytea)`
+	for i := 2; i <= n; i++ {
+		sql += ` + length($` + strconv.Itoa(i) + `::bytea)`
+	}
+	return sql + ` < 0`, make([]any, n)
+}
+
+// liveMiB is the memory of the live objects of the process.
+func liveMiB() float64 {
+	var m runtime.MemStats
+	for range 3 { // the buffer pools of pgx keep a buffer for 2 collections
+		runtime.GC()
+	}
+	runtime.ReadMemStats(&m)
+	return float64(m.HeapAlloc) / mib
+}
+
+// idlePool is a pool whose connections all ran a statement, and the memory
+// that the process has then.
+type idlePool struct {
+	pool   *pgxpool.Pool
+	conns  int
+	before float64
+}
+
+func newIdlePool(t *testing.T, url string, conns int) *idlePool {
+	t.Helper()
+	pool, err := store.Open(context.Background(), store.Options{ConnString: url, MaxConns: int32(conns)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	p := &idlePool{pool: pool, conns: conns}
+	p.each(t, `SELECT 1`, func() []any { return nil })
+	p.before = liveMiB()
+	return p
+}
+
+// each runs a statement on all connections of the pool. They read their rows
+// at the same time, so each row has its own buffer.
+func (p *idlePool) each(t *testing.T, sql string, args func() []any) {
+	t.Helper()
+	ctx := context.Background()
+	var conns []*pgxpool.Conn
+	var rows []pgx.Rows
+	for range p.conns {
+		conn, err := p.pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := conn.Query(ctx, sql, args()...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Next()
+		conns, rows = append(conns, conn), append(rows, r)
+	}
+	for i, r := range rows {
+		if r.Close(); r.Err() != nil {
+			t.Fatal(r.Err())
+		}
+		conns[i].Release()
+	}
+}
+
+// check compares the largest memory that the idle connections kept with the
+// limit of Spec 3.1.1 "Pool rules". The pool must still work.
+func (p *idlePool) check(t *testing.T, most float64) {
+	t.Helper()
+	t.Logf("%d idle connections keep %.1f MiB, %.2f MiB each", p.conns, most, most/float64(p.conns))
+	if most > 2.1*float64(p.conns) {
+		t.Errorf("%d idle connections keep %.1f MiB, want at most 2 MiB each", p.conns, most)
+	}
+	p.each(t, `SELECT 1`, func() []any { return nil })
+}
+
 // TestIdlePoolKeepsNoLargeValue: the memory rule of Spec 3.1.1 "Pool rules".
 // pgx keeps the last parameter and the last row for each position of a value
 // in a statement. Here the statements of a connection leave their values at
 // different positions. An idle connection still keeps at most 2 MiB, whatever
 // the size of the values is (the read buffers of Spec 10.2.5).
 func TestIdlePoolKeepsNoLargeValue(t *testing.T) {
-	ctx := context.Background()
 	url := dbtest.New(t)
-	live := func() float64 {
-		var m runtime.MemStats
-		for range 3 { // the buffer pools of pgx keep a buffer for 2 collections
-			runtime.GC()
-		}
-		runtime.ReadMemStats(&m)
-		return float64(m.HeapAlloc) / mib
-	}
 	for _, c := range []struct{ size, conns int }{
 		{25 * mib, 2}, {mib, 16}, {mib/2 + 1, 16}, {mib/2 - 1024, 16}, {mib / 4, 16}, {mib/16 + 1, 16}, {9 << 10, 16},
 	} {
 		t.Run(strconv.Itoa(c.size), func(t *testing.T) {
-			pool, err := store.Open(ctx, store.Options{ConnString: url, MaxConns: int32(c.conns)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer pool.Close()
-			// each runs a statement on all connections of the pool. They read
-			// their rows at the same time, so each row has its own buffer.
-			each := func(sql string, args func() []any) {
-				t.Helper()
-				var conns []*pgxpool.Conn
-				var rows []pgx.Rows
-				for range c.conns {
-					conn, err := pool.Acquire(ctx)
-					if err != nil {
-						t.Fatal(err)
-					}
-					r, err := conn.Query(ctx, sql, args()...)
-					if err != nil {
-						t.Fatal(err)
-					}
-					r.Next()
-					conns, rows = append(conns, conn), append(rows, r)
-				}
-				for i, r := range rows {
-					if r.Close(); r.Err() != nil {
-						t.Fatal(r.Err())
-					}
-					conns[i].Release()
-				}
-			}
-			none := func() []any { return nil }
-			each(`SELECT 1`, none)
-			before, most := live(), 0.0
+			p, most := newIdlePool(t, url, c.conns), 0.0
 			for n := 4; n > 0; n-- {
-				each(`SELECT `+strings.Repeat(`1, `, n-1)+`repeat('x', `+strconv.Itoa(c.size)+`)::bytea`, none)
-				most = max(most, live()-before)
+				p.each(t, `SELECT `+strings.Repeat(`1, `, n-1)+`repeat('x', `+strconv.Itoa(c.size)+`)::bytea`, func() []any { return nil })
+				most = max(most, liveMiB()-p.before)
 			}
 			for n := 4; n > 0; n-- { // no row, so the rows from above stay
 				sql := `SELECT 1 WHERE length($` + strconv.Itoa(n) + `::bytea) < 0`
 				for i := 1; i < n; i++ {
 					sql += ` AND $` + strconv.Itoa(i) + `::int = 0`
 				}
-				each(sql, func() []any {
+				p.each(t, sql, func() []any {
 					args := make([]any, n)
 					for i := range args {
 						args[i] = 1
@@ -193,14 +252,73 @@ func TestIdlePoolKeepsNoLargeValue(t *testing.T) {
 					args[n-1] = make([]byte, c.size)
 					return args
 				})
-				most = max(most, live()-before)
+				most = max(most, liveMiB()-p.before)
 			}
-			t.Logf("%d idle connections keep %.1f MiB, %.2f MiB each", c.conns, most, most/float64(c.conns))
-			if most > 2.1*float64(c.conns) {
-				t.Errorf("%d idle connections keep %.1f MiB, want at most 2 MiB each", c.conns, most)
-			}
-			each(`SELECT 1`, none) // the pool still works
+			p.check(t, most)
 		})
+	}
+}
+
+// growing gives the sizes of the parameters of one statement for which pgx
+// keeps the most memory. pgx puts all parameters of a statement into one
+// array. Here each parameter is just too long for the array of the parameters
+// before it. All together they have at most total bytes.
+func growing(t *testing.T, total int) (worst []int) {
+	t.Helper()
+	most := 0
+	for first := 1; first < 8192; first += first/16 + 1 {
+		var b pgx.ExtendedQueryBuilder
+		sd := &pgconn.StatementDescription{}
+		var args []any
+		var sizes []int
+		kept, start := 0, 0
+		for next := first; start+next <= total; {
+			sizes, args = append(sizes, next), append(args, make([]byte, next))
+			sd.ParamOIDs = append(sd.ParamOIDs, pgtype.ByteaOID)
+			if err := b.Build(pgtype.NewMap(), sd, args); err != nil {
+				t.Fatal(err)
+			}
+			last := b.ParamValues[len(args)-1]
+			kept, start, next = kept+start+cap(last), start+next, cap(last)-len(last)+1
+		}
+		if kept > most {
+			most, worst = kept, sizes
+		}
+	}
+	return worst
+}
+
+// TestIdlePoolKeepsNoParameterArrays: the memory rule of Spec 3.1.1 "Pool
+// rules" for a statement with more than one parameter. pgx puts all parameters
+// of a statement into one array, which grows in steps, and it keeps the old
+// array of each parameter: up to 6 times the bytes of the statement. Each size
+// is just below a limit: of 1 MiB, and of the 2 MiB with 6 times the bytes. So
+// the statement with the smaller size leaves its arrays in the pool.
+func TestIdlePoolKeepsNoParameterArrays(t *testing.T) {
+	url := dbtest.New(t)
+	const conns = 8
+	for _, total := range []int{mib - 4096, 2*mib/6 - 4096} {
+		equal := func(n int) (sizes []int) {
+			for range n {
+				sizes = append(sizes, total/n)
+			}
+			return sizes
+		}
+		for name, sizes := range map[string][]int{
+			"1": equal(1), "4": equal(4), "12": equal(12), "16": equal(16), "32": equal(32), "growing": growing(t, total),
+		} {
+			t.Run(strconv.Itoa(total>>10)+" KiB/"+name, func(t *testing.T) {
+				p := newIdlePool(t, url, conns)
+				sql, _ := lengths(len(sizes))
+				p.each(t, sql, func() (args []any) {
+					for _, n := range sizes {
+						args = append(args, make([]byte, n))
+					}
+					return args
+				})
+				p.check(t, liveMiB()-p.before)
+			})
+		}
 	}
 }
 

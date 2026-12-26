@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/url"
 	"regexp"
@@ -43,13 +42,12 @@ const (
 	// MaxArtifactErrorBytes bounds the artifact errors that the ingest
 	// keeps from the debug log: the JSON text of each kept item and of
 	// each branch name, and 32 bytes for each of them (artifactErrorBytes).
+	// The 32 bytes are more than the spaces that jsonb adds, so the text
+	// that PostgreSQL gives back has the same limit (jsonbTextSize).
 	MaxArtifactErrorBytes = 4 << 20
 	// maxDatasourceCounts bounds the distinct datasource, registry host
 	// and action entries of Datasource cache statistics.
 	maxDatasourceCounts = 1000
-	// maxLogWarnings bounds the warnings of the log scan; the rest is
-	// counted in one more warning.
-	maxLogWarnings = 100
 )
 
 // Design choice: Spec 7.6 bounds the length of each string, not the count
@@ -59,9 +57,9 @@ const (
 // MiB (Spec 7.5), and each line decodes in its own memory limit
 // (DecodeMaxMemory). The facts that the ingest keeps from all lines have
 // limits of their own (MaxArtifactErrorBytes, maxDatasourceCounts,
-// maxLogWarnings, MaxHosts), so their memory does not grow with the log.
-// Of the line "Repository finished" they keep only strings and short
-// numbers (finishedValue).
+// MaxHosts, one warning of each kind), so their memory does not grow with
+// the log. Of the line "Repository finished" they keep only strings and
+// short numbers (finishedValue).
 
 var hostRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
 
@@ -155,23 +153,11 @@ type logFacts struct {
 	// branchPrefix is config.branchPrefix of the first configuration line
 	// with a string value (Spec 7.6 "Branch prefix", rule 1).
 	branchPrefix string
-	warnings     []string
-	// moreWarnings counts the warnings above maxLogWarnings.
-	moreWarnings int
+	warnings     warnings
 	// storeErr is the error of a debug log that its store could not serve
 	// on the last attempt of the task; the stdout chunks served the log
 	// (loadLog). nil otherwise.
 	storeErr error
-}
-
-// warn keeps a warning of the log scan; above maxLogWarnings it only
-// counts it.
-func (f *logFacts) warn(s string) {
-	if len(f.warnings) >= maxLogWarnings {
-		f.moreWarnings++
-		return
-	}
-	f.warnings = append(f.warnings, s)
 }
 
 func newLogFacts() *logFacts {
@@ -183,17 +169,11 @@ func newLogFacts() *logFacts {
 // the line "Repository finished" (the stdout chunks, Spec 7.6).
 func scanLog(r io.Reader, finishedOnly bool) (*logFacts, error) {
 	f := newLogFacts()
-	defer func() {
-		if f.moreWarnings > 0 {
-			f.warnings = append(f.warnings, fmt.Sprintf("%d more warnings of the log are not shown", f.moreWarnings))
-			f.moreWarnings = 0
-		}
-	}()
 	br := bufio.NewReaderSize(r, 64<<10)
 	for {
 		line, tooLong, err := readLine(br)
 		if tooLong {
-			f.warn("a log line is longer than the limit; skipped")
+			f.warnings.add("a log line is longer than the limit; skipped")
 		} else if len(line) > 0 {
 			f.line(line, finishedOnly)
 		}
@@ -209,7 +189,7 @@ func scanLog(r io.Reader, finishedOnly bool) (*logFacts, error) {
 // readLine reads one line without its end. A line above maxLineBytes is
 // read to its end and dropped (tooLong). The buffer of the line has a
 // capacity of at most maxLineBytes (appendLine), so the text of a line
-// takes at most maxLineBytes while it decodes (Spec 10.2.3).
+// takes at most maxLineBytes while it decodes (Spec 10.2.5).
 func readLine(br *bufio.Reader) (line []byte, tooLong bool, err error) {
 	var buf []byte
 	for {
@@ -261,7 +241,10 @@ func (f *logFacts) line(b []byte, finishedOnly bool) {
 	}
 	v, err := Decode(b)
 	if err != nil {
-		f.warn("a log line does not decode: " + err.Error())
+		if errors.Is(err, errSyntax) {
+			err = errSyntax // without the byte of the line (syntaxErr)
+		}
+		f.warnings.add("a log line does not decode: " + err.Error())
 		return
 	}
 	rec, ok := v.(Object)
@@ -306,7 +289,7 @@ func (f *logFacts) line(b []byte, finishedOnly bool) {
 func (f *logFacts) httpStats(rec Object) {
 	hosts, ok := rec.Object("hosts")
 	if !ok {
-		f.warn("HTTP statistics: hosts is not an object")
+		f.warnings.add("HTTP statistics: hosts is not an object")
 		return
 	}
 	f.httpRequests = nil
@@ -314,21 +297,21 @@ func (f *logFacts) httpStats(rec Object) {
 	for _, m := range hosts {
 		host, ok := validHost(m.Key)
 		if !ok {
-			f.warn("HTTP statistics: a host name fails the DNS check; dropped")
+			f.warnings.add("HTTP statistics: a host name fails the DNS check; dropped")
 			continue
 		}
 		data, _ := m.Value.(Object)
 		cv, _ := data.Get("count")
 		n, ok := intIn(cv, 0, MaxCount)
 		if !ok {
-			f.warn("HTTP statistics: a count is not an integer from 0 to 10000000; dropped")
+			f.warnings.add("HTTP statistics: a count is not an integer from 0 to 10000000; dropped")
 			continue
 		}
 		if seen[host] {
 			continue
 		}
 		if len(f.httpRequests) == MaxHosts {
-			f.warn("HTTP statistics: more than 200 hosts; the rest is dropped")
+			f.warnings.add("HTTP statistics: more than 200 hosts; the rest is dropped")
 			break
 		}
 		seen[host] = true
@@ -425,7 +408,7 @@ func (f *logFacts) addDatasource(k dsKey, n int64) {
 		return
 	}
 	if len(f.datasource) == maxDatasourceCounts {
-		f.warn("Datasource cache statistics: more than 1000 entries; the rest is dropped")
+		f.warnings.add("Datasource cache statistics: more than 1000 entries; the rest is dropped")
 		return
 	}
 	k = dsKey{datasource: strings.Clone(k.datasource), registryHost: strings.Clone(k.registryHost), action: k.action}
@@ -449,24 +432,24 @@ var bunyanField = map[string]bool{
 func (f *logFacts) artifactErrorLine(rec Object) {
 	branch, ok := rec.String("branch")
 	if !ok || branch == "" {
-		f.warn("artifactErrors: the line has no branch")
+		f.warnings.add("artifactErrors: the line has no branch")
 		return
 	}
 	// Design choice: PostgreSQL refuses U+0000 in jsonb (ST-14), and the
 	// branch is a key of artifact_errors that is not redacted.
 	if strings.ContainsRune(branch, 0) {
-		f.warn("artifactErrors: the branch holds U+0000 and fails its check; the line is dropped")
+		f.warnings.add("artifactErrors: the branch holds U+0000 and fails its check; the line is dropped")
 		return
 	}
 	items, ok := rec.Get("artifactErrors")
 	list, isList := items.([]any)
 	if !ok || !isList {
-		f.warn("artifactErrors: the field is not a list")
+		f.warnings.add("artifactErrors: the field is not a list")
 		return
 	}
 	_, seen := f.artifactErrors[branch]
 	if !seen && len(f.errorBranches) == maxErrorBranches {
-		f.warn("artifactErrors: more than 1000 branches; the rest is dropped")
+		f.warnings.add("artifactErrors: more than 1000 branches; the rest is dropped")
 		return
 	}
 	// The line replaces the items of an earlier line of the branch, so
@@ -474,7 +457,7 @@ func (f *logFacts) artifactErrorLine(rec Object) {
 	f.errorBytes -= f.branchErrorBytes[branch]
 	used := artifactErrorBytes(branch)
 	if f.errorBytes+used > MaxArtifactErrorBytes {
-		f.warn("artifactErrors: more than 4 MiB of artifact errors; the rest is dropped")
+		f.warnings.add("artifactErrors: more than 4 MiB of artifact errors; the rest is dropped")
 		f.errorBytes += f.branchErrorBytes[branch]
 		return
 	}
@@ -489,7 +472,7 @@ func (f *logFacts) artifactErrorLine(rec Object) {
 		item := artifactError{FileName: redactCut(fileName), Stderr: redactCut(stderr)}
 		n := artifactErrorBytes(item)
 		if f.errorBytes+used+n > MaxArtifactErrorBytes {
-			f.warn("artifactErrors: more than 4 MiB of artifact errors; the rest is dropped")
+			f.warnings.add("artifactErrors: more than 4 MiB of artifact errors; the rest is dropped")
 			break
 		}
 		used += n

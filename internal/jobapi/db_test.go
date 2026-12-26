@@ -378,6 +378,32 @@ func TestPutStats(t *testing.T) {
 	}
 }
 
+// TestLogKeyOfAttempt checks Spec 3.5.3: each attempt has its own log key,
+// and an upload takes the key of the attempt of its token.
+func TestLogKeyOfAttempt(t *testing.T) {
+	e := newEnv(t, Limits{})
+	jobs := []logstoretest.Job{e.ActiveJob(t, "coderpunch/keys")}
+	for _, attempt := range []int{3, 2} {
+		j := jobs[0]
+		j.Attempt, j.LogKey = attempt, strings.Replace(j.LogKey, "_103000_", fmt.Sprintf("_1%d3000_", attempt), 1)
+		e.Exec(t, `INSERT INTO plumbline.job_attempt (job_id, attempt, repo_id, claimed_at, claimed_epoch, pool, queue_name, log_key)
+VALUES ($1, $2, $3, now(), 1, 'default', 'main', $4)`, j.ID, j.Attempt, j.RepoID, j.LogKey)
+		j.Token, _ = e.AddToken(t, j, time.Hour)
+		jobs = append(jobs, j)
+	}
+	for _, j := range jobs {
+		expect(t, e.put(PathLog, j.Token, []byte("{}\n"), nil), 204, "")
+		var key string
+		if err := e.Admin.QueryRow(context.Background(), `SELECT location FROM plumbline.job_artifact
+ WHERE job_id = $1 AND attempt = $2`, j.ID, j.Attempt).Scan(&key); err != nil {
+			t.Fatal(err)
+		}
+		if key != j.LogKey {
+			t.Errorf("the log of attempt %d has the key %s, want %s", j.Attempt, key, j.LogKey)
+		}
+	}
+}
+
 // TestPutLog checks the debug log upload of Spec 7.5: 204 and the log
 // store write of Spec 3.5.4; Plumbline-Truncated is recorded; a body above
 // the limit is not refused but cut; a hash mismatch is stored with the

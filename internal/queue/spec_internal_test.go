@@ -20,4 +20,9 @@ func TestBranchMergeSQLIsTheSpec(t *testing.T) {
 			t.Errorf("%s is not the statement of the spec", name)
 		}
 	}
+	// The spec returns t.*, the code the columns of taskRow.
+	claim, _, _ := strings.Cut(taskClaimSQL, "RETURNING")
+	if !strings.Contains(spec, "\n"+claim+"RETURNING t.*;\n") {
+		t.Error("taskClaimSQL (3.3.10) is not the statement of the spec")
+	}
 }

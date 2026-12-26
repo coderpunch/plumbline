@@ -35,6 +35,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/queue"
 	"github.com/coderpunch/plumbline/internal/retention"
+	"github.com/coderpunch/plumbline/internal/store"
 	"github.com/coderpunch/plumbline/internal/tasks"
 )
 
@@ -62,9 +63,8 @@ const (
 	// Design choice: the spec gives no value; 30 s covers a map with a few
 	// enqueues and task inserts on a slow database.
 	DefaultRowTimeout = 30 * time.Second
-	// maxErrorText bounds webhook_inbox.error for a failed attempt.
-	// Design choice: the spec gives no limit; 1024 characters, as
-	// job_history.error_message (Spec 5.9.5).
+	// maxErrorText bounds webhook_inbox.error for a failed attempt, in
+	// characters (Spec 3.3.11), as job_history.error_message (Spec 5.9.5).
 	maxErrorText = 1024
 	// maxValueText bounds, in bytes, a text of a payload that the worker
 	// stores as the action, keeps for a check or writes into a log line. The
@@ -80,7 +80,7 @@ type Timing struct {
 	CleanupEvery    time.Duration // the inbox delete of Spec 3.6.3 (each hour)
 	SuspectWindow   time.Duration // pull_request rows at most this far from the push (10 min)
 	SuspectRecheck  time.Duration // the second check (60 s)
-	SuspectLookback time.Duration // pushes that a start checks again (5 min)
+	SuspectLookback time.Duration // pushes that a start checks again (5 min), two times
 	RowTimeout      time.Duration // one row transaction (30 s)
 }
 
@@ -188,13 +188,21 @@ func New(o Options) (*Worker, error) {
 
 // Run works until ctx ends: LISTEN plumbline_inbox wakes it, a poll each 5 s
 // is the fallback (I-06), and each hour it deletes the old inbox rows
-// (Spec 3.6.3). At its start it checks again the suspect pushes of the last
-// 5 minutes (Spec 4.5.2). It returns nil when ctx ends, after its timers
-// stopped.
+// (Spec 3.6.3). At its start, and one time after it, it checks again the
+// suspect pushes of the last 5 minutes (Spec 4.5.2). It returns nil when ctx
+// ends, after its timers stopped.
 func (w *Worker) Run(ctx context.Context) error {
 	defer w.Wait()
 	go w.listen(ctx)
 	w.recheckRecentPushes(ctx)
+	// In a rolling update, an old replica maps pushes after this start, and its
+	// end drops their checks. The two reads overlap by the longest time of a
+	// map, because the first one does not see a push whose map is open.
+	w.wg.Go(func() {
+		if sleep(ctx, w.t.SuspectLookback-w.t.RowTimeout) {
+			w.recheckRecentPushes(ctx)
+		}
+	})
 	w.cleanup(ctx)
 
 	poll := time.NewTicker(w.t.Poll)
@@ -258,13 +266,19 @@ func (w *Worker) cleanup(ctx context.Context) {
 
 // Drain maps rows until no row is claimable or one row fails. A failed row
 // waits for the next wake or poll, so a persistent error does not use up its
-// attempts at once. It returns the number of rows that it handled.
+// attempts at once. After a parse error, which is final, Drain goes on: the
+// users of GitHub choose the texts of a body, so the rows of all tenants must
+// not wait for it. It returns the number of rows that it handled.
 func (w *Worker) Drain(ctx context.Context) (int, error) {
 	n := 0
 	for ctx.Err() == nil {
 		ok, err := w.ProcessOne(ctx)
 		if ok {
 			n++
+		}
+		if errors.Is(err, errParse) {
+			w.log.Warn("inbox map failed", "error", err.Error())
+			continue
 		}
 		if err != nil || !ok {
 			return n, err
@@ -289,15 +303,16 @@ const (
  WHERE pg_try_advisory_lock(1886153058, hashtext(delivery_id))
  LIMIT 1`
 	// attemptSQL counts an attempt before the map. A row that has all its
-	// attempts but no result stopped the process each time: it gets the
-	// result failed.
+	// attempts but no result gets the result failed: each attempt ended with
+	// the process or with its database connection. The guard keeps a row that
+	// another worker finished after claimSQL read it.
 	attemptSQL = `UPDATE plumbline.webhook_inbox
    SET attempts     = LEAST(attempts + 1, $2),
        error        = CASE WHEN attempts < $2 THEN error ELSE $3 END,
        result       = CASE WHEN attempts < $2 THEN NULL ELSE 'failed' END,
        processed_at = CASE WHEN attempts < $2 THEN NULL ELSE now() END
  WHERE delivery_id = $1 AND processed_at IS NULL
-RETURNING result IS NOT NULL`
+RETURNING attempts, result IS NOT NULL`
 	// openBodySQL locks the row until the commit; bodySQL only reads it.
 	openBodySQL = bodySQL + ` AND processed_at IS NULL FOR UPDATE`
 	bodySQL     = `SELECT body FROM plumbline.webhook_inbox WHERE delivery_id = $1`
@@ -310,28 +325,32 @@ RETURNING result IS NOT NULL`
 	lastValidSQL = `UPDATE plumbline.platform
    SET last_valid_webhook_at = GREATEST(coalesce(last_valid_webhook_at, '-infinity'), $1)
  WHERE id = 1`
-	// failSQL stores the error of an attempt, and the result failed after the
-	// last one. uncountSQL gives an attempt back. The guard keeps a row whose
-	// commit reached the database although the worker saw an error.
+	// failSQL stores the error of the attempt $4, and the result failed after
+	// the last one. uncountSQL gives an attempt back. The first guard keeps a
+	// row whose commit reached the database although the worker saw an error.
+	// The second one keeps a row that another worker maps now: it can take the
+	// row at the end of a connection, before this statement runs.
 	failSQL = `UPDATE plumbline.webhook_inbox
    SET error        = $2,
        result       = CASE WHEN attempts >= $3 THEN 'failed' END,
        processed_at = CASE WHEN attempts >= $3 THEN now() END
- WHERE delivery_id = $1 AND processed_at IS NULL`
+ WHERE delivery_id = $1 AND processed_at IS NULL AND attempts <= $4`
 	uncountSQL = `UPDATE plumbline.webhook_inbox
    SET attempts = attempts - 1
  WHERE delivery_id = $1 AND processed_at IS NULL`
 )
 
-// errStopped is webhook_inbox.error of a row that stopped the process at its
-// last attempt (Spec 3.3.11).
-const errStopped = "the worker stopped in the middle of the last attempt"
+// errStopped is webhook_inbox.error of a row that has no attempt left and no
+// result (Spec 3.3.11). It does not blame the delivery: a database that stops
+// has the same effect as a row that stops the process.
+const errStopped = "the last attempt gave no result: the process or its database connection stopped"
 
 // row is one claimed inbox row.
 type row struct {
 	deliveryID string
 	event      string
 	receivedAt time.Time
+	attempt    int // the number of this attempt
 }
 
 // enqueued is one enqueue of a mapped row, for the counter after the commit.
@@ -352,9 +371,10 @@ type outcome struct {
 
 // ProcessOne claims and maps the oldest open row (Spec 3.3.11). ok is false
 // if no row is claimable. A parse, map or database error rolls back; the
-// worker then stores the error of the attempt and returns it. If ctx ends
-// while the row maps (the worker stops), the row rolls back and stays
-// claimable with its attempts unchanged (Spec 4.5.2).
+// worker then stores the error of the attempt and returns it. A row with a
+// parse error (errParse) is failed at once. If ctx ends while the row maps
+// (the worker stops), the row rolls back and stays claimable with its
+// attempts unchanged (Spec 4.5.2).
 func (w *Worker) ProcessOne(ctx context.Context) (ok bool, err error) {
 	ok, suspect, err := w.processOne(ctx)
 	if suspect != nil {
@@ -388,8 +408,12 @@ func (w *Worker) processOne(parent context.Context) (ok bool, suspect *pushCandi
 			w.settle(ctx, conn, uncountSQL, r.deliveryID)
 			return true, nil, fmt.Errorf("inbox: delivery %s: the worker stops: %w", r.deliveryID, err)
 		}
-		w.settle(ctx, conn, failSQL, r.deliveryID, truncate(err.Error(), maxErrorText), w.t.MaxAttempts)
-		return true, nil, fmt.Errorf("inbox: delivery %s: %w", r.deliveryID, err)
+		attempts := w.t.MaxAttempts
+		if errors.Is(err, errParse) {
+			attempts = 1 // the same body gives the same error
+		}
+		w.settle(ctx, conn, failSQL, r.deliveryID, truncate(err.Error(), maxErrorText), attempts, r.attempt)
+		return true, out.suspect, fmt.Errorf("inbox: delivery %s: %w", r.deliveryID, err)
 	}
 	for _, e := range out.enqueues {
 		if w.o.JobsEnqueued != nil {
@@ -417,27 +441,28 @@ func (w *Worker) claim(ctx context.Context, conn *pgxpool.Conn) (r row, ok bool,
 		if err != nil {
 			return row{}, false, err
 		}
-		failed, err := w.countAttempt(ctx, conn, r)
+		failed, err := w.countAttempt(ctx, conn, &r)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			// Another worker finished the row after claimSQL read it.
 		case err != nil:
 			return row{}, false, err
 		case failed:
-			w.log.Warn("inbox: a delivery stopped the worker at each attempt; it is failed",
-				"delivery_id", r.deliveryID, "event", cut(r.event), "attempts", w.t.MaxAttempts)
+			w.log.Warn("inbox: a delivery has no attempt left; it is failed", "delivery_id", r.deliveryID,
+				"event", cut(r.event), "attempts", w.t.MaxAttempts, "error", errStopped)
 		default:
 			return r, true, nil
 		}
 	}
 }
 
-// countAttempt runs attemptSQL. A stop of the worker does not cut it, so the
-// worker knows if the attempt counts and can give it back.
-func (w *Worker) countAttempt(ctx context.Context, conn *pgxpool.Conn, r row) (failed bool, err error) {
+// countAttempt runs attemptSQL and sets the number of the attempt in r. A stop
+// of the worker does not cut it, so the worker knows if the attempt counts and
+// can give it back.
+func (w *Worker) countAttempt(ctx context.Context, conn *pgxpool.Conn, r *row) (failed bool, err error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queue.WriteTimeout)
 	defer cancel()
-	err = conn.QueryRow(ctx, attemptSQL, r.deliveryID, w.t.MaxAttempts, errStopped).Scan(&failed)
+	err = conn.QueryRow(ctx, attemptSQL, r.deliveryID, w.t.MaxAttempts, errStopped).Scan(&r.attempt, &failed)
 	return failed, err
 }
 
@@ -452,8 +477,8 @@ func release(ctx context.Context, conn *pgxpool.Conn) {
 	conn.Release()
 }
 
-// settle updates a row whose map failed: on conn, which has its lock, or on
-// another connection if the error closed conn.
+// settle stores the end of an attempt that gave no result: on conn, which has
+// the lock of the row, or on another connection if the error closed conn.
 func (w *Worker) settle(ctx context.Context, conn *pgxpool.Conn, sql, deliveryID string, args ...any) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queue.WriteTimeout)
 	defer cancel()
@@ -462,7 +487,8 @@ func (w *Worker) settle(ctx context.Context, conn *pgxpool.Conn, sql, deliveryID
 		exec = w.o.Pool.Exec
 	}
 	if _, err := exec(ctx, sql, append([]any{deliveryID}, args...)...); err != nil {
-		w.log.Warn("inbox: recording a failed attempt failed", "delivery_id", deliveryID, "error", err.Error())
+		w.log.Warn("inbox: the end of an attempt was not stored; the attempt still counts",
+			"delivery_id", deliveryID, "error", err.Error())
 	}
 }
 
@@ -492,16 +518,18 @@ func (w *Worker) readEvent(ctx context.Context, q querier, sql string, r row) (*
 	})
 }
 
-// mapRow maps a claimed row in one transaction.
+// mapRow maps a claimed row in one transaction. An error of the commit comes
+// with the outcome: the row can have its result although the answer of the
+// database is lost, and then no other attempt starts its suspect push check.
 func (w *Worker) mapRow(ctx context.Context, conn *pgxpool.Conn, r row) (outcome, error) {
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return outcome{}, err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer store.Rollback(ctx, tx)
 	out, err := w.mapEvent(ctx, tx, r)
 	if err != nil {
-		return out, err
+		return outcome{}, err
 	}
 	return out, tx.Commit(ctx)
 }

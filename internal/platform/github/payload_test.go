@@ -71,8 +71,8 @@ func TestHostilePayload(t *testing.T) {
 		{"one branch", EventStatus, long(`{"branches":[{"name":"`, `a`, `"}]}`), "list of the branches"},
 		{"action", EventIssues, long(`{"action":"`, `a`, `"}`), "more than 2097152 bytes"},
 		{"number", EventIssues, long(`{"action":1`, `1`, `}`), "more than 2097152 bytes"},
-		{"title", EventPullRequest, long(`{"changes":{"title":"`, `a`, `"}}`), "more than 2097152 bytes"},
-		{"many small members", EventIssues, fill(`{`, `"sender":{"login":"a"}`, `}`), "more than 2097152 bytes"},
+		{"title", EventPullRequest, long(`{"pull_request":{"title":"`, `a`, `"}}`), "more than 2097152 bytes"},
+		{"many texts below the limit", EventIssues, []byte(`{"action":"` + strings.Repeat("a", 1<<20) + `","issue":{"body":"` + strings.Repeat("a", 1<<20) + `"}}`), "more than 2097152 bytes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, err, kept, total := parseCost(tc.event, tc.body)
@@ -93,6 +93,61 @@ func TestHostilePayload(t *testing.T) {
 				t.Errorf("the map gives %+v, want a run", got)
 			}
 		})
+	}
+}
+
+// TestUnneededMember: a long text that the event does not need costs nothing
+// and changes nothing, in each object of a payload (Spec 4.5.3 "Limits of a
+// payload"). The users of GitHub choose many of them. The message of a commit
+// has no limit in git, and a check suite has it.
+func TestUnneededMember(t *testing.T) {
+	const user = `{"login":"acme-user","id":9}`
+	const common = `{"action":"a","sender":` + user + `,"installation":{"id":101,"account":` + user + `},"repository":{"id":5001,` +
+		`"full_name":"acme/app","default_branch":"main","owner":` + user + `},`
+	unneeded := `{"message":"` + strings.Repeat("m", maxMemberBytes) + `","nested":{"body":["b"]},`
+	for event, rest := range map[string]string{
+		EventCheckSuite:       `"check_suite":{"head_branch":"b","conclusion":"success","head_commit":{"author":` + user + `}}}`,
+		EventPush:             `"ref":"r","after":"c","deleted":true,"commits":[{"added":["f"]},{"removed":[]}]}`,
+		EventIssues:           `"issue":{"number":3,"user":` + user + `,"body":"b"},"changes":{"body":{"from":"a"}}}`,
+		EventRepository:       `"changes":{"default_branch":{"from":"master"}}}`,
+		EventStatus:           `"state":"success","branches":[{"name":"b","commit":{"sha":"c"}},{"name":"d"}]}`,
+		EventSecurityAdvisory: `"security_advisory":{"severity":"high"}}`,
+		EventPullRequest: `"pull_request":{"number":7,"user":` + user + `,"head":{"ref":"renovate/x","repo":{"id":1}},"state":"closed","merged":true,` +
+			`"merge_commit_sha":"c","body":"new","title":"t","html_url":"u","created_at":"2026-11-28T10:21:44Z","updated_at":"2026-11-28T10:21:44Z",` +
+			`"merged_at":"2026-11-28T10:21:44Z"},"changes":{"body":{"from":"old"},"title":{"from":"t"}},"label":{"name":"l"}}`,
+	} {
+		want, err := Mapper{}.Parse(platform.Delivery{ID: "d", Event: event}, []byte(common+rest))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := common + strings.ReplaceAll(rest, "{", unneeded)
+		if event == EventRepository { // the common objects, for one event
+			body = strings.ReplaceAll(common+rest, "{", unneeded)
+		}
+		got, err, _, total := parseCost(event, []byte(body))
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: error %v, event %+v\nwant %+v", event, err, got, want)
+		}
+		if total > 1 {
+			t.Errorf("%s: %.1f MiB allocated, want at most 1", event, total)
+		}
+	}
+}
+
+// TestRepeatedMember: a payload that has a member many times costs little more
+// than its body, and the last value counts (Spec 4.5.3 "Limits of a payload").
+func TestRepeatedMember(t *testing.T) {
+	for name, body := range map[string][]byte{
+		"an object":            fill(`{`, `"sender":{"login":"a"}`, `,"sender":{"login":"z"}}`),
+		"a value in an object": fill(`{"sender":{`, `"login":"a"`, `,"login":"z"}}`),
+	} {
+		e, err, _, total := parseCost(EventIssues, body)
+		if err != nil || e.Sender.Login != "z" {
+			t.Errorf("%s: error %v, sender %.100q, want z", name, err, e.Sender.Login)
+		}
+		if total > 1 {
+			t.Errorf("%s: %.1f MiB allocated, want at most 1", name, total)
+		}
 	}
 }
 

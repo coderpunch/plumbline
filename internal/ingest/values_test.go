@@ -1,39 +1,59 @@
 package ingest
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/coderpunch/plumbline/internal/ingest/dashboard"
+	"github.com/coderpunch/plumbline/internal/platform"
 )
 
+// decodeObject decodes the value s of a report entry, with the memory limit
+// of the entry.
 func decodeObject(t *testing.T, s string) any {
 	t.Helper()
-	v, err := Decode([]byte(s))
+	sc := &jsonScanner{r: bufio.NewReader(strings.NewReader(s))}
+	sc.tree = newTree(sc, entryMemoryLimit(ReportMaxBytes))
+	v, err := sc.tree.value(0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return v
 }
 
-// TestLibYears checks repo_report.libyears of Spec 7.6 "LibYears" (C-8):
-// the CLI value without change, byte for byte (member order and number
-// literals), when it passes its check; else NULL.
+// TestLibYears checks repo_report.libyears of Spec 7.6 "LibYears" (C-8,
+// ADR-040): the known members of the CLI value with their values, when it
+// passes its check; else NULL.
 func TestLibYears(t *testing.T) {
-	valid := `{"libYears":{"managers":{"npm":7.50,"dockerfile":0.25},"total":7.75},"dependencyStatus":{"outdated":3,"total":5}}`
-	v := decodeObject(t, valid)
-	if !checkLibYears(v) {
-		t.Fatal("valid libYearsWithStatus fails")
-	}
-	b, err := Marshal(v)
-	if err != nil || string(b) != valid {
-		t.Errorf("Marshal = %s, %v; want the CLI bytes %s", b, err, valid)
+	for in, want := range map[string]string{
+		`{"libYears":{"managers":{"npm":7.50,"dockerfile":0.25},"total":7.75},"dependencyStatus":{"outdated":3,"total":5}}`: `{"libYears":{"total":7.75,"managers":{"dockerfile":0.25,"npm":7.5}},"dependencyStatus":{"outdated":3,"total":5}}`,
+		// The numbers of JSON.stringify stay as they are.
+		`{"libYears":{"managers":{"npm":0.08767123287671233,"custom.regex":1e-7},"total":123456789.12345679},"dependencyStatus":{"outdated":0,"total":2147483647}}`: `{"libYears":{"total":123456789.12345679,"managers":{"custom.regex":1e-7,"npm":0.08767123287671233}},"dependencyStatus":{"outdated":0,"total":2147483647}}`,
+		// 1 ms is 3e-11 years. A value below 1e-12 is 0.
+		`{"libYears":{"managers":{"a":3.1709791983764586e-11,"b":1e-12,"c":9.9e-13,"d":-0},"total":5e-324},"dependencyStatus":{"outdated":0,"total":0}}`: `{"libYears":{"total":0,"managers":{"a":3.1709791983764586e-11,"b":1e-12,"c":0,"d":0}},"dependencyStatus":{"outdated":0,"total":0}}`,
+		// No managers stay absent, no names stay an empty object.
+		`{"libYears":{"total":1},"dependencyStatus":{"outdated":0,"total":0}}`:               `{"libYears":{"total":1},"dependencyStatus":{"outdated":0,"total":0}}`,
+		`{"libYears":{"total":0,"managers":{}},"dependencyStatus":{"outdated":0,"total":0}}`: `{"libYears":{"total":0,"managers":{}},"dependencyStatus":{"outdated":0,"total":0}}`,
+		// Another member is not stored, at no depth, and a number has at
+		// most the digits of a float64.
+		`{"x":[1e131000],"libYears":{"y":{"z":1},"total":1e-16383,"managers":{"npm":0.` + strings.Repeat("3", 9000) + `}},"dependencyStatus":{"outdated":0,"total":0,"w":"v"}}`: `{"libYears":{"total":0,"managers":{"npm":0.3333333333333333}},"dependencyStatus":{"outdated":0,"total":0}}`,
+	} {
+		ly, ok := checkLibYears(decodeObject(t, in))
+		if !ok {
+			t.Errorf("%.200s fails the check", in)
+			continue
+		}
+		if b, err := json.Marshal(ly); err != nil || string(b) != want {
+			t.Errorf("stored LibYears = %s, %v; want %s", b, err, want)
+		}
 	}
 	// The stored text has no HTML escapes (as JSON.stringify of the CLI):
 	// it stays about the size of the report text (Spec 7.6 step 2).
@@ -42,7 +62,7 @@ func TestLibYears(t *testing.T) {
 		t.Errorf("Marshal = %s, %v", b, err)
 	}
 	// Spec 7.6 "LibYears": the bound itself passes.
-	if !checkLibYears(decodeObject(t, `{"libYears":{"total":1e9,"managers":{"npm":1000000000}},"dependencyStatus":{"outdated":0,"total":0}}`)) {
+	if _, ok := checkLibYears(decodeObject(t, `{"libYears":{"total":1e9,"managers":{"npm":1000000000}},"dependencyStatus":{"outdated":0,"total":0}}`)); !ok {
 		t.Error("a total and a manager value of 1000000000 fail the check")
 	}
 	keys := make([]string, 201)
@@ -51,22 +71,26 @@ func TestLibYears(t *testing.T) {
 	}
 	many := `{"libYears":{"managers":{` + strings.Join(keys, ",") + `},"total":1},"dependencyStatus":{"outdated":0,"total":0}}`
 	for name, s := range map[string]string{
-		"not an object":        `[]`,
-		"no libYears":          `{"dependencyStatus":{"outdated":0,"total":0}}`,
-		"negative total":       `{"libYears":{"total":-1},"dependencyStatus":{"outdated":0,"total":0}}`,
-		"total a string":       `{"libYears":{"total":"1"},"dependencyStatus":{"outdated":0,"total":0}}`,
-		"negative manager":     `{"libYears":{"total":1,"managers":{"npm":-0.5}},"dependencyStatus":{"outdated":0,"total":0}}`,
-		"managers a list":      `{"libYears":{"total":1,"managers":[]},"dependencyStatus":{"outdated":0,"total":0}}`,
-		"long manager key":     `{"libYears":{"total":1,"managers":{"` + strings.Repeat("k", 101) + `":1}},"dependencyStatus":{"outdated":0,"total":0}}`,
-		"201 managers":         many,
-		"no dependencyStatus":  `{"libYears":{"total":1}}`,
-		"outdated above total": `{"libYears":{"total":1},"dependencyStatus":{"outdated":6,"total":5}}`,
-		"fraction":             `{"libYears":{"total":1},"dependencyStatus":{"outdated":0.5,"total":5}}`,
-		"above int32":          `{"libYears":{"total":1},"dependencyStatus":{"outdated":0,"total":2147483648}}`,
-		// Spec 7.6 "LibYears" (ST-14): the checked value is the stored value.
-		// PostgreSQL jsonb keeps the last member of a duplicated key, the
-		// check would read the first one, so a duplicated key fails the
-		// check at every depth.
+		"not an object":    `[]`,
+		"no libYears":      `{"dependencyStatus":{"outdated":0,"total":0}}`,
+		"negative total":   `{"libYears":{"total":-1},"dependencyStatus":{"outdated":0,"total":0}}`,
+		"total a string":   `{"libYears":{"total":"1"},"dependencyStatus":{"outdated":0,"total":0}}`,
+		"negative manager": `{"libYears":{"total":1,"managers":{"npm":-0.5}},"dependencyStatus":{"outdated":0,"total":0}}`,
+		"managers a list":  `{"libYears":{"total":1,"managers":[]},"dependencyStatus":{"outdated":0,"total":0}}`,
+		"long manager key": `{"libYears":{"total":1,"managers":{"` + strings.Repeat("k", 101) + `":1}},"dependencyStatus":{"outdated":0,"total":0}}`,
+		"201 managers":     many,
+		// Spec 7.6 "LibYears" (ADR-040): the characters of a manager name.
+		"empty manager name":     `{"libYears":{"total":1,"managers":{"":1}},"dependencyStatus":{"outdated":0,"total":0}}`,
+		"manager with a space":   `{"libYears":{"total":1,"managers":{"a b":1}},"dependencyStatus":{"outdated":0,"total":0}}`,
+		"manager with a line":    `{"libYears":{"total":1,"managers":{"npm\n":1}},"dependencyStatus":{"outdated":0,"total":0}}`,
+		"manager of other bytes": `{"libYears":{"total":1,"managers":{"€":1}},"dependencyStatus":{"outdated":0,"total":0}}`,
+		"no dependencyStatus":    `{"libYears":{"total":1}}`,
+		"outdated above total":   `{"libYears":{"total":1},"dependencyStatus":{"outdated":6,"total":5}}`,
+		"fraction":               `{"libYears":{"total":1},"dependencyStatus":{"outdated":0.5,"total":5}}`,
+		"above int32":            `{"libYears":{"total":1},"dependencyStatus":{"outdated":0,"total":2147483648}}`,
+		// Spec 7.6 "LibYears" (ST-14): the ingest reads the first member of
+		// a duplicated key and PostgreSQL jsonb keeps the last one, so a
+		// duplicated key fails the check at every depth.
 		"duplicate total":            `{"libYears":{"total":1,"total":-5},"dependencyStatus":{"outdated":0,"total":0}}`,
 		"duplicate total, same":      `{"libYears":{"total":1,"total":1},"dependencyStatus":{"outdated":0,"total":0}}`,
 		"duplicate outdated":         `{"libYears":{"total":1},"dependencyStatus":{"outdated":1,"total":2,"outdated":"x"}}`,
@@ -95,7 +119,7 @@ func TestLibYears(t *testing.T) {
 		"total 1e308":             `{"libYears":{"total":1e308,"managers":{}},"dependencyStatus":{"outdated":0,"total":0}}`,
 		"manager above the bound": `{"libYears":{"total":1,"managers":{"npm":1e10}},"dependencyStatus":{"outdated":0,"total":0}}`,
 	} {
-		if checkLibYears(decodeObject(t, s)) {
+		if _, ok := checkLibYears(decodeObject(t, s)); ok {
 			t.Errorf("%s passes the check", name)
 		}
 	}
@@ -174,14 +198,14 @@ func TestReportItemsBranches(t *testing.T) {
 // above 4096 bytes fails the check.
 func TestReportPackageFiles(t *testing.T) {
 	_, names, ok := packageFiles(decodeObject(t, `{"npm":[{"packageFile":"package.json"},{"packageFile":"a/package.json"}],
-  "dockerfile":[{"packageFile":"Dockerfile"},{"packageFile":"package.json"}]}`), newItemCap())
+  "dockerfile":[{"packageFile":"Dockerfile"},{"packageFile":"package.json"}]}`), newItemCap(), func(string) {})
 	if !ok || strings.Join(names, ",") != "Dockerfile,a/package.json,package.json" {
 		t.Errorf("names %v %v", names, ok)
 	}
-	if _, _, ok := packageFiles(decodeObject(t, `{"npm":[{"packageFile":"`+strings.Repeat("a", 4097)+`"}]}`), newItemCap()); ok {
+	if _, _, ok := packageFiles(decodeObject(t, `{"npm":[{"packageFile":"`+strings.Repeat("a", 4097)+`"}]}`), newItemCap(), func(string) {}); ok {
 		t.Error("a package file of 4097 bytes passes")
 	}
-	if _, _, ok := packageFiles(decodeObject(t, `[]`), newItemCap()); ok {
+	if _, _, ok := packageFiles(decodeObject(t, `[]`), newItemCap(), func(string) {}); ok {
 		t.Error("a list passes")
 	}
 }
@@ -227,13 +251,13 @@ func TestReportItems(t *testing.T) {
 	// npm, 2 package files, 2 deps, 2 updates, docker and 1 package file
 	// are 9 elements.
 	items = &itemCap{left: 9}
-	mf, names, ok := packageFiles(pf, items)
+	mf, names, ok := packageFiles(pf, items, func(string) {})
 	if !ok || items.cut || len(mf) != 2 || len(mf[0].Files[0].Deps) != 2 || len(mf[0].Files[0].Deps[0].Updates) != 2 {
 		t.Errorf("9 elements: %+v %v %v", mf, ok, items.cut)
 	}
 	for left, files := range map[int]int{5: 1, 0: 0} {
 		items = &itemCap{left: left}
-		mf, names, ok = packageFiles(pf, items)
+		mf, names, ok = packageFiles(pf, items, func(string) {})
 		if !ok || !items.cut || strings.Join(names, ",") != "Dockerfile,p,q" {
 			t.Errorf("%d elements: names %v, ok %v, cut %v", left, names, ok, items.cut)
 		}
@@ -245,18 +269,28 @@ func TestReportItems(t *testing.T) {
 			t.Errorf("%d elements: %d package files converted, want %d", left, n, files)
 		}
 	}
-	// 10001 package files fail the check; the names stop there.
+	// The first name above 10000 gives the entry for each path (Spec 7.6
+	// "Ingest steps", ADR-040), also with a name that fails its check. The
+	// list of the names stops there, so 200000 names take no more memory than
+	// 10001 (about 1.3 MiB of allocations).
 	var b strings.Builder
-	b.WriteString(`{"npm":[`)
-	for i := range MaxPackageFiles + 5 {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		fmt.Fprintf(&b, `{"packageFile":"p%d"}`, i)
+	b.WriteString(`{"npm":[{"packageFile":7},{"packageFile":"p"}`)
+	for i := range 200_000 {
+		fmt.Fprintf(&b, `,{"packageFile":"p%d"}`, i)
 	}
 	b.WriteString(`]}`)
-	if _, names, ok := packageFiles(decodeObject(t, b.String()), newItemCap()); ok || len(names) != MaxPackageFiles+1 {
-		t.Errorf("%d names, ok %v", len(names), ok)
+	v, warnings := decodeObject(t, b.String()), 0
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, names, ok = packageFiles(v, nil, func(string) { warnings++ })
+	runtime.ReadMemStats(&after)
+	if !ok || !slices.Equal(names, []string{platform.AnyPath}) || warnings != 1 {
+		t.Errorf("200001 package files: names %.100q, ok %v, %d warnings", names, ok, warnings)
+	}
+	n := after.TotalAlloc - before.TotalAlloc
+	t.Logf("200001 package files: %d KiB of allocations", n>>10)
+	if n > 3<<20 {
+		t.Error("the names above the limit take memory")
 	}
 }
 
@@ -393,7 +427,7 @@ func TestReportItemsRealistic(t *testing.T) {
 		v := decodeObject(t, `{"gomod":[{"packageFile":"go.mod","deps":[`+
 			strings.Repeat(dep+",", MaxReportItems-3)+dep+`]}]}`)
 		items := newItemCap()
-		mf, _, ok := packageFiles(v, items)
+		mf, _, ok := packageFiles(v, items, func(string) {})
 		if !ok || items.cut || items.left != 0 {
 			t.Fatalf("%s: ok %v, cut %v, %d elements left", dep, ok, items.cut, items.left)
 		}
@@ -408,7 +442,7 @@ func TestReportItemsRealistic(t *testing.T) {
 		// (VR-NOBASE-01).
 		v = decodeObject(t, `{"gomod":[{"packageFile":"go.mod","deps":[`+
 			strings.Repeat(dep+",", MaxReportItems)+dep+`]}]}`)
-		mf, names, ok := packageFiles(v, nil)
+		mf, names, ok := packageFiles(v, nil, func(string) {})
 		if !ok || mf != nil || !slices.Equal(names, []string{"go.mod"}) {
 			t.Fatalf("%s: no base branch: ok %v, %d managers converted, names %v", dep, ok, len(mf), names)
 		}
@@ -526,5 +560,27 @@ func TestIndexBaseBranch(t *testing.T) {
 				t.Errorf("indexBaseBranch = %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+// TestJSONBTextSize checks the size of a stored value (Spec 7.6 "Ingest
+// steps", ADR-040) against texts that PostgreSQL 18 gave back;
+// TestJSONBTextSizePostgres compares it with the database.
+func TestJSONBTextSize(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"a":[1,{"b":"c:d,e"}],"d":null}`: `{"a": [1, {"b": "c:d,e"}], "d": null}`,
+		`[]`:                               `[]`,
+		`[-0,-0.0,0e5,-0e-3,1.50e1,1e-5,10e-1,1E+3,-1.5e-3,12.345e4,0.001e5]`:            `[0, 0.0, 0, 0.000, 15.0, 0.00001, 1.0, 1000, -0.0015, 123450, 100]`,
+		`["\"\\\b\f\n\r\t\u0001\u001f","\u2028\u2029\ufffd\u003c\u003e\u0026","<>&'é😀"]`: "[\"\\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u001f\", \"\u2028\u2029\ufffd<>&\", \"<>&'é😀\"]",
+	} {
+		if got := jsonbTextSize([]byte(in)); got != int64(len(want)) {
+			t.Errorf("%s: %d bytes, want %d", in, got, len(want))
+		}
+	}
+	if got := jsonbTextSize([]byte(`[1e131000,1e-16383,-1e131071]`)); got != 131001+16385+131073+6 {
+		t.Errorf("numbers of many digits: %d bytes", got)
+	}
+	if got := jsonbTextSize([]byte(`[1e131072]`)); got != math.MaxInt64 {
+		t.Errorf("a number that numeric cannot hold: %d bytes", got)
 	}
 }

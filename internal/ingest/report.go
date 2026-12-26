@@ -135,49 +135,43 @@ func (w *ReportWriter) Report(ctx context.Context, tx pgx.Tx, in Input) error {
 	if in.Report == nil {
 		return nil
 	}
-	warn := func(msg string) { log.Warn("ingest: " + msg) }
+	var ws warnings
+	defer ws.write(log)
+	warn := ws.add
 	// The list elements that the ingest converts (MaxReportItems):
 	// branches first, for step 5, then packageFiles.
 	items := newItemCap()
 	brs, allBranches := branches(listOf(in.Report, "branches", warn), items, warn)
 
-	// Step 5 (skipped for a dry run, Spec 7.6). It collects the pull
-	// request events of step 9.
-	var prEvents []prEvent
+	// Step 5 (skipped for a dry run, Spec 7.6), with the pull request
+	// events of step 9. No later step reads the pull requests of the
+	// repository cache (up to 14 MiB), so the ingest drops them here.
 	if !in.DryRun {
-		if prEvents, err = w.pullRequests(ctx, tx, in, brs, allBranches, warn); err != nil {
+		if err := w.pullRequests(ctx, tx, in, brs, allBranches, warn); err != nil {
 			return fmt.Errorf("step 5: %w", err)
 		}
+	}
+	if in.Cache != nil {
+		in.Cache.pullRequests = nil
 	}
 	// Step 6.
 	if err := w.repository(ctx, tx, in, m, brs, items, warn); err != nil {
 		return fmt.Errorf("step 6: %w", err)
 	}
-	// Step 7.
-	if err := aggregate.RecomputeOrg(ctx, tx, m.orgID); err != nil {
-		return fmt.Errorf("step 7: %w", err)
-	}
-	// Step 8 (Spec 7.7 "Index writes").
+	// Step 8 (Spec 7.7 "Index writes"), before step 7: the lock of the
+	// organization that step 7 takes stays until the commit, and step 8 of
+	// a large report takes several seconds (Spec 7.6 "Ingest steps").
 	if w.packages != nil {
 		idx := indexInput(in, m, indexBaseBranch(in.Cache, in.Report), brs, warn)
 		if err := w.packages.Index(ctx, tx, idx); err != nil {
 			return fmt.Errorf("step 8: %w", err)
 		}
 	}
-	// Step 9 (Spec 7.9 "Writers of the outbox": pr.created and pr.merged
-	// of the ingest, with the jobId of the job).
-	for _, e := range prEvents {
-		if err := w.events.WriteForRepo(ctx, tx, e.typ, in.RepoID, &in.JobID, e.data); err != nil {
-			return fmt.Errorf("step 9: %w", err)
-		}
+	// Step 7.
+	if err := aggregate.RecomputeOrg(ctx, tx, m.orgID); err != nil {
+		return fmt.Errorf("step 7: %w", err)
 	}
 	return nil
-}
-
-// prEvent is one typed event of step 9 that step 5 collected.
-type prEvent struct {
-	typ  string
-	data any
 }
 
 // indexInput builds the input of the index writer (step 8) from the facts
@@ -213,9 +207,14 @@ func indexInput(in Input, m meta, base string, brs []branch, warn warnf) pkginde
 		idx.Branches[b.name] = st
 	}
 	// The writer maps the decoded report entry, which the ingest holds
-	// under its budget, without a copy of it (Spec 10.2.3, ADR-037).
+	// under its budget, without a copy of it (Spec 10.2.5, ADR-037). Only
+	// the list of the managers is outside the budget.
 	if v, ok := in.Report.Get("packageFiles"); ok && v != nil {
 		if obj, isObj := v.(Object); isObj {
+			if len(obj) > pkgindex.MaxManagers {
+				warn(fmt.Sprintf("packageFiles of the report has more than %d managers; the first ones are indexed", pkgindex.MaxManagers))
+				obj = obj[:pkgindex.MaxManagers]
+			}
 			idx.PackageFiles = make([]pkgindex.ManagerFiles, 0, len(obj))
 			for _, mf := range obj {
 				idx.PackageFiles = append(idx.PackageFiles, pkgindex.ManagerFiles{Manager: mf.Key, Files: mf.Value})
@@ -257,35 +256,47 @@ func (w *ReportWriter) link(fullName string, n int64) string {
 // out branches (allBranches false), the ignored flags stay: the names of
 // the other branches are not known (Spec 7.6 "Ingest steps").
 //
-// It returns the events of step 9 (Spec 7.9): pr.created for the first
-// insert of a row, pr.merged when the state of a row changed to merged,
-// with mergedAt = updated_in_db of the row (Spec 7.9 row layout). Without
-// an event writer it collects none.
+// It writes the events of step 9 (Spec 7.9 "Writers of the outbox") with
+// the jobId of the job: pr.created for the first insert of a row, pr.merged
+// when the state of a row changed to merged, with mergedAt = updated_in_db
+// of the row (Spec 7.9 row layout). Without an event writer it writes none.
+//
+// Design decision, ADR-040: each event goes into the outbox together with
+// its row, in the same transaction. The events of one report have up to 30
+// MiB of values, and the ingest does not keep them until the last step.
 func (w *ReportWriter) pullRequests(ctx context.Context, tx pgx.Tx, in Input, brs []branch, allBranches bool,
-	warn warnf) ([]prEvent, error) {
-	var evs []prEvent
-	add := func(typ string, data any) {
-		if w.events.Enabled() {
-			evs = append(evs, prEvent{typ, data})
+	warn warnf) error {
+	event := func(typ string, data any) error {
+		if err := w.events.WriteForRepo(ctx, tx, typ, in.RepoID, &in.JobID, data); err != nil {
+			return fmt.Errorf("step 9: %w", err)
 		}
+		return nil
 	}
 	for _, p := range cachePullRequests(in.Cache, warn) {
 		link := w.link(in.FullName, p.number)
 		c, err := pullreq.Upsert(ctx, tx, pullreq.Row{RepoID: in.RepoID, Number: p.number, Title: p.title,
 			Branch: p.branch, State: p.state, CreatedAt: p.created, Link: link, UpdatedAt: p.updated})
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if c.Inserted {
-			add(events.TypePRCreated, events.PRCreated{PRNumber: int(p.number), PRTitle: p.title, BranchName: p.branch, Link: link})
+			if err := event(events.TypePRCreated, events.PRCreated{PRNumber: int(p.number), PRTitle: p.title,
+				BranchName: p.branch, Link: link}); err != nil {
+				return err
+			}
 		}
 		if c.MergedNow {
-			add(events.TypePRMerged, events.PRMerged{PRNumber: int(p.number), BranchName: p.branch, Link: link,
-				MergedAt: events.Timestamp(c.UpdatedInDB)})
+			if err := event(events.TypePRMerged, events.PRMerged{PRNumber: int(p.number), BranchName: p.branch, Link: link,
+				MergedAt: events.Timestamp(c.UpdatedInDB)}); err != nil {
+				return err
+			}
 		}
 	}
-	byNumber := slices.Clone(brs)
-	slices.SortStableFunc(byNumber, func(a, b branch) int { return int(a.prNo - b.prNo) })
+	byNumber := make([]*branch, len(brs))
+	for i := range brs {
+		byNumber[i] = &brs[i]
+	}
+	slices.SortStableFunc(byNumber, func(a, b *branch) int { return int(a.prNo - b.prNo) })
 	var existed []string
 	for _, b := range byNumber {
 		if b.result == "already-existed" && b.name != "" {
@@ -298,70 +309,77 @@ func (w *ReportWriter) pullRequests(ctx context.Context, tx pgx.Tx, in Input, br
 			warn("a report branch with a pull request has no valid name or title; no row inserted")
 			continue
 		}
-		link := w.link(in.FullName, b.prNo)
-		inserted, err := pullreq.InsertOpen(ctx, tx, in.RepoID, b.prNo, b.title, b.name, link)
+		link, title := w.link(in.FullName, b.prNo), pullreq.CutTitle(b.title)
+		inserted, err := pullreq.InsertOpen(ctx, tx, in.RepoID, b.prNo, title, b.name, link)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if inserted {
-			add(events.TypePRCreated, events.PRCreated{PRNumber: int(b.prNo), PRTitle: b.title, BranchName: b.name, Link: link})
+			if err := event(events.TypePRCreated, events.PRCreated{PRNumber: int(b.prNo), PRTitle: title,
+				BranchName: b.name, Link: link}); err != nil {
+				return err
+			}
 		}
 	}
 	if !allBranches {
 		warn(fmt.Sprintf("the report has more than %d branches; the other branches are ignored, "+
-			"the ignored flags of the pull requests stay", MaxReportItems))
-		return evs, nil
+			"the ignored flags of the pull requests stay", MaxReportBranches))
+		return nil
 	}
-	return evs, pullreq.SetIgnored(ctx, tx, in.RepoID, existed)
+	return pullreq.SetIgnored(ctx, tx, in.RepoID, existed)
 }
 
-// The stored values of the repository that a failed check keeps (Spec 7.6
-// "Ingest steps").
-const storedSQL = `
-SELECT r.default_branch, r.effective_base_branches, r.effective_branch_prefix, r.config_file_name,
-       r.dashboard_issue, r.package_files, rr.problems, rr.automerge_branches
-  FROM plumbline.repo r
-  LEFT JOIN plumbline.repo_report rr ON rr.repo_id = r.id
- WHERE r.id = $1`
+// prefixSQL reads the stored branch prefix, rule 2 of Spec 7.6 "Branch
+// prefix". Step 6 reads no other stored value.
+const prefixSQL = `SELECT effective_branch_prefix FROM plumbline.repo WHERE id = $1`
 
-// repoSQL writes the repo columns of Spec 7.6 "Repository report". It
-// writes only when a value changes (IS DISTINCT FROM), so a rerun changes
-// no row.
+// repoSQL writes the repo columns of Spec 7.6 "Repository report". A value
+// that keeps the stored one stays in the database: NULL for $2, $3 and $9,
+// and true for $5 and $7. It writes only when a value changes (IS DISTINCT
+// FROM), so a rerun changes no row. The transaction holds the lock of the
+// row, so n is the row that the update changes.
+//
+// Spec 7.6 "Ingest steps". Design decision, ADR-040: the package files of a
+// repository have up to 2 MiB of text and the problems up to 4 MiB. The
+// ingest does not read a stored value only to write it back: each one takes
+// two copies in the driver on the way in and two on the way out.
 const repoSQL = `
-UPDATE plumbline.repo
-   SET default_branch = $2::text, effective_base_branches = $3::text[], effective_branch_prefix = $4::text,
-       config_file_name = $5::text, dashboard_issue = $6::integer, package_files = $7::text[],
-       vulnerable_at = CASE WHEN $8::boolean AND vulnerable_at <= $9::timestamptz THEN NULL ELSE vulnerable_at END,
-       updated_at = now()
- WHERE id = $1
-   AND (default_branch, effective_base_branches, effective_branch_prefix, config_file_name, dashboard_issue,
-        package_files, vulnerable_at)
+UPDATE plumbline.repo r
+   SET default_branch = n.default_branch, effective_base_branches = n.base_branches,
+       effective_branch_prefix = n.branch_prefix, config_file_name = n.config_file, dashboard_issue = n.dashboard_issue,
+       package_files = n.package_files, vulnerable_at = n.vulnerable_at, updated_at = now()
+  FROM (SELECT coalesce($2::text, default_branch) AS default_branch,
+               coalesce($3::text[], effective_base_branches) AS base_branches,
+               $4::text AS branch_prefix,
+               CASE WHEN $5::boolean THEN config_file_name ELSE $6::text END AS config_file,
+               CASE WHEN $7::boolean THEN dashboard_issue ELSE $8::integer END AS dashboard_issue,
+               coalesce($9::text[], package_files) AS package_files,
+               CASE WHEN $10::boolean AND vulnerable_at <= $11::timestamptz THEN NULL ELSE vulnerable_at END AS vulnerable_at
+          FROM plumbline.repo WHERE id = $1) n
+ WHERE r.id = $1
+   AND (r.default_branch, r.effective_base_branches, r.effective_branch_prefix, r.config_file_name, r.dashboard_issue,
+        r.package_files, r.vulnerable_at)
        IS DISTINCT FROM
-       ($2::text, $3::text[], $4::text, $5::text, $6::integer, $7::text[],
-        CASE WHEN $8::boolean AND vulnerable_at <= $9::timestamptz THEN NULL ELSE vulnerable_at END)`
+       (n.default_branch, n.base_branches, n.branch_prefix, n.config_file, n.dashboard_issue, n.package_files,
+        n.vulnerable_at)`
 
 // reportSQL writes the repo_report row of Spec 7.6 "Repository report"; an
-// update writes only when a value changes.
+// update writes only when a value changes. NULL for $5 (problems) and $9
+// (automerge_branches) keeps the stored value, or the default of the column
+// in a new row.
 const reportSQL = `
 INSERT INTO plumbline.repo_report AS rr
        (repo_id, job_id, status, result, problems, dashboard, libyears, pr_summary, automerge_branches)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+VALUES ($1, $2, $3, $4, coalesce($5::jsonb, '[]'), $6, $7, $8, coalesce($9::text[], '{}'))
 ON CONFLICT (repo_id) DO UPDATE
    SET job_id = EXCLUDED.job_id, status = EXCLUDED.status, result = EXCLUDED.result,
-       problems = EXCLUDED.problems, dashboard = EXCLUDED.dashboard, libyears = EXCLUDED.libyears,
-       pr_summary = EXCLUDED.pr_summary, automerge_branches = EXCLUDED.automerge_branches, updated_at = now()
+       problems = coalesce($5::jsonb, rr.problems), dashboard = EXCLUDED.dashboard, libyears = EXCLUDED.libyears,
+       pr_summary = EXCLUDED.pr_summary, automerge_branches = coalesce($9::text[], rr.automerge_branches),
+       updated_at = now()
  WHERE (rr.job_id, rr.status, rr.result, rr.problems, rr.dashboard, rr.libyears, rr.pr_summary, rr.automerge_branches)
        IS DISTINCT FROM
-       (EXCLUDED.job_id, EXCLUDED.status, EXCLUDED.result, EXCLUDED.problems, EXCLUDED.dashboard,
-        EXCLUDED.libyears, EXCLUDED.pr_summary, EXCLUDED.automerge_branches)`
-
-type stored struct {
-	defaultBranch, prefix, configFile *string
-	baseBranches, packageFiles        []string
-	dashboardIssue                    *int64
-	problems                          []byte
-	automerge                         []string
-}
+       (EXCLUDED.job_id, EXCLUDED.status, EXCLUDED.result, coalesce($5::jsonb, rr.problems), EXCLUDED.dashboard,
+        EXCLUDED.libyears, EXCLUDED.pr_summary, coalesce($9::text[], rr.automerge_branches))`
 
 // repository is step 6: the repo columns of the report and the repo_report
 // row (Spec 7.6 "Repository report"), with the value checks of Spec 7.6. A
@@ -372,15 +390,15 @@ type stored struct {
 // (indexBaseBranch, Spec 7.7 "Index writes").
 func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m meta, brs []branch, items *itemCap,
 	warn warnf) error {
-	var s stored
-	if err := tx.QueryRow(ctx, storedSQL, in.RepoID).Scan(&s.defaultBranch, &s.baseBranches, &s.prefix, &s.configFile,
-		&s.dashboardIssue, &s.packageFiles, &s.problems, &s.automerge); err != nil {
+	var storedPrefix *string
+	if err := tx.QueryRow(ctx, prefixSQL, in.RepoID).Scan(&storedPrefix); err != nil {
 		return fmt.Errorf("reading the repository: %w", err)
 	}
 	rep := in.Report
 
-	// repo.default_branch: the report defaultBranch.
-	defaultBranch := s.defaultBranch
+	// repo.default_branch: the report defaultBranch; nil keeps the stored
+	// value.
+	var defaultBranch *string
 	if v, ok := rep.Get("defaultBranch"); ok && v != nil {
 		if b, isStr := v.(string); isStr && pullreq.ValidBranch(b) {
 			defaultBranch = &b
@@ -389,9 +407,11 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 		}
 	}
 
-	// repo.effective_base_branches and the base branch of the report, the
-	// input of the dashboard (step 8 reads indexBaseBranch).
-	baseBranches, base := s.baseBranches, ""
+	// repo.effective_base_branches (nil keeps the stored value) and the base
+	// branch of the report, the input of the dashboard (step 8 reads
+	// indexBaseBranch).
+	var baseBranches []string
+	base := ""
 	if keys, first, ok := scanBranches(in.Cache); ok {
 		valid := len(keys) <= MaxBaseBranches
 		for _, k := range keys {
@@ -412,8 +432,8 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 	case validBranchPrefix(in.LogBranchPrefix):
 		v := in.LogBranchPrefix
 		prefix = &v
-	case s.prefix != nil && validBranchPrefix(*s.prefix):
-		prefix = s.prefix
+	case storedPrefix != nil && validBranchPrefix(*storedPrefix):
+		prefix = storedPrefix
 	case w.jobs != nil:
 		if v, ok := w.jobs.BranchPrefix(m.pool, m.tenant, in.FullName); ok && validBranchPrefix(v) {
 			prefix = &v
@@ -423,6 +443,7 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 	// repo.config_file_name: the report, else the repository cache; neither
 	// gives NULL.
 	var configFile *string
+	keepConfigFile := false
 	cfgSource, ok := rep.Get("configFileName")
 	if !ok && in.Cache != nil {
 		cfgSource, ok = in.Cache.ConfigFileName, in.Cache.HasConfigFileName
@@ -432,33 +453,34 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 			configFile = &v
 		} else {
 			warn("configFileName fails its check; the stored value stays")
-			configFile = s.configFile
+			keepConfigFile = true
 		}
 	}
 
 	// repo.dashboard_issue: null or absent gives NULL.
 	var issue *int64
+	keepIssue := false
 	if v, ok := rep.Get("dependencyDashboardIssue"); ok && v != nil {
 		if n, valid := number(v, 1, pullreq.MaxNumber); valid {
 			issue = &n
 		} else {
 			warn("dependencyDashboardIssue fails its check; the stored value stays")
-			issue = s.dashboardIssue
+			keepIssue = true
 		}
 	}
 
-	// repo.package_files and the deps of the dashboard. Without a base
-	// branch the dashboard has no deps (dashboard.Build), so the ingest
-	// reads only the names, and the deps do not count against the cap of
-	// the list elements (MaxReportItems).
-	pkgNames := s.packageFiles
+	// repo.package_files (nil keeps the stored list) and the deps of the
+	// dashboard. Without a base branch the dashboard has no deps
+	// (dashboard.Build), so the ingest reads only the names, and the deps do
+	// not count against the cap of the list elements (MaxReportItems).
+	var pkgNames []string
 	var managerFiles []dashboard.ManagerFiles
 	if v, ok := rep.Get("packageFiles"); ok {
 		depItems := items
 		if base == "" {
 			depItems = nil
 		}
-		mf, names, valid := packageFiles(v, depItems)
+		mf, names, valid := packageFiles(v, depItems, warn)
 		managerFiles = mf
 		if valid {
 			pkgNames = names
@@ -474,16 +496,13 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 	clearVulnerable := !in.DryRun && m.reason == "remediate" && m.exitCode != nil && *m.exitCode == 0 &&
 		m.cliResult != nil && (*m.cliResult == "done" || *m.cliResult == "automerged")
 
-	if _, err := tx.Exec(ctx, repoSQL, in.RepoID, defaultBranch, baseBranches, prefix, configFile, issue,
-		pkgNames, clearVulnerable, m.claimedAt); err != nil {
+	if _, err := tx.Exec(ctx, repoSQL, in.RepoID, defaultBranch, baseBranches, prefix, keepConfigFile, configFile,
+		keepIssue, issue, pkgNames, clearVulnerable, m.claimedAt); err != nil {
 		return fmt.Errorf("writing the repository: %w", err)
 	}
 
-	// repo_report.problems.
-	problemsJSON := s.problems
-	if problemsJSON == nil {
-		problemsJSON = []byte("[]")
-	}
+	// repo_report.problems; nil keeps the stored value.
+	var problemsJSON []byte
 	var problemList []any
 	if v, ok := rep.Get("problems"); !ok || v == nil {
 		problemsJSON = []byte("[]")
@@ -496,28 +515,29 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 		switch {
 		case err != nil:
 			return err
-		case !fits:
+		case fits && !storable(list):
+			warn("problems fails its check; the stored problems stay")
+		case !fits || jsonbTextSize(b) > MaxStoredJSONBytes:
 			// Design choice: the limit of the JSON text is a check of the
 			// stored value only. The notes of the dashboard read the
 			// problems with the limits of the dashboard (MaxReportItems,
 			// the 4 MiB of MarshalLimit).
 			problemList = list
 			warn("problems is above 4 MiB as JSON and fails its check; the stored problems stay")
-		case !storable(list):
-			warn("problems fails its check; the stored problems stay")
 		default:
 			problemList, problemsJSON = list, b
 		}
 	}
 
 	// repo_report.dashboard: NULL when the conversion ignored list
-	// elements (MaxReportItems), or when the JSON text is above
-	// MaxDashboardBytes (MarshalLimit stops there).
+	// elements (MaxReportItems), or when the JSON text (MarshalLimit stops
+	// there) or the text that PostgreSQL gives back (jsonbTextSize) is above
+	// MaxDashboardBytes.
 	var dashboardJSON []byte
 	probs := problems(problemList, items)
 	if items.cut {
-		warn(fmt.Sprintf("the report has more than %d list elements for the dashboard and the pull requests; "+
-			"the rest is ignored, the dashboard is stored as NULL", MaxReportItems))
+		warn(fmt.Sprintf("the report has more than %d branches or %d list elements for the dashboard and the pull requests; "+
+			"the rest is ignored, the dashboard is stored as NULL", MaxReportBranches, MaxReportItems))
 	} else {
 		d, dw := dashboard.Build(dashboard.Input{Problems: probs, Branches: dashboardBranches(brs),
 			PackageFiles: managerFiles, BaseBranch: base, Limit: MaxDashboardBytes})
@@ -528,8 +548,9 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 		if err != nil {
 			return err
 		}
-		dashboardJSON = b
-		if !fits {
+		if fits && jsonbTextSize(b) <= MaxDashboardBytes {
+			dashboardJSON = b
+		} else {
 			warn("the dashboard is above 4 MiB as JSON; stored as NULL")
 		}
 	}
@@ -543,22 +564,23 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 		dashboardJSON = nil
 	}
 
-	// repo_report.libyears: the CLI value without change, if it passes its
-	// check (with at most MaxStoredJSONBytes as JSON); else NULL.
+	// repo_report.libyears: the known members of the CLI value (libYears),
+	// if it passes its check (with at most MaxStoredJSONBytes as JSON); else
+	// NULL.
 	var libyearsJSON []byte
 	if v, ok := rep.Get("libYearsWithStatus"); ok && v != nil {
 		// The limit of the JSON text comes before the check: it bounds the
 		// memory of the key check (storable).
-		b, fits, err := MarshalLimit(v, MaxStoredJSONBytes)
-		switch {
-		case err != nil:
+		_, fits, err := MarshalLimit(v, MaxStoredJSONBytes)
+		if err != nil {
 			return err
-		case !fits:
+		}
+		if !fits {
 			warn("libYearsWithStatus is above 4 MiB as JSON and fails its check; stored as NULL")
-		case !checkLibYears(v):
+		} else if ly, valid := checkLibYears(v); !valid {
 			warn("libYearsWithStatus fails its check; stored as NULL")
-		default:
-			libyearsJSON = b
+		} else if libyearsJSON, err = json.Marshal(ly); err != nil {
+			return err
 		}
 	}
 
@@ -569,15 +591,12 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 	}
 	sumJSON, _ := json.Marshal(sum)
 
-	// repo_report.automerge_branches.
-	automerge := s.automerge
+	// repo_report.automerge_branches; nil keeps the stored list.
+	var automerge []string
 	if names, ok := automergeBranches(in.Cache); ok {
 		automerge = names
 	} else if in.Cache != nil {
 		warn("the automerge branches of the repository cache fail their check; the stored list stays")
-	}
-	if automerge == nil {
-		automerge = []string{}
 	}
 
 	if _, err := tx.Exec(ctx, reportSQL, in.RepoID, in.JobID, m.cliStatus, m.cliResult, problemsJSON,

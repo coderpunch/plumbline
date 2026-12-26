@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -55,7 +56,7 @@ func TestReportStep8Input(t *testing.T) {
 	if len(in.Branches) == 0 {
 		t.Error("no branches")
 	}
-	// The decoded report entry in the order of the document (Spec 10.2.3:
+	// The decoded report entry in the order of the document (Spec 10.2.5:
 	// no copy of it as JSON text).
 	files := map[string]any{}
 	for _, mf := range in.PackageFiles {
@@ -246,7 +247,7 @@ VALUES ($1, $2, 'hourly', 10, $3, $3, 1, 'success', 'success')`, later, j.RepoID
 // Spec 7.7 "Index writes": "A report without packageFiles (absent, null,
 // or above the limit of the ingest) writes nothing, and the rows stay. A
 // packageFiles value that is not a JSON object also writes nothing, with a
-// warning." Spec 10.2.3 and ADR-037: step 8 maps the decoded report entry
+// warning." Spec 10.2.5 and ADR-037: step 8 maps the decoded report entry
 // without a copy of it as JSON text, so a packageFiles within a report of
 // the limit always reaches step 8, also when its strings grow as JSON
 // (each byte of invalid UTF-8 becomes U+FFFD, 3 bytes).
@@ -297,6 +298,41 @@ func TestReportStep8PackageFiles(t *testing.T) {
 				t.Errorf("no warning %q (%s)", c.warning, e.logs)
 			}
 		})
+	}
+}
+
+// TestIndexInputManagers checks the cap of the managers that step 8 reads
+// (Spec 7.7 "Index writes", ADR-040). Their list is outside the report
+// memory budget: an entry in its limit of 64 MiB can have 1048576 members in
+// packageFiles, which gave a list of 32 MiB.
+func TestIndexInputManagers(t *testing.T) {
+	for _, n := range []int{0, pkgindex.MaxManagers, pkgindex.MaxManagers + 1, 1 << 20} {
+		managers := make(Object, n)
+		for i := range managers {
+			managers[i] = Member{Key: "m"}
+		}
+		if n > 1000 {
+			managers[999].Key, managers[1000].Key = "last", "above"
+		}
+		var ws warnings
+		before := heapAlloc()
+		idx := indexInput(Input{Report: Object{{Key: "packageFiles", Value: managers}}}, meta{}, "main", nil, ws.add)
+		size := heapAlloc() - before
+		t.Logf("%d managers: a list of %d, %d KiB", n, len(idx.PackageFiles), size>>10)
+		if want := min(n, 1000); idx.PackageFiles == nil || len(idx.PackageFiles) != want {
+			t.Errorf("%d managers: a list of %d, want %d", n, len(idx.PackageFiles), want)
+		}
+		if n > 1000 && idx.PackageFiles[999].Manager != "last" {
+			t.Errorf("the last manager is %q", idx.PackageFiles[999].Manager)
+		}
+		if above := n > 1000; len(ws.kinds) != 0 != above {
+			t.Errorf("%d managers: warnings %q", n, ws.kinds)
+		}
+		if size > 128<<10 {
+			t.Errorf("%d managers: the index input has %d KiB outside the budget", n, size>>10)
+		}
+		runtime.KeepAlive(managers)
+		runtime.KeepAlive(idx)
 	}
 }
 

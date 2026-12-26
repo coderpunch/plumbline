@@ -148,7 +148,11 @@ func refView(payload []byte) (cacheView, error) {
 		w.HasScan, w.ScanKeys = true, []string{}
 		for _, m := range scan {
 			if len(w.ScanKeys) <= MaxBaseBranches {
-				w.ScanKeys = append(w.ScanKeys, m.Key)
+				key := m.Key
+				if !pullreq.ValidBranch(key) {
+					key = ""
+				}
+				w.ScanKeys = append(w.ScanKeys, key)
 			}
 			if w.ScanValid == "" && pullreq.ValidBranch(m.Key) {
 				w.ScanValid = m.Key
@@ -217,7 +221,7 @@ func refView(payload []byte) (cacheView, error) {
 			w.PRFailed++
 			continue
 		}
-		p := cachePR{number: n, title: title, branch: br, state: state}
+		p := cachePR{number: n, title: pullreq.CutTitle(title), branch: br, state: state}
 		if s, ok := io.String("createdAt"); ok {
 			p.created, _ = time.Parse(time.RFC3339, s)
 		}
@@ -232,6 +236,16 @@ func refView(payload []byte) (cacheView, error) {
 		w.PRs = w.PRs[over:]
 	}
 	return w, nil
+}
+
+// automergeEntries gives n entries of branches with automerge, each with a
+// comma after it.
+func automergeEntries(n int) string {
+	var b strings.Builder
+	for i := range n {
+		fmt.Fprintf(&b, `{"automerge":true,"branchName":"renovate/%d"},`, i)
+	}
+	return b.String()
 }
 
 // cacheCorpus are payloads for the reference test: duplicated names, values
@@ -262,6 +276,10 @@ var cacheCorpus = []string{
 	  {"automerge":true,"branchName":"renovate/a"},{"automerge":true,"branchName":7,"branchName":"renovate/e"}]}`,
 	`{"branches":[{"automerge":true,"branchName":"bad..name"},{"automerge":true,"branchName":"renovate/x"}]}`,
 	`{"branches":[{"automerge":true}]}`,
+	// The cap of the automerge branches: the list fits, also with a second
+	// entry of a branch; one more branch fails the check.
+	`{"branches":[` + automergeEntries(MaxAutomerge) + `{"automerge":true,"branchName":"renovate/0"}]}`,
+	`{"branches":[` + automergeEntries(MaxAutomerge+1) + `{"automerge":true,"branchName":"renovate/0"}]}`,
 	`{"branches":[],"branches":7}`,
 	`{"configFileName":"renovate.json"}`,
 	`{"configFileName":null}`,
@@ -303,6 +321,8 @@ var cacheCorpus = []string{
 	  "7":{"number":7,"number":8,"title":["x"],"title":"T7","sourceBranch":"renovate/g","state":"merged","updated_at":"2026-02-01T00:00:00Z"},
 	  "9":{"number":2147483648,"title":"T9","sourceBranch":"renovate/i","state":"open"},
 	  "0":{"number":0,"title":"T0","sourceBranch":"renovate/j","state":"open"}}}}}}`,
+	`{"platform":{"github":{"pullRequestsCache":{"items":{"1":{"number":1,"title":"` + strings.Repeat("ü", pullreq.MaxTitleChars) + `","sourceBranch":"b","state":"open"},
+	  "2":{"number":2,"title":"` + strings.Repeat("ü", pullreq.MaxTitleChars+1) + `","sourceBranch":"b","state":"open"}}}}}}`,
 	`{"platform":{"github":7,"github":{"pullRequestsCache":{"items":{"1":{"number":1,"title":"T","sourceBranch":"b","state":"open"}}}}}}`,
 	`{"platform":{"github":{"pullRequestsCache":{"items":[]}}}}`,
 	`{"platform":[],"platform":{"github":{"pullRequestsCache":{"items":{"1":{"number":1,"title":"T","sourceBranch":"b","state":"open"}}}}}}`,
@@ -412,6 +432,60 @@ func TestDecodeEnvelopeErrors(t *testing.T) {
 	}
 }
 
+// TestCacheEnvelopeLimit checks that a stored copy with an envelope of more
+// than 256 MiB is refused without a buffer of this size (Spec 7.6 step 2:
+// the decode first counts the bytes of the envelope). The copy has 8 KiB:
+// a zstd frame (RFC 8878) of 2048 blocks of 128 KiB of one byte, and a last
+// block of 1 byte.
+func TestCacheEnvelopeLimit(t *testing.T) {
+	const block, blocks = 128 << 10, 256 << 20 / (128 << 10)
+	stored := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, 10 << 3} // no content size, a window of 1 MiB
+	for i := range blocks + 1 {
+		h := block<<3 | 1<<1 // the size, a block of the type RLE
+		if i == blocks {
+			h = 1<<3 | 1<<1 | 1 // the last block
+		}
+		stored = append(stored, byte(h), byte(h>>8), byte(h>>16), ' ')
+	}
+	var err error
+	alloc := measure(func() { _, err = DecodeCache(stored, fixtureRepo) })
+	if err == nil || !strings.Contains(err.Error(), "the envelope is above the limit") {
+		t.Errorf("error %v", err)
+	}
+	if alloc > 16<<20 {
+		t.Errorf("the decode allocates %d MiB for a copy of %d bytes", alloc>>20, len(stored))
+	}
+}
+
+// TestCacheScanKeyMemory checks that the decode keeps no text of a scan key
+// that fails the branch check (Spec 7.6 step 2, ADR-040): the list then
+// fails its check for each text of the key. Before, 101 keys of 64 KiB took
+// 6 MiB until the end of the ingest.
+func TestCacheScanKeyMemory(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"scan":{`)
+	for i := range 2 * MaxBaseBranches {
+		fmt.Fprintf(&b, `"%d%s":{},`, i, strings.Repeat("k", MaxStringBytes))
+	}
+	b.WriteString(`"main":{}}}`)
+	payload := b.String()
+	var c *Cache
+	kept := retained(func() any {
+		var err error
+		if c, err = decodeCachePayload(strings.NewReader(payload), CachePayloadMaxBytes); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	})
+	runtime.KeepAlive(payload)
+	if !c.HasScan || len(c.ScanKeys) != MaxBaseBranches+1 || slices.ContainsFunc(c.ScanKeys, func(k string) bool { return k != "" }) || c.ScanValid != "main" {
+		t.Errorf("scan %v, %d keys, first valid %q", c.HasScan, len(c.ScanKeys), c.ScanValid)
+	}
+	if kept > 256<<10 {
+		t.Errorf("the decode keeps %d KiB for the keys of scan", kept>>10)
+	}
+}
+
 // TestCachePullRequestLimit is the count limit of the bot pull requests of
 // the repository cache (design choice M3 R3, Spec 7.6 "Pull requests"):
 // above MaxCachePullRequests, the items with the highest numbers stay, one
@@ -419,7 +493,7 @@ func TestDecodeEnvelopeErrors(t *testing.T) {
 func TestCachePullRequestLimit(t *testing.T) {
 	var b strings.Builder
 	b.WriteString(`{"platform":{"github":{"pullRequestsCache":{"items":{`)
-	total := 2*MaxCachePullRequests + 7
+	total := 5*MaxCachePullRequests + 7
 	for i := 1; i <= total; i++ {
 		fmt.Fprintf(&b, `"%d":{"number":%d,"title":"T%d","sourceBranch":"renovate/b%d","state":"open"},`, i, i, i, i)
 	}
@@ -429,6 +503,11 @@ func TestCachePullRequestLimit(t *testing.T) {
 	c, err := decodeCachePayload(strings.NewReader(b.String()), CachePayloadMaxBytes)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The decode compacts the list at two times the limit, also when the
+	// titles and the names are short.
+	if n := cap(c.pullRequests); n > 3*MaxCachePullRequests {
+		t.Errorf("the decode holds a list for %d pull requests", n)
 	}
 	var warnings []string
 	prs := cachePullRequests(c, func(m string) { warnings = append(warnings, m) })
@@ -448,18 +527,18 @@ func TestCachePullRequestLimit(t *testing.T) {
 
 // TestCachePullRequestMemory checks the memory of the bot pull requests of
 // the repository cache (Spec 7.6 step 2): items with the longest valid
-// title (1024 characters of 4 bytes) and branch name. The decode compacts
-// the kept items after cachePRCompactBytes of new titles and branches, so
-// it holds at most MaxCachePullRequests such items and 4 MiB more, and it
-// keeps at most about 42 MiB. Before, it compacted only at 2 times
-// MaxCachePullRequests items, with a peak heap growth of 91 MiB for 19999
-// items.
+// title (1024 characters of 4 bytes) and branch name. The decode keeps the
+// first 256 characters of a title (ADR-040) and compacts the kept items
+// after cachePRCompactBytes of new titles and branches, so it holds at most
+// MaxCachePullRequests such items and 4 MiB more, and it keeps at most about
+// 14 MiB. With the whole titles, it kept 42 MiB.
 func TestCachePullRequestMemory(t *testing.T) {
 	title := strings.Repeat("\U0001F600", 1024)
 	branch := "renovate/" + strings.Repeat("b", 240)
 	if !pullreq.ValidTitle(title) || !pullreq.ValidBranch(branch) {
 		t.Fatal("the title or the branch is not valid")
 	}
+	// Below two times the limit: only the bytes start a compaction.
 	const total = 2*MaxCachePullRequests - 1
 	env := brotliEnvelope(t, fixtureRepo, lit(`{"platform":{"github":{"pullRequestsCache":{"items":{`), func(w func(string)) {
 		for i := 1; i <= total; i++ {
@@ -471,30 +550,34 @@ func TestCachePullRequestMemory(t *testing.T) {
 	}, lit(`}}}}}`))
 	var c *Cache
 	var err error
-	peak, _ := heapUse(func() { c, err = DecodeEnvelope(env, fixtureRepo) })
+	before := heapAlloc()
+	peak := liveHeap(func() { c, err = DecodeEnvelope(env, fixtureRepo) })
 	if err != nil {
 		t.Fatal(err)
 	}
-	kept := retained(func() any {
-		c2, err := DecodeEnvelope(env, fixtureRepo)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return c2
-	})
+	kept := heapAlloc() - before
+	// The list never held all items: a compaction comes after each 3300
+	// new ones (4 MiB of titles of 1 KiB and of branches), so its capacity
+	// is about 13700.
+	if n := cap(c.pullRequests); n >= total {
+		t.Errorf("the decode holds a list for %d items", n)
+	}
 	prs := cachePullRequests(c, func(string) {})
 	if len(prs) != MaxCachePullRequests || prs[0].number != total-MaxCachePullRequests+1 {
 		t.Fatalf("kept %d items from %d", len(prs), prs[0].number)
 	}
-	// The kept items: MaxCachePullRequests titles of 4 KiB and branches of
+	if prs[0].title != strings.Repeat("\U0001F600", 256) {
+		t.Errorf("a kept title has %d bytes", len(prs[0].title))
+	}
+	// The kept items: MaxCachePullRequests titles of 1 KiB and branches of
 	// 256 bytes, and the array of up to 2 times MaxCachePullRequests items,
-	// about 44 MiB.
-	keptBytes := int64(MaxCachePullRequests*(4<<10+256) + 2*MaxCachePullRequests*int(unsafe.Sizeof(cachePR{})))
-	t.Logf("peak heap growth %d MiB, %d MiB kept after the decode, %d MiB for the kept items", peak>>20, kept>>20,
+	// about 14 MiB.
+	keptBytes := int64(MaxCachePullRequests*(1<<10+256) + 2*MaxCachePullRequests*int(unsafe.Sizeof(cachePR{})))
+	t.Logf("live heap growth %d MiB, %d MiB kept after the decode, %d MiB for the kept items", peak>>20, kept>>20,
 		keptBytes>>20)
-	// The peak: the kept items, the new items, the buffers of the Brotli
-	// decoder and the garbage of the test GC (heapUse).
-	if bound := keptBytes + cachePRCompactBytes + 24<<20; peak > bound {
+	// The peak: the kept items, 4 MiB of new items, the Brotli decoder (a
+	// window of 4 MiB in this payload), and the margin of liveHeap.
+	if bound := keptBytes + 4<<20 + 12<<20; peak > bound {
 		t.Errorf("the decode grows the heap by %d MiB, above %d MiB", peak>>20, bound>>20)
 	}
 	if kept > keptBytes+1<<20 {
@@ -624,6 +707,21 @@ func TestCacheEnvelopeMemory(t *testing.T) {
 	}
 	envelope = nil
 	b = bytes.Buffer{}
+	// A key or a value of invalid UTF-8 (ADR-040): encoding/json writes
+	// U+FFFD (3 bytes) for each byte of a key, also for a struct without
+	// fields. Before, a key of 32 MiB took 277 MiB.
+	for name, member := range map[string]string{"key": `"%s":0`, "value": `"x":"%s"`} {
+		ff := strings.Replace(`{"repository":"`+fixtureRepo+`",`+member+`,"payload":"AAAA"}`, "%s", strings.Repeat("\xff", size), 1)
+		data := []byte(ff)
+		live := liveHeap(func() { _, derr = DecodeEnvelope(data, fixtureRepo) })
+		t.Logf("DecodeEnvelope with a %s of invalid UTF-8: live heap growth %d KiB", name, live>>10)
+		if derr == nil || !strings.Contains(derr.Error(), "the payload does not decode") && !strings.Contains(derr.Error(), "not Brotli") {
+			t.Fatalf("error %v", derr)
+		}
+		if live > 1<<20 {
+			t.Errorf("the decode of an envelope with a %s of invalid UTF-8 grows the heap by %d MiB", name, live>>20)
+		}
+	}
 	peak, _ = heapUse(func() { _, derr = DecodeCache(stored, fixtureRepo) })
 	t.Logf("DecodeCache of %d KiB: peak heap growth %d MiB", len(stored)>>10, peak>>20)
 	if derr == nil || !strings.Contains(derr.Error(), "not Brotli") {

@@ -110,8 +110,8 @@ type DeliveryPeeker interface {
 }
 
 // EventMapper runs in plumbline-api. Parse decodes only the fields that Map
-// reads. Map is a pure function: no I/O, no clock (port of the prototype
-// function MapToJobs).
+// reads. Parse and Map are pure functions: no I/O, no clock (port of the
+// prototype function MapToJobs). Thus, an error of Parse is final.
 type EventMapper interface {
 	Parse(d Delivery, body []byte) (Event, error)
 	Map(e Event, view RepoView, bot Bot, cfg MapConfig) []Action

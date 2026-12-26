@@ -50,11 +50,11 @@ func (w *Worker) writePullRequest(ctx context.Context, tx pullreq.Tx, ev platfor
 			"delivery_id", ev.DeliveryID, "repo", repo.fullName)
 		return nil
 	}
-	link := w.o.Links.PullRequestLink(repo.fullName, pr.Number)
+	link, title := w.o.Links.PullRequestLink(repo.fullName, pr.Number), pullreq.CutTitle(pr.Title)
 	c, err := pullreq.Upsert(ctx, tx, pullreq.Row{
 		RepoID:    repo.id,
 		Number:    n,
-		Title:     pr.Title,
+		Title:     title,
 		Branch:    pr.HeadRef,
 		State:     pullreq.WebhookState(pr.State, pr.Merged),
 		CreatedAt: pr.CreatedAt,
@@ -65,7 +65,7 @@ func (w *Worker) writePullRequest(ctx context.Context, tx pullreq.Tx, ev platfor
 	if err != nil {
 		return fmt.Errorf("writing pull request %d of %s: %w", pr.Number, repo.fullName, err)
 	}
-	return w.writePullRequestEvents(ctx, tx, repo.id, c, pr, link)
+	return w.writePullRequestEvents(ctx, tx, repo.id, c, pr, title, link)
 }
 
 // writePullRequestEvents writes pr.created for the first insert of the row
@@ -75,10 +75,10 @@ func (w *Worker) writePullRequest(ctx context.Context, tx pullreq.Tx, ev platfor
 // (Spec 7.9 field rules). mergedAt is merged_at of the payload, else
 // updated_in_db of the row (Design choice: M5 Q-44).
 func (w *Worker) writePullRequestEvents(ctx context.Context, tx pullreq.Tx, repoID int64, c pullreq.Change,
-	pr *platform.PullRequestEvent, link string) error {
+	pr *platform.PullRequestEvent, title, link string) error {
 	if c.Inserted {
 		if err := w.o.Outbox.WriteForRepo(ctx, tx, events.TypePRCreated, repoID, nil, events.PRCreated{
-			PRNumber: pr.Number, PRTitle: pr.Title, BranchName: pr.HeadRef, Link: link,
+			PRNumber: pr.Number, PRTitle: title, BranchName: pr.HeadRef, Link: link,
 		}); err != nil {
 			return err
 		}

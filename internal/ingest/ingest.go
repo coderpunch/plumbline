@@ -67,7 +67,7 @@ type Input struct {
 
 // PackageIndexer writes step 8 of Spec 7.6, the package index (Spec 7.7
 // "Index writes"), in the transaction of step 4. The ReportWriter calls it
-// after step 7, with the gate of steps 5 to 7 passed and the report entry
+// before step 7, with the gate of steps 5 to 7 passed and the report entry
 // of the repository present; the writer checks the switches, the result
 // and the pool itself (package pkgindex).
 type PackageIndexer interface {
@@ -260,7 +260,7 @@ ON CONFLICT (job_id, attempt) DO UPDATE
 // Design choice: the row lock of the repository, FOR NO KEY UPDATE, as the
 // update of step 6 takes it. The lock order of the transaction is the repo
 // row, then the job_result row of the attempt (step 4), then the rows of
-// steps 5 and 6, then the advisory lock of the organization (step 7). The
+// steps 5, 6 and 8, then the advisory lock of the organization (step 7). The
 // repository cache upload of the job API locks the repo row (FOR SHARE,
 // checkTenant) before it sets job_result.repo_cache_stored (Spec 7.5), and
 // the finalize locks the repo row before the aggregate of step 7, so no
@@ -302,9 +302,7 @@ func (g *Ingester) attempt(ctx context.Context, in Input, final bool) error {
 	}
 	in.DebugLog = debugLog
 	in.LogBranchPrefix = facts.branchPrefix
-	for _, w := range facts.warnings {
-		log.Warn("ingest: " + w)
-	}
+	facts.warnings.write(log)
 
 	// Step 1: the repository cache, and the dry-run flag of the claim.
 	if in.Cache, err = g.loadCache(ctx, in, log); err != nil {
@@ -321,7 +319,7 @@ func (g *Ingester) attempt(ctx context.Context, in Input, final bool) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer store.Rollback(ctx, tx)
 	if _, err := tx.Exec(ctx, repoLockSQL, in.RepoID); err != nil {
 		return fmt.Errorf("locking the repository: %w", err)
 	}
@@ -443,9 +441,10 @@ func (g *Ingester) decodeReport(ctx context.Context, in Input, res *reportReserv
 		log.Warn("ingest: the report has no object repositories")
 		return nil, nil
 	}
-	for range d.others {
-		// Step 3: only the entry of the job repository counts.
-		log.Warn("ingest: the report has an entry of another repository; ignored")
+	if d.others > 0 {
+		// Step 3: only the entry of the job repository counts. A hostile
+		// report has millions of others, so they give one line (ADR-040).
+		log.Warn("ingest: the report has entries of other repositories; ignored", "count", d.others)
 	}
 	if d.entry == nil {
 		log.Warn("ingest: the report has no entry of the job repository")

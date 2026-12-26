@@ -258,8 +258,8 @@ func TestPayloadParse(t *testing.T) {
 			t.Errorf("%q: err = %v, want ErrInvalidJSON", body, err)
 		}
 	}
-	// A JSON object with a wrong field type is another parse error: it
-	// rolls back and retries (Spec 4.5.2).
+	// A JSON object with a wrong field type is another parse error: its row
+	// gets the result failed (Spec 4.5.2).
 	if _, err := (Mapper{}).Parse(platform.Delivery{Event: "push"}, []byte(`{"action": 5}`)); err == nil || errors.Is(err, ErrInvalidJSON) {
 		t.Errorf("wrong type: err = %v", err)
 	}

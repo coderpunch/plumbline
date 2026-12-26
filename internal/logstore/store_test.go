@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/coderpunch/plumbline/internal/config"
@@ -69,6 +71,14 @@ func TestCopyLimited(t *testing.T) {
 		if err != nil || dst.String() != c.keep || n != int64(len(c.keep)) || truncated != c.truncated ||
 			sum != sha256.Sum256([]byte(c.keep)) {
 			t.Errorf("%q max %d: %q %d %v %v", c.body, c.max, dst.String(), n, truncated, err)
+		}
+	}
+	// A body that breaks is an error, also exactly at the limit.
+	for _, max := range []int64{4, 5, 10} {
+		var dst bytes.Buffer
+		r := io.MultiReader(strings.NewReader("hello"), iotest.ErrReader(io.ErrUnexpectedEOF))
+		if _, truncated, _, err := copyLimited(&dst, r, max); truncated != (max < 5) || (err == nil) != truncated {
+			t.Errorf("a body that breaks after 5 bytes, max %d: truncated %v, %v", max, truncated, err)
 		}
 	}
 }

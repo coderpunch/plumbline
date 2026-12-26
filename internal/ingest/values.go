@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/ingest/dashboard"
 	"github.com/coderpunch/plumbline/internal/ingest/pullreq"
+	"github.com/coderpunch/plumbline/internal/platform"
 )
 
 // Bounds of the value checks of Spec 7.6 "Ingest steps" (initial).
@@ -21,12 +24,22 @@ const (
 	MaxBaseBranches     = 100
 	MaxPackageFiles     = 10000
 	MaxPackageFileBytes = 4096
+	// MaxPackageFilesText bounds the text of the names of package files in
+	// all, of repo.package_files. Above it or above MaxPackageFiles, the
+	// ingest stores the entry for each path (platform.AnyPath).
+	//
+	// Spec 7.6 "Ingest steps". Design decision, ADR-040: these are 10000
+	// names of 209 bytes; the paths of a genuine monorepo can have more than
+	// 100. With the limits of the number and of one name alone, a report
+	// could store 39 MiB.
+	MaxPackageFilesText = 2 << 20
 	MaxAutomerge        = 1000
 	MaxProblems         = 1000
 	MaxDashboardBytes   = 4 << 20
 	// MaxStoredJSONBytes bounds the JSON text of problems and of
-	// libYearsWithStatus, the values that the ingest stores as they are
-	// (Spec 7.6 "Ingest steps"). A value above it fails its check.
+	// libYearsWithStatus, and the text that PostgreSQL gives back for the
+	// stored problems (jsonbTextSize, Spec 7.6 "Ingest steps"). A value
+	// above it fails its check.
 	//
 	// Design decision, ADR-037: the JSON text is a copy outside the decode
 	// limit of the entry, and it can be 3 times the text of the report
@@ -41,7 +54,14 @@ const (
 	// reports near the float64 limit give a sum that is not finite or that
 	// does not decode, and a hostile job could then hide the values of other
 	// repositories. 1000000000 is far above any real value.
-	MaxLibYears     = 1e9
+	MaxLibYears = 1e9
+	// minLibYears is the smallest value above 0 that the ingest stores for
+	// libYears.total and for a manager; a smaller one is stored as 0.
+	//
+	// Spec 7.6 "LibYears". Design decision, ADR-040: jsonb writes each digit
+	// after the decimal point, so 5e-324 has 326 characters there, and a
+	// number from 1e-12 has at most 30. One millisecond is 3e-11 years.
+	minLibYears     = 1e-12
 	MaxBranchPrefix = 100
 	// MaxCachePullRequests bounds the bot pull requests that the ingest
 	// reads from the repository cache; above it, the ingest uses those with
@@ -77,7 +97,18 @@ const (
 	// ingest does not convert its deps and updates, and they do not count
 	// against the cap (packageFiles with a nil cap).
 	MaxReportItems = 100000
-	MaxInt32       = 2147483647
+	// MaxReportBranches bounds the branches of the report entry that the
+	// ingest reads. They also count against MaxReportItems.
+	//
+	// Spec 7.6 "Ingest steps". Design decision, ADR-040: a branch is the
+	// largest element of the conversion. It has a struct of 168 bytes, two
+	// or three elements of 128 bytes in the dashboard (branches in two
+	// lists), a statement for its pull request and its event, and a name in
+	// the list of the ignored flags. 100000 of them took 130 MiB outside
+	// the report memory budget. A repository has far fewer branches of
+	// Renovate: each one is an open update.
+	MaxReportBranches = 25000
+	MaxInt32          = 2147483647
 )
 
 // itemCap counts the list elements of the report entry that the ingest
@@ -85,7 +116,8 @@ const (
 // a base branch the members of packageFiles, their package files, the deps
 // of each package file and the updates of each dep, and the problems with
 // their warnings and files, in all. Above MaxReportItems, the
-// conversion ignores the elements and sets cut.
+// conversion ignores the elements and sets cut; it also sets cut for the
+// branches above MaxReportBranches.
 type itemCap struct {
 	left int
 	cut  bool
@@ -110,6 +142,32 @@ func (c *itemCap) take() bool {
 
 // warnf collects the warnings of the checks for the log of the ingest.
 type warnf func(msg string)
+
+// warnings are the warnings of an ingest for its log: one line for each
+// kind of warning, with its count (Spec 7.6 "Ingest steps").
+//
+// Design decision, ADR-040: a report and a debug log can give the same
+// warning for each of their items. A text holds no text of the input, so the
+// input does not make new kinds.
+type warnings struct {
+	kinds  []string
+	counts map[string]int
+}
+
+func (w *warnings) add(msg string) {
+	if w.counts == nil {
+		w.counts = map[string]int{}
+	}
+	if w.counts[msg]++; w.counts[msg] == 1 {
+		w.kinds = append(w.kinds, msg)
+	}
+}
+
+func (w *warnings) write(log *slog.Logger) {
+	for _, msg := range w.kinds {
+		log.Warn("ingest: "+msg, "count", w.counts[msg])
+	}
+}
 
 // validPath is the check of a package file and of a configuration file
 // name: 1 to 4096 bytes of UTF-8 without a control character (Spec 7.6: at
@@ -151,60 +209,91 @@ var resultRe = cliResultRe
 // number returns v as an integer from lo to hi.
 func number(v any, lo, hi int64) (int64, bool) { return intIn(v, lo, hi) }
 
-// libYearsValue reports whether v is a finite number from 0 to
-// MaxLibYears.
-func libYearsValue(v any) bool {
+// managerNameRe is the form of a manager name of libYears.managers (Spec
+// 7.6 "LibYears"): 1 to MaxManagerKeyChars characters.
+//
+// Design decision, ADR-040: each manager name of the CLI has only these
+// characters. The names of all repositories come together in org_aggregate,
+// so a name has at most 100 bytes there.
+var managerNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,` + strconv.Itoa(MaxManagerKeyChars) + `}$`)
+
+// libYears is what the ingest stores of a libYearsWithStatus (Spec 7.6
+// "LibYears", ADR-040): the members that a query reads, written again from
+// the values of the check. Managers is absent when the CLI value has none.
+type libYears struct {
+	LibYears struct {
+		Total    float64            `json:"total"`
+		Managers map[string]float64 `json:"managers,omitzero"`
+	} `json:"libYears"`
+	DependencyStatus struct {
+		Outdated int64 `json:"outdated"`
+		Total    int64 `json:"total"`
+	} `json:"dependencyStatus"`
+}
+
+// libYearsValue returns v as a finite number from 0 to MaxLibYears; below
+// minLibYears it is 0.
+func libYearsValue(v any) (float64, bool) {
 	n, ok := v.(json.Number)
 	if !ok {
-		return false
+		return 0, false
 	}
 	f, err := strconv.ParseFloat(n.String(), 64)
-	return err == nil && !math.IsInf(f, 0) && !math.IsNaN(f) && f >= 0 && f <= MaxLibYears
+	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) || f < 0 || f > MaxLibYears {
+		return 0, false
+	}
+	if f < minLibYears {
+		f = 0
+	}
+	return f, true
 }
 
 // checkLibYears is the check of Spec 7.6 "LibYears" (design decision,
 // ADR-037): libYears.total is a finite number from 0 to 1000000000
-// (MaxLibYears); libYears.managers has at most 200 keys of at most 100
-// characters, each with a value from 0 to 1000000000;
-// dependencyStatus.outdated and dependencyStatus.total are integers from 0
-// to 2147483647, and outdated is not above total. The value is
-// stored as it is, so it must also be storable: no duplicated key at any
-// depth, no U+0000, no number that PostgreSQL numeric cannot hold (ST-14;
-// strconv.ParseFloat reads 1e-20000 as 0 without an error). The caller
-// first checks the limit of its JSON text (storable).
-func checkLibYears(v any) bool {
-	root, ok := v.(Object)
-	if !ok || !storable(v) {
-		return false
+// (MaxLibYears); libYears.managers has at most 200 names (managerNameRe),
+// each with a value from 0 to 1000000000; dependencyStatus.outdated and
+// dependencyStatus.total are integers from 0 to 2147483647, and outdated is
+// not above total. The whole value must also be storable: no duplicated key
+// at any depth, no U+0000, no number that PostgreSQL numeric cannot hold
+// (ST-14; strconv.ParseFloat reads 1e-20000 as 0 without an error). The
+// caller first checks the limit of its JSON text (storable).
+func checkLibYears(v any) (out libYears, ok bool) {
+	root, isObj := v.(Object)
+	if !isObj || !storable(v) {
+		return out, false
 	}
-	ly, ok := root.Object("libYears")
-	if !ok {
-		return false
+	ly, isObj := root.Object("libYears")
+	if !isObj {
+		return out, false
 	}
 	total, _ := ly.Get("total")
-	if !libYearsValue(total) {
-		return false
+	if out.LibYears.Total, ok = libYearsValue(total); !ok {
+		return out, false
 	}
 	if mv, present := ly.Get("managers"); present {
-		managers, ok := mv.(Object)
-		if !ok || len(managers) > MaxManagerKeys {
-			return false
+		managers, isObj := mv.(Object)
+		if !isObj || len(managers) > MaxManagerKeys {
+			return out, false
 		}
+		out.LibYears.Managers = make(map[string]float64, len(managers))
 		for _, m := range managers {
-			if utf8.RuneCountInString(m.Key) > MaxManagerKeyChars || !libYearsValue(m.Value) {
-				return false
+			f, ok := libYearsValue(m.Value)
+			if !ok || !managerNameRe.MatchString(m.Key) {
+				return out, false
 			}
+			out.LibYears.Managers[m.Key] = f
 		}
 	}
-	ds, ok := root.Object("dependencyStatus")
-	if !ok {
-		return false
+	ds, isObj := root.Object("dependencyStatus")
+	if !isObj {
+		return out, false
 	}
 	ov, _ := ds.Get("outdated")
 	tv, _ := ds.Get("total")
 	outdated, ok1 := number(ov, 0, MaxInt32)
 	all, ok2 := number(tv, 0, MaxInt32)
-	return ok1 && ok2 && outdated <= all
+	out.DependencyStatus.Outdated, out.DependencyStatus.Total = outdated, all
+	return out, ok1 && ok2 && outdated <= all
 }
 
 // optString returns a present string member as a dashboard.Str; a null
@@ -303,10 +392,12 @@ type branch struct {
 // The fields of step 5 come first: each branch counts one element of
 // items, and only then the upgrades of the branches count. Thus the
 // upgrades, which only the dashboard reads, never take the elements that
-// step 5 needs. all is false when the cap left out branches; step 5 then
-// keeps the stored ignored flags (Spec 7.6 "Ingest steps", design decision,
-// ADR-037).
+// step 5 needs. all is false when the cap (MaxReportBranches) left out
+// branches; step 5 then keeps the stored ignored flags (Spec 7.6 "Ingest
+// steps", design decision, ADR-037).
 func branches(list []any, items *itemCap, warn warnf) (out []branch, all bool) {
+	total := len(list)
+	list = list[:min(total, MaxReportBranches)]
 	// Each slice of the conversion has its final capacity at once (at
 	// most the elements that the cap leaves): append of a large slice
 	// grows it by a quarter, which allocates about 5 times the slice.
@@ -356,10 +447,15 @@ func branches(list []any, items *itemCap, warn warnf) (out []branch, all bool) {
 		}
 		out = append(out, b)
 	}
+	all = taken == total
+	items.cut = items.cut || !all
 	// The upgrades of the branches. out has one branch for each object
 	// of the elements that the cap took, in order.
 	i := 0
 	for _, e := range list[:taken] {
+		if items.cut {
+			break // no dashboard
+		}
 		o, ok := e.(Object)
 		if !ok {
 			continue
@@ -386,29 +482,31 @@ func branches(list []any, items *itemCap, warn warnf) (out []branch, all bool) {
 					UpdateType: optString(uo, "updateType", false)},
 			})
 		}
-		if items.cut {
-			break
-		}
 	}
-	return out, taken == len(list)
+	return out, all
 }
 
 // packageFiles converts the report packageFiles (Record<manager,
 // PackageFile[]>) for the dashboard deps and returns the sorted list of the
 // packageFile values without duplicates (repo.package_files). ok is false
-// when a value fails its check (at most 10000 package files of at most 4096
-// bytes each). The conversion for the dashboard stops at the cap of items;
-// the list of names does not depend on the cap, and it stops after
-// MaxPackageFiles+1 names (the check then fails), so its memory is bounded
-// too. A nil items gives only the names: the report has no base branch, so
-// the dashboard has no deps (dashboard.Build) and the elements do not count
-// against the cap.
-func packageFiles(v any, items *itemCap) (mf []dashboard.ManagerFiles, names []string, ok bool) {
+// when a name fails its check (at most 4096 bytes). The conversion for the
+// dashboard stops at the cap of items; the list of names does not depend on
+// the cap. A nil items gives only the names: the report has no base branch,
+// so the dashboard has no deps (dashboard.Build) and the elements do not
+// count against the cap.
+//
+// Spec 7.6 "Ingest steps". Design decision, ADR-040: the first name above
+// MaxPackageFiles or MaxPackageFilesText makes names the one entry
+// platform.AnyPath, so its memory is bounded too. Each push then starts a
+// run. The older list of the repository would hide the pushes to the new
+// package files.
+func packageFiles(v any, items *itemCap, warn warnf) (mf []dashboard.ManagerFiles, names []string, ok bool) {
 	managers, isObj := v.(Object)
 	if !isObj {
 		return nil, nil, false
 	}
 	seen := map[string]bool{}
+	text, above := 0, false // the bytes of names
 	ok = true
 	if items != nil {
 		mf = make([]dashboard.ManagerFiles, 0, items.room(len(managers)))
@@ -433,9 +531,13 @@ func packageFiles(v any, items *itemCap) (mf []dashboard.ManagerFiles, names []s
 				ok = false
 				continue
 			}
-			if !seen[name] && len(names) <= MaxPackageFiles {
+			if !above && !seen[name] {
 				seen[name] = true
 				names = append(names, name)
+				text += len(name)
+				if len(names) > MaxPackageFiles || text > MaxPackageFilesText {
+					above, seen, names = true, nil, []string{platform.AnyPath}
+				}
 			}
 			if !convertFile {
 				continue
@@ -459,14 +561,15 @@ func packageFiles(v any, items *itemCap) (mf []dashboard.ManagerFiles, names []s
 			mf = append(mf, entry)
 		}
 	}
-	if len(names) > MaxPackageFiles {
-		ok = false
+	if above {
+		warn(fmt.Sprintf("packageFiles has more than %d package files or %d bytes of names; each push starts a run",
+			MaxPackageFiles, MaxPackageFilesText))
 	}
 	slices.Sort(names)
 	if names == nil {
 		names = []string{}
 	}
-	return mf, names, ok
+	return mf, names, ok || above
 }
 
 // dependency maps one report dependency into DashboardDependency
@@ -710,41 +813,71 @@ const (
 
 // numericStorable reports whether PostgreSQL jsonb accepts the JSON number
 // n of Decode (Spec 7.6 "Ingest steps": a value that the ingest stores as
-// it is must be storable). The scale is the count of digits after the
-// decimal point minus the exponent; the digits before the decimal point
-// count from the first digit that is not 0. A zero has no digits before
-// the point.
+// it is must be storable).
 func numericStorable(n json.Number) bool {
-	s := strings.TrimPrefix(n.String(), "-")
-	mant, exp := s, ""
-	if i := strings.IndexAny(s, "eE"); i >= 0 {
-		mant, exp = s[:i], s[i+1:]
+	_, ok := numericText(n)
+	return ok
+}
+
+// numericText reads the JSON number n as PostgreSQL numeric does: size is
+// the number of bytes that jsonb gives back for it, and ok is false when
+// numeric cannot hold it. jsonb writes a number with all its digits: those
+// before the decimal point without leading zeros (1e5 is 100000), at least
+// one, and as many after it as n has after its point, minus the exponent
+// (1.50e1 is 15.0, 1e-5 is 0.00001). A zero has no sign.
+func numericText[T ~string | ~[]byte](n T) (size int64, ok bool) {
+	i := 0
+	neg := len(n) > 0 && n[0] == '-'
+	if neg {
+		i++
 	}
-	var e int64
-	if exp != "" {
-		neg := exp[0] == '-'
-		digits := strings.TrimLeft(strings.TrimLeft(exp, "+-"), "0")
-		if len(digits) > 10 {
-			return false
+	// whole and frac count the digits before and after the point, lead the
+	// zeros before the first other digit.
+	var whole, frac, lead int64
+	point, zero := false, true
+	for ; i < len(n) && n[i] != 'e' && n[i] != 'E'; i++ {
+		if n[i] == '.' {
+			point = true
+			continue
 		}
-		if digits != "" {
-			v, err := strconv.ParseInt(digits, 10, 64)
-			if err != nil || v > pgNumericExponent {
-				return false
+		if zero = zero && n[i] == '0'; zero {
+			lead++
+		}
+		if point {
+			frac++
+		} else {
+			whole++
+		}
+	}
+	var exp int64
+	if i < len(n) {
+		i++
+		sign := n[i]
+		if sign == '-' || sign == '+' {
+			i++
+		}
+		for ; i < len(n); i++ {
+			if exp = exp*10 + int64(n[i]-'0'); exp > pgNumericExponent {
+				return 0, false
 			}
-			e = v
 		}
-		if neg {
-			e = -e
+		if sign == '-' {
+			exp = -exp
 		}
 	}
-	intPart, frac, _ := strings.Cut(mant, ".")
-	if int64(len(frac))-e > pgNumericScale {
-		return false
+	digits, scale := whole-lead+exp, max(frac-exp, 0)
+	if zero {
+		digits = 0
 	}
-	lead := strings.IndexFunc(intPart+frac, func(r rune) bool { return r != '0' })
-	if lead < 0 {
-		return true
+	if digits > pgNumericIntDigits || scale > pgNumericScale {
+		return 0, false
 	}
-	return int64(len(intPart)-lead)+e <= pgNumericIntDigits
+	size = max(digits, 1)
+	if scale > 0 {
+		size += 1 + scale
+	}
+	if neg && !zero {
+		size++
+	}
+	return size, true
 }

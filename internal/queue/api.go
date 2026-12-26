@@ -391,7 +391,8 @@ const (
 // Tasks is the task queue (EE-048).
 type Tasks interface {
 	Add(ctx context.Context, tx pgx.Tx, t NewTask) (id string, added bool, err error)
-	Claim(ctx context.Context, executor, holder string, lease time.Duration) (*Task, error)
+	// Claim takes no task of an action in except (Spec 4.10.3, ADR-040).
+	Claim(ctx context.Context, executor, holder string, lease time.Duration, except ...string) (*Task, error)
 	Renew(ctx context.Context, id, holder string, lease time.Duration) (bool, error)
 	// Fail runs the failure statement below maxAttempts, else Complete with "failed".
 	Fail(ctx context.Context, id, holder, errText string, maxAttempts int) (final bool, err error)

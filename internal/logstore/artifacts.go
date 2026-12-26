@@ -9,6 +9,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/coderpunch/plumbline/internal/store"
 )
 
 // DefaultLogDays is the log TTL of retention.jobLogDays: 30 days (EE-102).
@@ -136,7 +138,7 @@ func (a *Artifacts) Put(ctx context.Context, db DB, req PutRequest) (Stored, err
 	if err != nil {
 		return Stored{}, err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer store.Rollback(ctx, tx)
 	if inTx {
 		if res, err = tp.PutTx(ctx, tx, id, req.Body, req.Max); err != nil {
 			return Stored{}, err
@@ -200,7 +202,7 @@ func (a *Artifacts) begin(ctx context.Context, db DB, req PutRequest, st Store, 
 	if err != nil {
 		return 0, nil, err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer store.Rollback(ctx, tx)
 	var id int64
 	err = tx.QueryRow(ctx, beginArtifactSQL, req.JobID, req.Attempt, req.RepoID, req.Kind,
 		st.Type(), location, encoding, a.logDays).Scan(&id)

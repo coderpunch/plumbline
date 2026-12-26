@@ -64,6 +64,13 @@ func TestValidValues(t *testing.T) {
 			t.Errorf("ValidTitle(%q)", s)
 		}
 	}
+	// The title that Plumbline keeps has at most 256 characters.
+	for in, want := range map[string]string{"": "", "t": "t", strings.Repeat("ä", 256): strings.Repeat("ä", 256),
+		strings.Repeat("ä", 255) + "bc": strings.Repeat("ä", 255) + "b"} {
+		if got := CutTitle(in); got != want {
+			t.Errorf("CutTitle(%q) = %q", in, got)
+		}
+	}
 	for s, want := range map[string]bool{"open": true, "merged": true, "closed": true, "draft": false} {
 		if ValidState(s) != want {
 			t.Errorf("ValidState(%q)", s)

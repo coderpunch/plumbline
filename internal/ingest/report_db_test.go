@@ -772,7 +772,7 @@ func conversionShapes(fullName string) []struct {
 			list("{}", 1<<20) + `]}]}]}` + tail)},
 		{"warnings", true, []byte(head + `"problems":[{"level":40,"msg":"m","warnings":[` + warnings.String() + `]}]` + tail)},
 		{"branches at the cap", false, []byte(head + `"branches":[` +
-			list(`{"branchName":"renovate/a","result":"needs-approval","prBlockedBy":"BranchAutomerge"}`, MaxReportItems) + `]` + tail)},
+			list(`{"branchName":"renovate/a","result":"needs-approval","prBlockedBy":"BranchAutomerge"}`, MaxReportBranches) + `]` + tail)},
 		{"deps at the cap", false, []byte(head + `"packageFiles":{"npm":[{"packageFile":"a","deps":[` +
 			list(`{"depName":"a"}`, MaxReportItems-2) + `]}]}` + tail)},
 		// No defaultBranch and no repository cache: no base branch, so the
@@ -788,9 +788,10 @@ func conversionShapes(fullName string) []struct {
 // take all of the cap leave the fields of step 5 of the later branches, so
 // a later branch with a pull request gets its row and a closed ignored row
 // of a branch with the result already-existed stays ignored. Only branches
-// above the cap are left out; the ingest then keeps the ignored flags with
-// a warning. Before, the upgrades used up the cap, the later branches had
-// no row, and the closed row lost its ignored flag.
+// above their own cap (MaxReportBranches, ADR-040) are left out; the ingest
+// then keeps the ignored flags with a warning. Before, the upgrades used up
+// the cap, the later branches had no row, and the closed row lost its
+// ignored flag.
 func TestReportItemsPullRequests(t *testing.T) {
 	head := func(fullName string) string {
 		return `{"repositories":{"` + fullName + `":{"defaultBranch":"main","branches":[`
@@ -802,12 +803,16 @@ func TestReportItemsPullRequests(t *testing.T) {
 		name     string
 		branches string
 		row8     bool
-		warning  string
+		warning  string // "" for a dashboard that is not NULL
 	}{
 		{"upgrades at the cap", `{"branchName":"renovate/big","upgrades":[` + strings.Repeat(`{},`, MaxReportItems) + `{}]},` + late,
 			true, "list elements for the dashboard"},
-		{"branches above the cap", strings.Repeat(`{},`, MaxReportItems) + `{"branchName":"renovate/other","result":"done"}`,
-			false, "the ignored flags of the pull requests stay"},
+		{"branches at the cap", strings.Repeat(`{},`, MaxReportBranches-2) + late, true, ""},
+		{"branches above the cap", strings.Repeat(`{},`, MaxReportBranches) + `{"branchName":"renovate/other","result":"done"}`,
+			false, "the report has more than 25000 branches; the other branches are ignored, the ignored flags of the pull requests stay"},
+		// The last branch at the cap has the pull request, the branch above
+		// it the result already-existed.
+		{"one branch above the cap", strings.Repeat(`{},`, MaxReportBranches-1) + late, true, "list elements for the dashboard"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newReportEnv(t, reportConfig())
@@ -825,11 +830,11 @@ VALUES ($1, 7, 'Closed', 'renovate/closed', 'closed', 'x', '2026-11-24T09:00:00Z
 			if r, ok := prs[8]; ok != c.row8 || ok && (r.state != "open" || r.title != "Late" || r.branch != "renovate/late") {
 				t.Errorf("pull request 8 %+v (%v)", r, ok)
 			}
-			if !strings.Contains(e.logs.String(), c.warning) {
+			if !strings.Contains(e.logs.String(), c.warning) || c.warning == "" && e.logs.String() != "" {
 				t.Errorf("no warning %q: %s", c.warning, e.logs)
 			}
-			if !e.truth(t, `SELECT dashboard IS NULL FROM plumbline.repo_report WHERE repo_id = $1`, j.RepoID) {
-				t.Error("the dashboard of a report above the cap is not NULL")
+			if null := e.truth(t, `SELECT dashboard IS NULL FROM plumbline.repo_report WHERE repo_id = $1`, j.RepoID); null != (c.warning != "") {
+				t.Errorf("dashboard NULL %v", null)
 			}
 		})
 	}
@@ -1269,6 +1274,9 @@ func TestReportHostileValues(t *testing.T) {
 			check:  keptProblems},
 		{name: "problem number with 20000 decimals",
 			report: `"problems":[{"level":40,"msg":"m","x":0.` + strings.Repeat("0", 19999) + `1}]`,
+			check:  keptProblems},
+		{name: "more than 1000 problems",
+			report: `"problems":[` + strings.Repeat(`{"level":40,"msg":"m"},`, 1000) + `{"level":40,"msg":"m"}]`,
 			check:  keptProblems},
 		{name: "NUL in a problem msg",
 			report: `"libYearsWithStatus":` + okLY + `,"problems":[{"level":40,"msg":"a\u0000b"}]`,

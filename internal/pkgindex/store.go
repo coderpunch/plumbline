@@ -166,7 +166,9 @@ SELECT DISTINCT u.datasource
 //     without the index rows named go of the datasources go and
 //     golang-version;
 //   - pypi: the PEP 503 form of the index name (each run of "-", "_" and
-//     "." is one "-") equals the name of the key;
+//     "." is one "-") equals the name of the key. The form of all names comes
+//     first (MATERIALIZED): in a table without statistics, PostgreSQL
+//     otherwise computes it for each pair of a key and a usage;
 //   - go and golang-version: an index row named go matches the key name
 //     stdlib only with dep_type toolchain (renovate vulnerabilities.ts
 //     L207-L213).
@@ -174,7 +176,11 @@ SELECT DISTINCT u.datasource
 // The caller gives the names in the form of the matcher (NameKey). Each
 // repository counts once for each key.
 const matchByNameSQL = `
-WITH k (ds, name) AS (SELECT * FROM unnest($1::text[], $2::text[]))
+WITH k (ds, name) AS (SELECT * FROM unnest($1::text[], $2::text[])),
+     p (repo_id, name) AS MATERIALIZED (
+       SELECT DISTINCT u.repo_id, regexp_replace(u.package_name_lower, '[-_.]+', '-', 'g')
+         FROM plumbline.package_usage u
+        WHERE u.datasource = 'pypi' AND EXISTS (SELECT FROM k WHERE k.ds = 'pypi'))
 SELECT DISTINCT r.id, o.id, o.name, m.ds, m.name
   FROM (SELECT u.repo_id, k.ds, k.name
           FROM k
@@ -182,10 +188,9 @@ SELECT DISTINCT r.id, o.id, o.name, m.ds, m.name
          WHERE k.ds <> 'pypi'
            AND NOT (k.ds IN ('go', 'golang-version') AND u.package_name_lower = 'go')
         UNION ALL
-        SELECT u.repo_id, k.ds, k.name
+        SELECT p.repo_id, k.ds, k.name
           FROM k
-          JOIN plumbline.package_usage u
-            ON u.datasource = 'pypi' AND regexp_replace(u.package_name_lower, '[-_.]+', '-', 'g') = k.name
+          JOIN p ON p.name = k.name
          WHERE k.ds = 'pypi'
         UNION ALL
         SELECT u.repo_id, k.ds, k.name

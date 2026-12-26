@@ -4,6 +4,8 @@ import (
 	"path"
 	"slices"
 	"strings"
+
+	"github.com/coderpunch/plumbline/internal/platform"
 )
 
 // passingConclusions are the check suite conclusions that pass
@@ -62,7 +64,8 @@ var PackageFilePatterns = []string{
 // fileMatcher is the package-file set of one push, list C of Spec 4.5.3. The
 // exact names are in sets, so the time for one name does not grow with the
 // number of the package files of a repository. A push has up to 100,000
-// names, and a repository has up to 10,000 package files.
+// names, and a repository has up to 10,000 package files. The entry
+// platform.AnyPath of the last report stands for each path (ADR-040).
 //
 // The pattern rule (prototype:internal/hook/hook.go:L140-L150): a pattern
 // with "/" matches the full path with path.Match, where "*" does not cross
@@ -70,6 +73,7 @@ var PackageFilePatterns = []string{
 // pattern never matches (the loader refuses "**" and checks the user patterns
 // at start).
 type fileMatcher struct {
+	any   bool            // each name is in the set
 	paths map[string]bool // full paths
 	bases map[string]bool // base names
 	globs []glob
@@ -89,6 +93,7 @@ func newFileMatcher(paths []string, patterns ...[]string) *fileMatcher {
 	for _, p := range paths {
 		m.paths[p] = true
 	}
+	m.any = m.paths[platform.AnyPath]
 	for _, p := range slices.Concat(patterns...) {
 		full := strings.Contains(p, "/")
 		first := strings.IndexAny(p, `*?[\`)
@@ -110,7 +115,7 @@ func newFileMatcher(paths []string, patterns ...[]string) *fileMatcher {
 
 func (m *fileMatcher) match(file string) bool {
 	base := path.Base(file)
-	if m.paths[file] || m.bases[base] {
+	if m.any || m.paths[file] || m.bases[base] {
 		return true
 	}
 	for _, g := range m.globs {

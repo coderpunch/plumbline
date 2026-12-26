@@ -12,6 +12,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/events"
 	"github.com/coderpunch/plumbline/internal/leader"
+	"github.com/coderpunch/plumbline/internal/store"
 )
 
 // Row is one event_outbox row that names a sink in pending_sinks.
@@ -208,7 +209,7 @@ func (s *PGStore) readTx(ctx context.Context, fn func(pgx.Tx) error) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer store.Rollback(ctx, tx)
 	if err := fn(tx); err != nil {
 		return err
 	}

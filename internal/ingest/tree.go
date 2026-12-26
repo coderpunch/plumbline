@@ -25,7 +25,12 @@ const (
 	ReportMemoryFactor = 4
 	// DecodeMaxMemory is the memory limit of the values of one Decode call
 	// (a debug log line of up to maxLineBytes).
-	DecodeMaxMemory = ReportMemoryFactor * maxLineBytes
+	//
+	// Spec 7.6 step 2 (initial). Design decision, ADR-040: the values of a
+	// log line are outside the report memory budget, together with the text
+	// of the line (16 MiB). A JSON line of the CLI takes at most about 3
+	// times its text, so a genuine line of 10 MiB still decodes.
+	DecodeMaxMemory = 32 << 20
 	// ReportBudgetEntries gives the report memory budget of one process
 	// (Options.ReportMemoryBytes): the memory limit of ReportBudgetEntries
 	// entries (128 MiB for the initial report limit of 16 MiB).
@@ -54,9 +59,8 @@ var errMemoryLimit = errors.New("ingest: the decoded JSON is above its memory li
 // a []any or the box of a string or a json.Number is 16 bytes, a Member 32
 // bytes, the box of an Object or a []any 24 bytes. A string and the text of
 // a number count their bytes too, rounded up to the size class of the Go
-// allocator (allocSize). A slice counts its capacity (grow): its arrays of
-// 4 times a power of 2 elements of 16 or 32 bytes have the size of a size
-// class or of whole pages, so they need no rounding.
+// allocator (allocSize). A slice counts the array of its capacity
+// (arraySize), and while it grows also the old array (grow).
 const (
 	sizeAny    = 16
 	sizeMember = 32
@@ -91,6 +95,20 @@ func allocSize(n int) int64 {
 	}
 	i, _ := slices.BinarySearch(sizeClasses[:], int64(n))
 	return sizeClasses[i]
+}
+
+// arraySize is the memory that the Go allocator takes for an array of n
+// bytes with pointers: above 512 bytes, it puts a header of 8 bytes in
+// front of the array, so 64 elements of 16 bytes (1024 bytes) take the size
+// class of 1152 bytes. An array of whole pages has no header.
+//
+// Spec 7.6 step 2. Design decision, ADR-040: without the header, a count of
+// 64 MiB was up to 76 MiB of memory.
+func arraySize(n int64) int64 {
+	if n > 512 && n <= sizeClasses[len(sizeClasses)-1]-8 {
+		n += 8
+	}
+	return allocSize(int(n))
 }
 
 // The tree interns short keys, strings and numbers: a report repeats the
@@ -153,20 +171,22 @@ func newTree(s *jsonScanner, limit int64) *tree {
 }
 
 // grow makes room for one more element of size bytes in a full slice: it
-// doubles the capacity. It counts the added capacity before it allocates
-// the new array; the old array is garbage. Thus the arrays of the tree use
-// at most the count, and their allocations in all at most about two times
-// the count.
+// doubles the capacity. It counts the new array before it allocates it, and
+// the old array until its elements are in the new one: both live during the
+// copy (ADR-040). Thus the arrays of the tree never use more than the
+// count, and their allocations in all are at most about two times the
+// highest count.
 func grow[T any](t *tree, s []T, size int64) ([]T, error) {
 	if len(s) < cap(s) {
 		return s, nil
 	}
-	n := max(4, len(s))
-	if err := t.charge(int64(n) * size); err != nil {
+	n := max(4, 2*len(s))
+	if err := t.charge(arraySize(int64(n) * size)); err != nil {
 		return s, err
 	}
-	grown := make([]T, len(s), len(s)+n)
+	grown := make([]T, len(s), n)
 	copy(grown, s)
+	t.used -= arraySize(int64(len(s)) * size)
 	return grown, nil
 }
 

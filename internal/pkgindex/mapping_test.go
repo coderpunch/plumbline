@@ -30,7 +30,7 @@ func mapOne(t *testing.T, manager, file string, deps ...string) ([]usageRow, []s
 	rows := mapRows(t, packageFiles(t, raw), map[string]BranchState{
 		"renovate/lodash-4.x":   {PRNumber: ptr[int64](40), Result: "already-existed"},
 		"renovate/major-lodash": {Result: "pr-created"},
-	}, func(msg string) { warns = append(warns, msg) })
+	}, func(where, rule string) { warns = append(warns, where+": "+rule) })
 	return rows, warns
 }
 
@@ -310,7 +310,7 @@ func TestMapEmptyNullable(t *testing.T) {
 // TestReportStep8PackageFilesNotObject.)
 func TestMapShape(t *testing.T) {
 	var warns []string
-	warn := func(m string) { warns = append(warns, m) }
+	warn := func(where, rule string) { warns = append(warns, where+": "+rule) }
 	rows := mapRows(t, packageFiles(t, `{
 		"npm": [{"packageFile": "b/package.json", "deps": [{"depName": "z", "datasource": "npm"}]},
 		        "not-an-object",

@@ -9,8 +9,8 @@ import (
 
 // Marshal encodes a value of Decode as JSON: an Object keeps the order of
 // its members, a json.Number keeps its literal. The ingest stores the
-// report values that pass their checks without change of value (Spec 7.6
-// "LibYears": the repository value is the CLI value without change).
+// report problems that pass their check without change of value (Spec 7.6
+// "Repository report").
 //
 // A string has no HTML escapes (as JSON.stringify of the CLI). The values
 // go into jsonb, which does not keep escapes.
@@ -21,7 +21,7 @@ func Marshal(v any) ([]byte, error) {
 
 // MarshalLimit encodes v as Marshal does, but stops at limit bytes: ok is
 // false, and b is nil, when the JSON text is above limit. The ingest
-// stores problems and libYearsWithStatus with the limit MaxStoredJSONBytes
+// writes problems and libYearsWithStatus with the limit MaxStoredJSONBytes
 // (Spec 7.6 "Ingest steps"), so that their JSON text never takes more
 // memory than the limit, whatever the report holds.
 //
@@ -180,4 +180,61 @@ func encodeValue(b *encBuf, v any) error {
 		return fmt.Errorf("ingest: cannot encode %T", v)
 	}
 	return nil
+}
+
+// jsonbTextSize is the number of bytes of the text that PostgreSQL gives
+// back for the JSON text b after it stored it as jsonb. b comes from
+// MarshalLimit or encoding/json and has no duplicated key. jsonb puts a
+// space after each ":" and ",", writes each number with all its digits
+// (numericText), and escapes only '"', '\\' and the characters below U+0020.
+//
+// Spec 7.6 "Ingest steps". Design decision, ADR-040: the readers of a
+// stored value get this text, so the limit of 4 MiB counts it. A number of
+// 8 bytes (1e131000) has 131001 bytes in it: before, 63 KB of problems gave
+// 917 MB. A number that numeric cannot hold gives math.MaxInt64.
+func jsonbTextSize(b []byte) int64 {
+	var n int64
+	for i := 0; i < len(b); {
+		c := b[i]
+		switch {
+		case c == '"':
+			n++
+			for i++; b[i] != '"'; {
+				switch {
+				case b[i] != '\\':
+					n++
+					i++
+				case b[i+1] != 'u':
+					n += 2
+					i += 2
+				default:
+					// A control character keeps its escape of 6 bytes; the
+					// others (<, >, &, U+2028, U+2029, U+FFFD) lose it.
+					if r := hex4(b[i+2:]); r < 0x20 {
+						n += 6
+					} else {
+						n += int64(utf8.RuneLen(r))
+					}
+					i += 6
+				}
+			}
+			n++
+			i++
+		case c == '-' || c >= '0' && c <= '9':
+			end := skipValue(b, i)
+			size, ok := numericText(b[i:end])
+			if !ok {
+				return math.MaxInt64
+			}
+			n += size
+			i = end
+		case c == ':' || c == ',':
+			n += 2
+			i++
+		default:
+			n++
+			i++
+		}
+	}
+	return n
 }

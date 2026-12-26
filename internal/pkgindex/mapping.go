@@ -25,6 +25,7 @@ const (
 	MaxManagerBytes    = 100     // manager
 	MaxNameBytes       = 300     // packageName and registryUrl: the cursor-safe caps of the triple
 	MaxValueBytes      = 4096    // each other value
+	MaxManagers        = 1000    // managers of packageFiles, whose list is outside the report budget (ADR-040)
 	MaxUsages          = 100000  // usages of one repository
 	MaxTargets         = 1000    // update targets of one usage (ordinal is a smallint)
 	MaxTargetBytes     = 1 << 20 // the values of the update targets of one usage together
@@ -77,10 +78,10 @@ func optLen(s *string) int {
 	return len(*s)
 }
 
-// warnf takes one warning of the write. A warning names the place of the
-// value (manager, package file and dependency by position) and the rule,
-// never a value of the report (it can hold a secret).
-type warnf func(msg string)
+// warnf takes one warning of the write: the place of the value (manager,
+// package file and dependency by position) and the rule, never a value of
+// the report (it can hold a secret). The rule has a small number of texts.
+type warnf func(where, rule string)
 
 // textOK is the check of a stored value (Spec 7.7 "Index writes"): valid
 // UTF-8 without U+0000, at most max bytes, not empty if required, and no
@@ -131,7 +132,7 @@ func nullable(obj Object, key, where string, warn warnf) *string {
 		return nil
 	}
 	if !m.isString || !textOK(m.s, MaxValueBytes, false, false) {
-		warn(where + ": " + key + " fails its check; stored as NULL")
+		warn(where, key+" fails its check; stored as NULL")
 		return nil
 	}
 	s := m.s
@@ -161,7 +162,7 @@ func list(v any) ([]any, bool) {
 // checked report branches by name. emit takes each usage in turn; an error
 // of emit stops the mapping and is returned.
 //
-// Spec 7.6 step 2 and Spec 10.2.3 (ADR-037 "Each part of the memory of the
+// Spec 7.6 step 2 and Spec 10.2.5 (ADR-037 "Each part of the memory of the
 // ingest has a bound"): the mapping reads the report entry that the ingest
 // decoded under its budget and keeps no copy of it. A row holds only
 // strings of that entry, and the writer inserts the rows in batches, so
@@ -169,13 +170,12 @@ func list(v any) ([]any, bool) {
 // the report.
 func mapPackageFiles(files []ManagerFiles, branches map[string]BranchState, warn warnf, emit func(usageRow) error) error {
 	n := 0
-	capped := false
 	for mi, mf := range files {
 		manager := mf.Manager
 		mwhere := fmt.Sprintf("manager #%d", mi+1)
 		pfs, isList := list(mf.Files)
 		if !isList {
-			warn(mwhere + ": the package files are not a list; skipped")
+			warn(mwhere, "the package files are not a list; skipped")
 			continue
 		}
 		managerOK := textOK(manager, MaxManagerBytes, true, false)
@@ -183,13 +183,13 @@ func mapPackageFiles(files []ManagerFiles, branches map[string]BranchState, warn
 			fwhere := fmt.Sprintf("%s file #%d", mwhere, fi+1)
 			pf, isObj := object(pfv)
 			if !isObj {
-				warn(fwhere + ": the package file is not an object; skipped")
+				warn(fwhere, "the package file is not an object; skipped")
 				continue
 			}
 			depsv, _ := pf.Get("deps")
 			deps, isList := list(depsv)
 			if !isList {
-				warn(fwhere + ": deps is not a list; skipped")
+				warn(fwhere, "deps is not a list; skipped")
 				continue
 			}
 			pfile := get(pf, "packageFile")
@@ -197,20 +197,20 @@ func mapPackageFiles(files []ManagerFiles, branches map[string]BranchState, warn
 			for di, depv := range deps {
 				where := fmt.Sprintf("%s dep #%d", fwhere, di+1)
 				if !managerOK {
-					warn(where + ": manager fails its check; dependency skipped")
+					warn(where, "manager fails its check; dependency skipped")
 					continue
 				}
 				if !fileOK {
-					warn(where + ": packageFile fails its check; dependency skipped")
+					warn(where, "packageFile fails its check; dependency skipped")
 					continue
 				}
 				if n == MaxUsages {
-					capped = true
+					warn(where, fmt.Sprintf("more than %d usages; the first ones are indexed", MaxUsages))
 					break
 				}
 				dep, isObj := object(depv)
 				if !isObj {
-					warn(where + ": the dependency is not an object; skipped")
+					warn(where, "the dependency is not an object; skipped")
 					continue
 				}
 				if row, keep := mapDep(dep, manager, pfile.s, branches, where, warn); keep {
@@ -221,9 +221,6 @@ func mapPackageFiles(files []ManagerFiles, branches map[string]BranchState, warn
 				}
 			}
 		}
-	}
-	if capped {
-		warn(fmt.Sprintf("more than %d usages; the first %d are indexed", MaxUsages, MaxUsages))
 	}
 	return nil
 }
@@ -241,7 +238,7 @@ func mapDep(dep Object, manager, packageFile string, branches map[string]BranchS
 	// datasource: required (the index skips a dependency without it).
 	ds := get(dep, "datasource")
 	if !ds.isString || !textOK(ds.s, MaxDatasourceBytes, true, true) {
-		warn(where + ": datasource is absent or fails its check; dependency skipped")
+		warn(where, "datasource is absent or fails its check; dependency skipped")
 		return row, false
 	}
 	row.datasource = ds.s
@@ -253,7 +250,7 @@ func mapDep(dep Object, manager, packageFile string, branches map[string]BranchS
 		name = get(dep, "depName")
 	}
 	if !name.isString || !textOK(name.s, MaxNameBytes, true, true) {
-		warn(where + ": packageName and depName are absent or fail their check; dependency skipped")
+		warn(where, "packageName and depName are absent or fail their check; dependency skipped")
 		return row, false
 	}
 	row.packageName = name.s
@@ -262,7 +259,7 @@ func mapDep(dep Object, manager, packageFile string, branches map[string]BranchS
 		if t.isString && textOK(t.s, MaxValueBytes, false, false) {
 			row.depType = t.s
 		} else {
-			warn(where + ": depType fails its check; stored as an empty string")
+			warn(where, "depType fails its check; stored as an empty string")
 		}
 	}
 	row.currentValue = nullable(dep, "currentValue", where, warn)
@@ -281,14 +278,14 @@ func mapDep(dep Object, manager, packageFile string, branches map[string]BranchS
 		if b, ok := a.v.(bool); ok {
 			row.abandoned = &b
 		} else {
-			warn(where + ": isAbandoned is not a boolean; stored as NULL")
+			warn(where, "isAbandoned is not a boolean; stored as NULL")
 		}
 	}
 
 	updatesv, _ := dep.Get("updates")
 	updates, isList := list(updatesv)
 	if !isList {
-		warn(where + ": updates is not a list; no update is used")
+		warn(where, "updates is not a list; no update is used")
 		updates = nil
 	}
 	var first Object
@@ -297,7 +294,7 @@ func mapDep(dep Object, manager, packageFile string, branches map[string]BranchS
 		uwhere := fmt.Sprintf("%s update #%d", where, ui+1)
 		up, isObj := object(upv)
 		if !isObj {
-			warn(uwhere + ": the update is not an object; skipped")
+			warn(uwhere, "the update is not an object; skipped")
 			continue
 		}
 		if ui == 0 {
@@ -312,7 +309,7 @@ func mapDep(dep Object, manager, packageFile string, branches map[string]BranchS
 				if n.isString && textOK(n.s, MaxValueBytes, true, false) {
 					repl = n.s
 				} else {
-					warn(uwhere + ": newName fails its check; replacement stored without newName")
+					warn(uwhere, "newName fails its check; replacement stored without newName")
 				}
 			}
 			row.replacement = &repl
@@ -322,7 +319,7 @@ func mapDep(dep Object, manager, packageFile string, branches map[string]BranchS
 			continue
 		}
 		if !bn.isString || !pullreq.ValidBranch(bn.s) {
-			warn(uwhere + ": branchName fails the branch check; update target skipped")
+			warn(uwhere, "branchName fails the branch check; update target skipped")
 			continue
 		}
 		if len(row.targets) == MaxTargets || targetsCapped {
@@ -353,8 +350,8 @@ func mapDep(dep Object, manager, packageFile string, branches map[string]BranchS
 		row.targets = append(row.targets, t)
 	}
 	if targetsCapped {
-		warn(fmt.Sprintf("%s: more than %d update targets or %d bytes of their values; the first %d are indexed",
-			where, MaxTargets, MaxTargetBytes, len(row.targets)))
+		warn(where, fmt.Sprintf("more than %d update targets or %d bytes of their values; the first ones are indexed",
+			MaxTargets, MaxTargetBytes))
 	}
 
 	// registryUrl: updates[0].registryUrl, else registryUrls[0].
@@ -364,7 +361,7 @@ func mapDep(dep Object, manager, packageFile string, branches map[string]BranchS
 	// (Spec 7.2, Spec 7.7 "Index writes").
 	if cursor.EncodedLen("searchPackages", cursorFilterHash,
 		[]string{row.datasource, row.packageName, row.registryURL}) > cursor.MaxBytes {
-		warn(where + ": the searchPackages cursor of the dependency is above 1024 bytes; dependency skipped")
+		warn(where, "the searchPackages cursor of the dependency is above 1024 bytes; dependency skipped")
 		return row, false
 	}
 	return row, true
@@ -388,12 +385,12 @@ func registryURL(dep, first Object, where string, warn warnf) string {
 		return UnknownRegistry
 	}
 	if !m.isString || !textOK(m.s, len(m.s), true, true) {
-		warn(where + ": registryUrl fails its check; stored as " + UnknownRegistry)
+		warn(where, "registryUrl fails its check; stored as "+UnknownRegistry)
 		return UnknownRegistry
 	}
 	s := StripCredentials(m.s)
 	if len(s) > MaxNameBytes {
-		warn(where + ": registryUrl is above its cap; stored as " + UnknownRegistry)
+		warn(where, "registryUrl is above its cap; stored as "+UnknownRegistry)
 		return UnknownRegistry
 	}
 	return s

@@ -34,24 +34,19 @@ const (
 )
 
 // fakeMapper parses with the GitHub adapter and returns acts from Map when
-// acts is set; parseErr fails each Parse.
+// acts is set.
 type fakeMapper struct {
-	mu       sync.Mutex
-	acts     []platform.Action
-	parseErr error
-	parsed   int
-	views    []platform.RepoView
-	bots     []platform.Bot
+	mu     sync.Mutex
+	acts   []platform.Action
+	parsed int
+	views  []platform.RepoView
+	bots   []platform.Bot
 }
 
 func (f *fakeMapper) Parse(d platform.Delivery, body []byte) (platform.Event, error) {
 	f.mu.Lock()
 	f.parsed++
-	err := f.parseErr
 	f.mu.Unlock()
-	if err != nil {
-		return platform.Event{}, err
-	}
 	return github.Mapper{}.Parse(d, body)
 }
 
@@ -482,14 +477,13 @@ func TestInvalidJSON(t *testing.T) {
 	}
 }
 
-// TestAttempts: a parse, map or database error rolls back; the worker adds 1
-// to attempts and stores the error; after 3 attempts the row gets result
-// failed (Spec 4.5.2, Spec 3.3.11).
+// TestAttempts: a map or database error rolls back; the worker adds 1 to
+// attempts and stores the error; after 3 attempts the row gets result failed
+// (Spec 4.5.2, Spec 3.3.11).
 func TestAttempts(t *testing.T) {
 	cases := map[string]func(e *tenv){
 		"enqueue error": func(e *tenv) { e.jobs.err = errors.New("enqueue broke") },
 		"task error":    func(e *tenv) { e.tasks.err = errors.New("enqueue broke") },
-		"parse error":   func(e *tenv) { e.mapper.parseErr = errors.New("enqueue broke") },
 	}
 	for name, breakIt := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -522,6 +516,55 @@ func TestAttempts(t *testing.T) {
 				t.Errorf("a failed row set last_valid_webhook_at")
 			}
 		})
+	}
+}
+
+// TestParseErrorIsFinal: the parser gives the same error for a body each time.
+// Thus, the row gets the result failed at its first parse error, and the rows
+// behind it do not wait (Spec 4.5.2, Spec 3.3.11).
+func TestParseErrorIsFinal(t *testing.T) {
+	var log logBuffer
+	e := newTEnv(t, func(o *Options) { o.Log = log.logger() })
+	for i, age := range []time.Duration{time.Hour, time.Hour, 0} {
+		e.deliver(fmt.Sprintf("bad%d", i), "push", []byte(`{"ref": 1}`), age)
+	}
+	e.Exec(`UPDATE plumbline.webhook_inbox SET attempts = 1, error = 'before' WHERE delivery_id = 'bad1'`)
+	e.deliver("good", "push", pushBody(t, repoPID, "main", "abc", human, "renovate.json"), time.Minute)
+	if n, err := e.w.Drain(context.Background()); n != 4 || err != nil {
+		t.Errorf("Drain: %d rows, error %v; want 4 and no error", n, err)
+	}
+	if s := e.state("good"); str(s.result) != "mapped" {
+		t.Errorf("the row behind two of them has the result %s, want mapped", str(s.result))
+	}
+	for i, attempts := range []int{1, 2, 1} {
+		id := fmt.Sprintf("bad%d", i)
+		s := e.state(id)
+		if str(s.result) != "failed" || s.attempts != attempts || !strings.Contains(str(s.errText), "the member ref has a wrong type") {
+			t.Errorf("%s: result %s, attempts %d, error %s; want failed, %d and the wrong member", id, str(s.result), s.attempts, str(s.errText), attempts)
+		}
+		if got := log.lines("delivery " + id); len(got) != 1 || !strings.Contains(got[0], "level=WARN") {
+			t.Errorf("%s: log lines %q, want one warning", id, got)
+		}
+	}
+	if n := e.Int(`SELECT count(*) FROM plumbline.platform WHERE last_valid_webhook_at < now() - interval '30 seconds'`); n != 1 {
+		t.Error("last_valid_webhook_at is not the time of the good row")
+	}
+}
+
+// TestLongCommitMessage: a user chooses the message of the commit in a check
+// suite. A long one changes nothing (Spec 4.5.3 "Limits of a payload").
+func TestLongCommitMessage(t *testing.T) {
+	e := newTEnv(t, nil)
+	e.Exec(`INSERT INTO plumbline.repo_report (repo_id, job_id, automerge_branches) VALUES ($1, gen_random_uuid(), '{auto}')`, e.repoID)
+	message := strings.Repeat("m", 3<<20)
+	for action, want := range map[string]string{"completed": "mapped <NULL>", "requested": "ignored " + github.RuleCheckSuiteOther} {
+		e.deliver(action, "check_suite", payload(t, map[string]any{"action": action,
+			"check_suite": map[string]any{"head_branch": "auto", "conclusion": "success", "head_commit": map[string]any{"message": message}},
+			"repository":  repoJSON(repoPID, "coderpunch/app"), "installation": installationJSON(instKnown, "coderpunch"), "sender": human}), 0)
+		e.process()
+		if s := e.state(action); str(s.result)+" "+str(s.errText) != want || s.attempts != 0 {
+			t.Errorf("%s: result %s, error %s, attempts %d; want %s and 0", action, str(s.result), str(s.errText), s.attempts, want)
+		}
 	}
 }
 
@@ -810,17 +853,21 @@ func TestRun(t *testing.T) {
 		if err != nil {
 			t.Errorf("Run: %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(waitLimit):
 		t.Fatal("Run did not return")
 	}
 }
 
+// waitLimit is the longest time that a test waits for an event. The map of the
+// largest push takes more than 10 s on a slow machine with the race detector.
+const waitLimit = time.Minute
+
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(waitLimit)
 	for !cond() {
 		if time.Now().After(deadline) {
-			t.Fatal("condition not met in 10 s")
+			t.Fatalf("condition not met in %v", waitLimit)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

@@ -16,6 +16,7 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -33,12 +34,23 @@ const cacheEnvelopeMaxBytes = CachePayloadMaxBytes
 
 // cacheSQL reads the copy that this job uploaded, else the newest stored
 // generation (Spec 7.6 "Inputs": the wrapper does not upload an unchanged
-// file, Spec 6.2).
+// file, Spec 6.2). It gives one row for each part of $3 bytes: the position
+// of the part, the size of the copy, and the part.
+//
+// Spec 7.6 step 2. Design decision, ADR-040: the driver reads each row into
+// one buffer, and the connection keeps the buffer of its last row, also
+// when it is idle in the pool. With the copy in one row (up to 32 MiB), the
+// ingest held it two times, and each connection could keep one.
 const cacheSQL = `
-SELECT data FROM plumbline.repo_cache
- WHERE repo_id = $1
- ORDER BY (job_id = $2) DESC, generation DESC
- LIMIT 1`
+SELECT n, octet_length(c.data), substring(c.data FROM n FOR $3)
+  FROM (SELECT data FROM plumbline.repo_cache
+         WHERE repo_id = $1
+         ORDER BY (job_id = $2) DESC, generation DESC
+         LIMIT 1) c,
+       generate_series(1, octet_length(c.data), $3::integer) n`
+
+// cachePartBytes is the size of the parts of cacheSQL.
+const cachePartBytes = 1 << 20
 
 // loadCache runs step 1 of Spec 7.6 for the repository cache: zstd of the
 // stored copy, the CLI envelope (its repository must be the job
@@ -48,12 +60,20 @@ SELECT data FROM plumbline.repo_cache
 // continues without the cache (nil). A database error is returned.
 func (g *Ingester) loadCache(ctx context.Context, in Input, log *slog.Logger) (*Cache, error) {
 	var stored []byte
-	err := g.o.DB.QueryRow(ctx, cacheSQL, in.RepoID, in.JobID).Scan(&stored)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
+	rows, _ := g.o.DB.Query(ctx, cacheSQL, in.RepoID, in.JobID, cachePartBytes)
+	var n, size int
+	var part pgtype.DriverBytes // the buffer of the driver, no copy
+	if _, err := pgx.ForEachRow(rows, []any{&n, &size, &part}, func() error {
+		if stored == nil {
+			stored = make([]byte, size)
+		}
+		copy(stored[n-1:], part)
+		return nil
+	}); err != nil {
 		return nil, fmt.Errorf("reading the repository cache: %w", err)
+	}
+	if stored == nil {
+		return nil, nil
 	}
 	c, err := DecodeCache(stored, in.FullName)
 	if err != nil {
@@ -140,15 +160,19 @@ func DecodeEnvelope(envelope []byte, fullName string) (*Cache, error) {
 // JSON strings in envelope, between the quotes and with their escapes, so
 // no value is copied; nil means no value.
 func envelopeFields(envelope []byte) (repo, payload []byte, err error) {
-	// The syntax and the type of the envelope: encoding/json skips the
-	// members of an empty struct without a copy.
-	var probe struct{}
-	if err := json.Unmarshal(envelope, &probe); err != nil {
-		return nil, nil, err
+	// json.Valid makes no copy. A decode into an empty struct does: it
+	// writes 3 bytes for each byte of a key that is not UTF-8, so a key of
+	// 32 MiB took 277 MiB (Spec 7.6 step 2, ADR-040).
+	if !json.Valid(envelope) {
+		return nil, nil, errSyntax
 	}
 	i := skipSpace(envelope, 0)
-	if envelope[i] != '{' {
+	switch envelope[i] {
+	case '{':
+	case 'n':
 		return nil, nil, nil // null
+	default:
+		return nil, nil, errors.New("it has another type")
 	}
 	i = skipSpace(envelope, i+1)
 	for envelope[i] != '}' {

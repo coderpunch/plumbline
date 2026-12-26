@@ -30,7 +30,7 @@ type holdVerifier struct {
 }
 
 func newHoldVerifier() *holdVerifier {
-	return &holdVerifier{entered: make(chan struct{}, 64), gate: make(chan struct{})}
+	return &holdVerifier{entered: make(chan struct{}, 256), gate: make(chan struct{})}
 }
 
 func (v *holdVerifier) Verify(_ http.Header, body []byte) (platform.Delivery, error) {
@@ -68,8 +68,8 @@ func (c chunked) Read(p []byte) (int, error) { return c.r.Read(p) }
 // bodies) and Spec 4.5.1 step 1. The handler holds at most the body budget
 // of request bodies in memory at the same time, before the signature check.
 // A request that gets no part of the budget within the wait gets 503 with
-// the result unavailable and no inbox row. A body without a
-// Content-Length counts as the cap. The budget is free again after the
+// the result unavailable and no inbox row. A body of more than 64 KiB without
+// a Content-Length counts as the cap. The budget is free again after the
 // requests.
 func TestBodyBudget(t *testing.T) {
 	big := make([]byte, MaxBodyBytes-1) // just under the cap
@@ -80,7 +80,7 @@ func TestBodyBudget(t *testing.T) {
 		admit, refuse int
 	}{
 		{"bodies just under the cap", 6, func() io.Reader { return bytes.NewReader(big) }, 2, 4},
-		{"bodies without a length", 4, func() io.Reader { return chunked{bytes.NewReader([]byte(`{}`))} }, 2, 2},
+		{"bodies without a length", 4, func() io.Reader { return chunked{bytes.NewReader(big[:64<<10])} }, 2, 2},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

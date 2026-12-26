@@ -30,6 +30,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/metrics"
 	"github.com/coderpunch/plumbline/internal/queue"
+	"github.com/coderpunch/plumbline/internal/store"
 )
 
 // Upload kinds: the label kind of plumbline_ingest_total (Spec 10.4.4).
@@ -653,7 +654,7 @@ func (d uploadDB) Begin(ctx context.Context) (pgx.Tx, error) {
 	}
 	var free bool
 	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, d.key).Scan(&free); err != nil || !free {
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		store.Rollback(ctx, tx)
 		if err == nil {
 			err = ErrUploadInProgress
 		}
@@ -1197,7 +1198,7 @@ func (s *Service) inTx(ctx context.Context, conn *pgxpool.Conn, fn func(pgx.Tx) 
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer store.Rollback(ctx, tx)
 	if err := fn(tx); err != nil {
 		return err
 	}

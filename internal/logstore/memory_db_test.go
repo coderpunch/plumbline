@@ -63,7 +63,9 @@ func mib(n int64) string { return fmt.Sprintf("%.2f MiB", float64(n)/(1<<20)) }
 // TestDownloadMemory checks Spec 3.5.5 and Spec 7.3.4: an open download of a
 // log holds at most 4 MiB, for the most hostile content and also while its
 // client does not read. The debug log is a stream of parts, and the stdout
-// is a list of chunks with one line of 1 MiB each.
+// is a list of chunks with one line of 1 MiB each. The window of a chunk is
+// as large as the chunk, so a stdout with longer and longer lines needs a
+// larger window for each chunk.
 func TestDownloadMemory(t *testing.T) {
 	if !logstoretest.ExactHeap(t) {
 		return
@@ -83,19 +85,27 @@ func TestDownloadMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stdout := env.ActiveJob(t, "coderpunch/mem-stdout")
-	w, err := NewChunkWriter(ChunkWriterConfig{JobID: stdout.ID, Attempt: 1})
-	if err != nil {
-		t.Fatal(err)
+	const lines = 20
+	stdout := func(name string, line func(i int) []byte) (logstoretest.Job, []byte) {
+		job := env.ActiveJob(t, "coderpunch/mem-"+name)
+		w, err := NewChunkWriter(ChunkWriterConfig{JobID: job.ID, Attempt: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var all bytes.Buffer
+		for i := range lines {
+			w.WriteLine(time.Now(), line(i))
+			all.Write(append(line(i), '\n'))
+			c, _ := w.Flush()
+			storeChunk(t, env, c)
+		}
+		return job, all.Bytes()
 	}
-	var lines bytes.Buffer
-	for i := range 20 {
-		line := noise(DefaultLineBytes - i)
-		w.WriteLine(time.Now(), line)
-		lines.Write(append(line, '\n'))
-		c, _ := w.Flush()
-		storeChunk(t, env, c)
-	}
+	shorter, shorterWant := stdout("shorter", func(i int) []byte { return noise(DefaultLineBytes - i) })
+	longer, longerWant := stdout("longer", func(i int) []byte {
+		half := (DefaultLineBytes - lines) / 2
+		return append(noise(half+i), text(half)...)
+	})
 
 	for _, c := range []struct {
 		name, source string
@@ -103,7 +113,8 @@ func TestDownloadMemory(t *testing.T) {
 		want         []byte
 	}{
 		{"debug log", SourceDebugLog, debug, body},
-		{"stdout", SourceStdout, stdout, lines.Bytes()},
+		{"stdout with shorter and shorter lines", SourceStdout, shorter, shorterWant},
+		{"stdout with longer and longer lines", SourceStdout, longer, longerWant},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			held, peak, sum := readMemory(t, func() io.ReadCloser {
@@ -128,8 +139,8 @@ func TestDownloadMemory(t *testing.T) {
 }
 
 // TestOpenChunksParts checks Spec 3.5.5: the reader of the stdout reads a
-// large chunk in parts and goes on with the next chunk, also when the
-// length of a chunk is a multiple of the part size.
+// large chunk in parts and goes on with the next chunk of its attempt, also
+// when the length of a chunk is a multiple of the part size.
 func TestOpenChunksParts(t *testing.T) {
 	env := logstoretest.New(t)
 	job := env.ActiveJob(t, "coderpunch/parts")
@@ -148,19 +159,28 @@ func TestOpenChunksParts(t *testing.T) {
 		t.Fatalf("no frame has %d bytes", size)
 		return nil, nil
 	}
-	var want []byte
-	for seq, size := range []int{100, PartSize, PartSize + 1, 2 * PartSize, 100, 3*PartSize - 1} {
-		text, data := frame(size)
-		want = append(want, text...)
-		env.Exec(t, `INSERT INTO plumbline.job_log_chunk (job_id, attempt, seq, data, raw_bytes, line_count, first_time, last_time)
-VALUES ($1, 1, $2, $3, $4, 1, now(), now()), ($1, 2, $2, $3, $4, 1, now(), now())`, job.ID, 3*seq, data, len(text))
+	var want [2][]byte
+	seq := 0 // the seq counts across the attempts
+	for i, sizes := range [2][]int{
+		{100, PartSize, PartSize + 1, 2 * PartSize, 100, 3*PartSize - 1},
+		{200, PartSize + 2, 300},
+	} {
+		for _, size := range sizes {
+			text, data := frame(size)
+			want[i] = append(want[i], text...)
+			env.Exec(t, `INSERT INTO plumbline.job_log_chunk (job_id, attempt, seq, data, raw_bytes, line_count, first_time, last_time)
+VALUES ($1, $2, $3, $4, $5, 1, now(), now())`, job.ID, i+1, seq, data, len(text))
+			seq += 3
+		}
 	}
-	rc, err := OpenChunks(context.Background(), env.API, job.ID, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := readAll(t, rc); !bytes.Equal(got, want) {
-		t.Errorf("%d bytes, want the %d bytes of attempt 1", len(got), len(want))
+	for i := range want {
+		rc, err := OpenChunks(context.Background(), env.API, job.ID, i+1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := readAll(t, rc); !bytes.Equal(got, want[i]) {
+			t.Errorf("%d bytes, want the %d bytes of attempt %d", len(got), len(want[i]), i+1)
+		}
 	}
 }
 

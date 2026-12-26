@@ -70,7 +70,7 @@ func spoolBody(r io.Reader, max int64) (*spool, error) {
 	}
 	var probe [1]byte
 	m, perr := io.ReadFull(r, probe[:])
-	if m == 0 && perr != nil && !errors.Is(perr, io.EOF) && !errors.Is(perr, io.ErrUnexpectedEOF) {
+	if m == 0 && perr != nil && !errors.Is(perr, io.EOF) {
 		_ = enc.Close()
 		return nil, perr
 	}

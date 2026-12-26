@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -42,6 +43,9 @@ type fakeS3 struct {
 	failStatus int
 	// deleteCode answers each DELETE with this error code (status 404).
 	deleteCode string
+	// lost ends the connection of each GET after one half of the length that
+	// its header names.
+	lost bool
 }
 
 type fakeS3Req struct {
@@ -101,6 +105,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", S3ContentType)
 		w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:16])+`"`)
 		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+		if f.lost {
+			w.Header().Set("Content-Length", strconv.Itoa(2*len(b)))
+		}
 		_, _ = w.Write(b)
 	case http.MethodDelete:
 		if f.deleteCode != "" {
@@ -328,6 +335,22 @@ func TestS3OpenAndDeleteMissing(t *testing.T) {
 		if (err == nil) != c.ok {
 			t.Errorf("Delete with answer %q: %v", c.code, err)
 		}
+	}
+}
+
+// TestS3LostConnection checks Spec 3.5.5: a connection to S3 that ends
+// before the end of the object is an error, not the end of the log.
+func TestS3LostConnection(t *testing.T) {
+	st, fake := newTestS3(t, config.LogStoreS3{ForcePathStyle: true})
+	key := Key("coderpunch/h3xinfra", time.Now(), testJobID)
+	if _, err := st.Put(context.Background(), 1, key, strings.NewReader("a log\n"), 100); err != nil {
+		t.Fatal(err)
+	}
+	fake.lost = true
+	rc := mustOpen(t, st, key)
+	defer rc.Close()
+	if b, err := io.ReadAll(rc); string(b) != "a log\n" || err == nil {
+		t.Errorf("read %q, %v", b, err)
 	}
 }
 

@@ -146,6 +146,60 @@ func TestRecomputeOrg(t *testing.T) {
 	}
 }
 
+// TestRecomputeOrgManagers checks the names of libYears.managers of an
+// organization (Spec 7.6 "LibYears", ADR-040): 200 names stay, and the name
+// other gets the sum of the rest, so the value does not grow with the
+// repositories. Before, 100 repositories with 200 names of their own gave
+// 20000 names. The names that the most repositories have stay first, so one
+// hostile repository does not hide the names of the others.
+func TestRecomputeOrgManagers(t *testing.T) {
+	e := queuetest.New(t)
+	// report stores a report with the managers <prefix>0 to <prefix><n-1>,
+	// each with the value v, and extra.
+	report := func(org int64, repo, prefix string, n int, v string, extra string) {
+		e.Exec(`INSERT INTO plumbline.repo_report (repo_id, job_id, libyears)
+SELECT $1, gen_random_uuid(), jsonb_build_object('libYears', jsonb_build_object('total', 1, 'managers', jsonb_object_agg($2 || i, $4::numeric) || $5::jsonb),
+       'dependencyStatus', '{"outdated": 0, "total": 0}'::jsonb) FROM generate_series(0, $3 - 1) i`,
+			e.Repo(org, repo), prefix, n, v, extra)
+	}
+	api := e.Pool(dbtest.RoleAPI)
+	recompute := func(org int64) map[string]float64 {
+		if err := pgx.BeginFunc(ctx, api, func(tx pgx.Tx) error { return aggregate.RecomputeOrg(ctx, tx, org) }); err != nil {
+			t.Fatal(err)
+		}
+		return readAgg(t, e, org).LibYears.LibYears.Managers
+	}
+
+	// 200 names are all there, also with a manager other.
+	names := e.Org("default", "names")
+	check := func(other float64) {
+		t.Helper()
+		if m := recompute(names); len(m) != 200 || m["npm"] != 7 || m["a0"] != 1 || m["a197"] != 1 || m["other"] != other {
+			t.Errorf("%d names, npm %v, a0 %v, a197 %v, other %v, want %v", len(m), m["npm"], m["a0"], m["a197"], m["other"], other)
+		}
+	}
+	report(names, "names/one", "a", 198, "0.5", `{"npm": 3, "other": 0.25}`)
+	report(names, "names/two", "a", 198, "0.5", `{"npm": 4, "other": 0.25}`)
+	check(0.5)
+	// A hostile repository has 200 names of its own with the largest value:
+	// they go into other.
+	report(names, "names/hostile", "b", 200, "1000000000", `{}`)
+	check(0.5 + 200e9)
+
+	// Of names that the same number of repositories have, those with the
+	// largest sums stay: npm and 199 names c.
+	ties := e.Org("default", "ties")
+	report(ties, "ties/one", "c", 200, "0.75", `{}`)
+	report(ties, "ties/two", "d", 200, "0.125", `{"npm": 3}`)
+	m := recompute(ties)
+	if want := 0.75 + 200*0.125; len(m) != 201 || m["npm"] != 3 || m["c0"] != 0.75 || m["other"] != want {
+		t.Errorf("401 names: %d names, npm %v, c0 %v, other %v, want %v", len(m), m["npm"], m["c0"], m["other"], want)
+	}
+	if _, ok := m["c99"]; ok {
+		t.Error("the name 201 is not in other")
+	}
+}
+
 // TestRecomputeOrgConcurrent is IT-16 for Spec 7.6 "LibYears" ("The status
 // counts then follow each job end"): two transactions of the same
 // organization (the ingest of one repository as plumbline_api, the

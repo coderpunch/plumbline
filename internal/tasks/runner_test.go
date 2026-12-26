@@ -38,14 +38,14 @@ func (f *fakeTasks) Add(context.Context, pgx.Tx, queue.NewTask) (string, bool, e
 	return "", false, errors.New("not used")
 }
 
-func (f *fakeTasks) Claim(_ context.Context, executor, holder string, _ time.Duration) (*queue.Task, error) {
+func (f *fakeTasks) Claim(_ context.Context, executor, holder string, _ time.Duration, except ...string) (*queue.Task, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.fenceErr != nil {
 		return nil, f.fenceErr
 	}
 	for i, t := range f.pending {
-		if string(t.Executor) == executor {
+		if string(t.Executor) == executor && !slices.Contains(except, string(t.Action)) {
 			f.pending = append(f.pending[:i], f.pending[i+1:]...)
 			t.Attempts++
 			t.ClaimedBy = holder
@@ -299,6 +299,129 @@ func TestRunnerWake(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the wake-up did not run the task")
+	}
+}
+
+// TestRunnerAtOnce: Spec 4.10.3 (ADR-040). At most two ingests run at the
+// same time. The others stay in the queue and are not claimed, and the other
+// workers run the other tasks.
+func TestRunnerAtOnce(t *testing.T) {
+	r, err := New(Config{Executor: model.ExecutorAPI, Holder: "pod/0123456789abcdef", Workers: 4,
+		Poll: 5 * time.Millisecond, AtOnce: map[model.TaskAction]int{model.TaskIngest: 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := newFake()
+	for _, id := range []string{"i1", "i2", "i3", "i4", "i5"} {
+		q.pending = append(q.pending, task(id, model.TaskIngest))
+	}
+	for _, id := range []string{"p1", "p2", "p3", "p4"} {
+		q.pending = append(q.pending, task(id, model.TaskPurge))
+	}
+	started, release := make(chan string, 5), make(chan struct{})
+	_ = r.Register(model.TaskIngest, HandlerFunc(func(_ context.Context, run Run) error {
+		started <- run.Task.ID
+		<-release
+		return nil
+	}))
+	_ = r.Register(model.TaskPurge, HandlerFunc(func(context.Context, Run) error { return nil }))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx, q) }()
+	state := func() (waiting int, completed int) {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		return len(q.pending), len(q.completed)
+	}
+	wait := func(what string, ok func() bool) {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				w, c := state()
+				t.Fatalf("%s: %d ingests started, %d tasks wait, %d ended", what, len(started), w, c)
+			}
+		}
+	}
+	for n := 2; n <= 5; n++ {
+		// n ingests started, n-2 of them and the 4 other tasks ended.
+		wait("two ingests", func() bool { _, c := state(); return len(started) == n && c == 4+n-2 })
+		time.Sleep(30 * time.Millisecond) // a third ingest would start now
+		if w, _ := state(); len(started) != n || w != 5-n {
+			t.Fatalf("%d ingests started, %d tasks wait, want %d and %d", len(started), w, n, 5-n)
+		}
+		release <- struct{}{}
+	}
+	release <- struct{}{}
+	wait("all tasks", func() bool { _, c := state(); return c == 9 })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n := r.places[model.TaskIngest].Taken(); n != 0 {
+		t.Errorf("%d places taken at the end", n)
+	}
+	if _, err := New(Config{Executor: model.ExecutorAPI, Holder: "h", AtOnce: map[model.TaskAction]int{model.TaskIngest: 0}}); err == nil {
+		t.Error("no place for an action is not an error")
+	}
+}
+
+// TestRunnerAtOnceLeaves: a claim and a task give their place back on each
+// path.
+func TestRunnerAtOnceLeaves(t *testing.T) {
+	boom := errors.New("boom")
+	for _, c := range []struct {
+		name    string
+		task    *queue.Task
+		handler HandlerFunc
+		change  func(*fakeTasks)
+		err     error
+	}{
+		{"success", task("x", model.TaskIngest), func(context.Context, Run) error { return nil }, nil, nil},
+		{"failure", task("x", model.TaskIngest), func(context.Context, Run) error { return boom }, nil, nil},
+		{"permanent", task("x", model.TaskIngest), func(context.Context, Run) error { return Permanent(boom) }, nil, nil},
+		{"panic", task("x", model.TaskIngest), func(context.Context, Run) error { panic("hostile") }, nil, nil},
+		{"no handler", task("x", model.TaskIngest), nil, nil, nil},
+		{"lease lost", task("x", model.TaskIngest), func(ctx context.Context, _ Run) error { <-ctx.Done(); return ctx.Err() },
+			func(q *fakeTasks) { q.renewOK = false }, nil},
+		{"not the leader", task("x", model.TaskIngest), func(context.Context, Run) error { return leader.ErrNotLeader }, nil, leader.ErrNotLeader},
+		{"above the maximum", &queue.Task{ID: "x", Action: model.TaskIngest, Executor: model.ExecutorAPI, Attempts: queue.TaskMaxAttempts},
+			nil, nil, nil},
+		{"another action", task("x", model.TaskPurge), func(context.Context, Run) error { return nil }, nil, nil},
+		{"no task", nil, nil, nil, nil},
+		{"the claim fails", nil, nil, func(q *fakeTasks) { q.fenceErr = boom }, boom},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, err := New(Config{Executor: model.ExecutorAPI, Holder: "pod/0123456789abcdef", RenewEvery: 5 * time.Millisecond,
+				AtOnce: map[model.TaskAction]int{model.TaskIngest: 1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := newFake()
+			if c.task != nil {
+				q.pending = append(q.pending, c.task)
+				if c.handler != nil {
+					taken := 1
+					if c.task.Action != model.TaskIngest {
+						taken = 0
+					}
+					_ = r.Register(c.task.Action, HandlerFunc(func(ctx context.Context, run Run) error {
+						if n := r.places[model.TaskIngest].Taken(); n != taken {
+							t.Errorf("%d places taken while the task runs, want %d", n, taken)
+						}
+						return c.handler(ctx, run)
+					}))
+				}
+			}
+			if c.change != nil {
+				c.change(q)
+			}
+			if _, err := r.RunOnce(context.Background(), q, nil); !errors.Is(err, c.err) {
+				t.Fatalf("RunOnce = %v, want %v", err, c.err)
+			}
+			if n := r.places[model.TaskIngest].Taken(); n != 0 {
+				t.Errorf("%d places taken after the run", n)
+			}
+		})
 	}
 }
 

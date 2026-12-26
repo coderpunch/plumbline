@@ -29,8 +29,10 @@ import (
 type Cache struct {
 	// HasScan is true when scan is an object. ScanKeys are its keys in
 	// document order, at most MaxBaseBranches+1 (one more key fails the
-	// check of Spec 7.6, so the rest is not kept). ScanBase is the first key
-	// of scan whose value has a packageFiles object with a member: the base
+	// check of Spec 7.6, so the rest is not kept). A key that fails the
+	// branch check is "", which fails it too: the text of such a key has up
+	// to 64 KiB (Spec 7.6 step 2, ADR-040). ScanBase is the first key of
+	// scan whose value has a packageFiles object with a member: the base
 	// branch of the report (Spec 7.6 "Repository report"). ScanBaseFound is
 	// true when scan has such a key, because that key can be "": then the
 	// report has a base branch that fails the branch check (Spec 7.7 "Index
@@ -73,12 +75,12 @@ type Cache struct {
 // cachePRCompactBytes is the bytes of titles and branches of new items
 // after which cacheItems compacts the kept items.
 //
-// Design decision, ADR-037: a title can have 1024 characters of 4 bytes,
-// so 10000 kept items take up to about 44 MiB with their strings. The
-// compaction at 2 times MaxCachePullRequests items alone let the decode
-// hold up to 2 times this; with this limit it holds at most 8 MiB more.
-// The limit counts decoded bytes, so a payload of 256 MiB gives at most
-// 32 compactions for it.
+// Design decision, ADR-037: a kept title has up to 256 characters of 4 bytes
+// (pullreq.CutTitle; ADR-040), so 10000 kept items take up to about 14 MiB
+// with their strings. The compaction at 2 times MaxCachePullRequests items
+// alone lets the decode hold 2 times this; with this limit it holds at most
+// 4 MiB more. The limit counts decoded bytes, so a payload of 256 MiB gives
+// at most 64 compactions for it.
 const cachePRCompactBytes = 4 << 20
 
 // errCacheTooLarge is the limit of 256 MiB of the decoded JSON (Spec 7.6
@@ -191,11 +193,15 @@ func (s *jsonScanner) cacheScan(c *Cache, depth int) error {
 	}
 	c.HasScan, c.ScanKeys = true, []string{}
 	return s.object(depth, func(key string, depth int) error {
-		if len(c.ScanKeys) <= MaxBaseBranches {
-			c.ScanKeys = append(c.ScanKeys, key)
+		branch := key
+		if !pullreq.ValidBranch(key) {
+			branch = ""
 		}
-		if c.ScanValid == "" && pullreq.ValidBranch(key) {
-			c.ScanValid = key
+		if len(c.ScanKeys) <= MaxBaseBranches {
+			c.ScanKeys = append(c.ScanKeys, branch)
+		}
+		if c.ScanValid == "" {
+			c.ScanValid = branch
 		}
 		if c.ScanBaseFound {
 			return s.skip(depth)
@@ -302,7 +308,7 @@ func (s *jsonScanner) cacheItems(c *Cache, depth int) error {
 			c.prFailed++
 			return nil
 		}
-		p := cachePR{number: n, title: title, branch: br, state: state}
+		p := cachePR{number: n, title: pullreq.CutTitle(title), branch: br, state: state}
 		if v := str(4); v != "" {
 			p.created, _ = time.Parse(time.RFC3339, v)
 		}
@@ -310,7 +316,7 @@ func (s *jsonScanner) cacheItems(c *Cache, depth int) error {
 			p.updated, _ = time.Parse(time.RFC3339, v)
 		}
 		c.pullRequests = append(c.pullRequests, p)
-		c.prNewBytes += len(title) + len(br)
+		c.prNewBytes += len(p.title) + len(br)
 		if len(c.pullRequests) >= 2*MaxCachePullRequests || c.prNewBytes >= cachePRCompactBytes {
 			c.compactPullRequests()
 		}
@@ -349,6 +355,9 @@ type jsonScanner struct {
 	// memErr is the memory limit of the tree that the buffer of a whole
 	// number reached (keepByte); the tree reads and clears it.
 	memErr error
+	// counted is the memory of buf that the tree counts: the buffer that
+	// grew for a whole number, else 0.
+	counted int64
 }
 
 var errSyntax = errors.New("ingest: the JSON is not valid")
@@ -560,16 +569,19 @@ func (s *jsonScanner) literal(word string) error {
 // keepByte appends b to the kept value while it is not above the cut. The
 // buffer doubles when it is full, so a whole number of n bytes allocates at
 // most about 2n bytes in all. A whole number has no cut: the tree counts
-// the capacity that its buffer adds (Spec 7.6 step 2), and above the memory
-// limit keepByte sets memErr and keeps nothing more.
+// the memory of its buffer, and while it grows also the old one (Spec 7.6
+// step 2, ADR-040); above the memory limit keepByte sets memErr and keeps
+// nothing more.
 func (s *jsonScanner) keepByte(keep bool, b ...byte) {
 	if !keep || s.memErr != nil || len(s.buf) > MaxStringBytes && !s.whole {
 		return
 	}
 	if cap(s.buf)-len(s.buf) < len(b) {
 		n := 2*len(s.buf) + 64
+		var size int64
 		if s.whole && s.tree != nil {
-			if err := s.tree.charge(int64(n - cap(s.buf))); err != nil {
+			size = allocSize(n)
+			if err := s.tree.charge(size); err != nil {
 				s.memErr = err
 				return
 			}
@@ -577,6 +589,10 @@ func (s *jsonScanner) keepByte(keep bool, b ...byte) {
 		grown := make([]byte, len(s.buf), n)
 		copy(grown, s.buf)
 		s.buf = grown
+		if s.tree != nil {
+			s.tree.used -= s.counted
+			s.counted = size
+		}
 	}
 	s.buf = append(s.buf, b...)
 }

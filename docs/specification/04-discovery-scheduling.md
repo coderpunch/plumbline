@@ -100,8 +100,8 @@ type WebhookVerifier interface {
 }
 
 // EventMapper runs in plumbline-api. Parse decodes only the fields that Map
-// reads. Map is a pure function: no I/O, no clock (port of the prototype
-// function MapToJobs).
+// reads. Parse and Map are pure functions: no I/O, no clock (port of the
+// prototype function MapToJobs). Thus, an error of Parse is final.
 type EventMapper interface {
 	Parse(d Delivery, body []byte) (Event, error)
 	Map(e Event, view RepoView, bot Bot, cfg MapConfig) []Action
@@ -804,21 +804,32 @@ flowchart LR
 
 For each request, the role does these steps:
 
-1. Read the body up to 25 MiB. A larger body gets `413`. A request whose `Content-Length` is above 25 MiB gets `413` before the read. GitHub caps payloads at 25 MB (P2 §4.4; prototype:internal/httpserver/httpserver.go:L32). Before the read, the request takes its bytes from the body budget (below).
+1. Read the body up to 25 MiB. A larger body gets `413`. A request whose `Content-Length` is above 25 MiB gets `413` before the read. GitHub caps payloads at 25 MB (P2 §4.4; prototype:internal/httpserver/httpserver.go:L32). A body of more than 64 KiB takes its bytes from the body budget (below). The read has a deadline of 10 s after the header ([Section 7.1](07-api-reporting-events.md)).
 2. Check `X-Hub-Signature-256`: the prefix `sha256=` and the hex HMAC-SHA256 of the raw body, with a constant-time comparison. A bad or absent signature gets `401` (prototype:internal/httpserver/httpserver.go:L34-L47).
 3. Read the headers `X-GitHub-Event` and `X-GitHub-Delivery`. If a header is absent or empty, answer `400`. Do not parse the body (ADR-029).
 4. Insert one row: delivery ID, platform, event and the raw body as bytes (`webhook_inbox.body`), with `ON CONFLICT (delivery_id) DO NOTHING`. The column `action` stays `NULL`. Send `NOTIFY plumbline_inbox` in the same transaction (I-06). [Section 3.3](03-data-model.md) gives the statement.
 5. Answer `202` with an empty JSON object. A duplicate delivery ID also gets `202`.
 6. If the insert fails, answer `503`. GitHub then shows the delivery as failed, and App Sync can ask for a redelivery (Section 4.2.6).
 
-The role reads no field of the body. It refuses a request only for its size (`413`), its signature (`401`), a header (`400`) or a full body budget (`503`). A body that is not JSON still gets `202` and an inbox row. The inbox worker handles it (Section 4.5.2). GitHub wants a `2XX` answer within 10 seconds (P1 §4.3). The insert is the only work of the request, so the answer is fast. (Inference.)
+The role reads no field of the body. It refuses a request only for its size (`413`), its signature (`401`), a header or a body that does not arrive (`400`), or a full body budget (`503`). A body that is not JSON still gets `202` and an inbox row. The inbox worker handles it (Section 4.5.2). GitHub wants a `2XX` answer within 10 seconds (P1 §4.3). The insert is the only work of the request, so the answer is fast. (Inference.)
 
-The body budget is the number of body bytes that one process has in memory at the same time. The read of a body comes before the signature check, so a client without the secret can make the role hold bodies. These rules bound the memory (design decision, ADR-040; all values are initial):
+The body budget is the number of bytes that the bodies of more than 64 KiB have in the memory of one process at the same time. The read of a body comes before the signature check, so a client without the secret can make the role hold bodies. These rules bound the memory (design decision, ADR-040; all values are initial):
 
-- A request takes its `Content-Length` from the budget before the read. It takes 25 MiB if the length is not known. It gives the bytes back after its answer.
-- The budget has two parts: 16 MiB for the bodies of up to 1 MiB, and 50 MiB for all other bodies and for those without a known length. Most deliveries are small. Thus, a few slow requests with large bodies do not stop them.
-- If the bytes are not free, the request waits at most 2 s. At most 16 requests wait at the same time. A request that gets no bytes gets `503` with `Retry-After: 5` and no row.
+- A request first reads at most 64 KiB of its body, without the budget. Most deliveries end there. The listeners of the role have at most 144 connections together ([Section 7.1](07-api-reporting-events.md)). Thus, all first parts need at most 9 MiB.
+- A longer body then takes its `Content-Length` from the budget before the read goes on. It takes 25 MiB if the length is not known. It gives the bytes back after its answer.
+- The budget has two parts: 7 MiB for the bodies of up to 1 MiB, and 50 MiB for all other bodies and for those without a known length. Thus, a few slow requests with large bodies do not stop the smaller ones.
+- If the bytes are not free, the request waits at most 2 s. A request that gets no bytes gets `503` with `Retry-After: 5` and no row.
+- At most 16 requests wait for the part for large bodies at the same time. The next one gets its `503` at once. Only the number of connections limits the requests that wait for the part for small bodies: GitHub can send many deliveries at the same moment, for example after a change of many repositories. A request that waits holds only its first 64 KiB.
+- The read of a body ends at most 10 s after the header, because GitHub gives up after 10 s. A slower request gets `400`, and the server closes its connection.
 - The buffer of a body has its full size from the start, and the insert makes one more copy of the body ([Section 3.3.11](03-data-model.md)). The pool of the role has 4 connections. Thus, all bodies with their copies need about 118 MiB at most.
+
+A client without the secret can send its body slowly. A client that declares 1 MiB and sends one byte holds a connection, but no bytes of the budget. Thus, 16 or 100 such clients do not stop a delivery. These clients can still stop deliveries (TM-03, [Section 11.5](11-security.md)):
+
+- 7 clients that each send 64 KiB of a body of 1 MiB stop the deliveries between 64 KiB and 1 MiB, for 10 s each time.
+- 2 clients that each send 64 KiB of a body of 25 MiB stop the deliveries above 1 MiB, for 10 s each time.
+- 128 clients take all connections of the replica (Section 7.1). A slow client holds its connection for at most 20 s: 10 s for the header and 10 s for the body. After an answer, a client can keep its connection for 90 s without a request.
+
+Genuine deliveries can also use up the budget, for example with more than 16 bodies above 1 MiB that wait at the same moment, or with a slow database. GitHub does not send a refused delivery again by itself. The next App Sync asks for it again (Section 4.2.6).
 
 | Setting | Default | Rule | Source |
 | --- | --- | --- | --- |
@@ -837,19 +848,20 @@ The `inbox-map` workers of `plumbline-api` claim inbox rows with an advisory loc
 4. Call `EventMapper.Map`. Run each action that it returns, in one transaction with the update of the row.
 5. Write `processed_at` and `result`: `mapped` if an enqueue or a task insert ran, else `ignored`. Set `platform.last_valid_webhook_at` to the `received_at` of the row if that is newer.
 
-A worker that stops in the middle leaves the row claimable. The next worker repeats it. The enqueue upsert and the task dedup key make a repeat safe (Section 4.7.2, 4.10.1). Another parse error, a map error or a database error rolls back. After 3 attempts (initial), the row gets `result = failed` (Section 3.3). A normal stop of the worker is no attempt. A row that ends the process without a normal stop uses an attempt each time, because the worker counts it before it reads the body (design decision, ADR-040). The gauge `plumbline_webhook_inbox_backlog` counts the open rows (Section 10.4).
+A worker that stops in the middle leaves the row claimable. The next worker repeats it. The enqueue upsert and the task dedup key make a repeat safe (Section 4.7.2, 4.10.1). A map error or a database error rolls back. The row then waits for the next wake or poll. After 3 attempts (initial), it gets `result = failed` (Section 3.3). Another parse error is final, because the same body always gives the same error: the row gets `result = failed` at once, and the worker goes on with the next row. The users of GitHub choose the texts of a body, so the deliveries of all organizations must not wait for such a row (design decision, ADR-040). A normal stop of the worker is no attempt. A row that ends the process without a normal stop uses an attempt each time, because the worker counts it before it reads the body (design decision, ADR-040). The map of a row has a time limit of 30 s (initial), and each statement after it has 10 s, so a database that gives no answer does not stop the worker. The gauge `plumbline_webhook_inbox_backlog` counts the open rows (Section 10.4).
 
 Memory (design decision, ADR-040): a body has up to 25 MiB. Each worker has only one such body in memory at a time: the map of a row and the repeat of the checks at the start (below) wait for each other. The worker parses the body in the read buffer of the database connection, without a copy. It keeps only the fields of the event, with the limits of Section 4.5.3. It stores at most 256 bytes of the field `action`, and a log line has at most 256 bytes of a text that a payload chooses.
 
 Suspect push (ADR-034, TM-28 of [Section 11.5](11-security.md)): a suspect push is a `push` event on the default branch with the Plumbline bot as the sender. Its `after` commit is not the merge commit of a merged pull request of the bot. The worker counts it in the counter `plumbline_suspect_push_total` and logs the repository, the commit and the delivery ID ([Section 10.4](10-operations.md)). The count does not change the map result of the event. The worker decides in this way (design decision):
 
 - The push is not suspect if `webhook_inbox` has a `pull_request` `closed` delivery of the same repository with `merged: true`, a bot pull request, and a `pull_request.merge_commit_sha` equal to `after` of the push.
-- The inbox has no SQL access to body fields (ADR-029). Thus, the worker selects the rows with `event = 'pull_request'`, `action = 'closed'` and a `received_at` at most 10 minutes (initial) before or after the push. It parses the body of each row in memory and compares the fields. It reads no body above 1 MiB (initial). GitHub allows 65,536 characters in the text of a pull request, so the genuine bodies are smaller. A larger row explains no push, and a warning gives the number of these rows. (Design decision, ADR-040.)
+- The inbox has no SQL access to body fields (ADR-029). Thus, the worker selects the rows with `event = 'pull_request'`, `action = 'closed'` and a `received_at` at most 10 minutes (initial) before or after the push. It parses the body of each row in memory and compares the fields. It reads no body above 1 MiB (initial). GitHub allows 65,536 characters in the text of a pull request, so a normal body is smaller. A larger row explains no push: the push then counts as suspect, and a warning gives the number of these rows. (Design decision, ADR-040.)
 - The two deliveries can arrive in each order. Thus, the worker does the check when it maps the push. If it finds no such delivery, it does the check one more time after 60 s (initial). Only a miss of the second check counts.
-- The second check is a timer in the memory of the worker. At its start, a worker repeats the check for each such push that it mapped in the last 5 minutes (initial). A restart can thus count one push two times. The alert needs only the first count.
-- One read of the `pull_request` rows runs at a time, and it reads and parses the rows one at a time. The other checks wait. The checks that wait share the next read if their pushes are in the same 10 minutes. A check does not join a read that already started, because this read can miss a new row. Thus, a burst of automerges does not read the same rows again for each push. (Design decision, ADR-040.)
-- The worker does not drop a check. At most 1000 checks (initial) are open at the same time. At this limit the map waits for the end of a check, and the log has a warning. An open check keeps only short values: it reads the automerge branches of the repository from the database when it needs them. An error of the database is no miss: the worker does the check again after 60 s. (Design decision, ADR-040.)
-- At its start, the worker reads the pushes of the last 5 minutes in the background, one at a time. It repeats this step after an error. It starts each repeated check after a random delay of less than 60 s (initial). Thus, the checks of a burst do not all occur at the same time (design decision).
+- The second check is a timer in the memory of the worker. At its start, a worker repeats the check for each such push that a worker mapped in the last 5 minutes (initial). It repeats this step one time, 4 minutes and 30 seconds after its start. In a rolling update, an old replica maps pushes after the start of the new one, and its end then drops their checks. The second read finds these pushes. The two reads overlap by the longest time of a map (30 s). A start can thus count one push more than one time. The alert needs only the first count. (Design decision, ADR-040.)
+- A replica that stops while no other one starts loses the checks of the pushes of its last 60 s. An example is a smaller number of replicas. (Remaining risk.)
+- One read of the `pull_request` rows runs at a time, and it reads and parses the rows one at a time. The other checks wait. The checks that wait share the next read if their pushes are in the same 10 minutes. A check does not join a read that already started, because this read can miss a new row. Thus, a burst of automerges does not read the same rows again for each push. A read that gets no row for 30 s (initial) ends with an error. Thus, a connection that gives no answer does not stop all checks. (Design decision, ADR-040.)
+- A worker that runs does not drop a check. At most 1000 checks (initial) are open at the same time. At this limit the map waits for the end of a check, and the log has a warning. An open check keeps only short values: it reads the automerge branches of the repository from the database when it needs them. An error of the database is no miss: the worker does the check again after 60 s. If the commit of the map gives an error, the worker starts the check too, because the commit can be done although its answer is lost. If the row then maps again, one push can count two times. (Design decision, ADR-040.)
+- The worker reads the pushes of the last 5 minutes in the background, one at a time. It repeats this step after an error. It starts each repeated check after a random delay of less than 60 s (initial). Thus, the checks of a burst do not all occur at the same time (design decision).
 - A repository with branch automerge gives such pushes in normal work (Section 4.5.6). The runbook of the alert covers this case ([Section 10.5](10-operations.md)).
 
 The map runs in `plumbline-api`, not in the controller. Thus, the holder of the App key never parses a webhook payload (ADR-013). The API role reads the bot identity from the `platform` row that the controller writes.
@@ -887,7 +899,7 @@ List B, the configuration-file set:
 
 List C, the package-file set:
 
-- `repo.package_files` of the last report.
+- `repo.package_files` of the last report. The entry `*` in this list stands for each path. The ingest stores it for a report with more package files than its limits ([Section 7.6](07-api-reporting-events.md)). (Design decision, ADR-040.)
 - The paths that match the built-in patterns of the table below.
 - The paths that match `webhook.pushExtraPatterns`.
 
@@ -1058,14 +1070,14 @@ type StatusEvent struct {
 type RepoChangeEvent struct{ DefaultBranchChanged bool }
 ```
 
-Limits of a payload (initial; design decision, ADR-040): a payload has up to 25 MiB (Section 4.5.1), and the users of GitHub choose its texts and the number of its files. `Parse` reads only the members that `Event` needs, and it looks at the size of a value before it copies the value:
+Limits of a payload (initial; design decision, ADR-040): a payload has up to 25 MiB (Section 4.5.1), and the users of GitHub choose its texts and the number of its files. `Parse` reads only the members that `Event` needs, also inside an object, and it looks at the size of a value before it copies the value. Another member has no limit and gives no error, for example the message of the commit of a `check_suite`. If an object has the same member more than one time, the last one counts:
 
 | Values | Limit | Above the limit |
 | --- | --- | --- |
 | The file names of a push, all commits together | 100,000 names and 4 MiB of JSON text | The push counts as a push without file lists, so it starts a run (row 19 of Section 4.5.4). A warning names the delivery. |
 | The commits of a push | 2048, the limit of GitHub | The same |
-| The branches of a `status` | 100 names and 2 MiB of JSON text. GitHub sends at most 10 names. | A parse error (Section 4.5.2) |
-| All other members together | 2 MiB of JSON text. The largest genuine ones are the two bodies of an edited pull request: 65,536 characters each, with at most 12 bytes of JSON for one character. | A parse error |
+| The branches of a `status` | 100 names, and 2 MiB of JSON text for these names. GitHub sends at most 10 names. | A parse error (Section 4.5.2) |
+| All other values that `Event` needs, together | 2 MiB of JSON text. The largest genuine ones are the two bodies of an edited pull request: 65,536 characters each, with at most 12 bytes of JSON for one character. | A parse error |
 
 A file list with a wrong type also counts as absent. An error of `Parse` names the member, never its value. `Map` compares the names of a push with the exact names of list C through a set. Thus, its time does not grow with the number of the package files of a repository.
 
@@ -1778,6 +1790,7 @@ An insert does nothing if an open task with the same `dedup_key` waits (Section 
 | Claim | `FOR UPDATE SKIP LOCKED`; order: `priority DESC`, then `added_at ASC`; only `not_before <= now()` |
 | Controller tasks | Only the leader claims them. The claim and the result write check the leader epoch (ADR-005, U-19). |
 | API tasks | Any API replica claims them. They need no leader (ADR-005). |
+| Ingests at the same time | At most 2 of the 4 workers of an API replica run an `ingest` task at the same time (initial). An ingest is the task that holds the most memory ([Section 7.6](07-api-reporting-events.md), step 2). While 2 run, the replica claims no `ingest` task. The task stays `pending`, so another replica can take it, and the other workers run the other tasks. (Design decision, ADR-040.) |
 | Lease | `lease_until = now + 60 s` (initial). The worker renews it each 20 s. An expired lease makes the task claimable again (Section 3.3). |
 | Attempts | Each claim adds 1. |
 | Retry | After a failure, the worker sets `state = pending`, `last_error`, and `not_before = now + 30 s x 2^(attempts - 1)`, at most 15 min (initial). |
@@ -1800,7 +1813,7 @@ An insert does nothing if an open task with the same `dedup_key` waits (Section 
 
 An `external` task whose `org` row does not exist yet (the `app-sync` task of a new installation, Section 4.2.2) shows `type` `internal` and no organization fields. The reason: OA `TaskExternal` requires `organizationName` (OA:L2596-L2604, OA:L2795-L2808). (Design decision.)
 
-Sources: ADR-004, ADR-005, ADR-013; ADR-039; r1 EE-032, EE-048, EE-096, EE-120, U-19, U-49; P2 §4.9; P3 §4.8; [Section 2.5](02-architecture.md) (I-06, I-07); OA:L315-L344, OA:L2596-L2604, OA:L2770-L2831, OA:L2795-L2808.
+Sources: ADR-004, ADR-005, ADR-013; ADR-039; ADR-040; r1 EE-032, EE-048, EE-096, EE-120, U-19, U-49; P2 §4.9; P3 §4.8; [Section 2.5](02-architecture.md) (I-06, I-07); OA:L315-L344, OA:L2596-L2604, OA:L2770-L2831, OA:L2795-L2808.
 
 ## 4.11 OSV remediate scheduler (class B substitute)
 

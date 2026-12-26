@@ -5,6 +5,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/coderpunch/plumbline/internal/logstore"
 )
@@ -48,5 +49,18 @@ func TestSpoolRewind(t *testing.T) {
 	}
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestSpoolBrokenBody checks Spec 7.5: a body that breaks is an error and
+// not a shorter log, also when it breaks exactly at the limit. An upload
+// that has the byte behind the limit needs no more of the body.
+func TestSpoolBrokenBody(t *testing.T) {
+	for _, max := range []int64{4, 5, 10} {
+		r := io.MultiReader(strings.NewReader("hello"), iotest.ErrReader(io.ErrUnexpectedEOF))
+		sp, err := spoolBody(newUploadBody(r, "", -1), max)
+		if cut := max < 5; (err == nil) != cut || cut && !sp.truncated {
+			t.Errorf("a body that breaks after 5 bytes, max %d: %+v, %v", max, sp, err)
+		}
 	}
 }

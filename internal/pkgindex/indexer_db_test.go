@@ -2,9 +2,12 @@ package pkgindex
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/dbtest"
 )
 
 // indexConfig: both switches on, the pool default with packageIndex and the
@@ -307,8 +311,9 @@ func TestIndexLocksRepoRow(t *testing.T) {
 // Spec 7.6 and Spec 7.7 "Index writes" (Design choice: M5 Q-11): a hostile
 // report (U+0000, long strings, values of the wrong type, objects in the
 // place of lists, more targets than the cap) never stops the transaction;
-// the valid dependencies are written; the warnings name no value and stop
-// after 100 lines with one line for the rest.
+// the valid dependencies are written; the warnings name no value. The log has
+// one line for each rule, with the number of the values and the place of
+// the first one (ADR-040).
 func TestIndexHostileReport(t *testing.T) {
 	e := newStoreEnv(t)
 	logs := &logBuffer{}
@@ -361,13 +366,23 @@ func TestIndexHostileReport(t *testing.T) {
 	if strings.Contains(out, "hostile") || strings.Contains(out, "xxxx") {
 		t.Fatal("a warning has a value of the report")
 	}
-	if n := strings.Count(out, "level=WARN"); n != maxWarnings+1 || !strings.Contains(out, "more warnings") {
-		t.Fatalf("%d warning lines", n)
+	for _, want := range []string{
+		`the dependency is not an object; skipped" job_id=` + in.JobID.String() + ` attempt=1 repo_id=` + fmt.Sprint(in.RepoID) +
+			` count=4 first="manager #1 file #1 dep #3"`,
+		`packageName and depName are absent or fail their check; dependency skipped" job_id=` + in.JobID.String() +
+			` attempt=1 repo_id=` + fmt.Sprint(in.RepoID) + ` count=151 first="manager #1 file #1 dep #7"`,
+	} {
+		if strings.Count(out, want) != 1 {
+			t.Errorf("no line %q", want)
+		}
+	}
+	if n := strings.Count(out, "level=WARN"); n != 12 {
+		t.Errorf("%d warning lines:\n%s", n, out)
 	}
 }
 
 // Spec 7.7 "Index writes" and Spec 7.6 step 2 ("batches of at most 1000
-// usages, 5000 update targets and 4 MiB of values"): the write uses
+// usages, 5000 update targets and 1.5 MiB of values"): the write uses
 // batched INSERTs ... RETURNING id; each update target belongs to its usage
 // and keeps its ordinal also across the batch boundaries of the usages
 // (1000 usages, 5000 targets, batchBytes) and of the targets (5000 targets,
@@ -453,5 +468,68 @@ SELECT count(*) FROM plumbline.package_update_target
     OR length(update_type) IS DISTINCT FROM $2 OR length(to_version) IS DISTINCT FROM $2
     OR length(to_digest) IS DISTINCT FROM $2 OR length(to_value) IS DISTINCT FROM $2`, targets-1, MaxValueBytes); bad != 0 {
 		t.Fatalf("%d update targets of the wrong ordinal or value", bad)
+	}
+}
+
+// heapConn measures the live heap at each every-th large write to
+// PostgreSQL: pgx then holds the statement in full.
+type heapConn struct {
+	net.Conn
+	writes, every, max int
+}
+
+func (c *heapConn) Write(p []byte) (int, error) {
+	if len(p) > 16<<10 {
+		if c.writes++; c.writes%c.every == 0 {
+			runtime.GC()
+			var m runtime.MemStats
+			runtime.ReadMemStats(&m)
+			c.max = max(c.max, int(m.HeapAlloc))
+		}
+	}
+	return c.Conn.Write(p)
+}
+
+// TestStep8MemoryPostgres is TestStep8Memory with the driver and PostgreSQL
+// (Spec 7.6 step 2, ADR-040): pgx holds a statement two times when it sends
+// it, next to the columns of the batch. Before, with batches of 4 MiB of
+// values, step 8 took up to 21 MiB.
+func TestStep8MemoryPostgres(t *testing.T) {
+	e := newStoreEnv(t)
+	cfg, err := pgx.ParseConfig(dbtest.URLAs(t, e.url, dbtest.RoleAPI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var heap *heapConn
+	dial := cfg.DialFunc
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		heap = &heapConn{Conn: c, every: 1}
+		return heap, err
+	}
+	if e.api, err = pgx.ConnectConfig(e.ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.api.Close(context.Background()) })
+	x := NewIndexer(Options{Config: indexConfig(), Log: slog.New(slog.DiscardHandler)})
+	for _, c := range step8Shapes() {
+		t.Run(c.name, func(t *testing.T) {
+			in := e.input(t, "acme/alpha", `{}`)
+			in.PackageFiles, _ = c.files()
+			runtime.GC()
+			var m runtime.MemStats
+			runtime.ReadMemStats(&m)
+			heap.writes, heap.every, heap.max = 0, c.every, 0
+			e.index(t, x, in)
+			runtime.KeepAlive(in)
+			growth := heap.max - int(m.HeapAlloc)
+			t.Logf("%d usages, %d large writes: live heap growth %d KiB", e.usagesOf(t, "acme/alpha"), heap.writes, growth>>10)
+			if heap.writes < c.every {
+				t.Errorf("%d large writes", heap.writes)
+			}
+			if growth > step8MaxBytes {
+				t.Errorf("step 8 grew the live heap by %d KiB, above %d", growth>>10, step8MaxBytes>>10)
+			}
+		})
 	}
 }

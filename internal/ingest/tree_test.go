@@ -205,7 +205,9 @@ func TestDecodeReportReference(t *testing.T) {
 // size limit gives errReportTooLarge whatever its content, an entry above
 // the memory limit gives errMemoryLimit, an error of the store goes up.
 func TestDecodeReportLimits(t *testing.T) {
-	report := `{"repositories":{"a/b":{"problems":[` + strings.Repeat(`0,`, 1000) + `0]}}}`
+	// The string at the end is above the memory of the smaller arrays of the
+	// list (TestDecodeReportGrowth), so the last count is the highest.
+	report := `{"repositories":{"a/b":{"problems":[` + strings.Repeat(`0,`, 1000) + `"` + strings.Repeat("x", 60000) + `"]}}}`
 	if _, err := decodeReport(strings.NewReader(report), int64(len(report))-1, DecodeMaxMemory, "a/b"); !errors.Is(err, errReportTooLarge) {
 		t.Errorf("above the size limit: %v", err)
 	}
@@ -416,7 +418,7 @@ func TestReportItemsValid(t *testing.T) {
 	}
 	v, _ := d.entry.Get("packageFiles")
 	items := newItemCap()
-	mf, names, ok := packageFiles(v, items)
+	mf, names, ok := packageFiles(v, items, func(string) {})
 	if !ok || items.cut || len(mf) != 1 || len(names) == 0 {
 		t.Fatalf("the valid report is cut: ok %v, cut %v", ok, items.cut)
 	}
@@ -443,8 +445,26 @@ func TestDecodeLongNumber(t *testing.T) {
 	if _, err := decodeReport(strings.NewReader(report), ReportMaxBytes, 2<<20, "a/b"); !errors.Is(err, errMemoryLimit) {
 		t.Errorf("a number above the memory limit: %v", err)
 	}
+	// The buffer of 1 MiB lives until its digits are in the one of 2 MiB,
+	// and the buffer of 2 MiB while the number of 1 MiB is made. Both are
+	// more than 3 MiB by the 64 bytes of each growth.
+	digits = digits + "1"
+	report = `{"repositories":{"a/b":{"onboardingPrNumber":` + digits + `}}}`
+	if _, err := decodeReport(strings.NewReader(report), ReportMaxBytes, 3<<20, "a/b"); !errors.Is(err, errMemoryLimit) {
+		t.Errorf("a number and its buffer above the memory limit: %v", err)
+	}
+	if _, err := decodeReport(strings.NewReader(report), ReportMaxBytes, 3<<20+64<<10, "a/b"); err != nil {
+		t.Errorf("a number and its buffer: %v", err)
+	}
 	if _, err := Decode([]byte(strings.Repeat("1", DecodeMaxMemory/2))); !errors.Is(err, errMemoryLimit) {
 		t.Errorf("Decode of a number of half the limit: %v", err)
+	}
+	// While the buffer grows, the old one counts too, before the new one is
+	// made (ADR-040): 2 MiB and 4 MiB are above a limit of 5 MiB.
+	report = `{"repositories":{"a/b":{"onboardingPrNumber":` + strings.Repeat("1", 8<<20) + `}}}`
+	alloc := measure(func() { _, err = decodeReport(strings.NewReader(report), ReportMaxBytes, 5<<20, "a/b") })
+	if !errors.Is(err, errMemoryLimit) || alloc > 5<<20 {
+		t.Errorf("a number of 8 MiB with a limit of 5 MiB allocates %d KiB: %v", alloc>>10, err)
 	}
 }
 
@@ -487,15 +507,34 @@ func TestReportMemoryBudget(t *testing.T) {
 // the Go allocator (allocSize). Before, an entry of distinct strings of 9
 // or 33 bytes with empty lists counted about 10 % less than it used.
 func TestDecodeReportCountsLiveMemory(t *testing.T) {
+	type shape struct {
+		name string
+		n    int
+		item func(i int) string
+	}
+	var shapes []shape
 	for _, n := range []int{1, 9, 17, 33, 100, 1000} {
+		shapes = append(shapes, shape{fmt.Sprintf("strings of %d bytes", n), 4 << 20 / (n + 8), func(i int) string {
+			s := strconv.Itoa(i)
+			return `"` + s + strings.Repeat("x", max(0, n-len(s))) + `",[]`
+		}})
+	}
+	// The allocator puts a header in front of an array with pointers above
+	// 512 bytes, and the array then takes the next size class: 1152 bytes
+	// for 64 elements of 16 bytes. Before, 64 MiB of the count were 76 MiB.
+	for _, n := range []int{32, 33, 64, 128, 256, 512, 1024, 2048} {
+		shapes = append(shapes,
+			shape{fmt.Sprintf("lists of %d elements", n), 1 << 18 / n, func(int) string { return "[" + strings.Repeat("0,", n-1) + "0]" }},
+			shape{fmt.Sprintf("objects of %d members", n), 1 << 17 / n, func(int) string { return "{" + strings.Repeat(`"a":0,`, n-1) + `"a":0}` }})
+	}
+	for _, sh := range shapes {
 		var b strings.Builder
 		b.WriteString(`{"repositories":{"a/b":{"problems":[`)
-		for i := range 4 << 20 / (n + 8) {
+		for i := range sh.n {
 			if i > 0 {
 				b.WriteByte(',')
 			}
-			s := strconv.Itoa(i)
-			fmt.Fprintf(&b, `"%s%s",[]`, s, strings.Repeat("x", max(0, n-len(s))))
+			b.WriteString(sh.item(i))
 		}
 		b.WriteString(`]}}}`)
 		data := b.String()
@@ -509,12 +548,12 @@ func TestDecodeReportCountsLiveMemory(t *testing.T) {
 			return d
 		})
 		runtime.KeepAlive(data)
-		t.Logf("strings of %d bytes: counted %d KiB, live %d KiB", n, d.memory>>10, live>>10)
+		t.Logf("%s: counted %d KiB, live %d KiB", sh.name, d.memory>>10, live>>10)
 		// 256 KiB for allocations of the runtime and the test in the
 		// measure; the old count was more than 1 MiB below for strings of 9,
 		// 17 and 33 bytes.
 		if live > d.memory+256<<10 {
-			t.Errorf("strings of %d bytes: the entry counts %d bytes and uses %d", n, d.memory, live)
+			t.Errorf("%s: the entry counts %d bytes and uses %d", sh.name, d.memory, live)
 		}
 	}
 	for n, want := range map[int]int64{0: 0, 1: 16, 8: 16, 9: 16, 17: 24, 33: 48, 32768: 32768, 32769: 40960, 65536: 65536} {
@@ -550,4 +589,67 @@ func TestLoadReportPanic(t *testing.T) {
 		t.Fatalf("the budget is not free after the panics: %v", err)
 	}
 	res.release()
+}
+
+// TestDecodeReportGrowth checks that the memory count is the real size also
+// while a list grows (Spec 7.6 step 2, ADR-040): the old array lives until
+// its elements are in the new one, so the live heap of the decode of a
+// hostile report stays at the limit. Before, a count of 64 MiB was up to 86
+// MiB of live heap. The hostile reports have a quarter of the initial
+// limits.
+func TestDecodeReportGrowth(t *testing.T) {
+	const size, limit = ReportMaxBytes / 4, ReportMemoryFactor * ReportMaxBytes / 4
+	list := func(n int) []byte {
+		return []byte(`{"repositories":{"a/b":{"problems":[` + strings.Repeat("0,", n-1) + `0]}}}`)
+	}
+	// 2^20 elements have an array of 16 MiB. One more takes an array of 32
+	// MiB, together with the old one.
+	for _, c := range []struct {
+		n, limit int
+		ok       bool
+	}{{1 << 20, 24<<20 + 1<<10, true}, {1 << 20, 24 << 20, false}, {1<<20 + 1, 48<<20 + 1<<10, true}, {1<<20 + 1, 48 << 20, false}} {
+		d, err := decodeReport(bytes.NewReader(list(c.n)), ReportMaxBytes, int64(c.limit), "a/b")
+		if ok := err == nil; ok != c.ok || !ok && !errors.Is(err, errMemoryLimit) {
+			t.Errorf("%d elements with the limit %d: %v", c.n, c.limit, err)
+		}
+		if want := int64(c.n+1<<20-1) >> 20 << 20 * sizeAny; c.ok && (d.memory < want || d.memory > want+1<<10) {
+			t.Errorf("%d elements: the count of the kept values is %d, want %d", c.n, d.memory, want)
+		}
+	}
+	// distinct gives a report of size bytes with other text in each item.
+	distinct := func(prefix, item, suffix string) []byte {
+		var b bytes.Buffer
+		b.WriteString(`{"repositories":{"a/b":{"problems":` + prefix)
+		for i := 0; b.Len() < size-64; i++ {
+			fmt.Fprintf(&b, item, i)
+		}
+		b.WriteString(suffix + `}}}`)
+		return b.Bytes()
+	}
+	for _, sh := range []struct {
+		name string
+		data []byte
+	}{
+		{"one list", list(size/2 - 64)},
+		// The maps of the interned values (internMax) are not in the count.
+		{"distinct short strings", distinct("[", `"%d",`, "0]")},
+		{"distinct short numbers", distinct("[", `%d,`, "0]")},
+		{"distinct short keys", distinct("{", `"%d":0,`, `"a":0}`)},
+		{"a large list after others", []byte(`{"repositories":{"a/b":{"problems":[[` + strings.Repeat("0,", 1<<18-1) + "0],[" +
+			strings.Repeat("0,", 1<<17-1) + "0],[" + strings.Repeat("0,", 1<<16-1) + "0],[" + strings.Repeat("0,", 1<<15-1) +
+			"0],[" + strings.Repeat("0,", 1<<18) + `0]]}}}`)},
+		{"lists of 64 elements", hostileReport(size, "a/b", "problems", "[", "["+strings.Repeat("0,", 63)+"0]", ",", "]")},
+		{"a list of 64 elements at the front", hostileReport(size, "a/b", "problems", "[["+strings.Repeat("0,", 63)+"0],", "0", ",", "]")},
+		{"one object", hostileReport(size, "a/b", "problems", "{", `"a":0`, ",", "}")},
+	} {
+		var err error
+		live := liveHeap(func() { _, err = decodeReport(bytes.NewReader(sh.data), size, limit, "a/b") })
+		t.Logf("%s: live heap growth %d KiB, %v", sh.name, live>>10, err)
+		if !errors.Is(err, errMemoryLimit) {
+			t.Errorf("%s: %v, want the memory limit", sh.name, err)
+		}
+		if live > limit*3/2 { // with the margin of liveHeap
+			t.Errorf("%s: the live heap grows by %d KiB with a limit of %d KiB", sh.name, live>>10, limit>>10)
+		}
+	}
 }

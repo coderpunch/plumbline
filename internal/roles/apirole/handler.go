@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -37,10 +38,20 @@ import (
 // transfer included (jobapi.DefaultLogWriteTimeout).
 const s3ResponseHeaderTimeout = 30 * time.Second
 
-// s3ReceiveWindow is the largest number of bytes that S3 can send over
-// HTTP/2 for one download before the client of the download reads them
-// (Spec 3.5.5). The default of net/http is 4 MiB.
-const s3ReceiveWindow = 1 << 20
+// The bounds of the bytes that wait in an S3 connection. The kernel uses up
+// to two times the size of a socket buffer. Without a size it lets a buffer
+// grow to a limit of the node, for example 32 MiB for the receive buffer and
+// 4 MiB for the send buffer.
+const (
+	// s3ReceiveWindow is what S3 can send for one download before the
+	// client of the download reads it (Spec 3.5.5): the receive window of an
+	// HTTP/2 stream (the default of net/http is 4 MiB), and the receive
+	// buffer of the connection, which holds the bytes over HTTP/1.1.
+	s3ReceiveWindow = 1 << 20
+	// s3SendBuffer is the send buffer of the connection: what an upload has
+	// written before S3 takes it (Spec 3.5.4).
+	s3SendBuffer = 256 << 10
+)
 
 // APIOptions are the inputs of the handler of port 8080 (Spec 7.3, Spec
 // 7.4). Run fills them from the role; the conformance tests fill them with
@@ -153,6 +164,16 @@ func BuildAPI(o APIOptions) (*API, error) {
 		// accepts the connection and sends no answer ends each request.
 		base.ResponseHeaderTimeout = s3ResponseHeaderTimeout
 		base.HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: s3ReceiveWindow}
+		dial := base.DialContext
+		base.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dial(ctx, network, addr)
+			if t, ok := c.(*net.TCPConn); ok && err == nil {
+				// An error means that the connection is gone; the request tells it.
+				_ = t.SetReadBuffer(s3ReceiveWindow)
+				_ = t.SetWriteBuffer(s3SendBuffer)
+			}
+			return c, err
+		}
 		transport = wrap(base)
 	}
 	stores, err := logstore.NewStores(cfg.LogStore, o.Pool, logstore.StoresOptions{

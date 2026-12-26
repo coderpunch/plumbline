@@ -315,6 +315,12 @@ func ingestOptions(d *rolebase.Deps, pool *pgxpool.Pool, reader *logstore.Reader
 // replica: Spec 10.2.3, "Task workers in each API replica | 4 (initial)".
 const apiTaskWorkers = 4
 
+// apiIngests is the number of ingest tasks that run at the same time in each
+// plumbline-api replica (initial). An ingest is the task that holds the most
+// memory, so 2 of the 4 workers can run one (Spec 4.10.3, Spec 7.6 step 2,
+// ADR-040).
+const apiIngests = 2
+
 // runnerParts are the inputs of newTaskRunner that Run has built.
 type runnerParts struct {
 	pool         *pgxpool.Pool
@@ -332,7 +338,8 @@ type runnerParts struct {
 // package-fanout (Spec 7.7) and remediate-scan (Spec 4.11.3). The purge deletes and writes
 // its audit row jobs.purge in one transaction (Spec 8.3 "Written at"); the
 // failed row comes only at the last failure. A missing handler stops the
-// start. Each of the apiTaskWorkers workers claims with its own claimed_by
+// start. At most apiIngests of the workers run an ingest at the same time.
+// Each of the apiTaskWorkers workers claims with its own claimed_by
 // value (holder/w<n>, tasks.Runner), so the claimed_by guard of Spec 3.3.10
 // also tells apart two workers of this replica.
 func newTaskRunner(d *rolebase.Deps, rp runnerParts) (*tasks.Runner, error) {
@@ -343,6 +350,7 @@ func newTaskRunner(d *rolebase.Deps, rp runnerParts) (*tasks.Runner, error) {
 	am, pool := rp.am, rp.pool
 	r, err := tasks.New(tasks.Config{
 		Executor: model.ExecutorAPI, Holder: holder, Workers: apiTaskWorkers,
+		AtOnce:  map[model.TaskAction]int{model.TaskIngest: apiIngests},
 		Results: am.Tasks, Duration: am.TaskDuration, Log: d.Log.With("component", "tasks"),
 		Required: tasks.APIActionsM5,
 	})

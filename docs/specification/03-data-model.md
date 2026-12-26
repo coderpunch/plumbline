@@ -64,7 +64,7 @@ Pool rules:
 - Each connection has socket buffers of 128 KiB in each direction (initial). The kernel uses up to two times this value and counts it for the memory limit of the container ([Section 10.2.5](10-operations.md)). Without a value, a buffer grows to about 6 MiB while a large row waits. (Design decision, ADR-040.)
 - At start, a process retries the first connection for 45 seconds. After that, the process exits, and Kubernetes restarts it (ported from `prototype:internal/app/app.go:L238-L255`).
 - Each process has one connection outside the pool for `LISTEN`. It opens this connection again after an error and after 30 minutes. After each new `LISTEN`, the process polls one time, because it can miss a notification during the gap. (Design decision. The prototype has no `LISTEN`, Section 3.3.13.)
-- The driver keeps the last parameters and the last rows of a connection in memory, also while the connection is idle. A value can have more than 25 MiB. Thus, the pool counts the bytes of the protocol messages above 8 KiB that a connection carried in its life, in both directions. Above 1 MiB together (initial), the pool closes the connection when it comes back. An idle connection then keeps at most about 2 MiB. A connection that a process holds, for `LISTEN` or for an advisory lock, stays open. (Design decision, ADR-040.)
+- The driver keeps the last parameters and the last rows of a connection in memory, also while the connection is idle. A value can have more than 25 MiB. Thus, the pool counts the memory that the protocol messages above 8 KiB of a connection can keep, for the life of the connection and for both directions together. A row counts with the size of its read buffer, which has up to two times the size of the row. A byte of a statement counts 6 times (initial): the driver puts all parameters of a statement into one array, which grows in steps, and it keeps the old array of each parameter. Above 2 MiB together (initial), the pool closes the connection when it comes back. Thus, an idle connection keeps at most about 2 MiB. One statement of more than 341 KiB, or a row of more than 2 MiB, closes its connection. The next statement then waits for a new connection, about 6 ms without TLS. A connection that a process holds, for `LISTEN` or for an advisory lock, stays open. (Design decision, ADR-040.)
 - One Plumbline instance uses one database. Two instances on one database claim the jobs of each other (`prototype:docs/components/queue-and-persistence.md`, "Operational constraints").
 
 ### 3.1.2 Database options that Plumbline does not use by default
@@ -1472,12 +1472,13 @@ Task workers claim with `SKIP LOCKED` (ADR-004, EE-048). A worker of `plumbline-
 
 ```sql
 -- Claim one task of this executor. $3 is the task lease (initial 60 s).
+-- $4 has the actions that this process does not claim now (Section 4.10.3).
 UPDATE plumbline.task t
    SET state = 'running', claimed_by = $2, attempts = t.attempts + 1,
        lease_until = now() + make_interval(secs => $3)
  WHERE t.id = (
        SELECT id FROM plumbline.task
-        WHERE executor = $1 AND not_before <= now()
+        WHERE executor = $1 AND not_before <= now() AND action <> ALL ($4::text[])
           AND (state = 'pending' OR (state = 'running' AND lease_until < now()))
         ORDER BY priority DESC, added_at, id
         LIMIT 1
@@ -1548,7 +1549,7 @@ UPDATE plumbline.webhook_inbox
        result       = CASE WHEN attempts < $2 THEN NULL ELSE 'failed' END,
        processed_at = CASE WHEN attempts < $2 THEN NULL ELSE now() END
  WHERE delivery_id = $1 AND processed_at IS NULL
-RETURNING result IS NOT NULL;
+RETURNING attempts, result IS NOT NULL;
 -- The map.
 BEGIN;
 SELECT body FROM plumbline.webhook_inbox
@@ -1563,15 +1564,24 @@ UPDATE plumbline.platform
    SET last_valid_webhook_at = GREATEST(coalesce(last_valid_webhook_at, '-infinity'), $1)
  WHERE id = 1;
 COMMIT;
+-- In place of the COMMIT after an error: the end of the attempt with the number $4. $3 is the maximum, 1 for a parse error.
+ROLLBACK;
+UPDATE plumbline.webhook_inbox
+   SET error        = $2,
+       result       = CASE WHEN attempts >= $3 THEN 'failed' END,
+       processed_at = CASE WHEN attempts >= $3 THEN now() END
+ WHERE delivery_id = $1 AND processed_at IS NULL AND attempts <= $4;
 SELECT pg_advisory_unlock_all();
 ```
 
 - The advisory lock belongs to the session. It holds the row from the claim to the end of the map, also between the two transactions, and it ends when the process ends. Thus, another replica never takes a row in its last attempt for a row that has no attempt left. The first key is the ASCII text `plib`. The second key is a hash of the delivery ID. 16 rows are more than there are replicas. (Design decision, ADR-040.)
-- The count of an attempt commits before the worker reads the body. Thus, a row that stops the process does not come back after each start for ever. After its last attempt it gets `result = 'failed'` and the error `the worker stopped in the middle of the last attempt`, and the worker takes the next row. (Design decision, ADR-040.)
-- `attempts` counts only the attempts that gave no result. A row with a result gives its attempt back. A stop of the worker is no attempt: the worker gives the attempt back in a new transaction ([Section 4.5.2](04-discovery-scheduling.md)).
+- The count of an attempt commits before the worker reads the body. Thus, a row that stops the process does not come back after each start for ever. After its last attempt it gets `result = 'failed'` and the error `the last attempt gave no result: the process or its database connection stopped`, and the worker takes the next row. This text does not blame the delivery: a database that stops in the middle of the map three times has the same effect. (Design decision, ADR-040.)
+- Another worker can finish a row between the read and the lock of the claim. The attempt then changes no row, and the worker claims the next one.
+- `attempts` counts only the attempts that gave no result. A row with a result gives its attempt back. A stop of the worker is no attempt: the worker gives the attempt back in a new transaction ([Section 4.5.2](04-discovery-scheduling.md)). If the database does not take this transaction, the attempt counts, and the log has a warning.
 - `action` is the top-level field `action` of the body, cut at 256 bytes, or `NULL` if the event has none. `error` is `NULL` for a mapped event.
 - A body that is not JSON, or that has no object at the top, is not a failure of the mapper. The worker sets `result = 'ignored'`, `error = 'invalid-json'` and `jobs_enqueued = 0`, and it does not try the row again (ADR-029).
-- If the mapper fails, the worker rolls back. Then it stores the error in a new transaction. After the last attempt, this transaction also sets `result = 'failed'` and `processed_at = now()`.
+- If the mapper fails, the worker rolls back. Then it stores the error in a new transaction, cut at 1024 characters (initial). After the last attempt, this transaction also sets `result = 'failed'` and `processed_at = now()`. A parse error is final, so its first attempt is the last one ([Section 4.5.2](04-discovery-scheduling.md)).
+- The end of an attempt changes only an open row: a commit can be done although the worker saw no answer, and then the row keeps its result. It also does not change a row with a later attempt. If the database connection of a worker breaks, another worker can take the row before the first one stores its error. (Design decision, ADR-040.)
 
 ### 3.3.12 Go interfaces
 
@@ -1646,7 +1656,7 @@ type Queue interface {
 // Tasks is the task queue (EE-048).
 type Tasks interface {
 	Add(ctx context.Context, tx pgx.Tx, t NewTask) (id string, added bool, err error)
-	Claim(ctx context.Context, executor, holder string, lease time.Duration) (*Task, error)
+	Claim(ctx context.Context, executor, holder string, lease time.Duration, except ...string) (*Task, error)
 	Renew(ctx context.Context, id, holder string, lease time.Duration) (bool, error)
 	// Fail runs the failure statement below maxAttempts, else Complete with "failed".
 	Fail(ctx context.Context, id, holder, errText string, maxAttempts int) (final bool, err error)
@@ -1866,11 +1876,11 @@ ON CONFLICT (name) DO UPDATE
 
 ### 3.4.7 The `events` lease
 
-The event publisher of `plumbline-api` uses the row `events` with the same SQL. Its writes to `event_outbox.pending_sinks` and `job_log_chunk.raw_pending` run behind the fence with the lease name `events` (ADR-015). All other work of `plumbline-api` uses `SKIP LOCKED` tasks and needs no lease (ADR-005, U-19).
+The event publisher of `plumbline-api` uses the row `events` with the same SQL. Its writes to `event_outbox.pending_sinks` and `job_log_chunk.raw_pending` run behind the fence with the lease name `events` (ADR-015). All other work of `plumbline-api` needs no lease (ADR-005, U-19): its tasks use `SKIP LOCKED`, and the inbox worker claims a delivery with an advisory lock (Section 3.3.11, ADR-040).
 
 With `events.sinks: []`, a replica of `plumbline-api` takes the lease `events` once at start, runs the cleanup of the sinks that the configuration no longer has ([Section 7.9](07-api-reporting-events.md)), and releases the lease. Its `plumbline_leader{lease="events"}` value is then 0. The cleanup of each take changes only the rows and chunks that existed when the replica started. Thus a replica that still runs the old configuration during a rollout does not remove a new sink from the items of the writers of the new configuration, which start later. An item that a writer of the old configuration writes after the start of each new replica waits for a sink that no role serves. The retention deletes it after 7 days and does not count it as lost ([Section 3.6](03-data-model.md)). (Design decision, ADR-039.)
 
-Sources: ADR-005, ADR-015, ADR-016, ADR-025, ADR-026, ADR-039; P2 §3.4, §4.2, §4.3; P1 §8.1; J §3.4; r1 EE-016, EE-019, EE-032, EE-086, EE-087, U-04, U-18, U-19; Section 13.2 (MT-07), Section 13.6 (RISK-24); https://www.postgresql.org/docs/18/explicit-locking.html, https://www.postgresql.org/docs/18/transaction-iso.html (accessed 2026-11-28).
+Sources: ADR-005, ADR-015, ADR-016, ADR-025, ADR-026, ADR-039, ADR-040; P2 §3.4, §4.2, §4.3; P1 §8.1; J §3.4; r1 EE-016, EE-019, EE-032, EE-086, EE-087, U-04, U-18, U-19; Section 13.2 (MT-07), Section 13.6 (RISK-24); https://www.postgresql.org/docs/18/explicit-locking.html, https://www.postgresql.org/docs/18/transaction-iso.html (accessed 2026-11-28).
 
 ## 3.5 Log stores and key layout
 
@@ -1939,14 +1949,14 @@ All stores:
 2. `plumbline-api` inserts the `job_artifact` row with `state = 'writing'` and `expires_at` = now plus the log TTL.
 3. It writes the data, and it computes the SHA-256 of the raw bytes and the sizes.
 4. In one transaction, it sets `state = 'stored'`, `stored_at`, `sha256` and the sizes, and it sets `job_result.debug_log_present = true`.
-5. If the upload is larger than the cap, it stores the first part, and it sets `truncated = true`.
+5. If the upload is larger than the cap, it stores the first part, and it sets `truncated = true`. An upload that breaks at or before the cap is a failed upload.
 
 Rules for each store:
 
 | Store | Rule |
 | --- | --- |
 | `postgres` | Insert the parts and the final row state in one transaction. A failed upload leaves no parts. |
-| `s3` | One `PutObject` for each log, with `Content-Length` and `Content-Type: text/plain; charset=utf-8`, without a multipart upload. The store reads the upload body two times: pass 1 computes the length, the cut at the cap and the SHA-256, and pass 2 sends the object. The spool of the job API gives the second pass. (Design decision, ADR-037.) The object becomes visible only after a complete upload. If the final database transaction fails, the object stays, and the cleanup of `writing` rows deletes it (Section 3.6.3). |
+| `s3` | One `PutObject` for each log, with `Content-Length` and `Content-Type: text/plain; charset=utf-8`, without a multipart upload. The store reads the upload body two times: pass 1 computes the length, the cut at the cap and the SHA-256, and pass 2 sends the object. The spool of the job API gives the second pass. (Design decision, ADR-037.) The object becomes visible only after a complete upload. If the final database transaction fails, the object stays, and the cleanup of `writing` rows deletes it (Section 3.6.3). The send buffer of a connection to S3 has 256 KiB (initial), and the kernel uses up to two times this size ([Section 7.1](07-api-reporting-events.md)). Without a fixed size, an S3 endpoint that stops reading makes the buffer grow to about 4 MiB. (Design decision, ADR-040.) |
 | `filesystem` | Write to `<key>.tmp-<random>`. Call `fsync`. Then rename the file to the key. Directories get mode `0750`, files `0640`. |
 
 Each zstd stream that `plumbline-api` stores has a window of 1 MiB (initial): a debug log, a report and a repository cache (Section 3.2.10). The encoder, and later each reader, holds one window until the transfer ends, and a client can make a transfer slow. (Design decision, ADR-040.)
@@ -1966,9 +1976,11 @@ The log endpoints ([Section 7.3](07-api-reporting-events.md)) select the log of 
 
 A download of a log holds at most 4 MiB (initial) in `plumbline-api`, for a log of each size and also when the client is slow (design decision, ADR-040):
 
-- The reader of the stores `postgres` and of the stdout chunks holds one part of at most 256 KiB (initial) and one zstd window. It reads each part with its own statement, so a slow client holds no database connection. It reads a larger chunk in more than one part.
+- The reader of the stores `postgres` and of the stdout chunks holds one part of at most 256 KiB (initial) and one zstd window. It reads each part with its own statement, so a slow client holds no database connection. It reads a larger chunk in more than one part. Each chunk has its own zstd decoder: a decoder that comes to a chunk with a larger window holds two windows for a moment.
 - The reader accepts a zstd window of up to 8 MiB (initial). A stream with a larger window is an error. Plumbline stores no log with a window above 1 MiB (Section 3.5.4).
-- The `s3` client accepts at most 1 MiB (initial) of an object before the client of the download reads it (the HTTP/2 receive window of a stream).
+- The `s3` client limits the bytes of an object that wait for the client of the download. Over HTTP/2, the receive window of a stream has 1 MiB (initial). Over HTTP/1.1, the protocol of AWS S3, the bytes wait in the receive buffer of the connection. This buffer has 1 MiB (initial), and the kernel uses up to two times this size ([Section 7.1](07-api-reporting-events.md)). Without a fixed size, the buffer grows while the client reads fast, up to a limit of the node, for example 32 MiB.
+
+A lost connection to the database or to S3 is never the end of a log: the reader returns an error. Thus the ingest does not use the first part of a log as the full log ([Section 7.6](07-api-reporting-events.md)). (Design decision.)
 
 Job rows live 120 days and logs live 30 days by default (EE-102, EE-103). Thus, a job list can show jobs without a log. The message `log expired` tells the user why (U-27).
 

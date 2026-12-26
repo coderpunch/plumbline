@@ -424,17 +424,16 @@ SELECT seq, substring(data FROM CASE seq WHEN $3 THEN $4 ELSE 0 END + 1 FOR $5)
  ORDER BY seq LIMIT 1`
 
 // OpenChunks returns the stdout of an attempt: the lines of its chunks in
-// seq order (Spec 3.5.5 rule 2). The chunks are zstd frames, so together
-// they are one zstd stream.
+// seq order (Spec 3.5.5 rule 2). Each chunk is one zstd frame.
 func OpenChunks(ctx context.Context, db DB, jobID uuid.UUID, attempt int) (io.ReadCloser, error) {
 	seq, off := -1, 0
-	return ReadParts(func() (part []byte, err error) {
+	return readFrames(func() (part []byte, first bool, err error) {
 		last := seq
 		err = db.QueryRow(ctx, chunkPartSQL, jobID, attempt, last, off, PartSize).Scan(&seq, &part)
-		if seq != last {
+		if first = seq != last; first {
 			off = 0
 		}
 		off += len(part)
-		return part, err
+		return part, first, err
 	})
 }

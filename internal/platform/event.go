@@ -53,6 +53,13 @@ const (
 	DefaultBranchPrefix     = "renovate/"
 )
 
+// AnyPath is the entry of RepoView.PackageFiles that stands for each path
+// (Spec 4.5.3 list C). Design decision, ADR-040: the ingest stores it for a
+// report with more package files than it keeps (Spec 7.6 "Ingest steps"), so
+// that each push starts a run. An older list would hide the pushes to the
+// new package files.
+const AnyPath = "*"
+
 // DefaultBaseBranches are the fixed members of the base-branch set (Spec 4.5.3 list A, EE-039).
 var DefaultBaseBranches = []string{"master", "main", "develop"}
 

@@ -2,6 +2,7 @@ package logstore
 
 import (
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/jackc/pgx/v5"
@@ -38,7 +39,11 @@ func newZstdReader(r io.Reader) (*zstd.Decoder, error) {
 // database client reads a row into a buffer of the next power of two, and
 // the connection keeps this buffer until it reads another row.
 func ReadParts(next func() ([]byte, error)) (io.ReadCloser, error) {
-	dec, err := newZstdReader(&partReader{next: next})
+	return decodeParts(&partReader{next: next})
+}
+
+func decodeParts(r *partReader) (io.ReadCloser, error) {
+	dec, err := newZstdReader(r)
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +60,15 @@ func (r *partReader) Read(b []byte) (int, error) {
 		var err error
 		r.cur = nil // the last part must go before the next one comes
 		if r.cur, err = r.next(); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return 0, err
+			// No error of the database may look like the end of the data. For a
+			// lost connection pgx gives io.ErrUnexpectedEOF, which the decoder
+			// takes as the end when a frame starts. For a new connection that
+			// ends before its TLS handshake pgx wraps io.EOF, and the callers
+			// find the end with errors.Is.
+			if errors.Is(err, io.EOF) {
+				err = errors.New(err.Error())
+			}
+			return 0, fmt.Errorf("logstore: read a part: %w", err)
 		}
 		if len(r.cur) == 0 {
 			return 0, io.EOF
@@ -65,3 +78,55 @@ func (r *partReader) Read(b []byte) (int, error) {
 	r.cur = r.cur[n:]
 	return n, nil
 }
+
+// readFrames is ReadParts for data with more than one zstd frame. first is
+// true for the first part of a frame. Each frame has a decoder of its own: a
+// decoder that comes to a frame with a larger window keeps the old window
+// until it has the new one.
+func readFrames(next func() (part []byte, first bool, err error)) (io.ReadCloser, error) {
+	r := &frameReader{next: next}
+	return r, r.open()
+}
+
+type frameReader struct {
+	next  func() (part []byte, first bool, err error)
+	frame io.ReadCloser
+	start []byte // the first part of the next frame; nil: frame is the last one
+}
+
+func (r *frameReader) Read(b []byte) (int, error) {
+	for {
+		n, err := r.frame.Read(b)
+		if !errors.Is(err, io.EOF) || r.start == nil {
+			return n, err
+		}
+		_ = r.frame.Close()
+		if err = r.open(); n > 0 || err != nil {
+			return n, err
+		}
+	}
+}
+
+// open makes the decoder of the frame that starts with start.
+func (r *frameReader) open() error {
+	frame, err := decodeParts(&partReader{next: r.part, cur: r.start})
+	if err == nil {
+		r.frame, r.start = frame, nil
+	}
+	return err
+}
+
+// part returns the next part of the frame, and no part when the next frame
+// starts.
+func (r *frameReader) part() ([]byte, error) {
+	if r.start == nil {
+		part, first, err := r.next()
+		if err != nil || !first {
+			return part, err
+		}
+		r.start = part
+	}
+	return nil, nil
+}
+
+func (r *frameReader) Close() error { return r.frame.Close() }

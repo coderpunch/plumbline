@@ -38,27 +38,59 @@ func NewIndexer(o Options) *Indexer {
 	return &Indexer{o: o}
 }
 
-// maxWarnings is the number of warnings that one write logs one by one.
-// Design choice: a hostile report can fail a check for each of 100000
-// dependencies, so the write logs the first 100 warnings and then one line
-// with the number of the others (the ingest keeps at most 100 warnings of
-// its log in the same way, Spec 7.6 step 2).
-const maxWarnings = 100
+// warnings has one entry for each rule that a value of the write fails: the
+// number of these values and the place of the first one.
+//
+// Spec 7.7 "Index writes". Design decision, ADR-040: a hostile report can
+// fail a check for each of 100000 dependencies, so the log has one line for
+// each rule and none for each value.
+type warnings struct {
+	byRule map[string]*warning
+	list   []*warning
+}
+
+type warning struct {
+	rule, first string
+	count       int
+}
+
+func (ws *warnings) add(where, rule string) {
+	w := ws.byRule[rule]
+	if w == nil {
+		if ws.byRule == nil {
+			ws.byRule = map[string]*warning{}
+		}
+		w = &warning{rule: rule, first: where}
+		ws.byRule[rule] = w
+		ws.list = append(ws.list, w)
+	}
+	w.count++
+}
+
+func (ws *warnings) write(log *slog.Logger) {
+	for _, w := range ws.list {
+		log.Warn("package index: "+w.rule, "count", w.count, "first", w.first)
+	}
+}
 
 // Batch sizes of the INSERTs (Spec 7.7: batched INSERT ... RETURNING id).
 // A batch of usages ends at usageBatch usages, at targetBatch update
 // targets or at batchBytes bytes of values, whichever comes first; a batch
 // of update targets ends at targetBatch targets or batchBytes bytes.
 //
-// Spec 7.6 step 2 and Spec 10.2.3 (ADR-037): the bytes bound the statement that
+// Spec 7.6 step 2 and Spec 10.2.5 (ADR-037): the bytes bound the statement that
 // pgx encodes for one batch. The values are the strings of the report
 // entry, but the package file and the manager of each usage repeat for
 // each dependency of a file, so 1000 usages could reach about 40 MiB of
 // statement text without it.
+//
+// Design decision, ADR-040: pgx holds a statement two times when it sends
+// it, and up to 4 times while its buffers grow. Batches of 4 MiB of values
+// took 21 MiB, those of 1.5 MiB stay below the 8 MiB of step 8.
 const (
 	usageBatch  = 1000
 	targetBatch = 5000
-	batchBytes  = 4 << 20
+	batchBytes  = 3 << 19 // 1.5 MiB
 )
 
 // lockSQL locks the repo row (the ingest repository lock, FOR NO KEY
@@ -141,24 +173,16 @@ func (x *Indexer) Index(ctx context.Context, tx pgx.Tx, in IndexInput) error {
 		log.Info("package index: the repository is not installed; the index is not written")
 		return nil
 	}
-	warnings := 0
-	warn := func(msg string) {
-		warnings++
-		if warnings <= maxWarnings {
-			log.Warn("package index: " + msg)
-		}
-	}
 	if _, err := tx.Exec(ctx, replaceSQL, in.RepoID); err != nil {
 		return fmt.Errorf("package index: deleting the rows: %w", err)
 	}
 	b := &batch{ctx: ctx, q: tx, repoID: in.RepoID, jobID: in.JobID, base: in.BaseBranch, now: in.Now.UTC()}
-	err := mapPackageFiles(in.PackageFiles, in.Branches, warn, b.add)
+	var ws warnings
+	err := mapPackageFiles(in.PackageFiles, in.Branches, ws.add, b.add)
 	if err == nil {
 		err = b.flush()
 	}
-	if warnings > maxWarnings {
-		log.Warn(fmt.Sprintf("package index: %d more warnings", warnings-maxWarnings))
-	}
+	ws.write(log)
 	if err != nil {
 		return fmt.Errorf("package index: %w", err)
 	}

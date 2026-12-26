@@ -22,6 +22,11 @@ const (
 	MaxNumber      = 2147483647
 	MaxTitleChars  = 1024
 	MaxBranchBytes = 255
+	// StoredTitleChars is the length of a title that Plumbline keeps.
+	// GitHub refuses a title above 256 characters, so the cut (CutTitle)
+	// changes no genuine title (Spec 7.6 "Pull requests"; design decision,
+	// ADR-040).
+	StoredTitleChars = 256
 )
 
 // States of pull_request.state (Spec 3.2).
@@ -44,6 +49,19 @@ func ValidNumber(n int64) bool { return n >= 1 && n <= MaxNumber }
 func ValidTitle(s string) bool {
 	n := utf8.RuneCountInString(s)
 	return utf8.ValidString(s) && n >= 1 && n <= MaxTitleChars && !strings.ContainsRune(s, 0)
+}
+
+// CutTitle gives the first StoredTitleChars characters of s. A cut title is
+// a copy, so the rest of s takes no memory.
+func CutTitle(s string) string {
+	n := 0
+	for i := range s {
+		if n == StoredTitleChars {
+			return strings.Clone(s[:i])
+		}
+		n++
+	}
+	return s
 }
 
 // ValidState reports whether s is a value of pull_request.state.

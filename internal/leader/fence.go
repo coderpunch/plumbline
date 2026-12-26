@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/coderpunch/plumbline/internal/store"
 )
 
 // fenceSQL is the fence of Spec 3.4.3. It runs as the first statement of each
@@ -81,7 +83,7 @@ func (p PoolFencer) WithFence(ctx context.Context, f Fence, fn func(pgx.Tx) erro
 	}
 	tx, release := Bound(ctx, raw)
 	defer release()
-	defer func() { _ = raw.Rollback(context.WithoutCancel(ctx)) }()
+	defer store.Rollback(ctx, raw)
 
 	// Spec 3.4.3: SET LOCAL lock_timeout = '2s'. SET takes no parameter, so
 	// the value is formatted from the duration (an integer, never user text).

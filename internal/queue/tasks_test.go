@@ -121,6 +121,36 @@ func TestTasks(t *testing.T) {
 	}
 }
 
+// TestTaskClaimExcept: a claim takes no task of an action in except, neither
+// a pending one nor one whose lease expired (Spec 3.3.10, ADR-040).
+func TestTaskClaimExcept(t *testing.T) {
+	s := setup(t)
+	q := queue.NewTasks(s.api, nil)
+	ids := map[model.TaskAction]string{}
+	for a, prio := range map[model.TaskAction]int{model.TaskIngest: 90, model.TaskPurge: 10} {
+		id, _, err := q.Add(ctx, nil, queue.NewTask{Executor: model.ExecutorAPI, Type: model.TaskInternal, Action: a,
+			Reason: model.TaskReasonCron, Priority: prio})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[a] = id
+	}
+	claim := func(want model.TaskAction, except ...string) {
+		t.Helper()
+		c, err := q.Claim(ctx, "api", "w", time.Minute, except...)
+		if err != nil || (c == nil) != (want == "") || c != nil && c.ID != ids[want] {
+			t.Fatalf("claim except %v = %+v, %v, want %q", except, c, err, want)
+		}
+	}
+	claim("", string(model.TaskIngest), string(model.TaskPurge))
+	claim(model.TaskPurge, string(model.TaskIngest))
+	claim("", string(model.TaskIngest))
+	claim(model.TaskIngest)
+	s.Exec(`UPDATE plumbline.task SET lease_until = now() - interval '1 second' WHERE id = $1`, ids[model.TaskIngest])
+	claim("", string(model.TaskIngest))
+	claim(model.TaskIngest, string(model.TaskPurge))
+}
+
 // TestTaskLeaseExpiry: a task whose lease expired is claimable again, and
 // the first holder can no longer renew or complete it (Spec 3.3.10).
 func TestTaskLeaseExpiry(t *testing.T) {

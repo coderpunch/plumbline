@@ -15,7 +15,7 @@ import (
 // ErrInvalidJSON is the Parse error of a body that is not JSON or whose top
 // level is not an object. The inbox worker writes result ignored with the
 // error invalid-json (Spec 4.5.2 step 1, ADR-029). Each other Parse error
-// rolls back and retries (Spec 4.5.2).
+// gives the result failed (Spec 4.5.2).
 var ErrInvalidJSON = errors.New("github: " + model.InboxErrorInvalidJSON)
 
 // Event names of GitHub (Spec 4.5.4).
@@ -95,8 +95,9 @@ type payload struct {
 		Body *struct {
 			From string `json:"from"`
 		} `json:"body"`
-		Title         *json.RawMessage `json:"title"`
-		DefaultBranch *json.RawMessage `json:"default_branch"`
+		// Only the presence of these two counts.
+		Title         json.RawMessage `json:"title"`
+		DefaultBranch json.RawMessage `json:"default_branch"`
 	} `json:"changes"`
 
 	// check_suite

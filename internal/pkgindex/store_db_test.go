@@ -576,6 +576,42 @@ func TestMatchingRepos(t *testing.T) {
 	}
 }
 
+// Spec 4.11.6: PostgreSQL computes the PEP 503 form of each pypi name of the
+// index one time, whatever plan it takes. Without statistics it takes a nested
+// loop; with one form for each pair, these 3 million pairs take about 20 s.
+func TestMatchByNamePyPITime(t *testing.T) {
+	e := newStoreEnv(t)
+	if _, err := e.admin.Exec(e.ctx, `
+INSERT INTO plumbline.package_usage (repo_id, job_id, base_branch, package_file, manager, package_name, datasource, registry_url)
+SELECT r.id, gen_random_uuid(), 'main', 'requirements.txt', 'pip_requirements', 'Some_Package.' || n, 'pypi', $1
+  FROM plumbline.repo r, generate_series(1, 3000) n
+ WHERE r.full_name = 'acme/alpha'`, UnknownRegistry); err != nil {
+		t.Fatal(err)
+	}
+	keys := make([]NameKey, 1000)
+	for i := range keys {
+		keys[i] = NameKey{"pypi", fmt.Sprintf("some-package-%d", 2*i+2)}
+	}
+	tx, err := e.api.Begin(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(e.ctx) }()
+	if _, err := tx.Exec(e.ctx, `
+SET LOCAL enable_hashjoin = off;
+SET LOCAL enable_mergejoin = off;
+SET LOCAL statement_timeout = '8s'`); err != nil {
+		t.Fatal(err)
+	}
+	ms, err := New().MatchByName(e.ctx, tx, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ms) != len(keys) {
+		t.Errorf("%d matches, want %d", len(ms), len(keys))
+	}
+}
+
 // Spec 4.11.3 steps 2 and 5, Spec 4.11.6 (Design choices: M5 C-3, Q-75,
 // Q-76, Q-84): the remediate name match ignores the case, compares the PEP
 // 503 form for pypi, maps an index row go of the datasources go and

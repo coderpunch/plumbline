@@ -12,6 +12,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/leader"
 	"github.com/coderpunch/plumbline/internal/model"
+	"github.com/coderpunch/plumbline/internal/places"
 	"github.com/coderpunch/plumbline/internal/queue"
 )
 
@@ -81,7 +82,11 @@ type Config struct {
 	MaxAttempts int
 	Poll        time.Duration
 	Workers     int
-	Log         *slog.Logger
+	// AtOnce is the largest number of tasks of an action that run at the
+	// same time (Spec 4.10.3, ADR-040). An action without an entry has no
+	// bound but Workers.
+	AtOnce map[model.TaskAction]int
+	Log    *slog.Logger
 	// Results counts the ends: plumbline_tasks_total{type, action, result}
 	// (Spec 10.4.4 for the api runner, Spec 10.4.5 for the controller
 	// runner, D-12). Duration observes
@@ -99,6 +104,7 @@ type Config struct {
 // Runner claims and runs the tasks of one executor (Spec 4.10.3).
 type Runner struct {
 	cfg      Config
+	places   map[model.TaskAction]*places.Places // of Config.AtOnce
 	mu       sync.RWMutex
 	handlers map[model.TaskAction]Handler
 	wake     chan struct{}
@@ -134,7 +140,15 @@ func New(cfg Config) (*Runner, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Runner{cfg: cfg, handlers: map[model.TaskAction]Handler{}, wake: make(chan struct{}, 1)}, nil
+	r := &Runner{cfg: cfg, places: map[model.TaskAction]*places.Places{},
+		handlers: map[model.TaskAction]Handler{}, wake: make(chan struct{}, 1)}
+	for a, n := range cfg.AtOnce {
+		if n < 1 {
+			return nil, fmt.Errorf("tasks: %d tasks of action %q at the same time", n, a)
+		}
+		r.places[a] = places.New(n, 0)
+	}
+	return r, nil
 }
 
 // Register sets the handler of an action. The action must belong to the
@@ -252,10 +266,34 @@ func (r *Runner) RunOnce(ctx context.Context, q queue.Tasks, f *queue.Fence) (ra
 	return r.runOnce(ctx, q, f, r.cfg.Holder)
 }
 
+// runOnce takes a place of each action of Config.AtOnce before the claim. It
+// claims no task of an action without a free place: such a task waits in the
+// queue, where another replica can take it (Spec 4.10.3, ADR-040). The place
+// of the claimed task is free again when its run ended.
 func (r *Runner) runOnce(ctx context.Context, q queue.Tasks, f *queue.Fence, holder string) (ran bool, err error) {
-	t, err := q.Claim(ctx, string(r.cfg.Executor), holder, r.cfg.Lease)
+	var full []string
+	held := map[model.TaskAction]*places.Places{}
+	defer func() {
+		for _, p := range held {
+			p.Leave()
+		}
+	}()
+	for a, p := range r.places {
+		if p.Take(ctx) {
+			held[a] = p
+		} else {
+			full = append(full, string(a))
+		}
+	}
+	t, err := q.Claim(ctx, string(r.cfg.Executor), holder, r.cfg.Lease, full...)
 	if err != nil || t == nil {
 		return false, err
+	}
+	for a, p := range held {
+		if a != t.Action {
+			delete(held, a)
+			p.Leave()
+		}
 	}
 	return true, r.execute(ctx, q, f, t, holder)
 }

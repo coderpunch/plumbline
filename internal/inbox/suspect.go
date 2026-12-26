@@ -1,6 +1,7 @@
 package inbox
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math/rand/v2"
@@ -12,7 +13,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/coderpunch/plumbline/internal/platform"
-	"github.com/coderpunch/plumbline/internal/queue"
 )
 
 // Suspect push (Spec 4.5.2, ADR-034, TM-28): a push to the default branch
@@ -166,9 +166,26 @@ func (w *Worker) readMerges(ctx context.Context, slot time.Time, rd *mergeRead) 
 	}
 }
 
+// errNoAnswer is the error of a read that got no row in RowTimeout.
+var errNoAnswer = errors.New("the database gave no answer in the time of one row")
+
 // findMerges fills rd.explained. It reads and parses one row at a time, so
 // that only one body is in memory.
-func (w *Worker) findMerges(ctx context.Context, slot time.Time, rd *mergeRead) error {
+//
+// All checks wait for this read, so a connection without an answer must not
+// hold it. Design choice: each row has the time of one row. With one limit for
+// the whole read, many large rows would end each read, and no check would get
+// an answer.
+func (w *Worker) findMerges(ctx context.Context, slot time.Time, rd *mergeRead) (err error) {
+	ctx, stop := context.WithCancelCause(ctx)
+	limit := time.AfterFunc(w.t.RowTimeout, func() { stop(errNoAnswer) })
+	defer func() {
+		limit.Stop()
+		if err != nil {
+			err = cmp.Or(context.Cause(ctx), err)
+		}
+		stop(nil)
+	}()
 	rd.explained = make([]bool, len(rd.pushes))
 	rows, err := w.mergeQuery(ctx, mergeCandidatesSQL, slot, w.t.SuspectWindow.Seconds(), maxMergeBody)
 	if err != nil {
@@ -182,6 +199,7 @@ func (w *Worker) findMerges(ctx context.Context, slot time.Time, rd *mergeRead) 
 		tooLarge int
 	)
 	for left := len(rd.pushes); left > 0 && rows.Next(); {
+		limit.Reset(w.t.RowTimeout)
 		if err := rows.Scan(&id, &at, &body); err != nil {
 			return err
 		}
@@ -228,11 +246,9 @@ func (w *Worker) findMerges(ctx context.Context, slot time.Time, rd *mergeRead) 
 }
 
 // automerges reports whether branch is in repo_report.automerge_branches of
-// the repository. The caller holds a connection of the pool, so the timeout
-// makes sure that connections do not wait for each other for ever.
+// the repository. The caller holds a connection of the pool. The time limit of
+// its row makes sure that connections do not wait for each other for ever.
 func (w *Worker) automerges(ctx context.Context, repoID int64, branch string) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, queue.WriteTimeout)
-	defer cancel()
 	repo, err := w.loadRepo(ctx, w.o.Pool, repoID, false)
 	return branch != "" && slices.Contains(repo.view.AutomergeBranches, branch), err
 }
@@ -317,7 +333,8 @@ func (w *Worker) suspectCheck(ctx context.Context, c pushCandidate) {
 
 // recentPushesSQL selects a page of the pushes that a worker mapped between
 // two times (Spec 4.5.2: "At its start, a worker repeats the check"). The rows
-// of the past do not change, so OFFSET finds the next page.
+// of the past do not change, so OFFSET finds the next page. A map that is open
+// can add one: the second read of Run finds it.
 const recentPushesSQL = `SELECT delivery_id, event, received_at
   FROM plumbline.webhook_inbox
  WHERE event = 'push' AND result IN ('mapped', 'ignored')
@@ -329,8 +346,8 @@ const recentPushesSQL = `SELECT delivery_id, event, received_at
 const recentPage = 1000
 
 // recheckRecentPushes starts the check for each bot push to the default
-// branch that was mapped in the last 5 minutes. A restart can thus count one
-// push two times; the alert needs only the first count (Spec 4.5.2). It
+// branch that was mapped in the last 5 minutes. A start can thus count one
+// push again; the alert needs only the first count (Spec 4.5.2). It
 // reads the bodies in the background and one at a time, so that many large
 // pushes do not delay the map. An error drops no push: the step is repeated
 // after SuspectRecheck.
@@ -360,24 +377,7 @@ func (w *Worker) recheckRecentPushes(ctx context.Context) {
 // recheckPage starts the checks of one page of recentPushesSQL. n is the
 // number of pushes before the first error. The first page sets start.
 func (w *Worker) recheckPage(ctx context.Context, began time.Time, start *time.Time, offset int) (n int, err error) {
-	bot, err := loadBot(ctx, w.o.Pool)
-	if err != nil {
-		return 0, err
-	}
-	if start.IsZero() {
-		err := w.o.Pool.QueryRow(ctx, `SELECT now() - make_interval(secs => $1)`, time.Since(began).Seconds()).Scan(start)
-		if err != nil {
-			return 0, err
-		}
-	}
-	rows, err := w.o.Pool.Query(ctx, recentPushesSQL, *start, w.t.SuspectLookback.Seconds(), recentPage, offset)
-	if err != nil {
-		return 0, err
-	}
-	page, err := pgx.CollectRows(rows, func(cr pgx.CollectableRow) (r row, err error) {
-		err = cr.Scan(&r.deliveryID, &r.event, &r.receivedAt)
-		return r, err
-	})
+	bot, page, err := w.recentPushes(ctx, began, start, offset)
 	if err != nil {
 		return 0, err
 	}
@@ -391,6 +391,31 @@ func (w *Worker) recheckPage(ctx context.Context, began time.Time, start *time.T
 		}
 	}
 	return len(page), nil
+}
+
+// recentPushes reads the bot identity and one page of recentPushesSQL, in the
+// time of one row.
+func (w *Worker) recentPushes(ctx context.Context, began time.Time, start *time.Time, offset int) (bot platform.Bot, page []row, err error) {
+	ctx, cancel := context.WithTimeout(ctx, w.t.RowTimeout)
+	defer cancel()
+	if bot, err = loadBot(ctx, w.o.Pool); err != nil {
+		return bot, nil, err
+	}
+	if start.IsZero() {
+		err := w.o.Pool.QueryRow(ctx, `SELECT now() - make_interval(secs => $1)`, time.Since(began).Seconds()).Scan(start)
+		if err != nil {
+			return bot, nil, err
+		}
+	}
+	rows, err := w.o.Pool.Query(ctx, recentPushesSQL, *start, w.t.SuspectLookback.Seconds(), recentPage, offset)
+	if err != nil {
+		return bot, nil, err
+	}
+	page, err = pgx.CollectRows(rows, func(cr pgx.CollectableRow) (r row, err error) {
+		err = cr.Scan(&r.deliveryID, &r.event, &r.receivedAt)
+		return r, err
+	})
+	return bot, page, err
 }
 
 // recentCandidate reads one push again. The map of the next row can wait for

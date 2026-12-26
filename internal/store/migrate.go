@@ -312,7 +312,7 @@ func applyMigration(ctx context.Context, conn *pgx.Conn, m Migration, appliedBy 
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer Rollback(ctx, tx)
 	// Exec without arguments uses the simple protocol, so the file can hold
 	// many statements.
 	if _, err := tx.Exec(ctx, m.SQL); err != nil {

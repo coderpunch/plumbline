@@ -15,6 +15,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -28,23 +29,34 @@ import (
 	"github.com/coderpunch/plumbline/internal/places"
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/queue"
+	"github.com/coderpunch/plumbline/internal/store"
 )
 
 // MaxBodyBytes is the body cap of Spec 4.5.1 step 1: GitHub caps payloads at
 // 25 MB (prototype:internal/httpserver/httpserver.go:L32).
 const MaxBodyBytes = 25 << 20
 
+// firstPart is the part of a body that each request reads before it takes
+// bytes from the body budget (Spec 4.5.1 step 1). With bytes.MinRead it makes
+// a buffer of 64 KiB.
+//
+// Design choice: a client without the secret can declare a length and then
+// send nothing. Such a client holds only its connection, so it does not stop
+// the deliveries of other clients. The listeners of the role have at most
+// 144 connections (Spec 7.1), so all first parts need at most 9 MiB.
+const firstPart = 64<<10 - bytes.MinRead
+
 // The body budget is the number of request body bytes that one process holds
-// in memory at the same time (Spec 4.5.1 step 1, Spec 11.5.1 TM-03). It has
-// two parts.
+// in memory at the same time (Spec 4.5.1 step 1, Spec 11.5.1 TM-03), without
+// the first parts. It has two parts.
 //
 // Design choice: the body read comes before the signature check (Spec
 // 4.5.1), so a client without the secret can make the role hold bodies.
 // The cap of 25 MiB limits one body, the budget limits all bodies together.
 // The insert makes one copy of a body, the write buffer of the database
 // driver (insertRow), and the pool has 4 connections (Spec 3.1.1). So the
-// bodies and their copies need at most 66 + 2 x 25 + 2 x 1 = 118 MiB, and the
-// role has 256Mi (Spec 10.2.3, Spec 12).
+// bodies and their copies need at most 9 + 57 + 2 x 25 + 2 x 1 = 118 MiB, and
+// the role has 256Mi (Spec 10.2.3, Spec 12).
 const (
 	// DefaultBodyBudget is the part for the bodies above smallBody and for
 	// those without a Content-Length: two bodies at the cap.
@@ -52,9 +64,18 @@ const (
 	// smallBudget is the part for the bodies up to smallBody. GitHub
 	// deliveries are mostly much smaller, so a few slow requests with large
 	// bodies do not stop them.
-	smallBudget = 16 << 20
+	smallBudget = 7 << 20
 	smallBody   = 1 << 20
 )
+
+// BodyReadTimeout is the read deadline of a body, from the start of the
+// handler, which is the end of the header (Spec 4.5.1 step 1, Spec 7.1).
+//
+// Design choice: GitHub gives up after 10 s, so a longer read has no use. A
+// slow client then holds its part of the body budget for 10 s and not for the
+// 60 s of the ReadTimeout. The header has 10 s of its own, so such a client
+// holds its connection for at most 20 s.
+const BodyReadTimeout = 10 * time.Second
 
 // DefaultBudgetWait is the longest wait of a request for its part of the
 // body budget.
@@ -66,9 +87,14 @@ const (
 // the change later.
 const DefaultBudgetWait = 2 * time.Second
 
-// maxWaiting is the number of requests that wait for the body budget at the
-// same time (Spec 4.5.1 step 1). The next one gets 503 at once, so a flood
-// does not keep all connections of the listener busy for the wait.
+// maxWaiting is the number of requests with a large body that wait for their
+// part of the body budget at the same time (Spec 4.5.1 step 1). The next one
+// gets 503 at once.
+//
+// Design choice: only the connections limit the requests that wait for the
+// part for small bodies. GitHub can send many deliveries at the same moment,
+// and each of them gets its bytes in a short time. A request that waits holds
+// only its first part.
 const maxWaiting = 16
 
 // busyRetryAfter is the Retry-After, in seconds, of the 503 for a body budget
@@ -164,16 +190,17 @@ type Options struct {
 
 // Handler is the intake handler of plumbline-webhook on port 8080.
 type Handler struct {
-	verifier   platform.WebhookVerifier
-	peeker     platform.DeliveryPeeker // nil if the verifier has no Peek
-	db         DB
-	platform   string
-	deliveries *prometheus.CounterVec
-	log        *slog.Logger
-	large      *semaphore.Weighted // the two parts of the body budget (reserve)
-	small      *semaphore.Weighted
-	waiting    *places.Places // the requests that wait for the body budget
-	budgetWait time.Duration
+	verifier    platform.WebhookVerifier
+	peeker      platform.DeliveryPeeker // nil if the verifier has no Peek
+	db          DB
+	platform    string
+	deliveries  *prometheus.CounterVec
+	log         *slog.Logger
+	large       *semaphore.Weighted // the two parts of the body budget (reserve)
+	small       *semaphore.Weighted
+	waiting     *places.Places // the requests that wait for the large part
+	budgetWait  time.Duration
+	bodyTimeout time.Duration // BodyReadTimeout
 }
 
 // New returns the handler of POST /webhook.
@@ -197,7 +224,7 @@ func New(o Options) (*Handler, error) {
 	peeker, _ := o.Verifier.(platform.DeliveryPeeker)
 	return &Handler{verifier: o.Verifier, peeker: peeker, db: o.DB, platform: o.Platform, deliveries: o.Deliveries, log: log,
 		large: semaphore.NewWeighted(o.BodyBudget), small: semaphore.NewWeighted(smallBudget),
-		waiting: places.New(maxWaiting, 0), budgetWait: o.BudgetWait}, nil
+		waiting: places.New(maxWaiting, 0), budgetWait: o.BudgetWait, bodyTimeout: BodyReadTimeout}, nil
 }
 
 // Mux returns the routes of port 8080 of plumbline-webhook (Spec 7.1):
@@ -222,24 +249,23 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.answer(w, http.StatusRequestEntityTooLarge, event, ResultTooLarge, "payload too large")
 		return
 	}
-	release, ok := h.reserve(r.Context(), r.ContentLength)
-	if !ok {
+	body, release, err := h.readBody(w, r)
+	defer release()
+	if errors.Is(err, errBusy) {
 		h.log.Warn("webhook refused: the body memory budget is in use",
 			"delivery_id", truncate(peek.ID, maxDeliveryID), "event", event, "content_length", r.ContentLength)
 		w.Header().Set("Retry-After", busyRetryAfter)
 		h.answer(w, http.StatusServiceUnavailable, event, ResultUnavailable, "intake busy")
 		return
 	}
-	defer release()
-	body, err := readBody(w, r)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			h.answer(w, http.StatusRequestEntityTooLarge, event, ResultTooLarge, "payload too large")
 			return
 		}
-		// Design choice: a body that cannot be read (the client went away)
-		// is a bad request; no row exists.
+		// Design choice: a body that cannot be read (the client went away, or
+		// it was slower than BodyReadTimeout) is a bad request; no row exists.
 		h.answer(w, http.StatusBadRequest, event, ResultBadRequest, "cannot read the request body")
 		return
 	}
@@ -283,25 +309,61 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, struct{}{})
 }
 
-// reserve takes the bytes of a body of the declared length n from the body
-// budget (Spec 4.5.1 step 1): n bytes, or MaxBodyBytes for a body without a
-// Content-Length. While the budget is in use, the request waits at most
-// budgetWait, and at most maxWaiting requests wait at the same time. ok is
-// false for a request that gets no bytes; release gives them back after the
-// request.
-func (h *Handler) reserve(ctx context.Context, n int64) (release func(), ok bool) {
+// errBusy: a body got no bytes of the body budget.
+var errBusy = errors.New("webhook: the body memory budget is in use")
+
+// readBody reads the body up to MaxBodyBytes (Spec 4.5.1 step 1): first at
+// most firstPart bytes, then, for a longer body, its bytes from the body
+// budget and the rest. release gives the bytes back after the request; it is
+// never nil.
+func (h *Handler) readBody(w http.ResponseWriter, r *http.Request) (body []byte, release func(), err error) {
+	release = func() {}
+	// net/http ends the deadline with the body, so it does not cut the insert.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(h.bodyTimeout))
+	n := r.ContentLength
 	if n < 0 {
 		n = MaxBodyBytes
 	}
+	src := http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+	body, err = readAll(io.LimitReader(src, firstPart), min(n, firstPart))
+	if err != nil || len(body) < firstPart || n == firstPart {
+		return body, release, err
+	}
+	free, ok := h.reserve(r.Context(), n)
+	if !ok {
+		return nil, release, errBusy
+	}
+	body, err = readAll(io.MultiReader(bytes.NewReader(body), src), n)
+	return body, free, err
+}
+
+// readAll reads r, which has at most n bytes, to its end. The buffer has its
+// full size from the start: a buffer that grows holds its old and its new
+// bytes at the same time, more than the request took from the body budget.
+func readAll(r io.Reader, n int64) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.Grow(int(n) + bytes.MinRead)
+	_, err := buf.ReadFrom(r)
+	return buf.Bytes(), err
+}
+
+// reserve takes n bytes for a body from its part of the body budget (Spec
+// 4.5.1 step 1). While this part is in use, the request waits at most
+// budgetWait, and at most maxWaiting requests wait for the large part at the
+// same time. ok is false for a request that gets no bytes; release gives them
+// back after the request.
+func (h *Handler) reserve(ctx context.Context, n int64) (release func(), ok bool) {
 	budget := h.large
 	if n <= smallBody {
 		budget = h.small
 	}
 	if !budget.TryAcquire(n) {
-		if !h.waiting.Take(ctx) {
-			return nil, false
+		if budget == h.large {
+			if !h.waiting.Take(ctx) {
+				return nil, false
+			}
+			defer h.waiting.Leave()
 		}
-		defer h.waiting.Leave()
 		ctx, cancel := context.WithTimeout(ctx, h.budgetWait)
 		defer cancel()
 		if err := budget.Acquire(ctx, n); err != nil {
@@ -309,21 +371,6 @@ func (h *Handler) reserve(ctx context.Context, n int64) (release func(), ok bool
 		}
 	}
 	return func() { budget.Release(n) }, true
-}
-
-// readBody reads the body up to MaxBodyBytes. The buffer has its full size
-// from the start, also for a body without a Content-Length: a buffer that
-// grows holds its old and its new bytes at the same time, more than reserve
-// took from the budget.
-func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
-	n := r.ContentLength
-	if n < 0 {
-		n = MaxBodyBytes
-	}
-	var buf bytes.Buffer
-	buf.Grow(int(n) + bytes.MinRead)
-	_, err := buf.ReadFrom(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
-	return buf.Bytes(), err
 }
 
 // insert runs the statement of Spec 3.3.11 in one transaction. inserted is
@@ -335,7 +382,7 @@ func (h *Handler) insert(ctx context.Context, d platform.Delivery, body []byte) 
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer store.Rollback(ctx, tx)
 	rows, err := insertRow(ctx, tx.Conn(), []byte(d.ID), []byte(h.platform), []byte(d.Event), body)
 	if err != nil {
 		return false, err

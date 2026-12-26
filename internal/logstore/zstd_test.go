@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"runtime"
+	"runtime/debug"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/klauspost/compress/zstd"
@@ -102,6 +106,85 @@ func TestReadPartsMemory(t *testing.T) {
 	}
 }
 
+// frames gives each frame in parts of n bytes to readFrames.
+func frames(all [][]byte, n int) func() ([]byte, bool, error) {
+	next := parts(nil, n)
+	return func() (part []byte, first bool, err error) {
+		if part, err = next(); err != nil && len(all) > 0 {
+			next, all, first = parts(all[0], n), all[1:], true
+			part, err = next()
+		}
+		return bytes.Clone(part), first, err
+	}
+}
+
+// TestReadFramesMemory checks Spec 3.5.5: the reader of the stdout holds one
+// window, also when each chunk needs a larger one than the chunk before.
+// With one processor and this limit of the garbage, each new window starts a
+// collection, which also counts the old window if it still lives.
+func TestReadFramesMemory(t *testing.T) {
+	if !logstoretest.ExactHeap(t) {
+		return
+	}
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	defer debug.SetGCPercent(debug.SetGCPercent(1))
+	const n = 10
+	var smaller, larger [][]byte
+	func() {
+		enc, err := zstd.NewWriter(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range n { // the window is as large as the text
+			smaller = append(smaller, enc.EncodeAll(text(ZstdWindow-i), nil))
+			larger = append(larger, enc.EncodeAll(text(ZstdWindow-n+i), nil))
+		}
+	}()
+	for _, c := range []struct {
+		name string
+		all  [][]byte
+	}{{"smaller", smaller}, {"larger", larger}} {
+		base := logstoretest.LiveHeap()
+		rc, err := readFrames(frames(c.all, PartSize))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var peak int64
+		size, buf := 0, make([]byte, 32<<10)
+		for err == nil {
+			var k int
+			k, err = rc.Read(buf)
+			size += k
+			peak = max(peak, logstoretest.LastHeap()-base)
+		}
+		if err != io.EOF || size < n*(ZstdWindow-n) {
+			t.Fatalf("%s frames: %d bytes, %v", c.name, size, err)
+		}
+		t.Logf("%s frames: peak %s", c.name, mib(peak))
+		if peak > ZstdWindow+3<<19 {
+			t.Errorf("%s frames: the reader holds %s", c.name, mib(peak))
+		}
+		_ = rc.Close()
+	}
+}
+
+// TestReadFramesEnd: the last bytes of a frame can come together with its
+// end (the contract of io.Reader).
+func TestReadFramesEnd(t *testing.T) {
+	enc, err := NewZstdWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &frameReader{
+		next:  func() ([]byte, bool, error) { return nil, false, pgx.ErrNoRows },
+		frame: io.NopCloser(iotest.DataErrReader(strings.NewReader("first "))),
+		start: enc.EncodeAll([]byte("second"), nil),
+	}
+	if b, err := io.ReadAll(r); string(b) != "first second" || err != nil {
+		t.Errorf("read %q, %v", b, err)
+	}
+}
+
 // TestReadPartsErrors: the end of the parts is the end of the data only at
 // the end of a frame, and an error of the source is the error of the read.
 func TestReadPartsErrors(t *testing.T) {
@@ -128,15 +211,38 @@ func TestReadPartsErrors(t *testing.T) {
 	if _, err := read(parts(frame[:len(frame)-1], 7)); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Errorf("a missing part: %v", err)
 	}
-	broken := errors.New("the database is gone")
-	first := true
-	if _, err := read(func() ([]byte, error) {
-		if first {
-			first = false
-			return frame, nil
+	// io.ErrUnexpectedEOF is the error of pgx for a lost connection. The
+	// zstd decoder takes this value at the start of a frame as the end.
+	for _, broken := range []error{errors.New("the database is gone"), io.ErrUnexpectedEOF} {
+		for _, c := range []struct {
+			name   string
+			before []byte
+		}{
+			{"before the first part", nil},
+			{"inside a frame", frame[:50]},
+			{"between two frames", frame},
+		} {
+			before := c.before
+			if _, err := read(func() (part []byte, err error) {
+				if part, before = before, nil; part == nil {
+					err = broken
+				}
+				return part, err
+			}); !errors.Is(err, broken) {
+				t.Errorf("the error %q %s: %v", broken, c.name, err)
+			}
 		}
-		return nil, broken
-	}); !errors.Is(err, broken) {
-		t.Errorf("an error of the source: %v", err)
+		// pgx can have the values of a row and then lose the connection.
+		rc, err := readFrames(func() ([]byte, bool, error) { return frame, true, broken })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := rc.Read(nil); n != 0 || err != nil {
+			t.Errorf("a read of no bytes: %d bytes, %v", n, err)
+		}
+		if n, err := io.Copy(io.Discard, rc); n != 0 || !errors.Is(err, broken) {
+			t.Errorf("the error %q with the first part of a frame: %d bytes, %v", broken, n, err)
+		}
+		_ = rc.Close()
 	}
 }

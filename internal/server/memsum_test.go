@@ -18,6 +18,13 @@ import (
 // role (Spec 9.2; the config package tests it).
 var maxConnections = map[config.Role]int{config.RoleController: 8, config.RoleAPI: 16, config.RoleWebhook: 4}
 
+// s3SocketKiB is what the kernel can hold for the S3 connections of
+// plumbline-api: 8 downloads of a log with a receive buffer of 1 MiB, and 50
+// uploads with a send buffer of 256 KiB (Spec 3.5.4, 3.5.5; the test of the
+// API role compares the two sizes with the connections). The kernel doubles
+// the values.
+const s3SocketKiB = 8*2*1024 + 50*2*256
+
 // Spec 10.2.5 (ADR-040): the memory table of the roles.
 //
 //   - The row "Open connections" is the sum of the connection limits of Spec
@@ -88,6 +95,9 @@ func TestMemoryOfRoles(t *testing.T) {
 			sockets += n * 2 * (l.ReadBuffer + l.WriteBuffer) >> 10 // the kernel doubles the value
 		}
 		sockets += maxConnections[r.role] * 4 * store.SocketBuffer >> 10
+		if r.role == config.RoleAPI {
+			sockets += s3SocketKiB
+		}
 		mib := func(kib int) int { return (kib + 1023) >> 10 }
 		if open[r.name] != mib(heap) {
 			t.Errorf("%s: the row \"Open connections\" has %d MiB, the limits of the code give %d", r.name, open[r.name], mib(heap))

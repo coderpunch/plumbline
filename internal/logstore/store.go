@@ -173,7 +173,7 @@ func copyLimited(dst io.Writer, r io.Reader, max int64) (n int64, truncated bool
 	m, perr := io.ReadFull(r, probe[:])
 	if m > 0 {
 		truncated = true
-	} else if perr != nil && !errors.Is(perr, io.EOF) && !errors.Is(perr, io.ErrUnexpectedEOF) {
+	} else if perr != nil && !errors.Is(perr, io.EOF) {
 		return n, false, sum, perr
 	}
 	copy(sum[:], h.Sum(nil))

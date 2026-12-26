@@ -3,6 +3,7 @@ package apirole
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -21,19 +22,27 @@ import (
 	"github.com/coderpunch/plumbline/internal/tasks"
 )
 
-// endlessTasks is a queue.Tasks with an endless supply of log-expire tasks.
-type endlessTasks struct{ n atomic.Int64 }
+// endlessTasks is a queue.Tasks with an endless supply of log-expire tasks
+// and, with ingest, of ingest tasks, which come first.
+type endlessTasks struct {
+	n      atomic.Int64
+	ingest bool
+}
 
 func (q *endlessTasks) Add(context.Context, pgx.Tx, queue.NewTask) (string, bool, error) {
 	return "", false, nil
 }
 
-func (q *endlessTasks) Claim(ctx context.Context, _, _ string, _ time.Duration) (*queue.Task, error) {
+func (q *endlessTasks) Claim(ctx context.Context, _, _ string, _ time.Duration, except ...string) (*queue.Task, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	action := model.TaskLogExpire
+	if q.ingest && !slices.Contains(except, string(model.TaskIngest)) {
+		action = model.TaskIngest
+	}
 	id := q.n.Add(1)
-	return &queue.Task{ID: strconv.FormatInt(id, 10), Action: model.TaskLogExpire, Type: model.TaskInternal,
+	return &queue.Task{ID: strconv.FormatInt(id, 10), Action: action, Type: model.TaskInternal,
 		Attempts: 1}, nil
 }
 
@@ -143,5 +152,49 @@ func TestTaskRunnerWorkers(t *testing.T) {
 	}
 	if apiTaskWorkers != 4 || got != 4 {
 		t.Errorf("peak %d tasks at the same time (apiTaskWorkers %d), want 4", got, apiTaskWorkers)
+	}
+}
+
+// TestTaskRunnerIngests: Spec 4.10.3 and Spec 7.6 step 2 (ADR-040). Two of
+// the workers of plumbline-api run an ingest at the same time, and the two
+// others run the other tasks.
+func TestTaskRunnerIngests(t *testing.T) {
+	am, err := metrics.NewAPI(prometheus.NewRegistry(), metrics.APISets{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &rolebase.Deps{Config: config.Defaults(), Log: slog.New(slog.DiscardHandler), Replica: "plumbline-api-0"}
+	r, err := newTaskRunner(d, runnerParts{pool: lazyPool(t), am: am})
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := make(chan model.TaskAction, 2*apiTaskWorkers)
+	for _, a := range []model.TaskAction{model.TaskIngest, model.TaskLogExpire} {
+		if err := r.Register(a, tasks.HandlerFunc(func(ctx context.Context, run tasks.Run) error {
+			running <- run.Task.Action
+			<-ctx.Done()
+			return ctx.Err()
+		})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx, &endlessTasks{ingest: true}) }()
+	got := map[model.TaskAction]int{}
+	for range apiTaskWorkers {
+		select {
+		case a := <-running:
+			got[a]++
+		case <-time.After(5 * time.Second):
+			t.Fatalf("running %v, want %d tasks", got, apiTaskWorkers)
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got[model.TaskIngest] != 2 || got[model.TaskLogExpire] != 2 {
+		t.Errorf("running %v, want 2 ingests and 2 other tasks", got)
 	}
 }

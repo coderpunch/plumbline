@@ -3,6 +3,7 @@ package inbox
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
@@ -136,8 +137,8 @@ SELECT $1, gen_random_uuid(), array_agg(lpad(n::text, 255, 'x')) FROM generate_s
 	}
 	p.measure("all checks")
 	go func() {
+		defer cancel() // also after a failure: the check of the push waits for a place
 		waitFor(t, func() bool { return e.state("big").processed })
-		cancel() // the check of the push waits for a place
 	}()
 	if ok, err := e.w.ProcessOne(ctx); !ok || err != nil {
 		t.Errorf("ProcessOne: %v %v", ok, err)
@@ -368,11 +369,22 @@ func TestRecentPushesAll(t *testing.T) {
 SELECT 'd' || n, 'push', $1, 'mapped', now() FROM generate_series(1, $2::int) n`,
 		pushBody(t, repoPID, "main", sha, bot, "x"), pushes)
 	var start time.Time
-	if n, err := e.w.recheckPage(context.Background(), time.Now(), &start, 0); n != page || err != nil {
+	began := time.Now()
+	if n, err := e.w.recheckPage(context.Background(), began, &start, 0); n != page || err != nil {
 		t.Errorf("the first page has %d pushes (%v), want %d", n, err, page)
+	}
+	// A push that the worker maps now does not move the rows of the pages: it
+	// gets its check from the map.
+	e.deliverMapped("new", "push", "", pushBody(t, repoPID, "main", sha, bot, "x"))
+	if n, err := e.w.recheckPage(context.Background(), began, &start, page); n != pushes-page || err != nil {
+		t.Errorf("the second page has %d pushes (%v), want %d", n, err, pushes-page)
 	}
 	e.w.Wait()
 	first := counterValue(t, e.suspect)
+	if first != pushes {
+		t.Errorf("%v suspect pushes in two pages, want %d", first, pushes)
+	}
+	e.Exec(`DELETE FROM plumbline.webhook_inbox WHERE delivery_id = 'new'`)
 	e.Exec(`ALTER TABLE plumbline.platform RENAME TO gone`)
 	e.w.recheckRecentPushes(context.Background())
 	waitFor(t, func() bool { return len(log.lines("reading the recent pushes failed, retry")) > 0 })
@@ -381,6 +393,97 @@ SELECT 'd' || n, 'push', $1, 'mapped', now() FROM generate_series(1, $2::int) n`
 	if got := counterValue(t, e.suspect) - first; got != pushes {
 		t.Errorf("suspect pushes %v, want %v", got, pushes)
 	}
+}
+
+// TestRecentPushError: after an error at one push of a page, the worker goes on
+// with this push. It does not check the pushes before it again (Spec 4.5.2).
+func TestRecentPushError(t *testing.T) {
+	const pushes = 3
+	var log logBuffer
+	var e *tenv
+	reads := 0
+	e = newTEnv(t, func(o *Options) {
+		o.Timing.SuspectRecheck = 50 * time.Millisecond
+		o.Log = log.logger()
+		o.Mapper = hookMapper{parsed: func(platform.Delivery, []byte) {
+			if reads++; reads == 2 { // the read of the repository comes next
+				e.Exec(`ALTER TABLE plumbline.repo RENAME TO gone`)
+			}
+		}}
+	})
+	for i := range pushes {
+		e.deliverMapped(fmt.Sprintf("d%d", i), "push", "", pushBody(t, repoPID, "main", sha, bot, "x"))
+	}
+	e.w.recheckRecentPushes(context.Background())
+	waitFor(t, func() bool { return len(log.lines("reading the recent pushes failed, retry")) > 0 })
+	e.Exec(`ALTER TABLE plumbline.gone RENAME TO repo`)
+	e.w.Wait()
+	counts := log.suspects()
+	for i := range pushes {
+		if id := fmt.Sprintf("d%d", i); counts[id] != 1 {
+			t.Errorf("%s: %d checks counted, want 1", id, counts[id])
+		}
+	}
+}
+
+// TestMapDuringRecheck: when the worker starts while all places for checks are
+// in use, the repeat of the recent pushes waits in the background, and the map
+// goes on (Spec 4.5.2).
+func TestMapDuringRecheck(t *testing.T) {
+	e := newTEnv(t, func(o *Options) { o.Timing.SuspectRecheck = 10 * time.Millisecond })
+	for range maxWaitingChecks {
+		e.w.waiting <- struct{}{}
+	}
+	e.deliverMapped("recent", "push", "", pushBody(t, repoPID, "main", sha, bot, "x"))
+	e.deliver("new", "push", pushBody(t, repoPID, "main", sha, human, "x"), 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- e.w.Run(ctx) }()
+	waitFor(t, func() bool { return e.state("new").processed })
+	if got := counterValue(t, e.suspect); got != 0 {
+		t.Errorf("%v suspect pushes without a place for the check", got)
+	}
+	<-e.w.waiting
+	waitFor(t, func() bool { return counterValue(t, e.suspect) == 1 })
+	cancel()
+	if err := receive(t, done, "Run does not end"); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestWarningForEachLimit: the log has one warning each time that the checks
+// reach their limit, and not one for each push that waits (Spec 4.5.2).
+func TestWarningForEachLimit(t *testing.T) {
+	var log logBuffer
+	e := newTEnv(t, func(o *Options) { o.Log = log.logger() })
+	for range maxWaitingChecks {
+		e.w.waiting <- struct{}{}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	warnings := func() int { return len(log.lines("the map waits too")) }
+	for phase := 1; phase <= 2; phase++ {
+		started := make(chan struct{}, 2)
+		for range 2 {
+			go func() {
+				e.w.startSuspectCheck(ctx, longestCandidate(0), time.Hour)
+				started <- struct{}{}
+			}()
+		}
+		waitFor(t, func() bool { return warnings() >= phase })
+		for range 2 {
+			<-e.w.waiting
+			receive(t, started, "a check does not get the free place")
+		}
+		if got := warnings(); got != phase {
+			t.Errorf("%d warnings after limit %d, want %d", got, phase, phase)
+		}
+		<-e.w.waiting
+		e.w.startSuspectCheck(ctx, longestCandidate(0), time.Hour) // finds a free place
+	}
+	cancel()
+	e.w.Wait()
 }
 
 // TestLargeClosedRows: a check reads the closed pull requests up to 1 MiB
@@ -464,6 +567,20 @@ func TestLongValues(t *testing.T) {
 		if len(line) > 3*most {
 			t.Errorf("a log line has %d bytes: %.200s", len(line), line)
 		}
+	}
+}
+
+// TestLongErrorText: the error of a failed attempt has at most 1024 characters
+// in the database (Spec 3.3.11).
+func TestLongErrorText(t *testing.T) {
+	e := newTEnv(t, nil)
+	e.jobs.err = errors.New(strings.Repeat("ä", 100_000))
+	e.deliver("d", "push", pushBody(t, repoPID, "main", "abc", human, "renovate.json"), 0)
+	if _, err := e.w.ProcessOne(context.Background()); err == nil {
+		t.Error("ProcessOne: no error")
+	}
+	if n := utf8.RuneCountInString(str(e.state("d").errText)); n != 1024 {
+		t.Errorf("the stored error has %d characters, want 1024", n)
 	}
 }
 

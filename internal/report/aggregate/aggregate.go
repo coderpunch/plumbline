@@ -21,6 +21,13 @@ import (
 // OrgSQL is the recompute of one organization of Spec 7.6 "LibYears",
 // verbatim except that each table name has the schema plumbline. $1 is
 // org.id.
+//
+// Design decision, ADR-040: libYears.managers keeps 200 names and adds the
+// others to the name other. Each repository can have 200 names of its own,
+// so the value would grow with the repositories, and each reader of the
+// organization decodes it. The names that the most repositories have come
+// first, then those with the largest sums: one hostile repository can give
+// the largest value to 200 names, and they must not hide the other names.
 const OrgSQL = `WITH r AS (
   SELECT rp.id, rp.status, rp.state, rr.libyears
     FROM plumbline.repo rp
@@ -53,9 +60,12 @@ SELECT $1,
          'libYears', jsonb_build_object(
             'total',    (SELECT coalesce(sum((libyears -> 'libYears' ->> 'total')::numeric), 0) FROM i),
             'managers', (SELECT coalesce(jsonb_object_agg(k, v), '{}'::jsonb) FROM (
-                           SELECT m.key AS k, sum(m.value::numeric) AS v
-                             FROM i, jsonb_each_text(i.libyears -> 'libYears' -> 'managers') m
-                            GROUP BY m.key) x)),
+                           SELECT CASE WHEN n <= 200 THEN key ELSE 'other' END AS k, sum(v) AS v
+                             FROM (SELECT m.key, sum(m.value::numeric) AS v,
+                                          row_number() OVER (ORDER BY count(*) DESC, sum(m.value::numeric) DESC, m.key) AS n
+                                     FROM i, jsonb_each_text(i.libyears -> 'libYears' -> 'managers') m
+                                    GROUP BY m.key) s
+                            GROUP BY 1) x)),
          'dependencyStatus', jsonb_build_object(
             'outdated', (SELECT coalesce(sum((libyears -> 'dependencyStatus' ->> 'outdated')::int), 0) FROM i),
             'total',    (SELECT coalesce(sum((libyears -> 'dependencyStatus' ->> 'total')::int), 0) FROM i))),

@@ -6,6 +6,8 @@ import (
 	"io"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/coderpunch/plumbline/internal/store"
 )
 
 // Postgres is the store postgres of Spec 3.5.2: a zstd stream in parts of
@@ -33,7 +35,7 @@ func (p *Postgres) Put(ctx context.Context, artifactID int64, _ string, r io.Rea
 	if err != nil {
 		return PutResult{}, err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer store.Rollback(ctx, tx)
 	res, err := p.PutTx(ctx, tx, artifactID, r, max)
 	if err != nil {
 		return PutResult{}, err

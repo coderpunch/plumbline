@@ -171,18 +171,23 @@ func poolConfig(o Options) (*pgxpool.Config, error) {
 }
 
 const (
-	// maxCarried is the size of the large messages, all together, after which
-	// a connection does not stay in the pool (Spec 3.1.1 "Pool rules"). pgx
-	// reads a message into a buffer of up to two times its size, so an idle
-	// connection keeps at most about 2 MiB.
-	maxCarried = 1 << 20
+	// maxKept is the memory that the large values of an idle connection can
+	// keep (Spec 3.1.1 "Pool rules", Spec 10.2.5). A connection above it does
+	// not stay in the pool.
+	maxKept = 2 << 20
 	// smallMessage is the size of the read buffer of pgx. Only a longer
 	// message gets a buffer of its own, and only such a message counts.
 	smallMessage = 8 << 10
+	// keptPerByte is the memory that pgx can keep for one byte of a
+	// statement. It puts all parameters of a statement into one array, which
+	// grows by about a quarter each time, and each parameter keeps the array
+	// of its time. With one parameter for each step this is 5.6 times the
+	// bytes of a statement of up to 341 KiB.
+	keptPerByte = 6
 )
 
-// sizeWatch counts the bytes of the large messages that one connection
-// carried in its life, in both directions.
+// sizeWatch counts the memory that pgx can keep for the large messages that
+// one connection carried in its life, in both directions.
 //
 // pgx keeps the last parameter and the last row for each position of a value
 // in a statement, until a later statement uses the position. Without a rule,
@@ -195,9 +200,12 @@ const (
 // at the messages, not at the arguments of a statement: a tracer of pgx does
 // not see the rows, and it does not see how long an encoded value is.
 type sizeWatch struct {
-	r       io.Reader
-	w       io.Writer
-	carried atomic.Int64
+	r    io.Reader
+	w    io.Writer
+	kept atomic.Int64
+	// large: the last read was into the buffer of a large message. Only Read
+	// uses it.
+	large bool
 }
 
 // sizeWatchKey is the key of the sizeWatch in the custom data of a
@@ -218,25 +226,29 @@ func watchSize(cc *pgx.ConnConfig) {
 	}
 }
 
-// Read gets a buffer for the rest of a message that is longer than the
-// buffer of the connection, so the length of p shows a large message.
+// Read counts the buffer of each message that is longer than the buffer of
+// the connection. Such a buffer has up to two times the size of its message.
+// The capacity of p shows it: p is the free part of the buffer. pgx reads the
+// start of each message into the buffer of the connection, so two large
+// messages always have a read into that buffer between them.
 func (s *sizeWatch) Read(p []byte) (int, error) {
-	n, err := s.r.Read(p)
-	if len(p) > smallMessage {
-		s.carried.Add(int64(n))
+	large := cap(p) > smallMessage
+	if large && !s.large {
+		s.kept.Add(int64(cap(p)))
 	}
-	return n, err
+	s.large = large
+	return s.r.Read(p)
 }
 
 // Write gets all messages of a statement in one call.
 func (s *sizeWatch) Write(p []byte) (int, error) {
 	if len(p) > smallMessage {
-		s.carried.Add(int64(len(p)))
+		s.kept.Add(keptPerByte * int64(len(p)))
 	}
 	return s.w.Write(p)
 }
 
-// largeCloser closes a connection that carried more than maxCarried when it
+// largeCloser closes a connection that can keep more than maxKept when it
 // comes back to the pool. The pool then removes it. The connection for LISTEN is
 // not in the pool, and a connection that holds an advisory lock is not back
 // yet, so the rule does not close them.
@@ -249,7 +261,7 @@ type largeCloser struct{}
 
 func (largeCloser) TraceRelease(_ *pgxpool.Pool, d pgxpool.TraceReleaseData) {
 	w, ok := d.Conn.PgConn().CustomData()[sizeWatchKey].(*sizeWatch)
-	if !ok || w.carried.Load() <= maxCarried {
+	if !ok || w.kept.Load() <= maxKept {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -266,10 +278,14 @@ func (largeCloser) TraceRelease(_ *pgxpool.Pool, d pgxpool.TraceReleaseData) {
 //
 // Design choice: the hook parses the connection settings again before each
 // new connection and takes only the TLS settings of that parse. A new
-// connection is rare (MaxConnLifetime, a failover, the LISTEN connection),
-// and the parse reads only the environment and small files. A parse that
-// fails (for example a file in the middle of a rewrite) keeps the TLS
-// settings of the last good parse and logs a warning.
+// connection comes with MaxConnLifetime, a failover, the LISTEN connection,
+// and often with the rule for large messages (largeCloser): one for each
+// statement above 341 KiB, and one for about 18 statements of 20 KiB. The parse
+// reads only the environment and small files and takes less than 0.1 ms. The
+// connection itself takes about 6 ms, and about two times this with TLS. The
+// statement that needs it waits for this time. A parse that fails (for
+// example a file in the middle of a rewrite) keeps the TLS settings of the
+// last good parse and logs a warning.
 type tlsReload struct {
 	connString string
 	log        *slog.Logger

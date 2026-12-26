@@ -1,7 +1,9 @@
 package inbox
 
 import (
+	"bytes"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,6 +84,31 @@ func TestPullRequestWebhookEvents(t *testing.T) {
 	}
 	if d := ev[3].Data; d["prNumber"] != float64(8) || d["mergedAt"] != "2026-11-02T14:00:00.000Z" {
 		t.Errorf("pr.merged without merged_at: data %v, want mergedAt = updated_in_db", d)
+	}
+}
+
+// TestPullRequestWebhookTitleCut: Spec 7.6 "Pull requests" (ADR-040): the
+// row and its event have the first 256 characters of the title.
+func TestPullRequestWebhookTitleCut(t *testing.T) {
+	links, err := github.NewLinkBuilder("https://api.github.com/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newTEnv(t, func(o *Options) {
+		o.Links = links
+		o.Outbox = events.NewOutbox(config.Events{Sinks: []string{"http"}, Typed: true})
+	})
+	e.mapper.acts = []platform.Action{}
+	body := bytes.Replace(prEventBody(t, "opened", 7, "open", false, time.Now(), nil),
+		[]byte("Update lodash"), []byte(strings.Repeat("é", 257)), 1)
+	e.deliver("d1", "pull_request", body, 0)
+	e.process()
+	want := strings.Repeat("é", 256)
+	if r, ok := e.pr(7); !ok || r.title != want {
+		t.Errorf("the row has a title of %d bytes, want the first 256 characters", len(r.title))
+	}
+	if ev := e.Events(); len(ev) != 1 || ev[0].Data["prTitle"] != want {
+		t.Errorf("events %v, want one with the first 256 characters of the title", ev)
 	}
 }
 

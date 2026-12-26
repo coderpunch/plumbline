@@ -20,7 +20,7 @@ Plumbline keeps all durable control state in one PostgreSQL database, `plumbline
 | Component | Replicas | Mechanism | Effect of the loss of one replica |
 | --- | --- | --- | --- |
 | `plumbline-webhook` | 2 | Stateless. The Service sends each delivery to one ready replica. | None. The other replica answers. |
-| `plumbline-api` | 2 | Stateless. Task workers claim rows with `FOR UPDATE SKIP LOCKED`. The event publisher holds the lease row `events` (ADR-015). | None for requests. The `events` lease moves to the other replica after its TTL. |
+| `plumbline-api` | 2 | Stateless. Task workers claim rows with `FOR UPDATE SKIP LOCKED`. The inbox worker claims a delivery with an advisory lock ([Section 3.3.11](03-data-model.md)). The event publisher holds the lease row `events` (ADR-015). | None for requests. The `events` lease moves to the other replica after its TTL. |
 | `plumbline-controller` | 2, one leader | Lease row `controller` with a holder, an epoch and an expiry (ADR-005). | The standby takes the lease and adopts the job Pods. |
 | `depot-kv` | 1 | Valkey without persistence (ADR-009). | Fail open. See [Section 6.9](06-depot.md). |
 | `depot-http` | 2 | Each replica has its own Longhorn volume (ADR-009). | None. The other replica answers. |
@@ -211,7 +211,7 @@ Effective concurrency for coderpunch: the 8 repositories are in one tenant, `cod
 | `plumbline-api` and `plumbline-webhook` replicas | 2 each | The GitOps policy allows at most 2 replicas and 10 Pods in one namespace (h3xinfra-private@ed707d8:terraform/layers/32-gitops/README.md:L51). The namespace `plumbline` has 7 Pods ([Section 12.3](12-h3xinfra-deployment.md)). |
 | `plumbline-controller` replicas | 2 | One leader. A third replica adds no capacity in v1. |
 | Task workers in each API replica | 4 (initial) | Raise it if `plumbline_task_queue_size` grows. |
-| Memory of the decoded reports in each API replica | 2 times the memory limit of one report entry: 128 MiB (initial) | The ingest of the 4 task workers holds the decoded report entries in this budget. A higher `limits.uploads.reportMaxBytes` makes the budget larger. Each task worker also uses memory outside the budget ([Section 7.6](07-api-reporting-events.md), step 2). The largest part comes at the end of the ingest: about 44 MiB for the pull requests of the repository cache, less than 64 MiB for the conversion of the entry for the dashboard and the stored values, about 4 MiB for the kept facts of the debug log and less than 8 MiB for the index write of step 8, about 120 MiB in all. The earlier stages use less: at most 64 MiB for the decode of one debug log line and 16 MiB for its text (the buffer of the line does not grow above 16 MiB); during the decode of the repository cache, the stored copy and the envelope (each at most about `depot.state.maxBytes`, 32 MiB), then the envelope and at most about 48 MiB for its pull requests. (Design decision, ADR-037.) |
+| Memory of the decoded reports in each API replica | 2 times the memory limit of one report entry: 128 MiB (initial) | The ingest holds the decoded report entries in this budget. A higher `limits.uploads.reportMaxBytes` makes the budget larger. One ingest also uses at most 100 MiB outside the budget (initial; measured 71 MiB with the largest repository cache, debug log and report at the same time), and at most 2 reports are in ingest at the same time ([Section 7.6](07-api-reporting-events.md), step 2). (Design decision, ADR-037, ADR-040.) |
 | Memory limit of the `plumbline-api` container | 2048 MiB (initial) | Above the sum of Section 10.2.5. The request stays at 256 MiB: the peak comes only with hostile input or with many clients at the same time. Not measured in the pilot. (Design decision, ADR-037, ADR-039, ADR-040.) |
 | Requests of each Kubernetes client of the controller | 20 each second, burst 30 (release constants) | The default of `client-go` is 5 and 10. The resync of 50 jobs makes about 10 list calls each 60 s, and a job start must not wait behind them. (Design decision.) |
 | Reports that one API replica ingests at the same time | 2 (initial, a release constant) | The other task workers stay free for the other tasks. A report that waits stays in the queue of the tasks ([Section 7.6](07-api-reporting-events.md)). (Design decision, ADR-040.) |
@@ -318,7 +318,7 @@ The garbage collector frees only memory that no part of a role uses. Thus each p
 | `plumbline-controller` | Small parts | The caches of the Kubernetes objects, the rate budgets and the probe of the depot | 12 |
 | `plumbline-controller` | Open connections | The connection limits of Section 7.1 | 10 |
 | `plumbline-controller` | Process without load | Measured | 15 |
-| `plumbline-webhook` | Bodies with all their copies | The body budget: 66 MiB, and one copy of a body for each of 4 database connections ([Section 4.5.1](04-discovery-scheduling.md)) | 119 |
+| `plumbline-webhook` | Bodies with all their copies | The first 64 KiB of the bodies of 144 connections (9 MiB), the body budget (57 MiB), and one copy of a body for each of 4 database connections ([Section 4.5.1](04-discovery-scheduling.md)) | 119 |
 | `plumbline-webhook` | Open connections | The connection limits of Section 7.1 | 55 |
 | `plumbline-webhook` | Process without load | Measured | 12 |
 | `depot-http` | Receive windows of the upstream answers | 56 slots with 1.1 MiB each ([Section 6.6](06-depot.md)) | 62 |
@@ -329,16 +329,16 @@ The garbage collector frees only memory that no part of a role uses. Thus each p
 | `depot-http` | Open connections | The connection limits of Section 7.1 | 109 |
 | `depot-http` | Process without load | Measured | 15 |
 
-The sums of the table, and the socket buffers of the kernel with the values of Section 7.1 and Section 3.1 (arithmetic, in MiB):
+The sums of the table, and the socket buffers of the kernel with the values of Sections 3.1, 3.5.4, 3.5.5 and 7.1 (arithmetic, in MiB):
 
 | Role | Sum of the parts | Soft limit | Socket buffers | Memory limit of the container |
 | --- | --- | --- | --- | --- |
-| `plumbline-api` | 1774 | 1843 | 85 | 2048 |
+| `plumbline-api` | 1774 | 1843 | 126 | 2048 |
 | `plumbline-controller` | 365 | 460 | 9 | 512 |
 | `plumbline-webhook` | 186 | 230 | 21 | 256 |
 | `depot-http` | 360 | 460 | 38 | 512 |
 
-- The socket buffers are outside the soft limit. They must fit into the other 10 % of the container.
+- The socket buffers are outside the soft limit. They must fit into the other 10 % of the container. Those of `plumbline-api` include 41 MiB for the connections to S3: 8 downloads of job logs with up to 2 MiB each, and 50 log uploads with up to 0.5 MiB each.
 - `plumbline depot kv-keys` ([Section 6.10](06-depot.md)) is a second process in the container of the controller. It uses less than 40 MiB, which fits beside the soft limit and the socket buffers.
 - A higher `limits.uploads.*`, `depot.state.maxBytes` or `api.graphql.maxCost`, or a release with more task workers, makes a sum larger. The operator then raises the memory limit of the container by the same amount.
 - A test compares both tables with the connection limits of the code and with the memory limits of the chart. A test of each part sends hostile input and measures the live memory.
@@ -1469,15 +1469,18 @@ A create that the quota or the API server refuses releases the claim. The gates 
 
 Checks:
 
-1. Look at the recent deliveries in the GitHub App settings (Advanced). A `401` answer means a secret mismatch (prototype:internal/httpserver/httpserver.go:L161-L164; [Section 4.5](04-discovery-scheduling.md) gives the answer codes). A `503` answer means that the database was down.
-2. `sum by (result) (increase(plumbline_webhook_deliveries_total[1h]))`. Many `bad-signature` results mean a secret mismatch.
+1. Look at the recent deliveries in the GitHub App settings (Advanced). A `401` answer means a secret mismatch (prototype:internal/httpserver/httpserver.go:L161-L164; [Section 4.5](04-discovery-scheduling.md) gives the answer codes). A `503` answer has one of two reasons, and its body tells which one:
+   - `inbox unavailable`: the insert failed, for example because the database was down. The role logs the error `webhook inbox insert failed`.
+   - `intake busy`, with the header `Retry-After: 5`: the body budget was in use ([Section 4.5.1](04-discovery-scheduling.md)). The role logs the warning `webhook refused: the body memory budget is in use`.
+2. `sum by (result) (increase(plumbline_webhook_deliveries_total[1h]))`. Many `bad-signature` results mean a secret mismatch. The result `unavailable` counts both reasons of a `503`. A client that sends its body too slowly gets `400` and counts as `bad-request`.
 3. For an inbox backlog, check that the API Pods are ready and that `plumbline_webhook_inbox_backlog` goes down. The `inbox-map` work has no `task` row ([Section 4.10](04-discovery-scheduling.md)).
 
 Actions:
 
 1. For a secret mismatch, set the same value in the App settings and in the webhook Secret. Then restart `plumbline-webhook`.
-2. After an outage, start App Sync through `POST /system/v1/sync`. App Sync asks GitHub to send the failed deliveries again (P1 §4.1).
-3. On a quiet weekend, the alert can fire without a fault. Raise N if this occurs often.
+2. After an outage, and after `intake busy` answers, start App Sync through `POST /system/v1/sync`. App Sync asks GitHub to send the failed deliveries again (P1 §4.1).
+3. For `intake busy` answers, look for slow clients that do not know the secret (many `bad-request` results at the same time). Limit them at the gateway. Without such clients, GitHub sent many large deliveries at the same moment, or the database was slow.
+4. On a quiet weekend, the alert can fire without a fault. Raise N if this occurs often.
 
 ### 10.10.4 Late fires or App Sync (`PlumblineSchedulerLate`, `PlumblineAppSyncStale`)
 

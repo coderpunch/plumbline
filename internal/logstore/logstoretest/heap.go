@@ -40,14 +40,14 @@ func ExactHeap(t *testing.T) bool {
 func LiveHeap() int64 {
 	runtime.GC()
 	runtime.GC()
-	return liveHeap()
+	return LastHeap()
 }
 
-// liveHeap returns the bytes that the last collection found live. The first
+// LastHeap returns the bytes that the last collection found live. The first
 // metric can count an object two times, when two workers mark it at the same
 // time. The second one also has what the program allocated after the
 // collection. So the smaller value is the better one.
-func liveHeap() int64 {
+func LastHeap() int64 {
 	s := []metrics.Sample{{Name: "/gc/heap/live:bytes"}, {Name: "/memory/classes/heap/objects:bytes"}}
 	metrics.Read(s)
 	return int64(min(s[0].Value.Uint64(), s[1].Value.Uint64()))
@@ -64,7 +64,7 @@ func PeakHeap(f func()) int64 {
 		var top int64
 		for !stop.Load() {
 			runtime.GC()
-			top = max(top, liveHeap())
+			top = max(top, LastHeap())
 		}
 		peak <- top
 	}()

@@ -342,6 +342,71 @@ VALUES ($1, 1, $2, 'debug-log', 'postgres', $3, 'zstd', 'deleted', now(), now())
 	}
 }
 
+// TestAttemptsKeepTheirLogs checks Spec 3.5.3: each attempt of a job keeps
+// its own log. Attempts 1 and 3 have a debug log and stdout, and attempt 2
+// has nothing at first. Then the two uploads of attempt 2 change no other
+// log.
+func TestAttemptsKeepTheirLogs(t *testing.T) {
+	env := logstoretest.New(t)
+	ctx := context.Background()
+	stores, err := NewStores(config.LogStore{}, env.API)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arts, reader := NewArtifacts(stores, 30, nil), NewReader(env.API, stores, 30)
+	job := env.ActiveJob(t, "coderpunch/attempts")
+	env.Exec(t, `UPDATE plumbline.job SET attempts = 2 WHERE id = $1`, job.ID)
+	put := func(attempt int, text string) {
+		t.Helper()
+		if _, err := arts.Put(ctx, env.API, PutRequest{JobID: job.ID, Attempt: attempt, RepoID: job.RepoID,
+			Kind: KindDebugLog, LogKey: job.LogKey, Body: strings.NewReader(text), Max: 100}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, attempt := range []int{3, 1} {
+		put(attempt, fmt.Sprintf("debug log %d", attempt))
+		w, err := NewChunkWriter(ChunkWriterConfig{JobID: job.ID, Attempt: attempt, NextSeq: attempt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.WriteLine(time.Now(), []byte("stdout"))
+		c, _ := w.Flush()
+		storeChunk(t, env, c)
+	}
+
+	if _, err := reader.OpenArtifact(ctx, job.ID, 2, KindDebugLog); !errors.Is(err, ErrNotFound) {
+		t.Errorf("the debug log of attempt 2: %v", err)
+	}
+	if ok, err := HasChunks(ctx, env.API, job.ID, 2); ok || err != nil {
+		t.Errorf("the stdout of attempt 2: %v, %v", ok, err)
+	}
+	if _, last, _, err := Resume(ctx, env.Controller, job.ID, 2); !last.IsZero() || err != nil {
+		t.Errorf("the last line of attempt 2: %v, %v", last, err)
+	}
+	if _, err := reader.Open(ctx, job.ID); !isNotFound(err, false, job.LogKey) {
+		t.Errorf("the log of the job in attempt 2: %v", err)
+	}
+
+	put(2, "the first upload")
+	put(2, "debug log 2")
+	for attempt := 1; attempt <= 3; attempt++ {
+		rc, err := reader.OpenArtifact(ctx, job.ID, attempt, KindDebugLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := string(readAll(t, rc)); got != fmt.Sprintf("debug log %d", attempt) {
+			t.Errorf("attempt %d has the log %q", attempt, got)
+		}
+	}
+	jl, err := reader.Open(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(readAll(t, jl.Body)); got != "debug log 2" || jl.Attempt != 2 {
+		t.Errorf("the log of the job in attempt 2: %q of attempt %d", got, jl.Attempt)
+	}
+}
+
 func isNotFound(err error, expired bool, location string) bool {
 	var nf *NotFoundError
 	return errors.As(err, &nf) && nf.Expired == expired && nf.Location == location

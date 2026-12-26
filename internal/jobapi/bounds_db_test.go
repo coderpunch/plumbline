@@ -251,24 +251,26 @@ func TestClientDoesNotRead(t *testing.T) {
 
 // TestNoTokenNoBody checks Spec 7.1 with a client without a token that sends
 // no body: it gets its 401 after the short read deadline, and the server
-// closes the connection.
+// closes the connection. A chunked body has no length in its header.
 func TestNoTokenNoBody(t *testing.T) {
 	e := newEnv(t, Limits{})
 	e.h.tokenDeadline = 200 * time.Millisecond
 	srv := httptest.NewServer(e.h)
 	defer srv.Close()
-	c, err := net.Dial("tcp", srv.Listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
-	if _, err := io.WriteString(c, "PUT /job/v1/log HTTP/1.1\r\nHost: api\r\nContent-Length: 1000\r\n\r\n"); err != nil {
-		t.Fatal(err)
-	}
-	answer, err := io.ReadAll(c)
-	if err != nil || !bytes.HasPrefix(answer, []byte("HTTP/1.1 401 ")) {
-		t.Errorf("answer %.200q, %v", answer, err)
+	for _, header := range []string{"Content-Length: 1000", "Transfer-Encoding: chunked"} {
+		c, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+		if _, err := io.WriteString(c, "PUT /job/v1/log HTTP/1.1\r\nHost: api\r\n"+header+"\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		answer, err := io.ReadAll(c)
+		if err != nil || !bytes.HasPrefix(answer, []byte("HTTP/1.1 401 ")) {
+			t.Errorf("%s: answer %.200q, %v", header, answer, err)
+		}
 	}
 }
 
