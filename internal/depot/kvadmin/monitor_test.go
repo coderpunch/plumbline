@@ -199,11 +199,13 @@ func TestMonitorFirstRead(t *testing.T) {
 			t.Errorf("series %s before the first INFO read", f)
 		}
 	}
-	r.fake.SetValues(metrics.DepotKVInfo{UsedMemory: 100, MaxMemory: 1000, EvictedKeys: 3, KeyspaceHits: 40, KeyspaceMisses: 10})
+	r.fake.SetValues(metrics.DepotKVInfo{UsedMemory: 100, MaxMemory: 1000, EvictedKeys: 3,
+		EvictedClients: 2, RejectedConnections: 5, KeyspaceHits: 40, KeyspaceMisses: 10})
 	r.mon.Tick(context.Background())
 	for name, want := range map[string]float64{
 		"plumbline_depot_kv_up": 1, "plumbline_depot_kv_used_memory_bytes": 100, "plumbline_depot_kv_maxmemory_bytes": 1000,
 		"plumbline_depot_kv_evicted_keys_total": 3, "plumbline_depot_kv_keyspace_hits_total": 40,
+		"plumbline_depot_kv_evicted_clients_total": 2, "plumbline_depot_kv_rejected_connections_total": 5,
 		"plumbline_depot_kv_keyspace_misses_total": 10, "plumbline_depot_kv_acl_users": 0,
 	} {
 		if got := r.gauge(t, name); got != want {
@@ -318,7 +320,7 @@ func TestMonitorReconcile(t *testing.T) {
 		}
 	}
 	rules, ok := r.fake.User(UserName(running.JobID))
-	if !ok || strings.Join(rules, " ") != "on resetpass #"+PasswordHash("pw-running")+" resetkeys ~plb:coderpunch:* resetchannels -@all +get +set +del +ping +client|setinfo" {
+	if !ok || strings.Join(rules, " ") != "on resetpass #"+PasswordHash("pw-running")+" resetkeys ~plb:coderpunch:* resetchannels -@all +get +set +del +ping" {
 		t.Errorf("running job user: %v %v", ok, rules)
 	}
 	rules, ok = r.fake.User(UserName(starting.JobID))

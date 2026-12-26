@@ -81,7 +81,7 @@ var spec92Defaults = map[string]string{
 	"depot.kv.address":                             "depot-kv.plumbline.svc:6379",
 	"depot.kv.adminUser":                           "plumbline-admin",
 	"depot.kv.adminPasswordFile":                   "/etc/plumbline/secrets/depot-kv/admin-password",
-	"depot.kv.jobCommands":                         "[get set del ping client|setinfo]", // Spec 6.3
+	"depot.kv.jobCommands":                         "[get set del ping]", // Spec 6.3
 	"depot.kv.infoInterval":                        "30s",
 	"depot.kv.downTenantCapFactor":                 "0.5",
 	"depot.kv.coldStart.enabled":                   "true",

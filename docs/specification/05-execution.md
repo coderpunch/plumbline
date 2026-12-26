@@ -549,7 +549,7 @@ One CLI version is pinned for each Plumbline release. It equals the `RENOVATE_VE
 The Dockerfile of Section 5.3.1 uses `45.3.2`, the newest CLI release on 2026-11-28 (Renovate spec Section 1). On that date, the CI pins an older version: `RENOVATE_VERSION=44.258.1` in `tests/tool-versions.env:L28` of h3xinfra-private. The Renovate spec names `44.261.1` for the CI of coderpunch. The first Plumbline release must make the two pins equal. Major version 45 is a new major for the CI. The controller checks each pool image before the first dispatch to it (EE-061, U-38):
 
 1. At start and after each change of the configuration, the controller reads three objects of each pool image. These are the OCI index, the `linux/amd64` manifest and the image configuration. It uses the registry API of `ghcr.io` without credentials. Version 1 has no registry token (design decision, ADR-035). A later version can add registry credentials with their own design.
-2. It reads the labels `plumbline.h3x.cat/job-protocol` and `plumbline.h3x.cat/renovate-version`.
+2. It reads the labels `plumbline.h3x.cat/job-protocol` and `plumbline.h3x.cat/renovate-version`. It keeps no other label. For the memory of the controller, an object has at most 4 MiB and a label at most 256 bytes (initial). The controller looks for the `linux/amd64` manifest in the first 1,000 entries of the index (initial). An image that needs more does not pass the check. (Design decision, ADR-040.)
 3. The pool is usable only if these three conditions are true:
    - The job protocol equals the protocol of the release. Version `1` is the contract of this part.
    - The major CLI version is one that the release supports. The release notes name the supported majors.
@@ -566,7 +566,7 @@ The wrapper is a bash script of approximately 200 lines. It has two modes. The P
 
 1. It reads `/plumbline/job/env`. It exports the allowlisted names. It keeps the `PLUMBLINE_*` names as its own settings. Any other name stops the job with exit code 80. Then it makes the CA bundle and exports the five CA names (rules below, ADR-027).
 2. It waits until no IPv6 address is tentative, at most 10 s. It reads the flag `0x40` (`IFA_F_TENTATIVE`) in `/proc/net/if_inet6`.
-3. It opens a TCP connection to `depot-kv` with a timeout of 2 s. If the connection fails, it removes `RENOVATE_REDIS_URL` and logs one line. The job then runs with the file cache of the CLI ([Section 6.8](06-depot.md)).
+3. It connects to `depot-kv` with TLS, sends the `AUTH` of the job user and one `PING`, and reads the answers, all in 2 s. Without both right answers, it removes `RENOVATE_REDIS_URL` and logs one line. The job then runs with the file cache of the CLI ([Section 6.8](06-depot.md)).
 4. It gets the repository cache from `GET /job/v1/repo-cache` with a timeout of 30 s (`PLUMBLINE_CACHE_RESTORE_TIMEOUT`). The timeout applies to the GET with all its new tries, so a job API that does not answer delays the CLI start by at most this time. It writes the file to the `local` path of the CLI (Renovate spec Section 5.7). A `404` means that no cache exists. Another error gives a warning, and the run starts cold. Without `PLUMBLINE_REPO_CACHE_FILE`, the wrapper skips this step and the cache upload ([Section 6.2](06-depot.md)).
 5. It runs `/usr/local/sbin/renovate` and keeps its exit code. If `RENOVATE_NODE_OPTIONS` has a value, the CLI process gets it as `NODE_OPTIONS`. This is the EE meaning of the name (EE-070; renovate-ce-ee/docs/tls.md:L293-L298). The OSS image does not read `RENOVATE_NODE_OPTIONS` (renovate/tools/docker/bin/renovate:L13). A SIGTERM before this step ends the wrapper with 143 and no upload. If the SIGTERM comes after this check and before the start of the CLI, the wrapper sends SIGTERM again to its process group, so that the CLI and its child processes stop.
 6. It measures the two work disks with `df`. It logs a warning for each disk above the threshold (EE-068).
@@ -700,14 +700,23 @@ dad_wait() {
 }
 dad_wait
 
-# 3. Check depot-kv. Without it, the CLI uses its file cache (Section 6.8).
-if [ -n "${RENOVATE_REDIS_URL:-}" ]; then
-  kv="${RENOVATE_REDIS_URL##*@}"
-  kv="${kv%%/*}"
-  if ! timeout 2 bash -c ": > /dev/tcp/${kv%:*}/${kv##*:}" 2>/dev/null; then
-    unset RENOVATE_REDIS_URL
-    say 40 "plumbline: depot-kv not reachable, file cache in use"
-  fi
+# 3. Check depot-kv: TLS, the login of this job and one PING, in 2 s. Without the right answer,
+#    the CLI uses its file cache (Section 6.8): with the URL, it would try to connect for ever.
+#    A server that refuses the client still accepts the TCP connection, so TCP alone says nothing.
+kv_answers() {
+  timeout --foreground 10 /usr/local/renovate/node -e '
+    const url = new URL(process.env.RENOVATE_REDIS_URL);
+    const [user, password] = [url.username, url.password].map(decodeURIComponent);
+    setTimeout(() => process.exit(1), 2000);
+    let answer = "";
+    const socket = require("tls").connect({ host: url.hostname, port: url.port }, () =>
+      socket.write(`AUTH ${user} ${password}\r\nPING\r\n`));
+    socket.on("data", (d) => { if ((answer += d) === "+OK\r\n+PONG\r\n") process.exit(0); });
+    socket.on("error", () => process.exit(1)).on("close", () => process.exit(1));' 2>/dev/null
+}
+if [ -n "${RENOVATE_REDIS_URL:-}" ] && ! kv_answers; then
+  unset RENOVATE_REDIS_URL
+  say 40 "plumbline: depot-kv not reachable, file cache in use"
 fi
 
 # 4. Get the repository cache, if the pool uses depot-state. HTTP 404 means that no cache exists.
@@ -2025,7 +2034,7 @@ A partitioned node can still run the old VM. Its credentials are dead after step
 
 ### 5.10.6 Adoption
 
-At each lease take, the new leader lists the Pods and the Secrets with the label `app.kubernetes.io/name=plumbline-job` in `plumbline-jobs`. Job adoption uses only the objects with the label `plumbline.h3x.cat/kind=job`. It compares them with the active job rows (U-14). The first row of the table that matches decides:
+At each lease take, the new leader lists the Pods and the Secrets with the label `app.kubernetes.io/name=plumbline-job` in `plumbline-jobs`. Job adoption uses only the objects with the label `plumbline.h3x.cat/kind=job`. It compares them with the active job rows (U-14). A Secret can have 1 MiB. Thus the leader reads the Secrets in pages of 5 (initial), and it keeps only the values that the adoption needs. (Design decision, ADR-040.) The first row of the table that matches decides:
 
 | Found | Action |
 | --- | --- |
@@ -2064,13 +2073,24 @@ Sources: ADR-005, ADR-008, ADR-020, ADR-022, ADR-025, ADR-026; U-14, U-15, U-17;
 - stdout of the CLI stays at `info` level in JSON (`LOG_LEVEL=info`, `LOG_FORMAT=json`). The cluster Loki pipeline also collects it (Renovate spec Section 10.4 R10).
 - The controller follows `pods/log` of the container `renovate` with `follow=true` and `timestamps=true` from the Pod start (ADR-023).
 - It cuts the stream at line ends into chunks of at most 1 s or 256 KiB (initial). The controller cuts a line longer than 1 MiB (initial).
-- The controller flushes the stdout of one job at most one time each second (initial). One flush stores all chunks that wait ([Section 3.3](03-data-model.md)).
+- The controller flushes the stdout of one job each second, or when 1 MiB of text waits (initial). One flush stores all chunks that wait ([Section 3.3](03-data-model.md)). At most 2 jobs store their chunks at the same time (initial), because each store holds the lease row ([Section 3.4.3](03-data-model.md)). (Design decision, ADR-040.)
+- One attempt stores at most `limits.uploads.logMaxBytes` of text ([Section 9.2](09-configuration.md)), the same limit as for its debug log. The text counts before the compression. The line that reaches the limit is the last line of the CLI that the controller stores. In the same chunk, the controller adds one marker line, a JSON line of level 40 with the name `plumbline`. Thus the live view, the raw event stream and the fallback log show that lines are missing. The controller then reads the stream on without a store, and at the end it writes the count of these lines to its log. A new leader reads the size of the stored text from PostgreSQL, so an attempt gets only one marker. (Design decision, ADR-040.)
 - Before it stores a chunk, it replaces the exact bytes of the secrets that it knows with `**redacted**`. These are the job token, the preset token, the Valkey password, the job API token and the tenant secrets of the job. The tenant secrets are each host-rule `token`, `password` and `httpsPrivateKey`, and each value of `renovateSecretsFile` and `jobEnvFile`. This is a byte replace, not a parse (ADR-013, ADR-023). The controller replaces each run of overlapping secret values with one `**redacted**`; the order of the list does not matter.
 - It stores each chunk as opaque zstd bytes in PostgreSQL within approximately 1 s ([Section 3.5](03-data-model.md)). The chunks feed the live view of the UI, the EE raw event stream ([Section 7.9](07-api-reporting-events.md)) and the fallback log.
 - After a leader change, the new leader follows the log again with `sinceTime`. It drops the lines whose timestamp is not later than the last stored line.
 - The chunk `seq` starts at 0 and counts across the attempts of a job. The first chunk of a retry, and the first chunk after a leader change, take the next value after the largest stored `seq` of the job. Thus the event `id` of the live log stream names one line of the job ([Section 7.4](07-api-reporting-events.md)). (Design decision, ADR-038.)
 
-Limit: the kubelet rotates container logs at 10 Mi, and a follower of a rotated file loses lines (r3 §5.12). Thus debug lines never go to stdout. Test T10 measures the stdout size at `info`.
+**Memory.** The code of a job can print without an end, and faster than PostgreSQL stores the chunks. The log stays on the node until the controller reads it. Thus a capture that has no room, or that cannot store its lines, reads no more lines, and it drops none. The values are initial. (Design decision, ADR-040.)
+
+| Part | Bound |
+| --- | --- |
+| The text of all jobs of the process, from the read to the commit | 64 MiB. A capture that gets no room waits. |
+| The text of one job | 4 MiB. The reader of the stream gives the writer at most 64 KiB of lines together, or one longer line. The writer takes no more lines while a store runs or after a store that failed. |
+| The compression | One zstd encoder for all jobs, with a window of 256 KiB |
+| One transaction of a flush | 1 MiB of compressed chunks, but at least one chunk |
+| One log stream of the Kubernetes API | A receive window of 256 KiB. The default of Go is 4 MiB. The other clients of the Kubernetes API keep it. |
+
+Limit: the kubelet rotates container logs at 10 Mi, and a follower of a rotated file loses lines (r3 §5.12). Thus debug lines never go to stdout. Test T10 measures the stdout size at `info`. A job that prints faster than the controller stores can lose lines in this way. The debug log of Section 5.11.2 has them.
 
 ### 5.11.2 Log of record
 

@@ -94,8 +94,14 @@ func (q *PG) MarkRunning(ctx context.Context, f Fence, id uuid.UUID, attempt int
 	})
 }
 
-// StoreChunk implements Queue: one fenced transaction for each flush of a job
-// (Spec 3.3.6, Spec 5.11).
+// storeBytes bounds the compressed bytes of the chunks that one transaction
+// of StoreChunk stores (Spec 3.3.6). pgx holds each value of a batch two
+// times until it is sent.
+const storeBytes = 1 << 20
+
+// StoreChunk implements Queue: the flush of a job, in fenced transactions of
+// at most storeBytes and at least one chunk (Spec 3.3.6, Spec 5.11). The
+// chunks go in their order, so after an error the first ones can be stored.
 //
 // Design choice: the chunks commit also when the job row is no longer in
 // starting, running or finishing (the last flush after a finalize); then
@@ -105,18 +111,30 @@ func (q *PG) StoreChunk(ctx context.Context, f Fence, c Chunk) error {
 	if len(c.Rows) == 0 {
 		return fmt.Errorf("%w: chunk flush without rows", ErrInvalid)
 	}
-	return q.fenced(ctx, WriteTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
-		b := &pgx.Batch{}
-		newest := c.Rows[0].LastTime
-		for _, r := range c.Rows {
-			b.Queue(chunkSQL, c.JobID, c.Attempt, r.Seq, r.Data, r.RawBytes, r.LineCount, r.FirstTime, r.LastTime, r.RawPending)
-			if r.LastTime.After(newest) {
-				newest = r.LastTime
-			}
+	for rows := c.Rows; len(rows) > 0; {
+		n, size := 1, len(rows[0].Data)
+		for n < len(rows) && size+len(rows[n].Data) <= storeBytes {
+			size += len(rows[n].Data)
+			n++
 		}
-		b.Queue(aliveSQL, c.JobID, newest)
-		return tx.SendBatch(ctx, b).Close()
-	})
+		err := q.fenced(ctx, WriteTimeout, f, func(ctx context.Context, tx pgx.Tx) error {
+			b := &pgx.Batch{}
+			newest := rows[0].LastTime
+			for _, r := range rows[:n] {
+				b.Queue(chunkSQL, c.JobID, c.Attempt, r.Seq, r.Data, r.RawBytes, r.LineCount, r.FirstTime, r.LastTime, r.RawPending)
+				if r.LastTime.After(newest) {
+					newest = r.LastTime
+				}
+			}
+			b.Queue(aliveSQL, c.JobID, newest)
+			return tx.SendBatch(ctx, b).Close()
+		})
+		if err != nil {
+			return err
+		}
+		rows = rows[n:]
+	}
+	return nil
 }
 
 // MarkFinishing implements Queue: "Pod ended" (Spec 3.3.6). exit is nil for

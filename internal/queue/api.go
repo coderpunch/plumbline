@@ -148,13 +148,12 @@ type Starting struct {
 	SizeClass       model.SizeClass // $12
 }
 
-// Chunk is one flush of the stdout of one job: one fenced transaction that
-// inserts each row and sets job.last_alive to the last_time of the newest
-// row (Spec 3.3.6, Spec 5.11).
+// Chunk is one flush of the stdout of one job: fenced transactions that
+// insert the rows and set job.last_alive to the last_time of the newest row
+// (Spec 3.3.6, Spec 5.11).
 //
 // Design choice: Spec 3.3.12 names the type but gives no fields. One Chunk
-// holds all rows of a flush, because "one flush stores all chunks that wait"
-// in one transaction.
+// holds all rows of a flush, because "one flush stores all chunks that wait".
 type Chunk struct {
 	JobID   uuid.UUID
 	Attempt int
@@ -227,7 +226,9 @@ type Queue interface {
 	AddJobToken(ctx context.Context, f Fence, t JobTokenRow) error
 	MarkStarting(ctx context.Context, f Fence, s Starting) error // [controller]
 	MarkRunning(ctx context.Context, f Fence, id uuid.UUID, attempt int, at time.Time, node string) error
-	StoreChunk(ctx context.Context, f Fence, c Chunk) error // [controller]
+	// StoreChunk stores a flush (Spec 3.3.6). After an error the first rows
+	// can be stored. [controller]
+	StoreChunk(ctx context.Context, f Fence, c Chunk) error
 	MarkFinishing(ctx context.Context, f Fence, id uuid.UUID, exit *int, reason string, grace time.Duration) error
 	Finalize(ctx context.Context, f Fence, r Final) error // [controller]
 	Retry(ctx context.Context, f Fence, r RetryRequest) (followUp *uuid.UUID, err error)

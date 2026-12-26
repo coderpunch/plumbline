@@ -1,16 +1,21 @@
 package controllerrole
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/dispatch"
@@ -23,7 +28,8 @@ type fakeRegistry struct {
 	mu      sync.Mutex
 	objects map[string][]byte // "manifests/<digest>" or "blobs/<digest>"
 	types   map[string]string
-	fail    bool // answer 500 for each object
+	token   []byte // the answer of the token service
+	fail    bool   // answer 500 for each object
 	reads   int
 }
 
@@ -33,14 +39,14 @@ func digestOf(b []byte) string {
 }
 
 func newFakeRegistry(t *testing.T) *fakeRegistry {
-	r := &fakeRegistry{objects: map[string][]byte{}, types: map[string]string{}}
+	r := &fakeRegistry{objects: map[string][]byte{}, types: map[string]string{}, token: []byte(`{"token":"anon-token"}`)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /token", func(w http.ResponseWriter, req *http.Request) {
 		if req.URL.Query().Get("scope") != "repository:coderpunch/plumbline-job:pull" || req.URL.Query().Get("service") != "fake" {
 			http.Error(w, "bad scope", http.StatusBadRequest)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"token": "anon-token"})
+		_, _ = w.Write(r.token)
 	})
 	mux.HandleFunc("GET /v2/coderpunch/plumbline-job/{kind}/{digest}", func(w http.ResponseWriter, req *http.Request) {
 		if req.Header.Get("Authorization") != "Bearer anon-token" {
@@ -264,5 +270,98 @@ func TestRegistryNeedsCredentials(t *testing.T) {
 				t.Error("the message names the token")
 			}
 		})
+	}
+}
+
+// liveHeap is the live memory of the process.
+func liveHeap() int64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
+}
+
+// TestRegistryMemory (Spec 5.3.2 step 1, Spec 10.2.5): the objects of an image
+// and the answer of the token service can have any content of 4 MiB. The check
+// of one image needs less than 16 MiB, and it keeps almost nothing.
+func TestRegistryMemory(t *testing.T) {
+	const mib = 1 << 20
+	const platform = `"platform":{"os":"linux","architecture":"amd64"}`
+	good := fmt.Sprintf(`{"config":{"Labels":{%q:"1",%q:"45.3.2"}}}`, dispatch.LabelJobProtocol, dispatch.LabelRenovateVersion)
+	// full is an object of almost 4 MiB with as many items as fit.
+	full := func(start string, item func(i int) string, end string) string {
+		b := []byte(start)
+		for i := 0; len(b) < maxRegistryBody-4<<10; i++ {
+			b = append(b, item(i)...)
+		}
+		return string(append(b, end...))
+	}
+	same := func(s string) func(int) string {
+		s = strings.Repeat(s, 1000)
+		return func(int) string { return s }
+	}
+	for _, tc := range []struct {
+		name                 string
+		index, config, token string // AMD64 in the index is the entry of the genuine manifest
+		want                 string // a part of the log line; "": the image passes
+	}{
+		{name: "index of empty entries", index: full(`{"manifests":[`, same("{},"), "{}]}"), want: "no linux/amd64 manifest"},
+		{name: "empty entries after the manifest", index: full(`{"manifests":[AMD64,`, same("{},"), "{}]}")},
+		{name: "entry of 4 MiB", index: full(`{"manifests":[{"digest":"`, same("a"), `"},AMD64]}`)},
+		{name: "digest of 4 MiB", index: full(`{"manifests":[{`+platform+`,"digest":"`, same("a"), `"}]}`), want: "digest"},
+		{name: "configuration of labels", config: full(strings.TrimSuffix(good, "}}}"), func(i int) string { return fmt.Sprintf(`,"%x":""`, i) }, "}}}")},
+		{name: "label of 4 MiB", config: full(strings.TrimSuffix(good, `45.3.2"}}}`), same("1"), `"}}}`), want: "renovate-version"},
+		{name: "token of 4 MiB", token: full(`{"token":"`, same("a"), `"}`), want: "token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newFakeRegistry(t)
+			reg.token = []byte(cmp.Or(tc.token, string(reg.token)))
+			cd := reg.put("blobs", "application/vnd.oci.image.config.v1+json", []byte(cmp.Or(tc.config, good)))
+			md := reg.put("manifests", mediaOCIManifest, fmt.Appendf(nil, `{"config":{"digest":%q}}`, cd))
+			amd64 := fmt.Sprintf(`{"digest":%q,%s}`, md, platform)
+			d := reg.put("manifests", mediaOCIIndex, []byte(strings.Replace(cmp.Or(tc.index, `{"manifests":[AMD64]}`), "AMD64", amd64, 1)))
+			var logged bytes.Buffer
+			ri := NewRegistryImages(&config.Config{Pools: []config.Pool{{Name: "p", Image: reg.host() + "/coderpunch/plumbline-job:45.3.2@" + d}}},
+				reg.Client(), "https", slog.New(slog.NewTextHandler(&logged, nil)))
+			base, peak := liveHeap(), int64(0)
+			done := make(chan struct{})
+			go func() { defer close(done); ri.checkAll(t.Context(), false) }()
+			for running := true; running; {
+				select {
+				case <-done:
+					running = false
+				case <-time.After(time.Millisecond):
+					peak = max(peak, liveHeap()-base)
+				}
+			}
+			kept := liveHeap() - base
+			t.Logf("%.1f MiB live, %.2f MiB kept", float64(peak)/mib, float64(kept)/mib)
+			if peak > 16*mib || kept > mib {
+				t.Errorf("the check needs %.1f MiB and keeps %.2f MiB, want at most 16 and 1", float64(peak)/mib, float64(kept)/mib)
+			}
+			if ri.Supported("p") != (tc.want == "") || !strings.Contains(logged.String(), tc.want) || logged.Len() > 1024 {
+				t.Errorf("supported %v, want %v and a short log line with %q: %d bytes, %.300s",
+					ri.Supported("p"), tc.want == "", tc.want, logged.Len(), logged.String())
+			}
+			runtime.KeepAlive(reg)
+		})
+	}
+}
+
+// TestRegistryIndexEntries (Spec 5.3.2 step 1): the check examines the first
+// 1000 entries of an index.
+func TestRegistryIndexEntries(t *testing.T) {
+	reg := newFakeRegistry(t)
+	cd := reg.put("blobs", "", fmt.Appendf(nil, `{"config":{"Labels":{%q:"1",%q:"45.3.2"}}}`, dispatch.LabelJobProtocol, dispatch.LabelRenovateVersion))
+	md := reg.put("manifests", mediaOCIManifest, fmt.Appendf(nil, `{"config":{"digest":%q}}`, cd))
+	for before, ok := range map[int]bool{999: true, 1000: false} {
+		d := reg.put("manifests", mediaOCIIndex, fmt.Appendf(nil, `{"manifests":[%s{"digest":%q,"platform":{"os":"linux","architecture":"amd64"}}]}`,
+			strings.Repeat("{},", before), md))
+		ri := NewRegistryImages(&config.Config{Pools: []config.Pool{{Name: "p", Image: reg.host() + "/coderpunch/plumbline-job:45.3.2@" + d}}},
+			reg.Client(), "https", slog.New(slog.DiscardHandler))
+		if err := ri.check(t.Context(), ri.pools["p"]); (err == nil) != ok {
+			t.Errorf("the linux/amd64 manifest after %d entries: %v", before, err)
+		}
 	}
 }

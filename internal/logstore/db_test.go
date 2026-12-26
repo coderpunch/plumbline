@@ -296,9 +296,9 @@ func TestReaderFallbackAndNotFound(t *testing.T) {
 	}
 
 	// Resume after a leader change (Spec 5.11.1).
-	next, last, err := Resume(ctx, env.Controller, job.ID, 1)
-	if err != nil || next != len(c.Rows) || !last.Equal(t0.Add(39*time.Millisecond)) {
-		t.Errorf("resume %d %v %v", next, last, err)
+	next, last, stored, err := Resume(ctx, env.Controller, job.ID, 1)
+	if err != nil || next != len(c.Rows) || !last.Equal(t0.Add(39*time.Millisecond)) || stored != int64(want.Len()) {
+		t.Errorf("resume %d %v %d %v", next, last, stored, err)
 	}
 
 	// A finished job keeps its chunks as its log.

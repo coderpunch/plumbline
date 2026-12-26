@@ -448,14 +448,63 @@ expect_rc 0
 uploaded log && fail "a cut log without a whole line went up"
 check "the skipped log is logged" grep -q 'upload /job/v1/log skipped: no whole line in the kept end' "$WORK/stdout"
 
-reset "job mode: depot-kv reachable keeps RENOVATE_REDIS_URL"
-/usr/local/renovate/node -e 'require("net").createServer((s) => s.end()).listen(6390, "127.0.0.1")' &
-listener=$!
-for _ in $(seq 50); do (: > /dev/tcp/127.0.0.1/6390) 2>/dev/null && break; sleep 0.1; done
-run_wrapper
-kill "$listener" 2>/dev/null; wait "$listener" 2>/dev/null
+# Step 3 with a fake depot-kv: TLS with a certificate of ca.crt, or of another CA, and the answers
+# of Valkey. "full" is the answer at maxclients, "silent" accepts TCP and never answers.
+kv_certs() { # /work/kv: ca.crt and a certificate for 127.0.0.1
+  mkdir -p "$WORK/kv"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj "/CN=test CA" \
+    -keyout "$WORK/kv/ca.key" -out "$WORK/kv/ca.crt" 2>/dev/null
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=depot-kv" \
+    -keyout "$WORK/kv/tls.key" -out "$WORK/kv/tls.csr" 2>/dev/null
+  openssl x509 -req -in "$WORK/kv/tls.csr" -CA "$WORK/kv/ca.crt" -CAkey "$WORK/kv/ca.key" -days 1 \
+    -extfile <(echo "subjectAltName=IP:127.0.0.1") -out "$WORK/kv/tls.crt" 2>/dev/null
+}
+kv_run() { # $1 mode of the fake depot-kv; runs the wrapper with it
+  kv_certs
+  [ "$1" = other-ca ] || cp "$WORK/kv/ca.crt" "$JOB/ca.crt"
+  /usr/local/renovate/node -e '
+    const fs = require("fs"), [mode, dir] = process.argv.slice(1);
+    const want = "AUTH plb-job-x kvpassword0123456789\r\nPING\r\n";
+    const serve = (s) => {
+      s.on("error", () => {});
+      if (mode === "full") return s.end("-ERR max number of clients reached\r\n");
+      let got = "";
+      s.on("data", (d) => {
+        got += d;
+        if (got.length < want.length) return;
+        if (got !== want) return s.end("-ERR unknown command\r\n");
+        if (mode === "wrongpass") return s.write("-WRONGPASS invalid username-password pair or user is disabled.\r\n-NOAUTH Authentication required.\r\n");
+        s.write("+OK\r\n");
+        setTimeout(() => s.write("+PONG\r\n"), 100); // two packets
+      });
+    };
+    const server = mode === "silent" ? require("net").createServer(() => {}) :
+      require("tls").createServer({ key: fs.readFileSync(dir + "/tls.key"), cert: fs.readFileSync(dir + "/tls.crt") }, serve);
+    server.on("tlsClientError", () => {});
+    server.listen(6390, "127.0.0.1", () => fs.writeFileSync(dir + "/ready", ""));' "$1" "$WORK/kv" &
+  local listener=$! t0
+  for _ in $(seq 100); do [ -f "$WORK/kv/ready" ] && break; sleep 0.1; done
+  t0=$(date +%s)
+  run_wrapper
+  took=$(($(date +%s) - t0))
+  kill "$listener" 2>/dev/null; wait "$listener" 2>/dev/null
+}
+
+reset "job mode: depot-kv answers: RENOVATE_REDIS_URL stays"
+kv_run ok
 expect_rc 0
 check "the CLI has RENOVATE_REDIS_URL" renv "RENOVATE_REDIS_URL=rediss://plb-job-x:kvpassword0123456789@127.0.0.1:6390"
+grep -q 'depot-kv not reachable' "$WORK/stdout" && fail "a line for a depot-kv that answers"
+
+for mode in full wrongpass silent other-ca; do
+  reset "job mode: depot-kv accepts TCP but does not serve the job ($mode): file cache"
+  kv_run "$mode"
+  expect_rc 0
+  renv_has RENOVATE_REDIS_URL && fail "RENOVATE_REDIS_URL stays"
+  check "the wrapper logs the check" grep -q 'depot-kv not reachable, file cache in use' "$WORK/stdout"
+  grep -q 'kvpassword' "$WORK/stdout" "$WORK/stderr" && fail "the password is in the output"
+  [ "$took" -le 8 ] || fail "the check took $took s"
+done
 
 reset "job mode: without PLUMBLINE_REPO_CACHE_FILE no cache GET and no cache upload"
 sed -i '/^PLUMBLINE_REPO_CACHE_FILE=/d' "$JOB/env"

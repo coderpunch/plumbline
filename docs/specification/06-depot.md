@@ -149,19 +149,68 @@ tls-auth-clients no
 save ""
 maxmemory 1gb
 maxmemory-policy allkeys-lru
+maxmemory-eviction-tenacity 40
+maxmemory-clients 128mb
+maxclients 500
+proto-max-bulk-len 16mb
+acllog-max-len 0
+rename-command HELLO ""
+activedefrag yes
+active-defrag-ignore-bytes 50mb
+active-defrag-threshold-lower 5
+active-defrag-threshold-upper 25
+active-defrag-cycle-min 5
+active-defrag-cycle-max 75
 user default off
-user plumbline-admin on #<sha256 of the admin password> ~plb:* resetchannels -@all +acl|setuser +acl|deluser +acl|users +info +ping +client|setinfo +scan +unlink
+user plumbline-admin on #<sha256 of the admin password> ~plb:* resetchannels -@all +acl|setuser +acl|deluser +acl|users +info +ping +client|setinfo +scan +unlink +eval
 ```
 
 The directives have these reasons:
 
 - `port 0` with `tls-port 6379` gives a TLS-only server. `tls-auth-clients no` turns off client certificates (Valkey TLS documentation, https://valkey.io/topics/tls/, accessed 2026-11-28). The clients authenticate with their ACL user and password.
 - `save ""` turns off RDB snapshots (https://valkey.io/topics/persistence/, accessed 2026-11-28). AOF stays off, because the file does not set `appendonly yes`. Jobs build the cache data again after a loss (ADR-003).
-- `maxmemory` and `allkeys-lru` set a memory bound. The Valkey default for `maxmemory` is 0 (no limit) on 64-bit systems (r2 §6.a). The value 1 GiB is initial. The L1 memory measurement of Section 6.10 sets the final value. The container memory limit is initial 1536 MiB.
+- `maxmemory` and `allkeys-lru` set a memory bound. The Valkey default for `maxmemory` is 0 (no limit) on 64-bit systems (r2 §6.a). The value 1 GiB is initial. The L1 memory measurement of Section 6.10 sets the final value. The container memory limit is initial 2048 MiB. "Memory of `depot-kv`" below gives the use of the part above `maxmemory`.
+- `proto-max-bulk-len` bounds one key name and one value. The Valkey default is 512 MiB (`valkey.conf` of Valkey 9.0.8). The value 16 MiB is initial. The code of a job can write each key name and each value below its prefix. Renovate itself has no limit for a value (`renovate/lib/util/cache/package/impl/base.ts`), but it writes compressed JSON. The largest value that we measured has 1.05 MB (Renovate 45.3.2 with the metadata of large npm packages, for example `aws-sdk` and `electron-nightly`). When a `SET` fails, Renovate logs one warning and continues without the entry (the same file). (Design decision, ADR-040.)
+- `maxmemory-clients` bounds the buffers of all connections together. At the bound, Valkey closes the connection with the largest buffers first. The Valkey default is 0 (no bound). Commands without an end, and answers that a client does not read, fill these buffers. The value 128 MiB is initial. (Design decision, ADR-040.)
+- `maxclients` bounds the number of connections. The Valkey default is 10000. Renovate opens one connection for each job, and the controller opens one. The value 500 is ten times the 50 concurrent jobs of [Section 10.2.3](10-operations.md). (Design decision, ADR-040.)
+- `maxmemory-eviction-tenacity` gives the time that Valkey has in each command to delete old keys. After this time, it stores the new value all the same. The default 10 gives 0.5 ms, and the initial value 40 gives 33 ms (`src/evict.c` of Valkey 9.0.8). The value 100 has no time limit: one large value among many small keys then stops all other clients for some seconds. (Design decision, ADR-040.)
+- `acllog-max-len 0` turns the ACL log off. By default, Valkey keeps the last 128 refused commands there, each with the full key name or user name (`src/acl.c`). No part of Plumbline reads this log. (Design decision, ADR-040.)
+- `rename-command HELLO ""` removes the command `HELLO`. It can set a name of the connection, and Valkey counts the names of a connection for no limit (`getClientMemoryUsage` in `src/networking.c`). An ACL rule cannot remove `HELLO`. Renovate and the controller use RESP 2 and send no `HELLO` (Section 6.3). `valkey.conf` calls the directive `rename-command` deprecated. The Valkey tests use this configuration, so they show it when a later image does not know the directive (Section 13.2, IT-12). (Design decision, ADR-040.)
+- `activedefrag yes` lets Valkey move values to other places in memory, so that the allocator can give back the pages with gaps. The five `active-defrag-*` values are initial. The work starts at 50 MiB and 5 % of gaps, and from 25 % on it uses up to 75 % of the time of Valkey. The defaults are 100 MiB, 10 %, 100 % and 25 %. (Design decision, ADR-040.)
 - `user default off` removes the default user. Without a change, that user can "access every possible key (`~*`) and Pub/Sub channel (`&*`), every database, and be able to call every possible command (`+@all`)" (https://valkey.io/topics/acl/, accessed 2026-11-28).
-- The admin user is for `plumbline-controller` only (ADR-013). It manages the job users (Section 6.3), reads `INFO`, and deletes one prefix with `SCAN` and `UNLINK` (Section 6.5). Test V1 gives the final command list.
-- The lines grant no `AUTH` and no `HELLO`. Valkey states that "commands which do not require authentication cannot be removed, e.g. AUTH, HELLO, and RESET" (https://valkey.io/topics/acl/, accessed 2026-11-28). Thus `-@all` does not block them.
+- The admin user is for `plumbline-controller` only (ADR-013). It manages the job users (Section 6.3), reads `INFO`, and deletes one prefix with a script that runs `SCAN` and `UNLINK` (Section 6.5). The script needs `EVAL`, and Valkey also checks each command in it against the ACL of the user. Test V1 gives the final command list.
+- The lines grant no `AUTH`. Valkey states that "commands which do not require authentication cannot be removed, e.g. AUTH, HELLO, and RESET" (https://valkey.io/topics/acl/, accessed 2026-11-28). Thus `-@all` does not block them. Only `rename-command` removes `HELLO`.
 - Each `#<hash>` value must be 64 lowercase hex characters, because Valkey accepts only that SHA-256 form (https://valkey.io/topics/acl/, accessed 2026-11-28).
+
+Memory of `depot-kv` (design decision, ADR-040). The code of a job has the ACL user of the job, so it can send each allowed command in each form, over many connections. With the limits of Valkey for this case left at their defaults, or with values up to 64 MiB, one job stopped `depot-kv` in about one second: the kernel ended the container at its memory limit. All jobs then lost the cache, and the job could do it again.
+
+`maxmemory` and `maxmemory-clients` do not stop each use of memory. A job had four more ways to stop `depot-kv`. Each one is measured with the other settings of this section in place:
+
+| Way | Why the two limits do not help | Stop after | Setting |
+| --- | --- | --- | --- |
+| Commands with a key name or a user name of 16 MiB that Valkey refuses | The ACL log keeps 128 of them, and Valkey can delete only keys | 2 s | `acllog-max-len 0` |
+| Names of 16 MiB for the connections, with `HELLO` or `CLIENT SETINFO` | Valkey does not count them as buffers of the connections | 7 s | `rename-command HELLO ""`; no `client` command for a job (Section 6.3, CHK-22) |
+| 6 million small keys, and then values of 16 MiB | Valkey stores a new value before it has deleted enough small keys | 80 s, with the time for the small keys | `maxmemory-eviction-tenacity 40` |
+| Values of many sizes, most of them deleted again | Valkey does not count the gaps between the other values | 24 s | `activedefrag yes` |
+
+The Deployment also has two settings outside Valkey:
+
+- The environment variable `JE_MALLOC_CONF` has the value `dirty_decay_ms:0`. The allocator of Valkey (jemalloc) then gives freed memory back to the kernel at once. By default it keeps that memory for up to 10 s, and a new large value does not use it again. Without this setting, the peaks of the container in the attacks were 80 MiB to 370 MiB higher.
+- The Pod sets the sysctls `net.ipv4.tcp_rmem` to `4096 65536 131072` and `net.ipv4.tcp_wmem` to `4096 16384 131072`. The kernel counts the socket buffers for the memory limit of the container (cgroup v2). Without this setting, one connection whose client reads nothing held up to 2.7 MiB in the kernel. With it, a connection held at most 280 KiB in both directions together (measured).
+
+The parts of the memory limit, with a full store and a hostile job:
+
+| Part | MiB | Basis |
+| --- | --- | --- |
+| Keys, buffers of the connections, and the gaps and the overhead of the allocator | 1680 | Measured: the highest peak of the container in the attacks of IT-12 (Section 13.2) and in 14 variants of the attack with deleted keys |
+| Socket buffers | 137 | Measured: at most 280 KiB for one connection, times 500 |
+| TLS state of the connections | 65 | Measured: at most 132 KiB for one connection, times 500. This is a connection whose TLS handshake does not end. |
+| TLS sessions | 23 | Measured: the 20480 sessions that Valkey keeps by default, from clients with TLS 1.2 |
+| Sum | 1905 | The limit is 2048 |
+
+`maxmemory` and the memory limit go up together, because the gaps grow with `maxmemory`. The limit is at least 2 times `maxmemory`, and at least 512 MiB above it. The render of the chart fails otherwise ([Section 10.9.4](10-operations.md)).
+
+A hostile job can still make `depot-kv` slow and fill it with its own keys. It can stop the other clients for some seconds, for example when it writes millions of small keys. In the measurements, one command of another job took up to 5 s, and no command failed. Section 6.9 gives the effect on the other jobs.
 
 The TLS certificate comes from the cert-manager CA issuer of layer 35 (Q14 default). Its names are `depot-kv.plumbline.svc` and `depot-kv.plumbline.svc.cluster.local`. Node.js in the job trusts the CA through `NODE_EXTRA_CA_CERTS`. The wrapper sets it to the run-time CA file `ca.crt` of the job Secret ([Section 5.3](05-execution.md), ADR-027). The job image has no CA of a deployment. With this configuration, Valkey reads the certificate only at start. Thus `depot-kv` restarts after each renewal ([Section 12.2.5](12-h3xinfra-deployment.md), [Section 12.4.2](12-h3xinfra-deployment.md)). Valkey 9.1.0 and later have the directive `tls-auto-reload-interval`, with the default `0` (no reload). With a pin of 9.1 or later and a value above `0`, the restart rule can go (valkey-io/valkey `valkey.conf` at tag 9.1.0, L333-L341). (Not verified on the pinned image. Test the reload before the restart rule goes.)
 
@@ -212,7 +261,7 @@ SELECT data, sha256
  LIMIT 1;
 ```
 
-`plumbline-api` reads `data` in parts of 256 KiB (initial) in one transaction with one snapshot, because a database connection keeps the memory of a large row after the statement. [Section 7.5](07-api-reporting-events.md) gives the memory of a restore. (Design decision, ADR-040.)
+`plumbline-api` reads `data` in parts of 256 KiB (initial) in one transaction with one snapshot, because a database connection keeps the memory of a large row after the statement. PostgreSQL does not compress `data` itself, so a part costs only its own size ([Section 3.2.10](03-data-model.md)). [Section 7.5](07-api-reporting-events.md) gives the memory of a restore. A restore can wait for this memory, and an upload, a roll back or a delete can remove the generation in the meantime. The restore then tries again with the newest generation. It makes at most three tries in all (initial), and then it ends with an error. (Design decision, ADR-040.)
 
 The scheduler runs one job for each repository at a time (ADR-004). Thus two jobs never write the same row at the same time. An empty or failed upload never replaces a stored copy (r2 §7.6).
 
@@ -222,7 +271,7 @@ An administrator can roll back one repository with `POST /plumbline/v1/repos/{or
 
 The controller leader does the governance work (ADR-009, ADR-013). Section 6.7 specifies it. The controller never parses job uploads. It reads the scalar columns of `job_result` that `plumbline-api` writes (ADR-013).
 
-Sources: ADR-002; ADR-003; ADR-006; ADR-007; ADR-009; ADR-013; ADR-019; ADR-020; ADR-027; ADR-036; r2 §2.2, §6.a, §6.e, §7.6, §8.1, §8.6, §8.7, §8.8; r3 §6; P2 §3; P3 §5.5, §6.1; J §4.3; Renovate spec Section 5.7; `renovate/lib/util/cache/package/backend.ts:L17-L41`; `renovate/lib/util/cache/package/impl/redis.ts:L138-L167`; `renovate/lib/util/cache/repository/index.ts:L23-L29`; `renovate/lib/util/cache/repository/impl/base.ts:L80-L100`; https://valkey.io/topics/tls/, https://valkey.io/topics/persistence/, https://valkey.io/topics/acl/ (accessed 2026-11-28).
+Sources: ADR-002; ADR-003; ADR-006; ADR-007; ADR-009; ADR-013; ADR-019; ADR-020; ADR-027; ADR-036; r2 §2.2, §6.a, §6.e, §7.6, §8.1, §8.6, §8.7, §8.8; r3 §6; P2 §3; P3 §5.5, §6.1; J §4.3; Renovate spec Section 5.7; `renovate/lib/util/cache/package/backend.ts:L17-L41`; `renovate/lib/util/cache/package/impl/redis.ts:L138-L167`; `renovate/lib/util/cache/repository/index.ts:L23-L29`; `renovate/lib/util/cache/repository/impl/base.ts:L80-L100`; https://valkey.io/topics/tls/, https://valkey.io/topics/persistence/, https://valkey.io/topics/acl/ (accessed 2026-11-28); valkey-io/valkey at tag 9.0.8, `valkey.conf`, `src/acl.c`, `src/evict.c` and `src/networking.c` (read 2026-12-26).
 
 ## 6.3 Trust domains and isolation
 
@@ -279,18 +328,18 @@ Initial commands (test V1 gives the final command list):
 
 ```text
 # Read and write
-ACL SETUSER plb-job-<jobId> on resetpass #<sha256hex> resetkeys ~plb:<domainId>:* resetchannels -@all +get +set +del +ping +client|setinfo
+ACL SETUSER plb-job-<jobId> on resetpass #<sha256hex> resetkeys ~plb:<domainId>:* resetchannels -@all +get +set +del +ping
 
 # Read only
-ACL SETUSER plb-job-<jobId> on resetpass #<sha256hex> resetkeys %R~plb:<domainId>:* resetchannels -@all +get +ping +client|setinfo
+ACL SETUSER plb-job-<jobId> on resetpass #<sha256hex> resetkeys %R~plb:<domainId>:* resetchannels -@all +get +ping
 ```
 
 The list has these reasons:
 
 - `GET`, `SET` and `DEL` are the data commands of the back end (`redis.ts:L138-L167`).
 - The client sends a ping each 30000 ms (`redis.ts:L64`). The client is `@redis/client` 6.3.1 (`renovate/package.json:L180`).
-- Renovate selects RESP 2 (`redis.ts:L24-L26`). With RESP 2, `@redis/client` 6.3.1 sends `AUTH <user> <password>` at connect, then `CLIENT SETINFO LIB-VER` and `CLIENT SETINFO LIB-NAME`. It ignores an error of the two `CLIENT SETINFO` commands. It sends no `HELLO`, and no `SELECT` for database 0 (`@redis/client` 6.3.1 `dist/lib/client/index.js:L523-L625`, read 2026-11-28). `AUTH` needs no grant (Section 6.2). Test V1 confirms the list on the pinned CLI.
-- `depot.kv.jobCommands` gives the commands of the read-and-write user, one `+<command>` for each entry. The read-only user gets the same list without `set` and `del`. The code holds this fixed write set. (Design decision, ADR-036.) CHK-22 checks the list ([Section 9.8](09-configuration.md)).
+- Renovate selects RESP 2 (`redis.ts:L24-L26`). With RESP 2, `@redis/client` 6.3.1 sends `AUTH <user> <password>` at connect, then `CLIENT SETINFO LIB-VER` and `CLIENT SETINFO LIB-NAME`. The list does not grant `CLIENT SETINFO`: a job could store names of 16 MiB with it, and Valkey counts them for no limit (Section 6.2, ADR-040). The client ignores the error of the two commands. It sends no `HELLO`, and no `SELECT` for database 0 (`@redis/client` 6.3.1 `dist/lib/client/index.js:L523-L625`, read 2026-11-28). `AUTH` needs no grant (Section 6.2). Test V1 confirms the list on the pinned CLI.
+- `depot.kv.jobCommands` gives the commands of the read-and-write user, one `+<command>` for each entry. The read-only user gets the same list without `set` and `del`. The code holds this fixed write set. (Design decision, ADR-036.) CHK-22 checks the list ([Section 9.8](09-configuration.md)). The memory of Section 6.2 is measured with the list of the release. A command that you add can open a new way to use memory.
 - `%R~` is the read key pattern (https://valkey.io/topics/acl/, accessed 2026-11-28). A read-only user has no `SET` and no `DEL`. The `%R~` pattern also blocks a write command that a changed list adds. The read path of Renovate deletes an entry that it cannot decode (`base.ts:L111-L119`). With a read-only user, that `DEL` fails, and Renovate logs it at debug level.
 - The `@connection` category also contains `CLIENT` (https://valkey.io/topics/acl/, accessed 2026-11-28). Thus Plumbline grants single commands, not the category.
 
@@ -406,7 +455,8 @@ Renovate keeps its HTTP cache entries in the file for `httpCacheTtlDays`, defaul
 ### Invalidation
 
 - L1 has no deletion by package. Its keys are internal to Renovate (r2 §7.4).
-- An administrator can delete all keys of one domain prefix with `POST /plumbline/v1/depot/kv/purge` of the extension API ([Section 7.4](07-api-reporting-events.md)). The API creates a task `depot-kv-purge` with executor `controller`. The controller sends `SCAN` with `MATCH plb:<domainId>:*` and `UNLINK` in batches of 1000 (initial). The owner can use this step after a Renovate major update ([Section 10.7](10-operations.md)). The measurement plan uses it (Section 6.10).
+- An administrator can delete all keys of one domain prefix with `POST /plumbline/v1/depot/kv/purge` of the extension API ([Section 7.4](07-api-reporting-events.md)). The API creates a task `depot-kv-purge` with executor `controller`. The controller deletes the keys page by page. For each page, it sends `EVAL` with a script that runs `SCAN` with `MATCH plb:<domainId>:*` and `UNLINK` inside `depot-kv`. A page ends after 1000 keys, after 1 MiB of key names, or after 1000 steps of `SCAN` (initial). The owner can use this step after a Renovate major update ([Section 10.7](10-operations.md)). The measurement plan uses it (Section 6.10).
+- The code of a job can store keys with names of many MiB. Thus the script returns only the next cursor and the count of the deleted keys, never a name. For the same reason, one step of `SCAN` in the script has `COUNT 1`: with more, `depot-kv` can run out of memory when it copies the names. The controller also accepts at most 2 MiB in one reply of `depot-kv` (initial). At a larger reply, it closes the connection, and the command fails. (Design decision, ADR-040.)
 - L2: the admin API deletes one URL or one host (Section 6.6). The extension operation is `POST /plumbline/v1/depot/purge`.
 - L3: the roll back of Section 6.2, or a delete of all generations of one repository with `DELETE /plumbline/v1/repos/{orgRepo}/-/repo-cache` (Section 7.4).
 
@@ -983,11 +1033,13 @@ Not set in Phase 1: `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `registryUrls` mirr
 
 Before it starts Renovate, the wrapper does these checks:
 
-1. Open a TCP connection to `depot-kv.plumbline.svc:6379` with a timeout of 2 s (initial).
-2. If the connection fails, do not export `RENOVATE_REDIS_URL`. Log one line `plumbline: depot-kv not reachable, file cache in use`.
+1. Open a TLS connection to `depot-kv.plumbline.svc:6379`, send the `AUTH` of the job user and one `PING`, and read both answers, all in 2 s (initial).
+2. If the answers are not exactly `+OK` and `+PONG`, do not export `RENOVATE_REDIS_URL`. Log one line `plumbline: depot-kv not reachable, file cache in use`.
 3. Restore the repository cache (Section 6.2).
 
 Step 2 makes the job fail open, also if Renovate waits for ever in `await client.connect()` (`redis.ts:L101`). Test V2 records the behavior of Renovate without step 2.
+
+A TCP connection alone does not show that Valkey serves the job. With `maxclients` connections in use, Valkey takes the TCP connection, answers with an error and closes it. The client of Renovate then connects again for ever (`redis.ts:L59-L65`), and the run does not start (measured with Renovate 45.3.2 and Valkey 9.0.8). The same applies to a password that Valkey refuses and to a certificate of another CA. Thus the wrapper does the full login. (Design decision, ADR-040.)
 
 ### Outbound proxy (EE-012)
 
@@ -1093,10 +1145,11 @@ Sources: ADR-007; ADR-009; ADR-010; ADR-016; ADR-021; ADR-023; ADR-027; ADR-036;
 | Failure | Detection | Behavior | Effect on jobs | Alert |
 | --- | --- | --- | --- | --- |
 | `depot-kv` down at dispatch | 2 failed `INFO` reads in a row | Fail open: no `RENOVATE_REDIS_URL`; tenant cap times 0.5 (at least 1) | Cold file cache in the VM; more upstream requests | `PlumblineDepotKvDown` |
-| `depot-kv` down at job start | Wrapper TCP check (Section 6.8) | The wrapper removes `RENOVATE_REDIS_URL` | As above, for this job | — |
+| `depot-kv` down or full of connections at job start | Wrapper check with login and `PING` (Section 6.8) | The wrapper removes `RENOVATE_REDIS_URL` | As above, for this job. A CLI that loses its place between the check and its own connection waits until it gets a connection or the job reaches its time limit. | — |
 | `depot-kv` stops during a run | Renovate read and write errors | A read error is a miss. A write error is one warning (`base.ts:L14-L20`, `:L75-L77`). The client connects again each `min(retries*100, 3000)` ms (`redis.ts:L59-L65`). | The job continues without cache | `PlumblineDepotKvDown` |
 | `depot-kv` restart | New `run_id` | The controller creates the users of active jobs again. It reads each password from the job Secret and sends only its SHA-256 hash (Section 6.3). Then the cold-L1 rule applies. | Short slow start | — |
 | `depot-kv` memory full | `evicted_keys` grows | `allkeys-lru` deletes old keys | Lower hit ratio | `PlumblineDepotKvEvictions` |
+| A job floods `depot-kv` | `evicted_clients` or `rejected_connections` grows | Valkey closes the connections with the largest buffers and refuses connections above `maxclients` (Section 6.2). It does not stop. | Slower answers and a lower hit ratio. The CLI connects again after a closed connection. A new job without a free connection runs with the file cache. | `PlumblineDepotKvClientsClosed` |
 | `ACL SETUSER` fails at dispatch | Error of the admin connection | Fail open: the job starts without `RENOVATE_REDIS_URL` (Section 6.3) | Cold file cache in the VM for this job | — (`plumbline_depot_kv_acl_operations_total{op="create",result="error"}`) |
 | Read-only user writes | `NOPERM` | Renovate logs one warning | None | — |
 | `depot-http` down | `/readyz` of all replicas fails 3 times in a row (Section 6.7) | Fail closed: no new dispatch (FR-DEPOT-012) | A job that runs can fail a tool install or the OSV download. The next schedule runs it again. | `PlumblineDepotHttpDown` |
@@ -1136,6 +1189,7 @@ Sources: ADR-003; ADR-009; ADR-027; r2 §2.2, §7.6; P1 §6.7; P2 §6.7; P3 §6.
 | `plumbline_depot_http_purges_total` | `scope` | `depot-http` | Admin deletions (`url`, `host`) |
 | `plumbline_mc_proxy_requests_total`, `plumbline_mc_proxy_coalesced_total`, `plumbline_mc_proxy_upstream_duration_seconds` | Section 6.12 | `depot-http` | Merge Confidence proxy |
 | `plumbline_depot_kv_up`, `plumbline_depot_kv_used_memory_bytes`, `plumbline_depot_kv_maxmemory_bytes`, `plumbline_depot_kv_evicted_keys_total` | — | Controller, from `INFO` | Health, memory and evictions of Valkey |
+| `plumbline_depot_kv_evicted_clients_total`, `plumbline_depot_kv_rejected_connections_total` | — | Controller, from `INFO` | Connections that Valkey closed or refused at its limits (Section 6.2) |
 | `plumbline_depot_kv_keyspace_hits_total`, `plumbline_depot_kv_keyspace_misses_total` | — | Controller, from `INFO` | L1 hit ratio |
 | `plumbline_depot_kv_restarts_total`, `plumbline_depot_kv_acl_users`, `plumbline_depot_kv_acl_operations_total` | `op`, `result` (last one) | Controller | Cold-L1 rule and per-job users |
 | `plumbline_repo_cache_requests_total` | `result` (`hit`, `miss`) | `plumbline-api` | L3 restores |
@@ -1234,6 +1288,7 @@ Section 10.5 gives the full alert list. The depot alerts are these (initial thre
 | `PlumblineDispatchHeld` | A gate other than a capacity cap holds dispatch for 30 min | Yes |
 | `PlumblineMergeConfidenceErrors` | The Mend API gave a `403` or a `5xx` through the proxy in the last 15 min | Yes |
 | `PlumblineDepotKvEvictions` | `rate(plumbline_depot_kv_evicted_keys_total[1h]) > 0` for 1 h | Yes |
+| `PlumblineDepotKvClientsClosed` | Valkey closed or refused more than 10 connections at its limits in 15 min | Yes |
 | `PlumblineDepotUpstreamErrors` | More than 10 % `error` results for one host for 15 min | Yes |
 
 ### Measurement plan for the cold and warm request ratio
@@ -1264,7 +1319,7 @@ Steps:
 
    NOTE: These keys and files are cache data. Renovate builds them again in the next runs (ADR-003). All repositories of the domain share the L1 prefix. Thus the next normal runs of the moved repositories also start cold.
 8. Change the assignments back to `dryrun`. Run cycle A. Note the start time.
-9. After cycle A, record `plumbline_depot_kv_used_memory_bytes` and the key count of each namespace. Run `plumbline depot kv-keys --domain <domainId>` in the controller Pod, for example with `kubectl exec`. The command uses the admin connection of the controller, sends only `SCAN`, and prints one JSON object with the count of each namespace. It reads no value. (Design decision, ADR-036.)
+9. After cycle A, record `plumbline_depot_kv_used_memory_bytes` and the key count of each namespace. Run `plumbline depot kv-keys --domain <domainId>` in the controller Pod, for example with `kubectl exec`. The command uses the admin connection of the controller, and prints one JSON object with the count of each namespace. It reads no value. It reads the key names with a script and the pages of Section 6.5. The script returns the first 256 bytes and a hash of each name. The command keeps at most 2,000,000 hashes at a time (initial), so that it counts each key one time. With more keys, it reads the names again and counts another part of them each time. It is a second process in the container of the controller. Thus it starts the garbage collection at 20 percent (initial), and it needs less than 40 MiB of its own memory. (Design decision, ADR-036, ADR-040.)
 
    The split rule is: remove the prefix `plb:<domainId>:`. Compare the rest with the namespace list of the pinned CLI (`renovate/lib/util/cache/package/namespaces.ts`). The server embeds a generated extract of this list (`packageCacheNamespaces` and `cacheTtlOverrideNamespaces`, file `internal/depot/kvadmin/namespaces-extract.json`). The command prints `{"domain": ..., "total": ..., "namespaces": {...}}`. `tools/renovate-schema` makes it from the pinned job base image, and CI makes it again and fails on a difference, as for the other extracts of [Section 5.3](05-execution.md). The namespace is the longest list entry `<n>` for which the rest starts with `<n>-`. A key without such an entry counts as `other`. (Design decision: a namespace and a key can both contain `-`, thus a split at the first `-` is wrong.)
 10. 60 min after the start of cycle A, run cycle B.

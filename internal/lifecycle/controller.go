@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/semaphore"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	corelisters "k8s.io/client-go/listers/core/v1"
@@ -15,6 +16,7 @@ import (
 	"github.com/coderpunch/plumbline/internal/appsync/rules"
 	"github.com/coderpunch/plumbline/internal/dispatch"
 	"github.com/coderpunch/plumbline/internal/jobpod"
+	"github.com/coderpunch/plumbline/internal/logstore"
 	"github.com/coderpunch/plumbline/internal/model"
 	"github.com/coderpunch/plumbline/internal/platform"
 	"github.com/coderpunch/plumbline/internal/queue"
@@ -42,8 +44,12 @@ type Controller struct {
 	seq      uint64
 	adopting int
 	touched  map[uuid.UUID]uint64
-	// chunkCap is pendingChunkBytes; a test makes it smaller.
-	chunkCap int
+	// The parts that all log captures share (Spec 5.11.1): the room of
+	// captureBytes for the text that they hold, the captureStores places for
+	// a store, and the encoder of their chunks.
+	logRoom   *semaphore.Weighted
+	logStores *semaphore.Weighted
+	chunkEnc  *logstore.ChunkEncoder
 	// revokes tracks the revokes in back-off for StopRevokes (Spec 5.5.3).
 	revokes *revokeSet
 }

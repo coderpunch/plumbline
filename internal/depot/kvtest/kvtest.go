@@ -45,12 +45,51 @@ const AdminUser = "plumbline-admin"
 
 // AdminACL is the admin line of Spec 6.2 after the password hash: exactly
 // the commands of the admin connection.
-const AdminACL = "~plb:* resetchannels -@all +acl|setuser +acl|deluser +acl|users +info +ping +client|setinfo +scan +unlink"
+const AdminACL = "~plb:* resetchannels -@all +acl|setuser +acl|deluser +acl|users +info +ping +client|setinfo +scan +unlink +eval"
+
+// MemoryDirectives are the lines of Spec 6.2 that bound the memory, without
+// maxmemory. charts/depot_test.go compares them with the chart.
+var MemoryDirectives = []string{
+	"maxmemory-policy allkeys-lru",
+	"maxmemory-eviction-tenacity 40",
+	"maxmemory-clients 128mb",
+	"maxclients 500",
+	"proto-max-bulk-len 16mb",
+	"acllog-max-len 0",
+	`rename-command HELLO ""`,
+	"activedefrag yes",
+	"active-defrag-ignore-bytes 50mb",
+	"active-defrag-threshold-lower 5",
+	"active-defrag-threshold-upper 25",
+	"active-defrag-cycle-min 5",
+	"active-defrag-cycle-max 75",
+}
+
+// AllocatorEnv is the environment of the container (Spec 6.2): the allocator
+// of Valkey gives freed memory back to the kernel at once.
+const AllocatorEnv = "JE_MALLOC_CONF=dirty_decay_ms:0"
+
+// Sysctls are the largest socket buffers of the Pod (Spec 6.2).
+var Sysctls = []string{
+	"net.ipv4.tcp_rmem=4096 65536 131072",
+	"net.ipv4.tcp_wmem=4096 16384 131072",
+}
+
+// The values of the chart for maxmemory and the memory limit of the
+// container (Spec 6.2). StartFullSize uses them.
+const (
+	MaxMemory   = "1gb"
+	MemoryLimit = "2048Mi"
+)
 
 // Server is one throwaway depot-kv.
 type Server struct {
 	// Address is 127.0.0.1:<port>; the port stays the same after Restart.
 	Address string
+	// Direct is the address of the container itself (StartFullSize). The proxy
+	// of Docker behind Address takes the data of a client that does not read,
+	// and it slows a fast client down.
+	Direct string
 	// CA is the PEM text of the throwaway CA; RootCAs holds it.
 	CA      []byte
 	RootCAs *x509.CertPool
@@ -83,8 +122,35 @@ func dockerInfo() error {
 	return nil
 }
 
-// Start starts a depot-kv and stops it when the test ends.
+// Start starts a depot-kv with maxmemory 64mb and no limit of the container,
+// and stops it when the test ends.
 func Start(t testing.TB) *Server {
+	t.Helper()
+	return start(t, "64mb")
+}
+
+// StartFullSize starts a depot-kv with maxmemory and the memory limit of the
+// chart. The kernel stops it when it needs more memory, as in the cluster.
+func StartFullSize(t testing.TB) *Server {
+	t.Helper()
+	limit := strings.TrimSuffix(MemoryLimit, "i") // Docker writes MiB as M
+	s := start(t, MaxMemory, "--memory", limit, "--memory-swap", limit)
+	ip, err := exec.Command("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", s.container).Output()
+	if err != nil {
+		t.Fatalf("the address of %s: %v", s.container, err)
+	}
+	s.Direct = net.JoinHostPort(strings.TrimSpace(string(ip)), "6379")
+	conn, err := net.DialTimeout("tcp", s.Direct, 2*time.Second)
+	if err != nil { // Docker in a virtual machine
+		t.Logf("the container has no direct connection: %v", err)
+		s.Direct = s.Address
+		return s
+	}
+	_ = conn.Close()
+	return s
+}
+
+func start(t testing.TB, maxMemory string, limits ...string) *Server {
 	t.Helper()
 	skip, fail := level(os.Getenv, dockerInfo)
 	if fail != "" {
@@ -114,7 +180,7 @@ func Start(t testing.TB) *Server {
 		"valkey.conf": strings.Join([]string{
 			"port 0", "tls-port 6379",
 			"tls-cert-file /etc/valkey/tls.crt", "tls-key-file /etc/valkey/tls.key", "tls-ca-cert-file /etc/valkey/ca.crt",
-			"tls-auth-clients no", `save ""`, "maxmemory 64mb", "maxmemory-policy allkeys-lru",
+			"tls-auth-clients no", `save ""`, "maxmemory " + maxMemory, strings.Join(MemoryDirectives, "\n"),
 			"aclfile /etc/valkey/users.acl", "",
 		}, "\n"),
 		// Spec 6.2: the two user lines in the ACL file.
@@ -135,15 +201,34 @@ func Start(t testing.TB) *Server {
 	}
 	s.Address = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	s.container = fmt.Sprintf("plumbline-kvtest-%d-%s", os.Getpid(), hex.EncodeToString(pw[:4]))
-	out, err := exec.Command("docker", "run", "-d", "--name", s.container,
-		"-p", s.Address+":6379", "-v", dir+":/etc/valkey:ro",
-		image, "valkey-server", "/etc/valkey/valkey.conf").CombinedOutput()
+	args := []string{"run", "-d", "--name", s.container, "-p", s.Address + ":6379", "-v", dir + ":/etc/valkey:ro", "-e", AllocatorEnv}
+	for _, v := range Sysctls {
+		args = append(args, "--sysctl", v)
+	}
+	args = append(append(args, limits...), image, "valkey-server", "/etc/valkey/valkey.conf")
+	out, err := exec.Command("docker", args...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("starting %s: %v: %s", image, err, bytes.TrimSpace(out))
 	}
 	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", s.container).Run() })
 	s.waitReady(t)
 	return s
+}
+
+// PeakMemory is the highest memory of the container since its start in bytes,
+// from its cgroup (version 2, or version 1).
+func (s *Server) PeakMemory(t testing.TB) int64 {
+	t.Helper()
+	out, err := exec.Command("docker", "exec", s.container, "sh", "-c",
+		"cat /sys/fs/cgroup/memory.peak || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes").Output()
+	if err != nil {
+		t.Fatalf("reading the peak memory of depot-kv: %v", err)
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 // Pool returns RootCAs; it is a kvadmin.CAFunc (kvadmin.Options.RootCAs).

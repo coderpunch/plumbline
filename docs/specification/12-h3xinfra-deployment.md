@@ -564,7 +564,7 @@ plumbline:
     maxmemory: 1gb                               # initial (Section 6.2); L1 memory measurement
     resources:
       requests: {cpu: 100m, memory: 1280Mi}
-      limits: {cpu: "1", memory: 1536Mi}
+      limits: {cpu: "1", memory: 2048Mi}
     aclSecret: plumbline-depot-kv-acl
     tlsSecret: plumbline-depot-kv-tls
     restartOnCertificateChange: true             # liveness probe below; Valkey reads its certificate only at start
@@ -596,6 +596,8 @@ plumbline:
 All resource values are initial. The M1 pilot measures the memory and CPU use of each container. Then the owner sets the values. Test MT-10 records the free capacity of the Kata nodes.
 
 `depot-kv` runs as the user `valkey` (UID 999) with `readOnlyRootFilesystem: true` and no persistence (ADR-009). The entrypoint of the upstream image does the `chown` step only as root. As another user, it only warns if `/data` is not writable (valkey-io/valkey-container `docker-entrypoint.sh` and `9.1/debian/Dockerfile`, `mainline`, accessed 2026-11-28). (Inference: Valkey writes nothing to `/data` with `save ""` and AOF off. The M2 start check verifies it.) The start check of M2 is the `kind` deployment of `depot-kv` in test KT-06: the chart runs the pinned image with `readOnlyRootFilesystem: true`, the user 999 and the `cmp` liveness check. On 9.0.8, `sh`, `cmp` and the user 999 exist (ADR-036).
+
+The chart also sets the variable `JE_MALLOC_CONF` and the two sysctls of [Section 6.2](06-depot.md) for `depot-kv` (ADR-040). `net.ipv4.tcp_rmem` and `net.ipv4.tcp_wmem` are safe sysctls since Kubernetes 1.32. Thus the Pod Security level of the namespace and the kubelet allow them without a change, and the chart needs Kubernetes 1.33 or later. A policy of the cluster that forbids `spec.securityContext.sysctls` must allow these two for `depot-kv`. The start check of KT-06 covers both settings.
 
 `restartOnCertificateChange: true` gives `depot-kv` these parts (design decision; the rule of Section 12.2.5):
 

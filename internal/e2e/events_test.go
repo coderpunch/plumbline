@@ -327,8 +327,14 @@ SELECT k.job_id, k.attempt, k.seq + o.n, k.data, k.raw_bytes, k.line_count, now(
 		h, _ := f.scalar(`SELECT holder FROM plumbline.leader_lease WHERE name = 'events'`).(string)
 		return strings.HasPrefix(h, "api-2/") && f.count(`SELECT count(*) FROM plumbline.job_log_chunk WHERE raw_pending`) == 0
 	})
-	if v, _ := metricValue(late.metrics(t), "plumbline_events_dropped_total", `sink="kafka",stream="raw"`); v != float64(2*chunks) {
-		t.Errorf("api-2: plumbline_events_dropped_total{raw,kafka} %v, want %d", v, 2*chunks)
+	// The publisher counts the drops after the commit of the cleanup.
+	var dropped float64
+	eventually(t, 10*time.Second, "api-2 counts the dropped chunks", func() bool {
+		dropped, _ = metricValue(late.metrics(t), "plumbline_events_dropped_total", `sink="kafka",stream="raw"`)
+		return dropped > 0
+	})
+	if dropped != float64(2*chunks) {
+		t.Errorf("api-2: plumbline_events_dropped_total{raw,kafka} %v, want %d", dropped, 2*chunks)
 	}
 }
 

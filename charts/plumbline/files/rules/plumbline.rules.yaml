@@ -144,6 +144,14 @@
       annotations:
         summary: depot-kv deletes keys to free memory
         description: 'The L1 hit ratio goes down. Runbook: Section 10.10.10.'
+    - alert: PlumblineDepotKvClientsClosed
+      expr: |
+        max(increase(plumbline_depot_kv_evicted_clients_total[15m]))
+          + max(increase(plumbline_depot_kv_rejected_connections_total[15m])) > 10
+      labels: {severity: warning}
+      annotations:
+        summary: depot-kv closes connections at its limits
+        description: 'A job takes the memory or the connections of depot-kv. Runbook: Section 10.10.10.'
     - alert: PlumblineEventsBacklog
       expr: max by (sink) (plumbline_events_oldest_undelivered_seconds) > 3600
       for: 15m

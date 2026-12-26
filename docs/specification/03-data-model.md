@@ -733,6 +733,7 @@ CREATE TABLE repo_cache (
 
 - The key is the repository. The repository belongs to one organization and one tenant, so the row gives the L3 key `<tenantId>/<platform>/<owner>/<repo>` of r2 §8.3.
 - Plumbline keeps the newest two generations (r2 §8.3). The `CHECK` on the sizes blocks an empty file. Section 3.8.4 gives the write rule.
+- The value `data` is zstd data already, so PostgreSQL does not compress it again: migration 0003 gives the column the storage `EXTERNAL` (Section 3.2.15). The restore ([Section 7.5](07-api-reporting-events.md)) and the ingest ([Section 7.6](07-api-reporting-events.md)) read the value in parts with `substring()`. For a value that PostgreSQL compressed itself, each `substring()` starts at the first byte again. The time of the read then grows with the square of the size, and the read holds a connection of the pool for this time. A job can choose such a value, because it writes the file. (Design decision, ADR-040.)
 
 ### 3.2.11 DDL: reporting, package index, security and events
 
@@ -1028,7 +1029,7 @@ GRANT SELECT ON plumbline.pool_state TO plumbline_api;
 
 ### 3.2.15 Migration 0003 (M5)
 
-M5 adds the file `0003_m5.sql` for the OSV scan of [Section 4.11.3](04-discovery-scheduling.md). The scan keeps one watermark for each OSV ecosystem, and the advisories that it handled inside the lookback window, so that the overlap never enqueues twice. The file is an expand step of Section 3.7.4 with one exception: it drops `remediate_state`. No binary of schema 1 or 2 reads or writes that table, because no scan ran before M5. Thus the drop is allowed, and the header has `min-binary-schema 1`: the `api` and `webhook` binaries of the release before keep running on schema 3. The controller of M5 has the schema version 3 and needs it. The `requiredSchema` of `plumbline-api` stays 1, below the value 2 of the release before, which Section 3.7.3 allows: each API code path that reads an object of the file 0002 or 0003 checks the schema version and has a fallback (Section 3.2.14). Thus the `remediate-scan` task checks the schema version first. Below schema 3, it ends with a warning and the result `failed`: no enqueue and no watermark write ([Section 4.11.3](04-discovery-scheduling.md)). IT-01 runs the binary set of M4 against schema 3. (Design decision, ADR-039.)
+M5 adds the file `0003_m5.sql` for the OSV scan of [Section 4.11.3](04-discovery-scheduling.md) and for the storage of the repository caches (Section 3.2.10). The scan keeps one watermark for each OSV ecosystem, and the advisories that it handled inside the lookback window, so that the overlap never enqueues twice. The file is an expand step of Section 3.7.4 with one exception: it drops `remediate_state`. No binary of schema 1 or 2 reads or writes that table, because no scan ran before M5. Thus the drop is allowed, and the header has `min-binary-schema 1`: the `api` and `webhook` binaries of the release before keep running on schema 3. The controller of M5 has the schema version 3 and needs it. The `requiredSchema` of `plumbline-api` stays 1, below the value 2 of the release before, which Section 3.7.3 allows: each API code path that reads an object of the file 0002 or 0003 checks the schema version and has a fallback (Section 3.2.14). Thus the `remediate-scan` task checks the schema version first. Below schema 3, it ends with a warning and the result `failed`: no enqueue and no watermark write ([Section 4.11.3](04-discovery-scheduling.md)). IT-01 runs the binary set of M4 against schema 3. (Design decision, ADR-039.)
 
 ```sql
 -- plumbline:min-binary-schema 1
@@ -1051,15 +1052,18 @@ CREATE TABLE plumbline.remediate_advisory_seen (
 DROP TABLE plumbline.remediate_state;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON plumbline.remediate_ecosystem, plumbline.remediate_advisory_seen TO plumbline_api;
+
+ALTER TABLE plumbline.repo_cache ALTER COLUMN data SET STORAGE EXTERNAL;
 ```
 
 - `remediate_ecosystem.ecosystem` is an OSV ecosystem name of the right column of [Section 4.11.6](04-discovery-scheduling.md). The column has no list of values, so the map can grow without a migration.
 - The first scan of an ecosystem inserts its row with the current time as the watermark (Section 4.11.3). Each later run writes the watermark with `GREATEST` of the stored and the new value, in the transaction of the last enqueue.
 - The scan deletes the rows of `remediate_advisory_seen` that are older than the lookback plus 1 day (Section 3.6.2).
 - The `remediate-scan` task runs in `plumbline-api` ([Section 4.10.2](04-discovery-scheduling.md)). Thus only `plumbline_api` gets grants on the two tables.
+- `SET STORAGE EXTERNAL` stops the compression of `repo_cache.data` by PostgreSQL. The value is zstd data already. A `substring()` of a value that PostgreSQL compressed itself starts at the first byte each time, and a job can choose such a value (Section 3.2.10). The statement changes only the catalog and does not rewrite the table. Each binary reads and writes the column as before, so no code path checks the schema version for it. (Design decision, ADR-040.)
 - The file is forward-only. Its SHA-256 is in `schema_migrations.checksum` (Section 3.7.1). The owner reviews it before the release (IN-16).
 
-Sources: ADR-003, ADR-004, ADR-008, ADR-012, ADR-013, ADR-015, ADR-016, ADR-021, ADR-025, ADR-026, ADR-029, ADR-031, ADR-032, ADR-034, ADR-037, ADR-038; ADR-039; P2 §3.2, §4.7, §8.2; P1 §3.4; P3 §3.2; r1 EE-095, EE-096, U-07, U-09, U-14, U-21 to U-24, U-28, U-51; r2 §8.3; OA (openapi-enterprise.yaml:L2344-L2390, L2512-L2831, L2976-L3157, L3249-L3260, L3612-L3614); renovate-ce-ee/docs/graphql/packages.graphql:L1-L232; renovate-ce-ee/docs/configuration-options.md:L270-L273, L392-L393; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-delete.html, https://www.postgresql.org/docs/18/sql-createtable.html (accessed 2026-11-28); prototype:docs/components/queue-and-persistence.md; renovate/lib/workers/repository/index.ts:L204-L210; Section 5.9, Section 5.16, Section 6.7, Section 6.10, Section 8.4, Section 8.5, Section 10.4 of this specification.
+Sources: ADR-003, ADR-004, ADR-008, ADR-012, ADR-013, ADR-015, ADR-016, ADR-021, ADR-025, ADR-026, ADR-029, ADR-031, ADR-032, ADR-034, ADR-037, ADR-038; ADR-039, ADR-040; P2 §3.2, §4.7, §8.2; P1 §3.4; P3 §3.2; r1 EE-095, EE-096, U-07, U-09, U-14, U-21 to U-24, U-28, U-51; r2 §8.3; OA (openapi-enterprise.yaml:L2344-L2390, L2512-L2831, L2976-L3157, L3249-L3260, L3612-L3614); renovate-ce-ee/docs/graphql/packages.graphql:L1-L232; renovate-ce-ee/docs/configuration-options.md:L270-L273, L392-L393; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-delete.html, https://www.postgresql.org/docs/18/sql-createtable.html (accessed 2026-11-28), https://www.postgresql.org/docs/18/storage-toast.html, https://www.postgresql.org/docs/18/sql-altertable.html (accessed 2026-12-26); prototype:docs/components/queue-and-persistence.md; renovate/lib/workers/repository/index.ts:L204-L210; Section 5.9, Section 5.16, Section 6.7, Section 6.10, Section 8.4, Section 8.5, Section 10.4 of this specification.
 
 ## 3.3 Queue SQL
 
@@ -1284,8 +1288,8 @@ UPDATE plumbline.job SET state = 'running', started_at = $2, node_name = $3
  WHERE id = $1 AND state = 'starting';
 UPDATE plumbline.job_attempt SET started_at = $2, node_name = $3 WHERE job_id = $1 AND attempt = $4;
 
--- stdout chunks stored (Section 5.11): one fenced transaction for each flush of a job.
--- A flush can insert more than one chunk row. $8 of the UPDATE is the last_time of the newest row.
+-- stdout chunks stored (Section 5.11): fenced transactions of at most 1 MiB of data for each flush of a job.
+-- A transaction can insert more than one chunk row. $8 of the UPDATE is the last_time of its newest row.
 INSERT INTO plumbline.job_log_chunk
        (job_id, attempt, seq, data, raw_bytes, line_count, first_time, last_time, raw_pending)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
@@ -1305,7 +1309,7 @@ UPDATE plumbline.job_token SET expires_at = now() + make_interval(secs => $4)
 - The "Pod ended" write applies also to a `starting` or `running` row whose Pod is lost. Its exit code is then `NULL`.
 - The `job_token` row commits before the Secret exists. Thus, the row is there for the first request of the wrapper. If a later step of the start fails, the controller sets `revoked_at` on the row.
 - `$11` is `maxPending` plus `activeDeadlineSeconds` plus the grace ([Section 5.6](05-execution.md)). `$12` is the size class.
-- The controller flushes the stdout of one job at most one time each second (initial). One flush stores all chunks that wait. Thus, each active job adds at most one fenced transaction each second (Section 3.4.3).
+- The controller flushes the stdout of one job each second, or when 1 MiB of text waits (initial, [Section 5.11.1](05-execution.md)). One flush stores all chunks that wait, in transactions of at most 1 MiB of compressed bytes and at least one chunk. After an error, the first chunks of a flush can be stored. The retry starts after them. At most 2 jobs store their chunks at the same time (Section 3.4.3). (Design decision, ADR-040.)
 - `$4` of the last block is `limits.jobTokenGrace`, the grace after the Pod end (initial 60 s, the ingest wait of ADR-013).
 
 ### 3.3.7 Finalize
@@ -1794,7 +1798,7 @@ SELECT 1
 - `FOR SHARE` blocks an `UPDATE` of the lease row until the commit (PostgreSQL row-level lock table). A take is such an `UPDATE`. Thus, a new leader cannot take the lease while an old leader commits a fenced write. The old write commits under the old epoch before the take, or the fence fails.
 - A renewal also waits for the fenced transactions of its own leader. Thus, a fenced transaction must be short. The `lock_timeout` and the call timeouts of Section 3.3.12 limit it.
 - The claim (Section 3.3.5) locks the job row, then the tenant row, then the org row. A fenced transaction that changes an org row and then purges pending jobs of that organization (App Sync, Section 4.3) locks those pending job rows first, in the order of their IDs. Thus, the claim and App Sync do not wait for each other. If PostgreSQL still ends an App Sync transaction with a deadlock (SQLSTATE `40P01`), App Sync runs the transaction one more time. (Design decision.)
-- A new `FOR SHARE` lock does not wait behind a renewal that waits. (Inference from the PostgreSQL row-level lock rules.) Thus, a long chain of fenced transactions that overlap can delay a renewal. To limit the chain, the log flush stores the stdout of each job at most one time each second (Section 3.3.6). RISK-24 records this risk ([Section 13.6](13-testing-milestones.md)). The measurement MT-07 records the renewal time at 6 and at 50 active jobs ([Section 13.2](13-testing-milestones.md)). Not measured.
+- A new `FOR SHARE` lock does not wait behind a renewal that waits. (Inference from the PostgreSQL row-level lock rules.) Thus, a long chain of fenced transactions that overlap can delay a renewal. A job that prints fast can store many chunks in one second (Section 3.3.6). To limit the chain, at most 2 jobs store their chunks at the same time (initial). With 50 jobs that print random text without a pause, the slowest renewal took 0.4 s. Without this limit, it took 4.4 s (measured with PostgreSQL 18 on a machine with 4 CPUs and other load). (Design decision, ADR-040.) RISK-24 records this risk ([Section 13.6](13-testing-milestones.md)). The measurement MT-07 records the renewal time at 6 and at 50 active jobs ([Section 13.2](13-testing-milestones.md)). Not measured.
 - If the lease row changed during the wait, PostgreSQL checks the `WHERE` condition again on the new version of the row (PostgreSQL Read Committed rules). Thus, a take, a renewal or a fence that waited cannot pass on an old view of the row.
 - The fence covers each write of the leader: claim, state changes, stdout chunks, finalize, retry, fire records, App Sync, retention and controller tasks.
 
@@ -1963,7 +1967,7 @@ The log endpoints ([Section 7.3](07-api-reporting-events.md)) select the log of 
 A download of a log holds at most 4 MiB (initial) in `plumbline-api`, for a log of each size and also when the client is slow (design decision, ADR-040):
 
 - The reader of the stores `postgres` and of the stdout chunks holds one part of at most 256 KiB (initial) and one zstd window. It reads each part with its own statement, so a slow client holds no database connection. It reads a larger chunk in more than one part.
-- The reader accepts a zstd window of up to 8 MiB (initial), the window of the default encoder. Such a download holds up to 10 MiB, but Plumbline stores no log with a window above 1 MiB. A stream with a window above 8 MiB is an error.
+- The reader accepts a zstd window of up to 8 MiB (initial). A stream with a larger window is an error. Plumbline stores no log with a window above 1 MiB (Section 3.5.4).
 - The `s3` client accepts at most 1 MiB (initial) of an object before the client of the download reads it (the HTTP/2 receive window of a stream).
 
 Job rows live 120 days and logs live 30 days by default (EE-102, EE-103). Thus, a job list can show jobs without a log. The message `log expired` tells the user why (U-27).

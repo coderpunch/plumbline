@@ -10,13 +10,16 @@ import (
 )
 
 // DepotKVInfo holds the values of one Valkey INFO read (Spec 10.4.5, I-03):
-// used_memory, maxmemory, evicted_keys, keyspace_hits and keyspace_misses.
+// used_memory, maxmemory, evicted_keys, evicted_clients (connections that
+// Valkey closed at maxmemory-clients), rejected_connections (at maxclients),
+// keyspace_hits and keyspace_misses.
 type DepotKVInfo struct {
-	UsedMemory, MaxMemory, EvictedKeys, KeyspaceHits, KeyspaceMisses uint64
+	UsedMemory, MaxMemory, EvictedKeys, EvictedClients, RejectedConnections, KeyspaceHits, KeyspaceMisses uint64
 }
 
-// kvCounters exports the three Valkey counters of Spec 10.4.5
-// (plumbline_depot_kv_evicted_keys_total, _keyspace_hits_total,
+// kvCounters exports the five Valkey counters of Spec 10.4.5
+// (plumbline_depot_kv_evicted_keys_total, _evicted_clients_total,
+// _rejected_connections_total, _keyspace_hits_total,
 // _keyspace_misses_total) with the raw value of the last INFO read.
 //
 // Design choice: M2 Q-7. Valkey counts these values itself and sets them to
@@ -25,7 +28,7 @@ type DepotKVInfo struct {
 // and after ResetDepotKV (Spec 10.4.5: no depot-kv series before the first
 // INFO read).
 type kvCounters struct {
-	evicted, hits, misses *prometheus.Desc
+	evicted, clients, rejected, hits, misses *prometheus.Desc
 
 	mu   sync.Mutex
 	info *DepotKVInfo
@@ -33,6 +36,8 @@ type kvCounters struct {
 
 func (c *kvCounters) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.evicted
+	ch <- c.clients
+	ch <- c.rejected
 	ch <- c.hits
 	ch <- c.misses
 }
@@ -45,6 +50,8 @@ func (c *kvCounters) Collect(ch chan<- prometheus.Metric) {
 		return
 	}
 	ch <- prometheus.MustNewConstMetric(c.evicted, prometheus.CounterValue, float64(info.EvictedKeys))
+	ch <- prometheus.MustNewConstMetric(c.clients, prometheus.CounterValue, float64(info.EvictedClients))
+	ch <- prometheus.MustNewConstMetric(c.rejected, prometheus.CounterValue, float64(info.RejectedConnections))
 	ch <- prometheus.MustNewConstMetric(c.hits, prometheus.CounterValue, float64(info.KeyspaceHits))
 	ch <- prometheus.MustNewConstMetric(c.misses, prometheus.CounterValue, float64(info.KeyspaceMisses))
 }
@@ -56,7 +63,7 @@ func (c *kvCounters) set(i *DepotKVInfo) {
 }
 
 // SetDepotKVInfo records one INFO read that worked: plumbline_depot_kv_up
-// is 1, the two memory gauges and the three counters get the values of the
+// is 1, the two memory gauges and the five counters get the values of the
 // read (Spec 10.4.5).
 func (m *Controller) SetDepotKVInfo(i DepotKVInfo) {
 	m.DepotKVUp.WithLabelValues().Set(1)
@@ -72,7 +79,7 @@ func (m *Controller) SetDepotKVDown() {
 	m.DepotKVUp.WithLabelValues().Set(0)
 }
 
-// ResetDepotKV removes every depot-kv gauge series and the three INFO
+// ResetDepotKV removes every depot-kv gauge series and the five INFO
 // counters at the end of a term, so the next term (or a standby) exports no
 // depot-kv value before its first INFO read (Spec 10.4.5). LoseLease calls
 // it. plumbline_depot_kv_restarts_total and the ACL operation counter keep

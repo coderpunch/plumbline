@@ -49,7 +49,7 @@ depotKv:
   maxmemory: 1gb                               # initial (Section 6.2); L1 memory measurement
   resources:
     requests: {cpu: 100m, memory: 1280Mi}
-    limits: {cpu: "1", memory: 1536Mi}
+    limits: {cpu: "1", memory: 2048Mi}
   aclSecret: plumbline-depot-kv-acl
   tlsSecret: plumbline-depot-kv-tls
   restartOnCertificateChange: true             # liveness probe below; Valkey reads its certificate only at start

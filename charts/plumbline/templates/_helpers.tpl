@@ -753,6 +753,33 @@ networkPolicies.enabled says. */ -}}
 {{- end -}}
 
 {{/*
+Render check of depot-kv (Spec 6.2, Spec 10.9.4, ADR-040): the memory limit
+of the container is at least 2 times depotKv.maxmemory, and at least 512 MiB
+above it. The part above maxmemory is for the connections of the jobs and for
+the gaps that deleted keys leave in the memory: without it, one job can make
+the kernel stop Valkey. maxmemory 0 is no limit for Valkey. A container
+without a memory limit has no check.
+The units of Valkey: k, m and g are powers of 1000, kb, mb and gb of 1024.
+Call: include "plumbline.depotKvChecks" .
+*/}}
+{{- define "plumbline.depotKvChecks" -}}
+{{- $value := .Values.depotKv.maxmemory | toString -}}
+{{- $num := regexFind "^[0-9]+" $value -}}
+{{- $scale := dict "" 1.0 "b" 1.0 "k" 1000.0 "kb" 1024.0 "m" 1000000.0 "mb" 1048576.0 "g" 1000000000.0 "gb" 1073741824.0 -}}
+{{- $max := mulf (float64 $num) (get $scale (trimPrefix $num $value | lower)) -}}
+{{- if le $max 0.0 -}}
+{{- fail (printf "depotKv.maxmemory %q is no limit for Valkey; set a size, for example 1gb (Spec 6.2)" $value) -}}
+{{- end -}}
+{{- $limit := (((.Values.depotKv.resources).limits).memory) -}}
+{{- if $limit -}}
+{{- $need := maxf (mulf $max 2.0) (addf $max 536870912.0) -}}
+{{- if lt (include "plumbline.quantityBytes" (list "depotKv.resources.limits.memory" $limit) | float64) $need -}}
+{{- fail (printf "depotKv.resources.limits.memory %s is too small for depotKv.maxmemory %s: it must be at least 2 times maxmemory and at least 512 MiB above it, here %.0fMi (Spec 6.2, ADR-040)" (include "plumbline.quantityText" $limit) $value (ceil (divf $need 1048576.0))) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 The mount path of the cache volume of depot-http: depot.http.cacheDir of an
 inline configuration, else its default /var/cache/depot-http (Spec 9.2).
 */}}

@@ -20,8 +20,8 @@ import (
 
 // Admin is the admin connection of the controller to depot-kv (Spec 6.2):
 // exactly the commands of the admin ACL line, ACL SETUSER, ACL DELUSER, ACL
-// USERS, INFO, SCAN and UNLINK. *Client implements it with valkey-go; Fake
-// implements it in memory for the tests.
+// USERS, INFO, and EVAL with SCAN and UNLINK in its scripts. *Client
+// implements it with valkey-go; Fake implements it in memory for the tests.
 type Admin interface {
 	// Info sends INFO server memory stats and parses the answer.
 	Info(ctx context.Context) (Info, error)
@@ -32,10 +32,12 @@ type Admin interface {
 	DelUser(ctx context.Context, user string) error
 	// Users sends ACL USERS.
 	Users(ctx context.Context) ([]string, error)
-	// Scan sends SCAN <cursor> MATCH <match> COUNT <count>.
-	Scan(ctx context.Context, cursor uint64, match string, count int64) (next uint64, keys []string, err error)
-	// Unlink sends UNLINK <keys...> and returns the count of deleted keys.
-	Unlink(ctx context.Context, keys []string) (int64, error)
+	// PurgePage deletes the keys of one page whose names match, about batch
+	// keys, and returns their count (purgeScript). The first cursor is 0, and
+	// the next cursor 0 is the end.
+	PurgePage(ctx context.Context, cursor uint64, match string, batch int) (next uint64, deleted int64, err error)
+	// NamesPage returns the names of such a page (namesScript).
+	NamesPage(ctx context.Context, cursor uint64, match string, batch int) (next uint64, names []Name, err error)
 }
 
 // Options are the settings of the admin connection.
@@ -113,9 +115,9 @@ func ConfigOptions(cfg *config.Config, readFile func(string) ([]byte, error)) (O
 //
 // The client options keep the connection inside the admin ACL line of Spec
 // 6.2 (test IT-12, design choice M2 Q-9): ForceSingleClient (no CLUSTER
-// probe), DisableCache (no CLIENT TRACKING). The connect sends HELLO with
-// AUTH, which needs no grant (Spec 6.2), and CLIENT SETINFO, which the
-// admin line grants.
+// probe), DisableCache (no CLIENT TRACKING), AlwaysRESP2 (no HELLO, which
+// depot-kv does not have). The connect sends AUTH, which needs no grant (Spec
+// 6.2), and CLIENT SETINFO, which the admin line grants.
 type Client struct {
 	o Options
 
@@ -229,11 +231,16 @@ func (c *Client) newConn(newClient func(valkey.ClientOption) (valkey.Client, err
 		Password:          c.o.Password,
 		ForceSingleClient: true,
 		DisableCache:      true,
+		AlwaysRESP2:       true,
 		Dialer:            net.Dialer{Timeout: timeout},
 		// Each connect and each reconnect of valkey-go dials here, with the
 		// CA file read again (Spec 11.8.5 rule 3).
 		DialCtxFn: func(ctx context.Context, dst string, d *net.Dialer, _ *tls.Config) (net.Conn, error) {
-			return c.dialTLS(ctx, dst, d, host)
+			conn, err := c.dialTLS(ctx, dst, d, host)
+			if err != nil {
+				return nil, err
+			}
+			return &replyConn{Conn: conn}, nil
 		},
 		ConnWriteTimeout: timeout,
 	})
@@ -313,31 +320,4 @@ func (c *Client) Users(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("kvadmin: ACL USERS: %w", err)
 	}
 	return users, nil
-}
-
-func (c *Client) Scan(ctx context.Context, cursor uint64, match string, count int64) (uint64, []string, error) {
-	cl, err := c.conn(ctx)
-	if err != nil {
-		return 0, nil, err
-	}
-	e, err := cl.Do(ctx, cl.B().Scan().Cursor(cursor).Match(match).Count(count).Build()).AsScanEntry()
-	if err != nil {
-		return 0, nil, fmt.Errorf("kvadmin: SCAN: %w", err)
-	}
-	return e.Cursor, e.Elements, nil
-}
-
-func (c *Client) Unlink(ctx context.Context, keys []string) (int64, error) {
-	if len(keys) == 0 {
-		return 0, nil
-	}
-	cl, err := c.conn(ctx)
-	if err != nil {
-		return 0, err
-	}
-	n, err := cl.Do(ctx, cl.B().Unlink().Key(keys...).Build()).AsInt64()
-	if err != nil {
-		return 0, fmt.Errorf("kvadmin: UNLINK: %w", err)
-	}
-	return n, nil
 }

@@ -1,7 +1,8 @@
 -- plumbline:min-binary-schema 1
 -- plumbline:transaction on
 --
--- Migration 0003: the remediate scan state of milestone M5 (Spec 4.11.3).
+-- Migration 0003: the remediate scan state of milestone M5 (Spec 4.11.3),
+-- and the storage of the repository caches (Spec 3.2.10, ADR-040).
 -- Spec 3.2.15 (ADR-039). One watermark for each OSV ecosystem, and the
 -- advisories that the scan handled inside the lookback window, so that the
 -- overlap never enqueues twice.
@@ -31,3 +32,9 @@ DROP TABLE plumbline.remediate_state;  -- never written before M5 (no scan ran)
 -- Spec 3.2.12 grants of the new tables: the remediate-scan task runs in the
 -- api role (Spec 4.10.2).
 GRANT SELECT, INSERT, UPDATE, DELETE ON plumbline.remediate_ecosystem, plumbline.remediate_advisory_seen TO plumbline_api;
+
+-- The value is zstd data already: PostgreSQL does not compress it again. A
+-- substring() of a value that PostgreSQL compressed itself starts at the
+-- first byte each time, and a job can choose such a value (Spec 3.2.10).
+-- The statement changes only the catalog; it does not rewrite the table.
+ALTER TABLE plumbline.repo_cache ALTER COLUMN data SET STORAGE EXTERNAL;

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,8 +12,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/coderpunch/plumbline/internal/dbtest"
+	"github.com/coderpunch/plumbline/internal/logstore"
 )
 
 // Spec 3.8.4 data-safety rule 1 (ADR-036), Spec 7.4: a roll back locks the
@@ -119,5 +122,131 @@ func TestRestoreReadsOnlyTheReservedSizes(t *testing.T) {
 		case !tc.ok && !errors.Is(err, pgx.ErrNoRows):
 			t.Fatalf("sizes %d/%d: %v, want no row", tc.raw, tc.size, err)
 		}
+	}
+}
+
+// Spec 3.2.10: PostgreSQL does not compress a repository cache again. A
+// restore reads the stored copy in parts. For a value that PostgreSQL
+// compressed, the read of each part starts at the first byte again, so the
+// time of a restore grows with the square of the size, and the restore
+// holds a connection of the pool for that time. The job selects the content.
+func TestCacheIsNotCompressedAgain(t *testing.T) {
+	e := newEnv(t, Limits{})
+	j := e.ActiveJob(t, "coderpunch/words")
+	file := hostileCache{end: "}", fill: longText(`,"payload":"`, words, `"`)}.file(j.FullName, 1<<20)
+	expect(t, e.put(PathRepoCache, j.Token, file, nil), http.StatusNoContent, "")
+	const compressed = ` WHERE pg_column_compression(data) IS NOT NULL`
+	if e.Int(t, `SELECT count(*) FROM plumbline.repo_cache`+compressed) != 0 {
+		t.Error("PostgreSQL compressed the stored copy")
+	}
+	// The content is hostile: a column with the default storage compresses it.
+	e.Exec(t, `CREATE TEMP TABLE default_storage AS SELECT data FROM plumbline.repo_cache`)
+	if e.Int(t, `SELECT count(*) FROM default_storage`+compressed) != 1 {
+		t.Error("PostgreSQL does not compress the content of the test")
+	}
+	if w := e.do(req{method: http.MethodGet, path: PathRepoCache, token: j.Token}); w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), file) {
+		t.Errorf("restore: status %d, %d bytes", w.Code, w.Body.Len())
+	}
+}
+
+// afterQuery calls do after each statement sql of its pool.
+type afterQuery struct {
+	sql string
+	do  func()
+}
+
+func (a *afterQuery) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	return context.WithValue(ctx, a, d.SQL)
+}
+
+func (a *afterQuery) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
+	if ctx.Value(a) == a.sql {
+		a.do()
+	}
+}
+
+// after calls do after each statement sql of the service.
+func (e *tenv) after(t *testing.T, sql string, do func()) {
+	t.Helper()
+	cfg := e.API.Config()
+	cfg.ConnConfig.Tracer = &afterQuery{sql, do}
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	e.svc.pool = pool
+}
+
+// Spec 6.2, Spec 7.5: uploads or a roll back can remove the generation of a
+// restore after its size read, for example while the restore waits for the
+// memory budget. The restore then gives its memory back and tries again with
+// the newest generation. It makes at most three tries.
+func TestRestoreGenerationGoes(t *testing.T) {
+	const budget = 200 << 20
+	for changes := 1; changes <= 3; changes++ {
+		t.Run(fmt.Sprint(changes), func(t *testing.T) {
+			e := newEnvMemory(t, Limits{}, budget)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			j := e.ActiveJob(t, "coderpunch/generation-goes")
+			file := cacheFile(j.FullName, 1, "p")
+			expect(t, e.put(PathRepoCache, j.Token, file, nil), http.StatusNoContent, "")
+			left := changes
+			e.after(t, restoreSizeSQL, func() {
+				if left > 0 {
+					left--
+					e.Exec(t, `UPDATE plumbline.repo_cache SET generation = generation + 1`)
+				}
+			})
+			restore := func() error {
+				rc, err := e.svc.GetRepoCache(ctx, identity(j))
+				if err != nil {
+					return err
+				}
+				defer rc.Close()
+				if got, err := io.ReadAll(rc); err != nil || !bytes.Equal(got, file) {
+					t.Errorf("restore: %q, %v", got, err)
+				}
+				return nil
+			}
+			if err := restore(); (err != nil) != (changes == 3) || left != 0 {
+				t.Errorf("restore: %v, %d changes left", err, left)
+			}
+			if !e.svc.uploadMem.TryAcquire(budget) {
+				t.Fatal("a try of the restore keeps its memory")
+			}
+			e.svc.uploadMem.Release(budget)
+			if err := restore(); err != nil {
+				t.Errorf("the next restore: %v", err)
+			}
+		})
+	}
+}
+
+// Spec 7.5: all parts of a restore come from one snapshot. Two uploads
+// remove the generation after the first part; the restore still gives it.
+func TestRestoreReadsOneSnapshot(t *testing.T) {
+	e := newEnv(t, Limits{})
+	j := e.ActiveJob(t, "coderpunch/snapshot")
+	file := hostileCaches[0].file(j.FullName, 3*logstore.PartSize)
+	expect(t, e.put(PathRepoCache, j.Token, file, nil), http.StatusNoContent, "")
+	parts := 0
+	e.after(t, restorePartSQL, func() {
+		if parts++; parts > 1 {
+			return
+		}
+		for rev := 2; rev <= 3; rev++ {
+			expect(t, e.put(PathRepoCache, j.Token, cacheFile(j.FullName, rev, "p"), nil), http.StatusNoContent, "")
+		}
+		if e.Int(t, `SELECT count(*) FROM plumbline.repo_cache WHERE generation = 1`) != 0 {
+			t.Error("the generation of the restore is still there")
+		}
+	})
+	if w := e.do(req{method: http.MethodGet, path: PathRepoCache, token: j.Token}); w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), file) {
+		t.Errorf("restore: status %d, %d bytes", w.Code, w.Body.Len())
+	}
+	if parts < 3 {
+		t.Errorf("the restore read %d parts", parts)
 	}
 }

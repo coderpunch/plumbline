@@ -20,8 +20,14 @@ const et19Runbook = `kubectl -n plumbline-system get secret plumbline-depot-kv-a
   | base64 -d \
   | kubectl -n plumbline exec -i deploy/depot-kv -- sh -c '
       read -r VALKEYCLI_AUTH; export VALKEYCLI_AUTH
-      A="--tls --cacert CA_FILE --user plumbline-admin"
-      valkey-cli $A --scan --pattern "plb:DOMAIN_ID:*" | xargs -r -n 1000 valkey-cli $A UNLINK'`
+      valkey-cli --tls --cacert CA_FILE --user plumbline-admin EVAL "
+        local cursor, n = 0, 0
+        repeat
+          local page = redis.call([[SCAN]], cursor, [[MATCH]], ARGV[1], [[COUNT]], 1)
+          cursor = page[1]
+          for _, key in ipairs(page[2]) do n = n + redis.call([[UNLINK]], key) end
+        until cursor == [[0]]
+        return n" 0 "plb:DOMAIN_ID:*"'`
 
 // valkeyCLI runs valkey-cli in the depot-kv Pod as user with the password on
 // stdin, given to valkey-cli through VALKEYCLI_AUTH (Spec 10.10.16). The

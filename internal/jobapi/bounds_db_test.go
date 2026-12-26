@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/coderpunch/plumbline/internal/apierr"
 )
@@ -301,6 +302,73 @@ func TestContinueAfterBudgetWait(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
 		t.Errorf("status %d", resp.StatusCode)
+	}
+}
+
+// TestAnswerAfterWait checks Spec 7.1: the write deadline starts again when
+// the job API has the answer, so a client gets the answer after a wait that
+// is longer than the deadline. A restore waits for the memory budget, and
+// the check of a token waits for a connection of the pool.
+func TestAnswerAfterWait(t *testing.T) {
+	const budget = 200 << 20
+	e := newEnvMemory(t, Limits{}, budget)
+	e.h.writeDeadline = 500 * time.Millisecond
+	j := e.ActiveJob(t, "coderpunch/answer")
+	file := cacheFile(j.FullName, 1, "p")
+	expect(t, e.put(PathRepoCache, j.Token, file, nil), http.StatusNoContent, "")
+	unknown, _, err := NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(e.h)
+	defer srv.Close()
+	client := srv.Client()
+	// The client sends a request again when a used connection breaks.
+	client.Transport.(*http.Transport).DisableKeepAlives = true
+	for _, c := range []struct {
+		name, token string
+		hold        func(t *testing.T) (release func())
+		status      int
+		body        []byte
+	}{
+		{"budget", j.Token, func(t *testing.T) func() {
+			mem, err := e.svc.reserveMemory(t.Context(), budget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return mem.release
+		}, http.StatusOK, file},
+		{"pool", unknown, func(t *testing.T) func() {
+			conns := make([]*pgxpool.Conn, e.API.Config().MaxConns)
+			for i := range conns {
+				var err error
+				if conns[i], err = e.API.Acquire(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return func() {
+				for _, conn := range conns {
+					conn.Release()
+				}
+			}
+		}, http.StatusUnauthorized, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			time.AfterFunc(2*e.h.writeDeadline, c.hold(t))
+			r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+PathRepoCache, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Header.Set("Authorization", "Bearer "+c.token)
+			resp, err := client.Do(r)
+			if err != nil {
+				t.Fatalf("no answer after the wait: %v", err)
+			}
+			defer resp.Body.Close()
+			if body, err := io.ReadAll(resp.Body); err != nil || resp.StatusCode != c.status || !bytes.Equal(body, c.body) {
+				t.Errorf("status %d, body %q, %v", resp.StatusCode, body, err)
+			}
+		})
 	}
 }
 

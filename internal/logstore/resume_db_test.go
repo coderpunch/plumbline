@@ -14,8 +14,9 @@ import (
 // ADR-038; IT-04 retry case A regression): the chunk seq counts across the
 // attempts of a job. The first chunk of a retry takes the next value after
 // the largest stored seq of the job, while the time of the sinceTime drop
-// is the last stored line of the attempt itself. ChunksAfter reads the
-// chunks of all attempts in seq order (Spec 7.4).
+// is the last stored line of the attempt itself, and the stored bytes are
+// those of the attempt. ChunksAfter reads the chunks of all attempts in seq
+// order (Spec 7.4).
 func TestResumeAcrossAttempts(t *testing.T) {
 	env := logstoretest.New(t)
 	ctx := context.Background()
@@ -36,25 +37,25 @@ func TestResumeAcrossAttempts(t *testing.T) {
 	}
 
 	// Attempt 1 before any chunk: 0 and the zero time.
-	if next, last, err := Resume(ctx, env.Controller, job.ID, 1); err != nil || next != 0 || !last.IsZero() {
-		t.Fatalf("empty: %d %v %v", next, last, err)
+	if next, last, stored, err := Resume(ctx, env.Controller, job.ID, 1); err != nil || next != 0 || !last.IsZero() || stored != 0 {
+		t.Fatalf("empty: %d %v %d %v", next, last, stored, err)
 	}
 	write(1, 0, 6, t0) // three chunks of two lines: seq 0..2
-	next, last, err := Resume(ctx, env.Controller, job.ID, 1)
-	if err != nil || next != 3 || !last.Equal(t0.Add(5*time.Millisecond)) {
-		t.Fatalf("attempt 1: %d %v %v", next, last, err)
+	next, last, stored, err := Resume(ctx, env.Controller, job.ID, 1)
+	if err != nil || next != 3 || !last.Equal(t0.Add(5*time.Millisecond)) || stored != 6*14 {
+		t.Fatalf("attempt 1: %d %v %d %v", next, last, stored, err)
 	}
 	// The retry (case A of Spec 3.3.8 keeps the job ID): the seq goes on,
 	// the attempt has no stored line yet.
-	next, last, err = Resume(ctx, env.Controller, job.ID, 2)
-	if err != nil || next != 3 || !last.IsZero() {
-		t.Fatalf("attempt 2 before its first chunk: %d %v %v", next, last, err)
+	next, last, stored, err = Resume(ctx, env.Controller, job.ID, 2)
+	if err != nil || next != 3 || !last.IsZero() || stored != 0 {
+		t.Fatalf("attempt 2 before its first chunk: %d %v %d %v", next, last, stored, err)
 	}
 	t1 := t0.Add(time.Minute)
 	write(2, next, 4, t1) // seq 3..4
-	next, last, err = Resume(ctx, env.Controller, job.ID, 2)
-	if err != nil || next != 5 || !last.Equal(t1.Add(3*time.Millisecond)) {
-		t.Fatalf("attempt 2: %d %v %v", next, last, err)
+	next, last, stored, err = Resume(ctx, env.Controller, job.ID, 2)
+	if err != nil || next != 5 || !last.Equal(t1.Add(3*time.Millisecond)) || stored != 4*14 {
+		t.Fatalf("attempt 2: %d %v %d %v", next, last, stored, err)
 	}
 
 	// ChunksAfter as plumbline_api: all attempts, seq order, paged.

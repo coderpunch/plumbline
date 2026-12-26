@@ -13,7 +13,8 @@ import (
 // A test checks it against the embedded files. Version 2 is the expand-only
 // migration 0002 of milestone M3 (Design choice: M3 Q-46, Q-57, Q-83).
 // Version 3 is migration 0003 of milestone M5, the remediate scan state
-// (Design choice: M5 Q-69, C-1).
+// (Design choice: M5 Q-69, C-1) and the storage of the repository caches
+// (Spec 3.2.10).
 const SchemaVersion = 3
 
 // Required schema versions of the roles (Spec 3.7.3).

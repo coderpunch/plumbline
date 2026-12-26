@@ -13,6 +13,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/coderpunch/plumbline/internal/config"
+	"github.com/coderpunch/plumbline/internal/depot/kvtest"
 )
 
 // The tests of this file cover the depot parts of the chart plumbline that
@@ -542,4 +543,101 @@ func readFile(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(raw)
+}
+
+// TestDepotKvConf: the valkey.conf of the chart has the lines of Spec 6.2,
+// with the ACL file in place of the user lines.
+func TestDepotKvConf(t *testing.T) {
+	raw, err := os.ReadFile(specDir + "06-depot.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile("(?s)```text\n(port 0\n.*?)```").FindStringSubmatch(string(raw))
+	if m == nil {
+		t.Fatal("no configuration of depot-kv in Section 6.2")
+	}
+	want := regexp.MustCompile(`(?m)^user .*\n`).ReplaceAllString(m[1], "") + "aclfile /acl/users.acl"
+	conf := get(find(t, mustRender(t, mainChart, appsValues()...), "ConfigMap", "depot-kv"), "data", "valkey.conf")
+	if got := strings.TrimSpace(fmt.Sprint(conf)); got != want {
+		t.Errorf("valkey.conf of the chart:\n%s\nwant the lines of Section 6.2:\n%s", got, want)
+	}
+	for _, line := range append([]string{"maxmemory " + kvtest.MaxMemory}, kvtest.MemoryDirectives...) {
+		if !strings.Contains("\n"+want+"\n", "\n"+line+"\n") {
+			t.Errorf("Section 6.2 has no line %q, which the test IT-12 uses", line)
+		}
+	}
+}
+
+// TestDepotKvPodSettings (Spec 6.2, ADR-040): the settings of depot-kv
+// outside valkey.conf that bound its memory: the allocator, the socket
+// buffers of the kernel and the memory limit. Section 6.2 has the same
+// values, and the test IT-12 (internal/depot/kvtest) runs with them.
+func TestDepotKvPodSettings(t *testing.T) {
+	raw, err := os.ReadFile(specDir + "06-depot.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep := find(t, mustRender(t, mainChart, appsValues()...), "Deployment", "depot-kv")
+	got := map[string]string{"memory limit": fmt.Sprint(get(container(t, dep), "resources", "limits", "memory"))}
+	for _, e := range get(container(t, dep), "env").([]any) {
+		got[fmt.Sprint(get(e, "name"))] = fmt.Sprint(get(e, "value"))
+	}
+	for _, s := range get(dep, "spec", "template", "spec", "securityContext", "sysctls").([]any) {
+		got[fmt.Sprint(get(s, "name"))] = fmt.Sprint(get(s, "value"))
+	}
+	want := map[string]string{"memory limit": kvtest.MemoryLimit}
+	for _, s := range append([]string{kvtest.AllocatorEnv}, kvtest.Sysctls...) {
+		name, value, _ := strings.Cut(s, "=")
+		want[name] = value
+		if !regexp.MustCompile("`" + regexp.QuoteMeta(name) + "`[^\n]*`" + regexp.QuoteMeta(value) + "`").Match(raw) {
+			t.Errorf("Section 6.2 does not give %s the value %q", name, value)
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("the chart sets %v, want %v", got, want)
+	}
+}
+
+// TestDepotKvMemoryLimit (Spec 10.9.4 depotKv.maxmemory, Spec 6.2): the
+// render fails when the memory limit leaves too little room above maxmemory
+// for the connections of the jobs and the gaps of deleted keys, and for
+// maxmemory 0.
+func TestDepotKvMemoryLimit(t *testing.T) {
+	for _, c := range []struct {
+		maxmemory, limit string
+		ok               bool
+	}{
+		{"1gb", "2048Mi", true}, // 2 times
+		{"1gb", "2047Mi", false},
+		{"1gb", "2147483648", true}, // 2048 MiB
+		{"1gb", "2147483647", false},
+		{"2gb", "2048Mi", false},
+		{"2GB", "4Gi", true},
+		{"2gb", "4095Mi", false},
+		{"64mb", "576Mi", true}, // 512 MiB more
+		{"64mb", "575Mi", false},
+		{"1g", "2000M", true}, // units of 1000
+		{"1g", "1999M", false},
+		{"524288k", "1012Mi", true}, // 500 MiB, thus 512 MiB more
+		{"524288k", "1011Mi", false},
+		{"1073741824", "2048Mi", true},
+		{"1073741824b", "2047Mi", false},
+		{"0", "2048Mi", false},
+		{"0gb", "2048Mi", false},
+		{"8gb", "", true}, // no limit of the container
+	} {
+		args := []string{"--set-string", "depotKv.maxmemory=" + c.maxmemory, "--set-string", "depotKv.resources.limits.memory=" + c.limit}
+		if c.limit == "" {
+			args = []string{"--set-string", "depotKv.maxmemory=" + c.maxmemory, "--set", "depotKv.resources.limits.memory=null"}
+		}
+		_, err := render(t, mainChart, appsValues(args...)...)
+		if c.ok && err != nil {
+			t.Errorf("maxmemory %s with the limit %q: %v", c.maxmemory, c.limit, err)
+		}
+		if !c.ok && (err == nil || !strings.Contains(err.Error(), "depotKv.maxmemory")) {
+			t.Errorf("maxmemory %s with the limit %q: error %v, want one that names depotKv.maxmemory", c.maxmemory, c.limit, err)
+		}
+	}
+	// Without depot-kv the values have no effect.
+	mustRender(t, mainChart, appsValues("--set", "depotKv.enabled=false", "--set-string", "depotKv.maxmemory=9gb")...)
 }

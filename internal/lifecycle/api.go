@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/semaphore"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/coderpunch/plumbline/internal/appsync/rules"
@@ -199,19 +200,21 @@ type Waker interface {
 // LogSource follows the log of the container renovate of a job Pod with
 // follow=true and timestamps=true (Spec 5.11.1, ADR-023). since is the
 // sinceTime; the zero time reads from the Pod start. PodLogs implements it.
+// The controller role passes the PodLogs of NewPodLogs.
 type LogSource interface {
 	Follow(ctx context.Context, namespace, pod string, since time.Time) (io.ReadCloser, error)
 }
 
-// ChunkResume gives the seq of the next stdout chunk and the time of the
-// last stored line of an attempt after a leader change (Spec 5.11.1). The
-// seq counts across all attempts of the job (Spec 7.4: an event id names
-// one line of the job, also after a retry); the time is of the attempt.
-type ChunkResume func(ctx context.Context, jobID uuid.UUID, attempt int) (nextSeq int, last time.Time, err error)
+// ChunkResume gives the seq of the next stdout chunk, the time of the last
+// stored line and the bytes of the stored text of an attempt after a leader
+// change (Spec 5.11.1). The seq counts across all attempts of the job (Spec
+// 7.4: an event id names one line of the job, also after a retry); the time
+// and the bytes are of the attempt.
+type ChunkResume func(ctx context.Context, jobID uuid.UUID, attempt int) (nextSeq int, last time.Time, stored int64, err error)
 
 // PoolResume is the ChunkResume of a database pool (logstore.Resume).
 func PoolResume(db logstore.DB) ChunkResume {
-	return func(ctx context.Context, jobID uuid.UUID, attempt int) (int, time.Time, error) {
+	return func(ctx context.Context, jobID uuid.UUID, attempt int) (int, time.Time, int64, error) {
 		return logstore.Resume(ctx, db, jobID, attempt)
 	}
 }
@@ -231,7 +234,7 @@ type Timings struct {
 	Resync             time.Duration // 60 s: the resync of adoption (Spec 3.3.9)
 	Tick               time.Duration // 1 s: the re-check of each job's timers
 	IngestPoll         time.Duration // 500 ms: the poll of the ingest wait
-	LogFlush           time.Duration // 1 s: at most one chunk flush each second (Spec 5.11.1)
+	LogFlush           time.Duration // 1 s: one chunk flush each second, or each flushBytes (Spec 5.11.1)
 	CaptureDrain       time.Duration // 10 s: wait for the last log lines after the container end
 	DeadlineSlack      time.Duration // 60 s: the deadline backstop after activeDeadlineSeconds + grace
 	GonePoll           time.Duration // 500 ms: the poll of the delete wait
@@ -347,7 +350,7 @@ func New(o Options) (*Controller, error) {
 		o.Logs = PodLogs{Client: o.Kube}
 	}
 	if o.Resume == nil {
-		o.Resume = func(context.Context, uuid.UUID, int) (int, time.Time, error) { return 0, time.Time{}, nil }
+		o.Resume = func(context.Context, uuid.UUID, int) (int, time.Time, int64, error) { return 0, time.Time{}, 0, nil }
 	}
 	if o.KubeAPI == nil {
 		o.KubeAPI = dispatch.NewKubeAPIGate(nil)
@@ -375,15 +378,21 @@ func New(o Options) (*Controller, error) {
 	if err != nil {
 		return nil, fmt.Errorf("lifecycle: %w", err)
 	}
+	enc, err := logstore.NewChunkEncoder()
+	if err != nil {
+		return nil, fmt.Errorf("lifecycle: %w", err)
+	}
 	c := &Controller{
-		o:        o,
-		t:        o.Timings.withDefaults(),
-		rules:    rr,
-		jobs:     map[uuid.UUID]*jobState{},
-		inflight: map[uuid.UUID]bool{},
-		chunkCap: pendingChunkBytes,
-		wake:     o.Wake,
-		revokes:  newRevokeSet(),
+		o:         o,
+		t:         o.Timings.withDefaults(),
+		rules:     rr,
+		jobs:      map[uuid.UUID]*jobState{},
+		inflight:  map[uuid.UUID]bool{},
+		logRoom:   semaphore.NewWeighted(captureBytes),
+		logStores: semaphore.NewWeighted(captureStores),
+		chunkEnc:  enc,
+		wake:      o.Wake,
+		revokes:   newRevokeSet(),
 	}
 	return c, nil
 }

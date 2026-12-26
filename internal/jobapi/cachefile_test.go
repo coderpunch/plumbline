@@ -153,6 +153,20 @@ func noise(n int) []byte {
 	return b
 }
 
+// words returns n bytes that zstd stores as they are too, but that the
+// compression of PostgreSQL makes about 30 % smaller: words of 4 bytes, and
+// 7 of 10 are equal to one of the last 899 words.
+func words(n int) []byte {
+	r := rand.New(rand.NewPCG(uint64(n), 2))
+	b := noise(n)
+	for i := 4; i+4 <= n; i += 4 {
+		if r.IntN(10) < 7 {
+			copy(b[i:i+4], b[i-4*(1+r.IntN(min(i/4, 899))):])
+		}
+	}
+	return b
+}
+
 // hostileCaches has a file for each path of the check. The first four are
 // also the worst files of the steps after it: a file that zstd cannot
 // compress, one that it can, and two that the check refuses.

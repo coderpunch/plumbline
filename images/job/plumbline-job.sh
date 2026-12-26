@@ -86,14 +86,23 @@ dad_wait() {
 }
 dad_wait
 
-# 3. Check depot-kv. Without it, the CLI uses its file cache (Section 6.8).
-if [ -n "${RENOVATE_REDIS_URL:-}" ]; then
-  kv="${RENOVATE_REDIS_URL##*@}"
-  kv="${kv%%/*}"
-  if ! timeout 2 bash -c ": > /dev/tcp/${kv%:*}/${kv##*:}" 2>/dev/null; then
-    unset RENOVATE_REDIS_URL
-    say 40 "plumbline: depot-kv not reachable, file cache in use"
-  fi
+# 3. Check depot-kv: TLS, the login of this job and one PING, in 2 s. Without the right answer,
+#    the CLI uses its file cache (Section 6.8): with the URL, it would try to connect for ever.
+#    A server that refuses the client still accepts the TCP connection, so TCP alone says nothing.
+kv_answers() {
+  timeout --foreground 10 /usr/local/renovate/node -e '
+    const url = new URL(process.env.RENOVATE_REDIS_URL);
+    const [user, password] = [url.username, url.password].map(decodeURIComponent);
+    setTimeout(() => process.exit(1), 2000);
+    let answer = "";
+    const socket = require("tls").connect({ host: url.hostname, port: url.port }, () =>
+      socket.write(`AUTH ${user} ${password}\r\nPING\r\n`));
+    socket.on("data", (d) => { if ((answer += d) === "+OK\r\n+PONG\r\n") process.exit(0); });
+    socket.on("error", () => process.exit(1)).on("close", () => process.exit(1));' 2>/dev/null
+}
+if [ -n "${RENOVATE_REDIS_URL:-}" ] && ! kv_answers; then
+  unset RENOVATE_REDIS_URL
+  say 40 "plumbline: depot-kv not reachable, file cache in use"
 fi
 
 # 4. Get the repository cache, if the pool uses depot-state. HTTP 404 means that no cache exists.

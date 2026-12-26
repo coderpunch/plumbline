@@ -51,6 +51,13 @@ VALUES ($1, 1, '\x01', 1, 1, $2, $3)`, job.RepoID, bytes.Repeat([]byte{7}, 32), 
 	if w := e.do(req{method: http.MethodGet, path: PathRepoCache, token: job.Token}); w.Code != http.StatusOK {
 		t.Fatalf("restore %d %s", w.Code, w.Body.String())
 	}
+
+	// The repository moves after the size read of a restore. A copy with the
+	// same generation and sizes is now a copy of the new tenant.
+	e.after(t, restoreSizeSQL, func() {
+		e.Exec(t, `UPDATE plumbline.org SET tenant_id = 't2' WHERE id = $1`, job.OrgID)
+	})
+	expect(t, e.do(req{method: http.MethodGet, path: PathRepoCache, token: job.Token}), 404, apierr.CodeRepoCacheNotFound)
 }
 
 // Spec 6.3 rule I9, Spec 4.2.2: the upload and the tenant change of App

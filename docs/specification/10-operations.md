@@ -78,6 +78,7 @@ Failover targets (no measurement exists; [Section 13](13-testing-milestones.md) 
 | A node drain (kured) | The job gets `SIGTERM`. kured gives each Pod 180 s (`drain_grace_period`), not the 30 s of the job Pod spec (`limits.jobTerminationGrace`). | The wrapper uploads a partial log and exits with 143. The outcome is `infra-failure`, and the job goes back to the queue with its old priority (U-15, [Section 5.10.3](05-execution.md)). A cordoned node leaves the cluster cap. | Automatic. | None |
 | `depot-kv` is down or restarts | The package cache is empty or absent. | Fail open: jobs start without `RENOVATE_REDIS_URL`. The controller uses half of the tenant cap, at least 1 ([Section 6.9](06-depot.md)). After a restart, the cold-L1 rule applies (ADR-009). | The controller sees a new `run_id` and creates the ACL users of the active jobs again (Section 10.1.3). | `PlumblineDepotKvDown` |
 | The memory of `depot-kv` is full | Valkey deletes old keys (`allkeys-lru`). | Lower L1 hit ratio. Jobs continue. | Raise `maxmemory` and the memory limit after a measurement. | `PlumblineDepotKvEvictions` |
+| A job floods `depot-kv` with large commands or many connections | Other jobs get slower answers and fewer hits. | `depot-kv` stays up: it closes the connections with the largest buffers and refuses connections above its limit ([Section 6.2](06-depot.md), ADR-040). A job that starts without a free connection runs with the file cache. | Automatic when the job ends. Section 10.10.10. | `PlumblineDepotKvClientsClosed` |
 | Both `depot-http` replicas are down | Tool and OSV downloads fail. | Fail closed. The gate `depot-http` closes only when all replicas fail 3 `/readyz` checks in a row (ADR-009, ADR-027). | Kubernetes restarts the Pods. | `PlumblineDepotHttpDown` |
 | One upstream of `depot-http` fails | Tool installs or OSV downloads from that host fail. | Stale entries inside `stale-if-error`, else `502` or `504` to the client (Section 6.9). | Wait for the upstream, or remove the host from the allowlist. | `PlumblineDepotUpstreamErrors` |
 | GitHub API errors | Token mint fails. | `access-token-error`, one retry after 60 s (ADR-022, [Section 5.10.2](05-execution.md)). | Automatic. | `PlumblineJobFailureRatioHigh` |
@@ -212,12 +213,13 @@ Effective concurrency for coderpunch: the 8 repositories are in one tenant, `cod
 | Task workers in each API replica | 4 (initial) | Raise it if `plumbline_task_queue_size` grows. |
 | Memory of the decoded reports in each API replica | 2 times the memory limit of one report entry: 128 MiB (initial) | The ingest of the 4 task workers holds the decoded report entries in this budget. A higher `limits.uploads.reportMaxBytes` makes the budget larger. Each task worker also uses memory outside the budget ([Section 7.6](07-api-reporting-events.md), step 2). The largest part comes at the end of the ingest: about 44 MiB for the pull requests of the repository cache, less than 64 MiB for the conversion of the entry for the dashboard and the stored values, about 4 MiB for the kept facts of the debug log and less than 8 MiB for the index write of step 8, about 120 MiB in all. The earlier stages use less: at most 64 MiB for the decode of one debug log line and 16 MiB for its text (the buffer of the line does not grow above 16 MiB); during the decode of the repository cache, the stored copy and the envelope (each at most about `depot.state.maxBytes`, 32 MiB), then the envelope and at most about 48 MiB for its pull requests. (Design decision, ADR-037.) |
 | Memory limit of the `plumbline-api` container | 2048 MiB (initial) | Above the sum of Section 10.2.5. The request stays at 256 MiB: the peak comes only with hostile input or with many clients at the same time. Not measured in the pilot. (Design decision, ADR-037, ADR-039, ADR-040.) |
+| Requests of each Kubernetes client of the controller | 20 each second, burst 30 (release constants) | The default of `client-go` is 5 and 10. The resync of 50 jobs makes about 10 list calls each 60 s, and a job start must not wait behind them. (Design decision.) |
 | Reports that one API replica ingests at the same time | 2 (initial, a release constant) | The other task workers stay free for the other tasks. A report that waits stays in the queue of the tasks ([Section 7.6](07-api-reporting-events.md)). (Design decision, ADR-040.) |
 | Disk of the OSV scan in each API replica | 512 MiB (`remediateArchiveMaxBytes`, a release constant) | The `remediate-scan` task spools one OSV export (`<ecosystem>/all.zip`) to a dedicated emptyDir `remediate-spool` with `sizeLimit` 512Mi, not to `/tmp`. The task checks the cap on `Content-Length` before the copy and again during the copy, and removes the file on each path. A larger export fails the task with a log line that names the ecosystem ([Section 4.11](04-discovery-scheduling.md)). The advisory lock of the scan lets one replica spool at a time. The npm export had 225,880,772 bytes on 2026-12-25. Thus the `ephemeral-storage` limit of the `plumbline-api` container is 1Gi (initial): the spool and `/tmp` (64Mi) with room for the logs. (Design decision, ADR-039.) |
 | Live log streams in each API replica | 50 (initial) | The streams of `/plumbline/v1` and of `/ui` together. A stream above the cap gets `503` with `too-many-streams` ([Section 7.4](07-api-reporting-events.md)). One reader for each job serves all streams of that job in the replica. (Design decision, ADR-038.) |
 | Soft memory limit of the Go runtime | 90 % of the memory limit of the container | Each Plumbline role process (`plumbline serve`) sets it at the start from the cgroup file `memory.max` (cgroup v2) or `memory.limit_in_bytes` (cgroup v1). The variable `GOMEMLIMIT` overrides it. Thus the garbage collector works before the kernel stops the container at its memory limit. (Design decision, ADR-037.) |
 | `depot-http` replicas and volume size | 2; the volume size comes after the r2 §9 measurement | One Longhorn volume for each replica |
-| `depot-kv` `maxmemory` | Set after the L1 memory measurement of r2 §9 | `allkeys-lru` (ADR-009) |
+| `depot-kv` `maxmemory` | Set after the L1 memory measurement of r2 §9 | `allkeys-lru` (ADR-009). The memory limit of the container goes up with it ([Section 6.2](06-depot.md)). |
 | PostgreSQL resources | As the other CNPG clusters | Section 3.9 gives the size measurement. |
 | Log store | `postgres` | `s3` moves large debug logs out of PostgreSQL (EE-099). |
 | Kata nodes | 3 (`h3xsrv01` to `h3xsrv03`) | Infrastructure. Each new Kata node raises the cluster cap by the per-node cap. |
@@ -288,7 +290,7 @@ The garbage collector frees only memory that no part of a role uses. Thus each p
 | Role | Part | Bound | MiB |
 | --- | --- | --- | --- |
 | `plumbline-api` | Uploads and restores of the jobs | The upload budget. A reservation covers all copies of the body ([Section 7.5](07-api-reporting-events.md)). | 512 |
-| `plumbline-api` | Statistics of the jobs | One upload for each of 50 attempts, 0.36 MiB each (Section 7.5) | 18 |
+| `plumbline-api` | Statistics of the jobs | One upload for each of 50 attempts. One alone holds up to 0.91 MiB for a short time, and 50 together hold 12.4 MiB (measured, Section 7.5). | 18 |
 | `plumbline-api` | Decoded reports | The report budget ([Section 7.6](07-api-reporting-events.md), step 2) | 128 |
 | `plumbline-api` | Ingest outside the report budget | 100 MiB for each of 2 reports (Section 7.6) | 200 |
 | `plumbline-api` | Other tasks | 2 workers: at most 60 MiB for the OSV scan ([Section 4.11](04-discovery-scheduling.md)), one scan at a time, and 40 MiB for each other task | 100 |
@@ -308,7 +310,7 @@ The garbage collector frees only memory that no part of a role uses. Thus each p
 | `plumbline-controller` | Receive windows of the log streams | 50 jobs with 256 KiB each (Section 5.11) | 13 |
 | `plumbline-controller` | Tasks | One worker: an App Sync with the redelivery list ([Section 4.6](04-discovery-scheduling.md)), or the purge of a cache namespace ([Section 6.2](06-depot.md)) | 40 |
 | `plumbline-controller` | Image check | One image index at a time ([Section 5.3.2](05-execution.md)) | 16 |
-| `plumbline-controller` | Secrets of the jobs | One pass over the Secrets of 50 jobs, and 6 job starts | 58 |
+| `plumbline-controller` | Secrets of the jobs | One pass over the Secrets of 50 jobs (20 MiB), 6 job starts (18 MiB), and for each of 50 jobs the values that the log capture and the logger replace, at most 0.5 MiB in each of the two (50 MiB) | 88 |
 | `plumbline-controller` | Answers of the platform | 3 answers at a time with 12 MiB each | 36 |
 | `plumbline-controller` | Repositories of one schedule fire | The design ceiling of Section 10.2.3 | 20 |
 | `plumbline-controller` | Database connections | 8 connections with 2 MiB each (Section 3.1) | 16 |
@@ -332,11 +334,12 @@ The sums of the table, and the socket buffers of the kernel with the values of S
 | Role | Sum of the parts | Soft limit | Socket buffers | Memory limit of the container |
 | --- | --- | --- | --- | --- |
 | `plumbline-api` | 1774 | 1843 | 85 | 2048 |
-| `plumbline-controller` | 335 | 460 | 9 | 512 |
+| `plumbline-controller` | 365 | 460 | 9 | 512 |
 | `plumbline-webhook` | 186 | 230 | 21 | 256 |
 | `depot-http` | 360 | 460 | 38 | 512 |
 
 - The socket buffers are outside the soft limit. They must fit into the other 10 % of the container.
+- `plumbline depot kv-keys` ([Section 6.10](06-depot.md)) is a second process in the container of the controller. It uses less than 40 MiB, which fits beside the soft limit and the socket buffers.
 - A higher `limits.uploads.*`, `depot.state.maxBytes` or `api.graphql.maxCost`, or a release with more task workers, makes a sum larger. The operator then raises the memory limit of the container by the same amount.
 - A test compares both tables with the connection limits of the code and with the memory limits of the chart. A test of each part sends hostile input and measures the live memory.
 
@@ -506,6 +509,8 @@ The leader exports the job and dispatch metrics. A standby exports only the metr
 | `plumbline_depot_kv_used_memory_bytes` | gauge | — | Valkey `used_memory` | EE-234 |
 | `plumbline_depot_kv_maxmemory_bytes` | gauge | — | Valkey `maxmemory` | EE-234 |
 | `plumbline_depot_kv_evicted_keys_total` | counter | — | Valkey `evicted_keys` | EE-234 |
+| `plumbline_depot_kv_evicted_clients_total` | counter | — | Valkey `evicted_clients`: connections that Valkey closed at `maxmemory-clients` | ADR-040 |
+| `plumbline_depot_kv_rejected_connections_total` | counter | — | Valkey `rejected_connections`: connections that Valkey refused at `maxclients` | ADR-040 |
 | `plumbline_depot_kv_keyspace_hits_total` | counter | — | Valkey `keyspace_hits` | EE-234 |
 | `plumbline_depot_kv_keyspace_misses_total` | counter | — | Valkey `keyspace_misses` | EE-234 |
 | `plumbline_depot_kv_restarts_total` | counter | — | Changes of the Valkey `run_id` | ADR-009 |
@@ -524,10 +529,10 @@ The controller reads Valkey `INFO` itself with its admin connection (I-03). Plum
 
 The `depot-kv` series have these rules (design decision, ADR-036):
 
-- `plumbline_depot_kv_evicted_keys_total`, `plumbline_depot_kv_keyspace_hits_total` and `plumbline_depot_kv_keyspace_misses_total` export the raw value of the last `INFO` read. A Valkey restart sets them to 0. `rate()` treats this as a counter reset.
+- `plumbline_depot_kv_evicted_keys_total`, `plumbline_depot_kv_evicted_clients_total`, `plumbline_depot_kv_rejected_connections_total`, `plumbline_depot_kv_keyspace_hits_total` and `plumbline_depot_kv_keyspace_misses_total` export the raw value of the last `INFO` read. A Valkey restart sets them to 0. `rate()` treats this as a counter reset.
 - `plumbline_depot_kv_up` is 1 after one good `INFO` read and 0 after 2 failed reads in a row. While it is 0, the other series keep their last value.
 - `plumbline_depot_kv_acl_users` is the count of the `plb-job-*` names in the last `ACL USERS` answer. The admin user does not count.
-- At the end of a lease term, the replica removes the `plumbline_depot_kv_*` gauges and the three raw counters, because a standby does not export them. With `depot.kv.enabled: false`, the controller opens no connection and exports no `plumbline_depot_kv_*` series.
+- At the end of a lease term, the replica removes the `plumbline_depot_kv_*` gauges and the five raw counters, because a standby does not export them. With `depot.kv.enabled: false`, the controller opens no connection and exports no `plumbline_depot_kv_*` series.
 
 ### 10.4.6 Metrics of `depot-http`
 
@@ -707,6 +712,7 @@ The thresholds and `for` values are initial. The owner sets the final values (P2
 | `PlumblineDepotUpstreamErrors` | More than 10 % of the client requests for one host end with `error`, for 15 min. The alert needs 20 requests or more in 15 min ([Section 6.10](06-depot.md)). | warning | Section 10.10.9 |
 | `PlumblineDepotKvDown` | The controller cannot read Valkey `INFO` for 5 min. | warning | Section 10.10.10 |
 | `PlumblineDepotKvEvictions` | Valkey deletes keys to free memory: the 1 h rate of `evicted_keys` stays above 0 for 1 h (Section 6.10). | warning | Section 10.10.10 |
+| `PlumblineDepotKvClientsClosed` | In 15 min, Valkey closed or refused more than 10 connections at its limits for the memory and the number of the connections (Section 6.2). | warning | Section 10.10.10 |
 | `PlumblineEventsBacklog` | The oldest event for a sink waits more than 1 h, for 15 min. | warning | Section 10.10.11 |
 | `PlumblineEventsDropped` | The retention or the publisher deleted an event without delivery in the last 1 h. | warning | Section 10.10.11 |
 | `PlumblineConfigMismatch` | The roles report more than one configuration hash for 1 h. | warning | Section 10.10.17 |
@@ -911,6 +917,14 @@ spec:
           annotations:
             summary: depot-kv deletes keys to free memory
             description: 'The L1 hit ratio goes down. Runbook: Section 10.10.10.'
+        - alert: PlumblineDepotKvClientsClosed
+          expr: |
+            max(increase(plumbline_depot_kv_evicted_clients_total[15m]))
+              + max(increase(plumbline_depot_kv_rejected_connections_total[15m])) > 10
+          labels: {severity: warning}
+          annotations:
+            summary: depot-kv closes connections at its limits
+            description: 'A job takes the memory or the connections of depot-kv. Runbook: Section 10.10.10.'
         - alert: PlumblineEventsBacklog
           expr: max by (sink) (plumbline_events_oldest_undelivered_seconds) > 3600
           for: 15m
@@ -1293,7 +1307,7 @@ Values of each component:
 | `controller.strategy` | `object` | `{}` (the Kubernetes default rolling update) | The Deployment `strategy` of the controller. A deployment with a required anti-affinity and only as many controller nodes as replicas must set `rollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1` (Section 10.7.1). |
 | `depotKv.image.repository` | `string` | `docker.io/valkey/valkey` | Valkey image |
 | `depotKv.image.tag` | `string` | Required with `depotKv.enabled` | `<tag>@sha256:<index digest>` |
-| `depotKv.maxmemory` | `string` | `1gb` (initial) | Valkey `maxmemory` ([Section 6.2](06-depot.md)) |
+| `depotKv.maxmemory` | `string` | `1gb` (initial) | Valkey `maxmemory` ([Section 6.2](06-depot.md)). The render fails for `0` (no limit), and when `depotKv.resources.limits.memory` is less than 2 times this value or less than 512 MiB above it. (Design decision, ADR-040.) |
 | `depotKv.aclSecret` | `string` | Required with `depotKv.enabled` | Secret with the ACL file of Valkey |
 | `depotKv.tlsSecret` | `string` | Required with `depotKv.enabled` | Secret with `tls.crt` and `tls.key` of `depot-kv` |
 | `depotKv.restartOnCertificateChange` | `bool` | `true` | The liveness check of Section 10.1.4 that restarts `depot-kv` after a certificate renewal |
@@ -1565,15 +1579,23 @@ Actions:
 3. The gate `depot-http` closes only when all replicas fail 3 `/readyz` checks in a row. Dispatch starts again by itself when one replica is ready.
 4. For upstream errors of one host, check the status page of that host. A `redirect-not-allowed` error in the `depot-http` log means that the host moved its files to a host outside the allowlist. Then add the new host to the allowlist in Git ([Section 6.6](06-depot.md)).
 
-### 10.10.10 `depot-kv` down or evictions (`PlumblineDepotKvDown`, `PlumblineDepotKvEvictions`)
+### 10.10.10 `depot-kv` down, evictions or closed connections (`PlumblineDepotKvDown`, `PlumblineDepotKvEvictions`, `PlumblineDepotKvClientsClosed`)
 
 Jobs continue without the shared package cache (fail open, ADR-009). They send more upstream requests.
 
 Actions:
 
-1. Check the `depot-kv` Pod and its memory limit. An OOM kill means that `maxmemory` is too close to the limit.
+1. Check the `depot-kv` Pod and its memory limit. An OOM kill means that `maxmemory` is too close to the limit ([Section 6.2](06-depot.md) gives the parts of the limit).
 2. After the restart, check `plumbline_depot_kv_acl_operations_total{op="recreate"}`.
 3. For evictions, compare `plumbline_depot_kv_used_memory_bytes` with `plumbline_depot_kv_maxmemory_bytes`. Then look at the L1 hit ratio (`plumbline:depot_kv_hit_ratio:rate1h`, [Section 6.10](06-depot.md)). Raise `maxmemory` and the memory limit of the Pod together. Some evictions are normal for an LRU cache. Raise the `for` value of the alert if the hit ratio stays good.
+4. For `PlumblineDepotKvClientsClosed`, find the job. `plumbline_depot_kv_evicted_clients_total` grows: read the log of the `depot-kv` Pod. Each line `Evicting client:` has the address of the client in `addr=`, and the address is the IP of a job Pod. Valkey hides the user in this line. `plumbline_depot_kv_rejected_connections_total` grows: Valkey writes no line for a refused connection. Look for a job that runs much longer than normal, or for one with much network traffic to `depot-kv`.
+
+   ```bash
+   kubectl -n plumbline logs deploy/depot-kv --since=1h | grep 'Evicting client'
+   kubectl -n plumbline-jobs get pods -o wide
+   ```
+
+5. Read the log of that job, and cancel the job ([Section 7.4](07-api-reporting-events.md)). The end of a job removes its ACL user, and Valkey then closes the connections of that user. Renovate itself uses one connection and small values, so the cause is code that the repository or a dependency ran. Follow [Section 11.5](11-security.md) if the cause is not a Plumbline bug.
 
 ### 10.10.11 Event backlog or lost events (`PlumblineEventsBacklog`, `PlumblineEventsDropped`)
 
@@ -1620,18 +1642,26 @@ Symptom: a Plumbline pull request proposes a version or a digest that the upstre
 Actions:
 
 1. Close the pull request. Do not merge it.
-2. Delete the L1 keys of the trust domain with `POST /plumbline/v1/depot/kv/purge` and the body `{"domain": "<domainId>"}` ([Section 7.4](07-api-reporting-events.md)). The controller then sends `SCAN` with `MATCH plb:<domainId>:*` and `UNLINK` in batches of 1000 ([Section 6.5](06-depot.md)). The domain ID of a tenant is its tenant ID, or `<tenantId>.<credentialSetId>` for a second credential set ([Section 6.3](06-depot.md)).
+2. Delete the L1 keys of the trust domain with `POST /plumbline/v1/depot/kv/purge` and the body `{"domain": "<domainId>"}` ([Section 7.4](07-api-reporting-events.md)). The controller then deletes the keys of the prefix `plb:<domainId>:` page by page ([Section 6.5](06-depot.md)). The domain ID of a tenant is its tenant ID, or `<tenantId>.<credentialSetId>` for a second credential set ([Section 6.3](06-depot.md)).
 
-   If the API is not available, the owner runs the same commands by hand. The `depot-kv` Pod has only the SHA-256 of the admin password ([Section 12.2.4](12-h3xinfra-deployment.md)). Thus, read the password from the Secret `plumbline-depot-kv-admin` and give it to `valkey-cli` through the variable `VALKEYCLI_AUTH`, not on the command line. Replace `DOMAIN_ID` with the domain ID and `CA_FILE` with the CA path of the chart. (Not verified: run the command against a test instance in M2.)
+   If the API is not available, the owner deletes the keys by hand. The `depot-kv` Pod has only the SHA-256 of the admin password ([Section 12.2.4](12-h3xinfra-deployment.md)). Thus, read the password from the Secret `plumbline-depot-kv-admin` and give it to `valkey-cli` through the variable `VALKEYCLI_AUTH`, not on the command line. Replace `DOMAIN_ID` with the domain ID and `CA_FILE` with the CA path of the chart. (Not verified: run the command against a test instance in M2.)
 
    ```bash
    kubectl -n plumbline-system get secret plumbline-depot-kv-admin -o jsonpath='{.data.admin-password}' \
      | base64 -d \
      | kubectl -n plumbline exec -i deploy/depot-kv -- sh -c '
          read -r VALKEYCLI_AUTH; export VALKEYCLI_AUTH
-         A="--tls --cacert CA_FILE --user plumbline-admin"
-         valkey-cli $A --scan --pattern "plb:DOMAIN_ID:*" | xargs -r -n 1000 valkey-cli $A UNLINK'
+         valkey-cli --tls --cacert CA_FILE --user plumbline-admin EVAL "
+           local cursor, n = 0, 0
+           repeat
+             local page = redis.call([[SCAN]], cursor, [[MATCH]], ARGV[1], [[COUNT]], 1)
+             cursor = page[1]
+             for _, key in ipairs(page[2]) do n = n + redis.call([[UNLINK]], key) end
+           until cursor == [[0]]
+           return n" 0 "plb:DOMAIN_ID:*"'
    ```
+
+   The command prints the count of the deleted keys. The names of the keys stay inside `depot-kv`, because the code of a job can write a name with any bytes and of many MiB (Section 6.5). The other clients of `depot-kv` wait until the script ends. A script with 1,000,000 keys took 1.6 s. (Design decision, ADR-040.)
 
 3. Delete the `depot-http` entries of the related host with `POST /plumbline/v1/depot/purge` (Section 7.4, Section 6.6).
 4. Find the job that wrote the entry. Read its log and the repository change that it ran.

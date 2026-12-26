@@ -249,7 +249,7 @@ apply_secret plumbline plumbline-job-api-tls --from-file=tls.crt="$pki/job-api.c
 # M2: the depot Secrets (Spec 10.9.4, Spec 12.4.4). The ACL file of
 # depot-kv has the default user off and the admin line of Spec 6.2 with the
 # SHA-256 of the admin password; the controller reads the plain password.
-printf 'user default off\nuser plumbline-admin on #%s ~plb:* resetchannels -@all +acl|setuser +acl|deluser +acl|users +info +ping +client|setinfo +scan +unlink\n' \
+printf 'user default off\nuser plumbline-admin on #%s ~plb:* resetchannels -@all +acl|setuser +acl|deluser +acl|users +info +ping +client|setinfo +scan +unlink +eval\n' \
   "$(printf '%s' "$(pw kv-admin-password)" | sha256sum | cut -c1-64)" > "$WORK/users.acl"
 chmod 600 "$WORK/users.acl"
 apply_secret plumbline plumbline-depot-kv-acl --from-file=users.acl="$WORK/users.acl"

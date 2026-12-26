@@ -2,14 +2,19 @@ package lifecycle
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
 	"github.com/coderpunch/plumbline/internal/dispatch"
 	"github.com/coderpunch/plumbline/internal/jobpod"
@@ -19,6 +24,41 @@ import (
 // container renovate with follow=true and timestamps=true (Spec 5.11.1).
 type PodLogs struct {
 	Client kubernetes.Interface
+}
+
+// logWindow is the part of one log stream that the API server sends before
+// the capture reads it (Spec 5.11.1 "Memory"). The window of net/http is 4 MiB.
+const logWindow = 256 << 10
+
+// NewPodLogs returns a PodLogs whose client has the receive window logWindow
+// for each stream. The other clients of rc keep their window.
+func NewPodLogs(rc *rest.Config) (PodLogs, error) {
+	rc = rest.CopyConfig(rc)
+	// The clients of equal configurations share one transport of client-go.
+	// A configuration with a dial function has its own.
+	rc.Dial = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	hc, err := rest.HTTPClientFor(rc)
+	if err != nil {
+		return PodLogs{}, err
+	}
+	rt := hc.Transport
+	for {
+		w, ok := rt.(utilnet.RoundTripperWrapper)
+		if !ok {
+			break
+		}
+		rt = w.WrappedRoundTripper()
+	}
+	tr, ok := rt.(*http.Transport)
+	if !ok {
+		return PodLogs{}, fmt.Errorf("lifecycle: the client of the Pod logs has the transport %T, not *http.Transport", rt)
+	}
+	tr.HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: logWindow}
+	client, err := kubernetes.NewForConfigAndClient(rc, hc)
+	if err != nil {
+		return PodLogs{}, err
+	}
+	return PodLogs{Client: client}, nil
 }
 
 // Follow implements LogSource.
@@ -118,9 +158,9 @@ func (c *Controller) patchOwner(ctx context.Context, pod *corev1.Pod) error {
 	return err
 }
 
-// hasOwner reports whether the Secret has the ownerReference to its Pod.
-func hasOwner(s *corev1.Secret, pod *corev1.Pod) bool {
-	for _, r := range s.OwnerReferences {
+// hasOwner reports whether the owners of a Secret have its Pod.
+func hasOwner(owners []metav1.OwnerReference, pod *corev1.Pod) bool {
+	for _, r := range owners {
 		if r.Kind == "Pod" && r.Name == pod.Name && (pod.UID == "" || r.UID == pod.UID) {
 			return true
 		}

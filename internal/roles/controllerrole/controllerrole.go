@@ -59,6 +59,14 @@ const MigrateUser = "plumbline_migrate"
 // adapter (Spec 6.13).
 const StartCheckTimeout = 60 * time.Second
 
+// The request rate of each Kubernetes client (Spec 10.2.3). The default of
+// client-go is 5 each second with a burst of 10. The list calls of one resync
+// with 50 jobs would use it up, and a job start would wait behind them.
+const (
+	kubeQPS   = 20
+	kubeBurst = 30
+)
+
 // Run runs plumbline-controller until ctx ends, then runs the stop order:
 // the leader stops its work, releases the lease (Spec 3.4.2), and the
 // listener stops. It returns an error when a start step fails: the
@@ -192,12 +200,17 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 	}
 	c.gauges = gauges.NewController(m)
 
+	var logs lifecycle.LogSource // nil: the Pod logs of c.kube
 	if c.kube = d.Kube; c.kube == nil {
 		rc, err := rest.InClusterConfig()
 		if err != nil {
 			return nil, fmt.Errorf("the Kubernetes client: %w", err)
 		}
+		rc.QPS, rc.Burst = kubeQPS, kubeBurst
 		if c.kube, err = kubernetes.NewForConfig(rc); err != nil {
+			return nil, fmt.Errorf("the Kubernetes client: %w", err)
+		}
+		if logs, err = lifecycle.NewPodLogs(rc); err != nil {
 			return nil, fmt.Errorf("the Kubernetes client: %w", err)
 		}
 	}
@@ -261,7 +274,7 @@ func newController(ctx context.Context, p *rolebase.Process, pool *pgxpool.Pool)
 		return nil, err
 	}
 	c.lifecycle, err = lifecycle.New(lifecycle.Options{
-		Config: cfg, Builder: c.builder, Queue: c.queue, Facts: c.queue, Kube: c.kube,
+		Config: cfg, Builder: c.builder, Queue: c.queue, Facts: c.queue, Kube: c.kube, Logs: logs,
 		Issuer: c.issuer, Bot: c.disc, ReadFile: d.ReadFile,
 		Resume: lifecycle.PoolResume(pool), Listen: dispatch.PoolListener(pool),
 		Scheduler: c.scheduler, KubeAPI: c.gate, LeaseValid: c.elector.ValidFor,

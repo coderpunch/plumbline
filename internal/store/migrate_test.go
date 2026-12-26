@@ -583,8 +583,10 @@ func TestMigration0003Objects(t *testing.T) {
 		t.Error("the header of 0003 does not cite Spec 3.2.15, or still waits for its text")
 	}
 	body := sqlCommentRE.ReplaceAllString(migs[2].SQL, "")
+	// Spec 3.2.10, Spec 3.2.15: this ALTER COLUMN is no change for a binary.
+	const storage = "ALTER TABLE plumbline.repo_cache ALTER COLUMN data SET STORAGE EXTERNAL;"
 	for _, want := range []string{"CREATE TABLE plumbline.remediate_ecosystem", "CREATE TABLE plumbline.remediate_advisory_seen",
-		"DROP TABLE plumbline.remediate_state;"} {
+		"DROP TABLE plumbline.remediate_state;", storage} {
 		if !strings.Contains(body, want) {
 			t.Errorf("0003 lacks %q", want)
 		}
@@ -594,7 +596,7 @@ func TestMigration0003Objects(t *testing.T) {
 		t.Errorf("0003 has %d DROP statements, want 1", n)
 	}
 	for _, bad := range []string{"RENAME ", "ALTER COLUMN", "DELETE FROM", "UPDATE plumbline"} {
-		if strings.Contains(body, bad) {
+		if strings.Contains(strings.Replace(body, storage, "", 1), bad) {
 			t.Errorf("0003 contains %q (Spec 3.7.4)", bad)
 		}
 	}
@@ -605,6 +607,11 @@ func TestMigration0003Objects(t *testing.T) {
 	var gone *string
 	if err := admin.QueryRow(ctx, `SELECT to_regclass('plumbline.remediate_state')::text`).Scan(&gone); err != nil || gone != nil {
 		t.Fatalf("remediate_state still exists (%v, %v)", gone, err)
+	}
+	var mode string
+	if err := admin.QueryRow(ctx, `SELECT attstorage::text FROM pg_attribute
+		WHERE attrelid = 'plumbline.repo_cache'::regclass AND attname = 'data'`).Scan(&mode); err != nil || mode != "e" {
+		t.Errorf("the storage of repo_cache.data = %q (%v), want e (EXTERNAL, Spec 3.2.10)", mode, err)
 	}
 	if _, err := admin.Exec(ctx, `INSERT INTO plumbline.remediate_ecosystem (ecosystem, last_modified_seen, last_scan_at)
 		VALUES ('npm', now(), now());

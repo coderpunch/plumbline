@@ -221,11 +221,11 @@ func TestCatalogueMatchesSpec(t *testing.T) {
 	for _, r := range rows {
 		names[r.name] = true
 	}
-	// Spec 10.4: 105 metric names; plumbline_events_dropped_total,
+	// Spec 10.4: 107 metric names; plumbline_events_dropped_total,
 	// plumbline_tasks_total, plumbline_task_duration_seconds and the two
 	// retention metrics (D-14) are in two tables (Spec 10.4.4 and Spec 10.4.5).
-	if len(names) != 105 || len(rows) != 110 {
-		t.Fatalf("parsed %d names in %d rows, want 105 in 110", len(names), len(rows))
+	if len(names) != 107 || len(rows) != 112 {
+		t.Fatalf("parsed %d names in %d rows, want 107 in 112", len(names), len(rows))
 	}
 	for role, sections := range roleSections {
 		t.Run(role, func(t *testing.T) {
@@ -568,6 +568,8 @@ func TestControllerLease(t *testing.T) {
 		{"plumbline_retention_deleted_total", nil, 2, 0},
 		// M2 Q-7: the INFO counters have no series before the first read.
 		{"plumbline_depot_kv_evicted_keys_total", nil, 0, 0},
+		{"plumbline_depot_kv_evicted_clients_total", nil, 0, 0},
+		{"plumbline_depot_kv_rejected_connections_total", nil, 0, 0},
 		{"plumbline_depot_kv_restarts_total", nil, 1, 0},
 		{"plumbline_jobs_active", nil, 1, 3},
 		// D-2 and D-3 (Spec 10.4.5): the task results of the controller and
@@ -722,18 +724,24 @@ func TestDepotKVInfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctl.TakeLease(1, LeaderSets{})
-	ctl.SetDepotKVInfo(DepotKVInfo{UsedMemory: 100, MaxMemory: 1000, EvictedKeys: 7, KeyspaceHits: 40, KeyspaceMisses: 9})
+	ctl.SetDepotKVInfo(DepotKVInfo{UsedMemory: 100, MaxMemory: 1000, EvictedKeys: 7,
+		EvictedClients: 4, RejectedConnections: 11, KeyspaceHits: 40, KeyspaceMisses: 9})
 	checkZero(t, gather(t, reg), []zeroCase{
 		{"plumbline_depot_kv_up", nil, 1, 1},
 		{"plumbline_depot_kv_used_memory_bytes", nil, 1, 100},
 		{"plumbline_depot_kv_maxmemory_bytes", nil, 1, 1000},
 		{"plumbline_depot_kv_evicted_keys_total", nil, 1, 7},
+		{"plumbline_depot_kv_evicted_clients_total", nil, 1, 4},
+		{"plumbline_depot_kv_rejected_connections_total", nil, 1, 11},
 		{"plumbline_depot_kv_keyspace_hits_total", nil, 1, 40},
 		{"plumbline_depot_kv_keyspace_misses_total", nil, 1, 9},
 	})
 	mfs := gather(t, reg)
-	if got := mfs["plumbline_depot_kv_keyspace_hits_total"].GetType(); got != dto.MetricType_COUNTER {
-		t.Errorf("keyspace hits type %v, want counter", got)
+	for _, name := range []string{"plumbline_depot_kv_evicted_clients_total", "plumbline_depot_kv_rejected_connections_total",
+		"plumbline_depot_kv_keyspace_hits_total"} {
+		if got := mfs[name].GetType(); got != dto.MetricType_COUNTER {
+			t.Errorf("%s has the type %v, want counter", name, got)
+		}
 	}
 	ctl.SetDepotKVDown()
 	checkZero(t, gather(t, reg), []zeroCase{
@@ -751,6 +759,8 @@ func TestDepotKVInfo(t *testing.T) {
 		{"plumbline_depot_kv_maxmemory_bytes", nil, 0, 0},
 		{"plumbline_depot_kv_acl_users", nil, 0, 0},
 		{"plumbline_depot_kv_evicted_keys_total", nil, 0, 0},
+		{"plumbline_depot_kv_evicted_clients_total", nil, 0, 0},
+		{"plumbline_depot_kv_rejected_connections_total", nil, 0, 0},
 		{"plumbline_depot_kv_keyspace_hits_total", nil, 0, 0},
 		{"plumbline_depot_kv_keyspace_misses_total", nil, 0, 0},
 		{"plumbline_depot_kv_restarts_total", nil, 1, 0},

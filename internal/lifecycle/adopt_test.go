@@ -161,6 +161,47 @@ func TestAdoption(t *testing.T) {
 	}
 }
 
+// TestAdoptionSecret (Spec 5.10.6): what the adoption takes from a job Secret
+// beside its values. The tokens end with the time of the row, because a revoke
+// in the background stops then (Spec 5.5.3). A Secret that has its Pod as owner
+// gets no patch. A Secret with an owner and without a Pod goes with its owner.
+// A Secret with the name of another object is not a job Secret.
+func TestAdoptionSecret(t *testing.T) {
+	h := newHarness(t, nil)
+	row := h.addRow("app", model.JobRunning, 1)
+	end := time.Now().Add(20 * time.Minute)
+	h.q.mu.Lock()
+	h.q.rows[row.JobID].TokenExpiresAt = &end
+	h.q.mu.Unlock()
+	pod := adoptablePod(t, h, row)
+	running(pod)
+	const id = "0f8fad5b-d9cb-469f-a165-70867728950e"
+	other := oldSecret(id, nil)
+	other.Name = "plumbline-job-other"
+	h.create(pod, oldSecret(row.JobID.String(), pod), oldSecret(id, pod), other)
+	h.run()
+	select {
+	case <-h.c.Adopted(h.f.Epoch):
+	case <-time.After(5 * time.Second):
+		t.Fatal("no adoption")
+	}
+	js := h.c.tracked(row.JobID)
+	js.mu.Lock()
+	tokens := slices.Clone(js.tokens)
+	js.mu.Unlock()
+	if len(tokens) != 2 || !tokens[0].ExpiresAt.Equal(end) || !tokens[1].ExpiresAt.Equal(end) {
+		t.Errorf("tokens %+v, want 2 that end at %s", tokens, end)
+	}
+	for _, a := range h.kube.Actions() {
+		if v := a.GetVerb(); v == "patch" || v == "delete" {
+			t.Errorf("the adoption sent %s %s", v, a.GetResource().Resource)
+		}
+	}
+	if r := h.iss.revokedTokens(); len(r) != 0 {
+		t.Errorf("revoked tokens %v", r)
+	}
+}
+
 // TestLauncherInterface: Launch, Cancel and Finalize of Spec 5.1.7.
 func TestLauncherInterface(t *testing.T) {
 	h := newHarness(t, nil)
@@ -280,7 +321,7 @@ func TestSecretTokensPresetKey(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var got []string
-			toks, _ := secretTokens(&corev1.Secret{Data: tc.data}, nil)
+			toks, _ := secretTokens(&corev1.Secret{Data: tc.data})
 			for _, tk := range toks {
 				got = append(got, tk.Value)
 			}

@@ -196,9 +196,6 @@ func (js *jobState) takeKVDomain() string {
 // 6.3). Adoption reads it, because the controller that started the job may
 // be another replica.
 func secretHasKVUser(s *corev1.Secret) bool {
-	if s == nil {
-		return false
-	}
 	for line := range strings.SplitSeq(string(s.Data[jobconfig.KeyEnv]), "\n") {
 		if strings.HasPrefix(line, envRedisURL) {
 			return true
@@ -212,8 +209,8 @@ func secretHasKVUser(s *corev1.Secret) bool {
 // RENOVATE_REDIS_URL. The domain is the trust domain of the repository
 // (Spec 6.3); the monitor of this term created no user for the job, so the
 // end of the job does not make its domain warm (Spec 6.7).
-func (c *Controller) adoptedKV(js *jobState, rowUser string, sec *corev1.Secret) {
-	if c.o.KV == nil || (rowUser == "" && !secretHasKVUser(sec)) {
+func (c *Controller) adoptedKV(js *jobState, rowUser string, sec *jobSecret) {
+	if c.o.KV == nil || (rowUser == "" && (sec == nil || !sec.kvUser)) {
 		return
 	}
 	js.kvUser = true

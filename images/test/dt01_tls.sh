@@ -122,6 +122,9 @@ cat > "$work/probe/renovate" <<'SH'
 rc=0
 # The node flags of the CLI (renovate/tools/docker/bin/renovate: --use-openssl-ca,
 # which reads SSL_CERT_FILE), and the node default store with NODE_EXTRA_CA_CERTS.
+# With another CA, the wrapper itself removes RENOVATE_REDIS_URL. The probe tries the client all the same.
+echo "PROBE url: ${RENOVATE_REDIS_URL:+set}"
+export RENOVATE_REDIS_URL="$(sed -n 's/^RENOVATE_REDIS_URL=//p' /plumbline/job/env)"
 /usr/local/renovate/node --use-openssl-ca /probe/kv.mjs use-openssl-ca || rc=1
 /usr/local/renovate/node /probe/kv.mjs node-default-ca || rc=1
 mkdir -p "$(dirname "$LOG_FILE")"
@@ -221,6 +224,7 @@ grep -q '^REQ PUT /job/v1/log ' <<< "$reqs" || fail "no PUT /job/v1/log over TLS
 grep -q '^TLSERR' <<< "$reqs" && fail "the job API saw a TLS error: $(grep '^TLSERR' <<< "$reqs" | head -n1)"
 grep -q 'failed with HTTP' <<< "$out" && fail "the wrapper reports a failed job API call"
 grep -q 'depot-kv not reachable' <<< "$out" && fail "the wrapper found depot-kv not reachable"
+grep -q 'PROBE url: set' <<< "$out" || fail "the CLI did not get RENOVATE_REDIS_URL"
 
 # 2. Another CA in ca.crt: the handshake must fail for both clients.
 start "ca.crt is another CA: curl and the depot-kv client fail the certificate check"
@@ -233,6 +237,8 @@ grep -q '^TLSERR' <<< "$reqs" || fail "the job API saw no failed handshake"
 grep -q 'curl: (60) SSL certificate problem' <<< "$out" || { fail "the wrapper curl did not fail the certificate check"; show; }
 grep -q 'repository cache GET failed with HTTP 000' <<< "$out" || { fail "the wrapper did not report the failed GET"; show; }
 grep -q 'upload /job/v1/stats failed with HTTP 000' <<< "$out" || fail "the stats upload did not fail"
+grep -q 'depot-kv not reachable' <<< "$out" || fail "the wrapper accepted the certificate of depot-kv"
+grep -q 'PROBE url: set' <<< "$out" && fail "the CLI got RENOVATE_REDIS_URL"
 for mode in use-openssl-ca node-default-ca; do
   grep -q "PROBE kv $mode: tls ok" <<< "$out" && fail "the depot-kv client ($mode) connected"
   grep -qE "PROBE kv $mode: no connection in 10 s: .*($CERT_ERRORS)" <<< "$out" \

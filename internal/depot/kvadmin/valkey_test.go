@@ -21,7 +21,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -48,7 +50,8 @@ func adminClient(t *testing.T, s *kvtest.Server) *kvadmin.Client {
 }
 
 // jobClient connects as a job user the way the Renovate client does: RESP 2,
-// AUTH <user> <password>, then CLIENT SETINFO (Spec 6.3).
+// AUTH <user> <password>, then CLIENT SETINFO, whose refusal both clients
+// ignore (Spec 6.3).
 func jobClient(s *kvtest.Server, user, password string) (valkey.Client, error) {
 	host, _, _ := net.SplitHostPort(s.Address)
 	return valkey.NewClient(valkey.ClientOption{
@@ -95,8 +98,8 @@ func newPassword(t *testing.T) string {
 
 // IT-12 (C-6, M2 Q-9): the controller client works with exactly the admin
 // ACL line of Spec 6.2 and the valkey-go options of kvadmin: INFO, ACL
-// SETUSER, ACL USERS, ACL DELUSER (a missing user is no error), SCAN and
-// UNLINK. It reads the expiry of the server certificate.
+// SETUSER, ACL USERS, ACL DELUSER (a missing user is no error), and EVAL with
+// SCAN and UNLINK. It reads the expiry of the server certificate.
 func TestIT12AdminConnection(t *testing.T) {
 	s := kvtest.Start(t)
 	c := adminClient(t, s)
@@ -117,11 +120,13 @@ func TestIT12AdminConnection(t *testing.T) {
 	if err != nil || !slices.Contains(users, kvadmin.UserName(id)) || !slices.Contains(users, kvtest.AdminUser) {
 		t.Fatalf("ACL USERS = %v, %v", users, err)
 	}
-	if _, _, err := c.Scan(ctx, 0, "plb:t1:*", 1000); err != nil {
-		t.Errorf("SCAN: %v", err)
+	seedKeys(t, s, c, "t1", 1)
+	if next, names, err := c.NamesPage(ctx, 0, "plb:t1:*", 1000); err != nil || next != 0 || len(names) != 1 ||
+		names[0].Start != "plb:t1:datasource-npm:cache-provider-k00000" {
+		t.Errorf("EVAL with SCAN: %d, %+v, %v", next, names, err)
 	}
-	if _, err := c.Unlink(ctx, []string{"plb:t1:none"}); err != nil {
-		t.Errorf("UNLINK: %v", err)
+	if next, n, err := c.PurgePage(ctx, 0, "plb:t1:*", 1000); err != nil || next != 0 || n != 1 {
+		t.Errorf("EVAL with SCAN and UNLINK: %d, %d, %v", next, n, err)
 	}
 	if err := c.DelUser(ctx, kvadmin.UserName(id)); err != nil {
 		t.Fatal(err)
@@ -251,11 +256,10 @@ func countKeys(t *testing.T, admin *kvadmin.Client, domain string) int64 {
 	return got.Total
 }
 
-// IT-13 depot-kv part (Spec 6.5, Spec 7.4, Spec 10.10.16): the task
-// depot-kv-purge deletes all keys of plb:<domainId>: with SCAN and UNLINK in
-// batches of 1000, and only those; plb:<domainId>.cs<hex>: and
-// plb:<domainId>x: stay. The key count of Spec 6.10 step 9 reads the same
-// keys by namespace.
+// IT-13 depot-kv part (Spec 6.5, Spec 7.4): the task depot-kv-purge deletes
+// all keys of plb:<domainId>: page by page, and only those;
+// plb:<domainId>.cs<hex>: and plb:<domainId>x: stay. The key count of Spec
+// 6.10 step 9 reads the same keys by namespace.
 func TestIT13KVPurge(t *testing.T) {
 	s := kvtest.Start(t)
 	admin := adminClient(t, s)
@@ -265,6 +269,15 @@ func TestIT13KVPurge(t *testing.T) {
 	kc, err := kvadmin.CountNamespaces(context.Background(), admin, "a")
 	if err != nil || kc.Total != 2500 || kc.Namespaces["datasource-npm:cache-provider"] != 2500 {
 		t.Fatalf("key count %+v, %v", kc, err)
+	}
+	// A page ends after 1000 names, and after 1000 steps without a name, so
+	// that depot-kv answers its other clients.
+	if next, names, err := admin.NamesPage(context.Background(), 0, "plb:a:*", 1000); err != nil || next == 0 || len(names) < 1000 || len(names) > 1100 {
+		t.Errorf("a page of 1000 names: %d names, cursor %d, %v", len(names), next, err)
+	}
+	seedKeys(t, s, admin, "b", 20_000)
+	if next, names, err := admin.NamesPage(context.Background(), 0, "plb:c:*", 1000); err != nil || next == 0 || len(names) != 0 {
+		t.Errorf("a page of 1000 steps: %d names, cursor %d, %v", len(names), next, err)
 	}
 	var logs bytes.Buffer
 	h := kvadmin.PurgeHandler(kvadmin.PurgeOptions{Admin: admin, Known: map[string]struct{}{"a": {}},
@@ -276,10 +289,88 @@ func TestIT13KVPurge(t *testing.T) {
 	if !strings.Contains(logs.String(), `"deleted":2500`) {
 		t.Errorf("log %s", logs.String())
 	}
-	for d, want := range map[string]int64{"a": 0, "a.cs0123456789ab": 5, "ab": 5} {
+	for d, want := range map[string]int64{"a": 0, "a.cs0123456789ab": 5, "ab": 5, "b": 20_000} {
 		if got := countKeys(t, admin, d); got != want {
 			t.Errorf("keys of %s after the purge: %d, want %d", d, got, want)
 		}
+	}
+}
+
+// allocated returns the bytes that the process allocates while f runs.
+func allocated(f func()) uint64 {
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	f()
+	runtime.ReadMemStats(&m1)
+	return m1.TotalAlloc - m0.TotalAlloc
+}
+
+// Spec 6.5, Spec 6.10 step 9 and Spec 6.2 with a real Valkey: a job stores 31
+// keys with names of 1 MiB and 4 MiB. No name goes to the controller: the key
+// count and the purge allocate less than 5 MiB, beside the list of the hashes.
+// The purge deletes all keys, and depot-kv never holds copies of all names. A
+// string above proto-max-bulk-len does not get into depot-kv.
+func TestIT13KVPurgeLongNames(t *testing.T) {
+	s := kvtest.Start(t)
+	admin := adminClient(t, s)
+	ctx := context.Background()
+	id, pw := uuid.New(), newPassword(t)
+	setUser(t, admin, id, "a", jobconfig.KVReadWrite, pw)
+	c := mustJobClient(t, s, kvadmin.UserName(id), pw)
+	for i := range 31 {
+		size := 1 << 20
+		if i == 0 {
+			size = 4 << 20
+		}
+		if err := c.Do(ctx, c.B().Set().Key(fmt.Sprintf("plb:a:preset-%d%s", i, strings.Repeat("k", size))).Value("v").ExSeconds(600).Build()).Error(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const hashes = 2_000_000 * 8
+	if n := allocated(func() {
+		if kc, err := kvadmin.CountNamespaces(ctx, admin, "a"); err != nil || kc.Total != 31 || kc.Namespaces["preset"] != 31 {
+			t.Errorf("key count %+v, %v, want 31 keys of preset", kc, err)
+		}
+	}); n > hashes+5<<20 {
+		t.Errorf("the key count allocated %d bytes", n)
+	}
+	// A page also ends at 1 MiB of names.
+	if next, names, err := admin.NamesPage(ctx, 0, "plb:a:*", 1000); err != nil || next == 0 || len(names) > 15 {
+		t.Errorf("a page of 1 MiB of names: %d names, cursor %d, %v", len(names), next, err)
+	}
+	var logs bytes.Buffer
+	h := kvadmin.PurgeHandler(kvadmin.PurgeOptions{Admin: admin, Known: map[string]struct{}{"a": {}}, Log: slog.New(slog.NewJSONHandler(&logs, nil))})
+	if n := allocated(func() {
+		if err := h.Handle(ctx, tasks.Run{Task: &queue.Task{Action: model.TaskDepotKVPurge, Payload: json.RawMessage(`{"domain":"a"}`)}}); err != nil {
+			t.Errorf("purge of long names: %v", err)
+		}
+	}); n > 5<<20 {
+		t.Errorf("the purge allocated %d bytes", n)
+	}
+	if !strings.Contains(logs.String(), `"deleted":31`) || countKeys(t, admin, "a") != 0 {
+		t.Errorf("log %s, want 31 deleted keys and none left", logs.String())
+	}
+	raw := mustJobClient(t, s, kvtest.AdminUser, s.AdminPassword)
+	info, err := raw.Do(ctx, raw.B().Info().Section("memory").Build()).ToString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, peak, _ := strings.Cut(info, "used_memory_peak:")
+	peak, _, _ = strings.Cut(peak, "\r\n")
+	if n, err := strconv.Atoi(peak); err != nil || n > 64<<20 {
+		t.Errorf("depot-kv used %q bytes at its peak (%v), want at most 64 MiB", peak, err)
+	}
+	// The largest value has 16 MiB. For one byte more, Valkey closes the
+	// connection when it reads the length, before the value.
+	set := func(size int) error {
+		return c.Do(ctx, c.B().Set().Key("plb:a:x").Value(strings.Repeat("v", size)).ExSeconds(60).Build()).Error()
+	}
+	if err := set(16 << 20); err != nil {
+		t.Errorf("SET of a value of 16 MiB: %v", err)
+	}
+	err = set(16<<20 + 1)
+	if _, answer := valkey.IsValkeyErr(err); err == nil || answer && !strings.Contains(err.Error(), "bulk length") {
+		t.Errorf("SET of a value above 16 MiB: %v, want a closed connection", err)
 	}
 }
 

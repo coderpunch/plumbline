@@ -1,6 +1,7 @@
 package controllerrole
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -26,8 +27,13 @@ import (
 // Design choice: Spec 5.3.2 gives no retry interval; 60 s.
 const ImageRecheckEvery = time.Minute
 
-// maxRegistryBody bounds a manifest, an index or an image configuration.
-const maxRegistryBody = 4 << 20
+// Bounds of the memory of one check (Spec 5.3.2 step 1).
+const (
+	maxRegistryBody = 4 << 20 // a manifest, an index or an image configuration
+	maxIndexEntries = 1000    // the entries of an index that the check examines
+	maxLabelBytes   = 256     // a label of step 2
+	maxTokenBody    = 64 << 10
+)
 
 // Media types of the registry API (OCI image spec, Docker manifest v2).
 const (
@@ -237,17 +243,19 @@ type descriptor struct {
 	} `json:"platform"`
 }
 
+// manifest is an index or a manifest. The decode into the array skips the
+// entries after the last element: a list of 4 MiB of {} needs 25 times that.
 type manifest struct {
-	MediaType string       `json:"mediaType"`
-	Manifests []descriptor `json:"manifests"`
-	Config    descriptor   `json:"config"`
+	MediaType string                       `json:"mediaType"`
+	Manifests *[maxIndexEntries]descriptor `json:"manifests"`
+	Config    descriptor                   `json:"config"`
 }
 
 // labels reads the index, the linux/amd64 manifest and the configuration of
 // the image (Spec 5.3.2 step 1) and returns the labels (step 2).
 func (r *RegistryImages) labels(ctx context.Context, repo imageRepo, digest string) (map[string]string, error) {
-	a := &registryAuth{}
-	body, mt, err := r.get(ctx, a, repo, "manifests/"+digest, digest)
+	a := &registryReads{}
+	body, mt, err := r.get(ctx, a, repo, "manifests", digest)
 	if err != nil {
 		return nil, err
 	}
@@ -258,18 +266,20 @@ func (r *RegistryImages) labels(ctx context.Context, repo imageRepo, digest stri
 	if mt == "" {
 		mt = m.MediaType
 	}
-	if mt == mediaOCIIndex || mt == mediaDockerList || len(m.Manifests) > 0 {
+	if mt == mediaOCIIndex || mt == mediaDockerList || m.Manifests != nil {
 		var amd64 string
-		for _, d := range m.Manifests {
-			if d.Platform != nil && d.Platform.OS == "linux" && d.Platform.Architecture == "amd64" {
-				amd64 = d.Digest
-				break
+		if m.Manifests != nil {
+			for _, d := range m.Manifests {
+				if d.Platform != nil && d.Platform.OS == "linux" && d.Platform.Architecture == "amd64" {
+					amd64 = d.Digest
+					break
+				}
 			}
 		}
 		if amd64 == "" {
-			return nil, refuse("image index %s has no linux/amd64 manifest", digest)
+			return nil, refuse("image index %s has no linux/amd64 manifest in its first %d entries", digest, maxIndexEntries)
 		}
-		body, _, err = r.get(ctx, a, repo, "manifests/"+amd64, amd64)
+		body, _, err = r.get(ctx, a, repo, "manifests", amd64)
 		if err != nil {
 			return nil, err
 		}
@@ -281,29 +291,51 @@ func (r *RegistryImages) labels(ctx context.Context, repo imageRepo, digest stri
 	if m.Config.Digest == "" {
 		return nil, refuse("image manifest of %s has no configuration", digest)
 	}
-	body, _, err = r.get(ctx, a, repo, "blobs/"+m.Config.Digest, m.Config.Digest)
+	body, _, err = r.get(ctx, a, repo, "blobs", m.Config.Digest)
 	if err != nil {
 		return nil, err
 	}
 	var c struct {
 		Config struct {
-			Labels map[string]string `json:"Labels"`
+			// Only the labels of step 2: a map of all labels can need 5 times
+			// the bytes of the object, as long as the process runs.
+			Labels struct {
+				Protocol string `json:"plumbline.h3x.cat/job-protocol"`
+				Version  string `json:"plumbline.h3x.cat/renovate-version"`
+			} `json:"Labels"`
 		} `json:"config"`
 	}
 	if err := json.Unmarshal(body, &c); err != nil {
 		return nil, refuse("image configuration %s: %v", m.Config.Digest, err)
 	}
-	return c.Config.Labels, nil
+	labels := map[string]string{
+		dispatch.LabelJobProtocol: c.Config.Labels.Protocol, dispatch.LabelRenovateVersion: c.Config.Labels.Version,
+	}
+	for k, v := range labels {
+		if len(v) > maxLabelBytes {
+			return nil, refuse("image configuration %s: the label %s is longer than %d bytes", m.Config.Digest, k, maxLabelBytes)
+		}
+	}
+	return labels, nil
 }
 
-// registryAuth holds the bearer token of the token service of the registry.
-type registryAuth struct{ token string }
+// registryReads is the state of the reads of one image: the bearer token of
+// the token service of the registry, and the one buffer for all objects.
+type registryReads struct {
+	token string
+	body  bytes.Buffer
+}
 
-// get reads one object of the registry API and checks its SHA-256 against
-// digest. It answers a 401 with an anonymous token of the realm of the
-// WWW-Authenticate header (the token flow of the distribution spec) one
-// time. It returns the body and the media type.
-func (r *RegistryImages) get(ctx context.Context, a *registryAuth, repo imageRepo, path, digest string) ([]byte, string, error) {
+// get reads one object of the registry API (kind is "manifests" or "blobs")
+// and checks its SHA-256 against digest. It answers a 401 with an anonymous
+// token of the realm of the WWW-Authenticate header (the token flow of the
+// distribution spec) one time. It returns the body, which is valid until the
+// next read, and the media type.
+func (r *RegistryImages) get(ctx context.Context, a *registryReads, repo imageRepo, kind, digest string) ([]byte, string, error) {
+	if len(digest) != len("sha256:")+2*sha256.Size {
+		return nil, "", refuse("registry: an object of the image %s/%s has no sha256 digest", repo.host, repo.name)
+	}
+	path := kind + "/" + digest
 	u := r.scheme + "://" + repo.host + "/v2/" + repo.name + "/" + path
 	for try := 0; try < 2; try++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -318,8 +350,11 @@ func (r *RegistryImages) get(ctx context.Context, a *registryAuth, repo imageRep
 		if err != nil {
 			return nil, "", err
 		}
-		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxRegistryBody+1))
+		a.body.Reset()
+		a.body.Grow(maxRegistryBody + 1 + bytes.MinRead)
+		_, rerr := a.body.ReadFrom(io.LimitReader(resp.Body, maxRegistryBody+1))
 		_ = resp.Body.Close()
+		body := a.body.Bytes()
 		if resp.StatusCode == http.StatusUnauthorized && try == 0 {
 			if err := r.authenticate(ctx, a, repo, resp.Header.Get("WWW-Authenticate")); err != nil {
 				return nil, "", err
@@ -355,7 +390,7 @@ func (r *RegistryImages) get(ctx context.Context, a *registryAuth, repo imageRep
 // `Bearer realm="...",service="...",scope="..."`. A challenge of another
 // scheme (for example Basic), and a token service that answers 401 or 403,
 // mean that the image needs credentials (D-6).
-func (r *RegistryImages) authenticate(ctx context.Context, a *registryAuth, repo imageRepo, challenge string) error {
+func (r *RegistryImages) authenticate(ctx context.Context, a *registryReads, repo imageRepo, challenge string) error {
 	scheme, params, ok := strings.Cut(challenge, " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") {
 		return needsCredentials(repo, "the registry asks for authentication without a bearer challenge")
@@ -398,7 +433,7 @@ func (r *RegistryImages) authenticate(ctx context.Context, a *registryAuth, repo
 		Token       string `json:"token"`
 		AccessToken string `json:"access_token"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxRegistryBody)).Decode(&t); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTokenBody)).Decode(&t); err != nil {
 		return fmt.Errorf("registry: the token answer: %w", err)
 	}
 	a.token = t.Token

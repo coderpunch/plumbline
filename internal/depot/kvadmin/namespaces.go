@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/bits"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -62,7 +64,7 @@ func SplitNamespace(key, domainID string, namespaces []string) string {
 		return OtherNamespace
 	}
 	for _, n := range namespaces {
-		if strings.HasPrefix(rest, n+"-") {
+		if after, ok := strings.CutPrefix(rest, n); ok && strings.HasPrefix(after, "-") {
 			return n
 		}
 	}
@@ -76,10 +78,17 @@ type KeyCount struct {
 	Namespaces map[string]int64 `json:"namespaces"`
 }
 
-// CountNamespaces counts the keys of the domain by namespace with SCAN
-// MATCH plb:<domainId>:* only (Spec 6.10 step 9). It reads no value. SCAN
-// may return a key more than once (for example while the table rehashes),
-// so the key names are collected in a set and counted after the iteration.
+// maxSeen bounds the hashes that CountNamespaces keeps at a time (Spec 6.10
+// step 9): 16 MB. The command runs in the container of the controller, and
+// the code of a job can store more than 10 million small keys.
+const maxSeen = 2_000_000
+
+// errManyKeys is the end of a pass with more names than the list can hold.
+var errManyKeys = errors.New("kvadmin: too many keys for one pass")
+
+// CountNamespaces counts the keys of the domain by namespace (Spec 6.10 step
+// 9). It reads no value. With many keys it reads the names in more passes,
+// and each pass counts another part of them.
 func CountNamespaces(ctx context.Context, admin Admin, domainID string) (KeyCount, error) {
 	if !jobconfig.ValidDomainID(domainID) {
 		return KeyCount{}, ErrInvalidDomain
@@ -88,24 +97,59 @@ func CountNamespaces(ctx context.Context, admin Admin, domainID string) (KeyCoun
 	if err != nil {
 		return KeyCount{}, err
 	}
-	seen := map[string]struct{}{}
-	var cursor uint64
-	for {
-		next, keys, err := admin.Scan(ctx, cursor, KeyPrefix(domainID)+"*", PurgeBatch)
-		if err != nil {
+	seen := make([]uint64, 0, maxSeen)
+	for passes := uint64(1); ; passes *= 2 {
+		out := KeyCount{Domain: domainID, Namespaces: map[string]int64{}}
+		err := error(nil)
+		for pass := uint64(0); pass < passes && err == nil; pass++ {
+			err = out.add(ctx, admin, namespaces, seen, pass, passes)
+		}
+		if err == nil {
+			return out, nil
+		}
+		if !errors.Is(err, errManyKeys) {
 			return KeyCount{}, err
 		}
-		for _, k := range keys {
-			seen[k] = struct{}{}
+	}
+}
+
+// add counts the names whose hash has the remainder pass by passes. SCAN may
+// return a key more than once (for example while the table rehashes). So add
+// first keeps the hash of each name in seen, with the number of the namespace
+// in the low bits, and then counts the different ones.
+func (k *KeyCount) add(ctx context.Context, admin Admin, namespaces []string, seen []uint64, pass, passes uint64) error {
+	numbers := map[string]uint64{OtherNamespace: uint64(len(namespaces))}
+	for i, n := range namespaces {
+		numbers[n] = uint64(i)
+	}
+	low := bits.Len(uint(len(namespaces)))
+	for cursor := uint64(0); ; {
+		next, names, err := admin.NamesPage(ctx, cursor, KeyPrefix(k.Domain)+"*", PurgeBatch)
+		if err != nil {
+			return err
+		}
+		for _, n := range names {
+			if n.Hash%passes != pass {
+				continue
+			}
+			if len(seen) == cap(seen) {
+				return errManyKeys
+			}
+			seen = append(seen, n.Hash<<low|numbers[SplitNamespace(n.Start, k.Domain, namespaces)])
 		}
 		if next == 0 {
 			break
 		}
 		cursor = next
 	}
-	out := KeyCount{Domain: domainID, Total: int64(len(seen)), Namespaces: map[string]int64{}}
-	for k := range seen {
-		out.Namespaces[SplitNamespace(k, domainID, namespaces)]++
+	slices.Sort(seen)
+	for _, h := range slices.Compact(seen) {
+		name := OtherNamespace
+		if i := int(h & (1<<low - 1)); i < len(namespaces) {
+			name = namespaces[i]
+		}
+		k.Total++
+		k.Namespaces[name]++
 	}
-	return out, nil
+	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"slices"
 	"strings"
@@ -119,7 +120,7 @@ func TestLiveCapture(t *testing.T) {
 func TestCaptureResume(t *testing.T) {
 	last := time.Now().Add(-time.Minute).Truncate(time.Second)
 	h := newHarness(t, func(o *Options) {
-		o.Resume = func(context.Context, uuid.UUID, int) (int, time.Time, error) { return 7, last, nil }
+		o.Resume = func(context.Context, uuid.UUID, int) (int, time.Time, int64, error) { return 7, last, 0, nil }
 	})
 	a := h.addRow("app", model.JobRunning, 1)
 	pod := adoptablePod(t, h, a)
@@ -159,11 +160,11 @@ func TestCaptureResume(t *testing.T) {
 func TestCaptureResumeRetried(t *testing.T) {
 	var calls atomic.Int32
 	h := newHarness(t, func(o *Options) {
-		o.Resume = func(context.Context, uuid.UUID, int) (int, time.Time, error) {
+		o.Resume = func(context.Context, uuid.UUID, int) (int, time.Time, int64, error) {
 			if calls.Add(1) == 1 {
-				return 0, time.Time{}, errBoom
+				return 0, time.Time{}, 0, errBoom
 			}
-			return 0, time.Time{}, nil
+			return 0, time.Time{}, 0, nil
 		}
 	})
 	h.run()
@@ -189,11 +190,15 @@ func TestCaptureResumeRetried(t *testing.T) {
 func TestLongLineCut(t *testing.T) {
 	r := bytes.NewReader([]byte(strings.Repeat("x", 3<<20) + "\nshort\n"))
 	br := bufio.NewReaderSize(r, 64<<10)
-	l, truncated, err := readLine(br, 1<<20)
+	room := func() error { return nil }
+	l, truncated, err := readLine(br, 1<<20, room)
 	if err != nil || len(l) != 1<<20 || !truncated {
 		t.Fatalf("first line %d bytes, truncated %v, %v", len(l), truncated, err)
 	}
-	if l, truncated, _ := readLine(br, 1<<20); string(l) != "short" || truncated {
+	if cap(l) != 1<<20 {
+		t.Errorf("the line has a buffer of %d bytes, want the bytes of its room", cap(l))
+	}
+	if l, truncated, _ := readLine(br, 1<<20, room); string(l) != "short" || truncated {
 		t.Fatalf("second line %q, truncated %v", l, truncated)
 	}
 }
@@ -447,16 +452,12 @@ func TestRevokeAfterContextEnd(t *testing.T) {
 
 // captureHarness is a harness with a short LogFlush whose capture reads the
 // stored chunks of the fake queue at a resume (logstore.Resume).
-// A chunkCap above 0 replaces pendingChunkBytes.
-func captureHarness(t *testing.T, chunkCap int, faults ...startingFault) (*harness, *queue.Claimed, *io.PipeWriter) {
+func captureHarness(t *testing.T, faults ...startingFault) (*harness, *queue.Claimed, *io.PipeWriter) {
 	t.Helper()
 	h := newHarness(t, func(o *Options) {
 		o.Timings.LogFlush = 50 * time.Millisecond
 		o.Resume = o.Queue.(*fakeQueue).resume
 	})
-	if chunkCap > 0 {
-		h.c.chunkCap = chunkCap
-	}
 	h.q.chunkFaults = faults
 	h.run()
 	cl := h.claim("app", 1)
@@ -504,7 +505,7 @@ func TestCaptureStoreOutage(t *testing.T) {
 	for range 8 {
 		faults = append(faults, startingFault{err: errBoom})
 	}
-	h, _, w := captureHarness(t, 0, faults...)
+	h, _, w := captureHarness(t, faults...)
 	want := writeLines(t, w, 0, 30)
 	h.eventually("all lines stored", func() bool { return decodeChunks(t, h.q.snapshot().chunks) == want })
 	seqs := storedSeqs(h.q.snapshot().chunks)
@@ -521,7 +522,7 @@ func TestCaptureStoreOutage(t *testing.T) {
 // next flush holds these rows and new ones; it must not fail on the unique
 // key forever. All lines are stored exactly once.
 func TestCaptureStoreLostCommit(t *testing.T) {
-	h, _, w := captureHarness(t, 0, startingFault{err: errBoom, commit: true})
+	h, _, w := captureHarness(t, startingFault{err: errBoom, commit: true})
 	want := writeLines(t, w, 0, 20)
 	h.eventually("all lines stored", func() bool { return decodeChunks(t, h.q.snapshot().chunks) == want })
 	seqs := storedSeqs(h.q.snapshot().chunks)
@@ -530,24 +531,99 @@ func TestCaptureStoreLostCommit(t *testing.T) {
 	}
 }
 
-// TestCapturePendingCap (Spec 5.11.1): during a long outage the rows that
-// wait are bounded; past the cap the oldest rows go, with a count in
-// plumbline_log_capture_errors_total{kind="store"}. The newest lines are
-// stored after the outage.
+// TestCapturePendingCap (Spec 5.11.1 "Memory"): during a long outage of the
+// database a capture holds at most 4 MiB of the log of its job. It reads no
+// more, the rest of the log waits on the node, and no line is dropped: after
+// the outage all lines are stored.
 func TestCapturePendingCap(t *testing.T) {
-	var faults []startingFault
-	for range 10 {
-		faults = append(faults, startingFault{err: errBoom})
+	for _, tc := range []struct {
+		name        string
+		lines, size int
+	}{
+		{"lines of 60 KiB", 200, 60 << 10},
+		// Two such lines wait in the writer: one alone is below flushBytes.
+		{"lines of almost 1 MiB", 12, flushBytes - 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &blockLogs{block: logBlock(1, tc.size, true)}
+			logs.size = tc.lines * len(logs.block)
+			q := &outageQueue{jobs: 1, outage: storeError, lines: map[uuid.UUID]int{}}
+			h := newHarness(t, func(o *Options) {
+				o.Logs = logs
+				q.Queue = o.Queue
+				o.Queue = q
+			})
+			stop := startCaptures(t, h, 1)
+			waitStill(t, "the read during the outage", func() int64 { return int64(q.stored())<<32 + logs.read.Load() })
+			waits := logs.read.Load() - int64(q.stored()*len(logs.block))
+			if waits < flushBytes || waits > 4<<20 {
+				t.Errorf("the capture holds %d bytes of the log, want 1 MiB to 4 MiB", waits)
+			}
+			if h.c.logRoom.TryAcquire(captureBytes - flushBytes) {
+				t.Error("the text that waits does not count in the room of all captures")
+			}
+			q.end()
+			h.eventually("all lines stored after the outage", func() bool { return q.stored() == tc.lines })
+			if v := h.counter("plumbline_log_capture_errors_total", map[string]string{"kind": "store"}); v < 1 {
+				t.Errorf("plumbline_log_capture_errors_total{kind=store} = %v, want each failed store", v)
+			}
+			stop()
+			h.eventually("the room is free after the capture", func() bool { return h.c.logRoom.TryAcquire(captureBytes) })
+		})
 	}
-	h, _, w := captureHarness(t, 1, faults...) // keep only the newest row
-	_ = writeLines(t, w, 0, 30)
-	h.eventually("stored after the outage", func() bool { return len(h.q.snapshot().chunks) > 0 })
-	text := decodeChunks(t, h.q.snapshot().chunks)
-	if strings.Contains(text, "line 0\n") {
-		t.Fatalf("stored %q: the oldest line was kept past the cap", text)
+}
+
+// TestCaptureLimit (Spec 5.11.1): the code of a job prints far more than
+// limits.uploads.logMaxBytes. The controller stores the lines up to the limit
+// and one marker line. It reads on, and one warning has the count of the
+// lines that are not stored. A new leader stores nothing more, also no second
+// marker. The next attempt has its own limit.
+func TestCaptureLimit(t *testing.T) {
+	const lines, limit = 3000, 1 << 20
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	text := strings.Repeat("x", 999) // 1000 bytes with the line end
+	var logged bytes.Buffer
+	h := newHarness(t, func(o *Options) {
+		o.Logs = logSourceFunc(func(context.Context) (io.ReadCloser, error) {
+			var b bytes.Buffer
+			for i := range lines {
+				b.WriteString(stamp(t0.Add(time.Duration(i)*time.Millisecond), text))
+			}
+			return io.NopCloser(&b), nil
+		})
+		o.Config.Limits.Uploads.LogMaxBytes = "1Mi"
+		o.Resume = o.Queue.(*fakeQueue).resume
+		o.Log = slog.New(slog.NewTextHandler(&logged, nil))
+	})
+	id := uuid.New()
+	// capture runs the capture of a container that ended, to the end of its log.
+	capture := func(attempt int) {
+		js := newJobState(ClaimedJob{ID: id.String(), Attempt: attempt, Repository: "coderpunch/app"}, id)
+		cp := &capture{done: make(chan struct{})}
+		cp.ended.Store(true)
+		h.c.runCapture(t.Context(), &term{ctx: t.Context(), f: h.f}, js, cp)
 	}
-	if v := h.counter("plumbline_log_capture_errors_total", map[string]string{"kind": "store"}); v <= 10 {
-		t.Fatalf("plumbline_log_capture_errors_total{kind=store} = %v, want the 10 failures and the drops", v)
+	stored := (limit + 999) / 1000 // the last line is the one that reaches the limit
+	for _, attempt := range []int{1, 2} {
+		for leader := range 2 {
+			capture(attempt)
+			var chunks []storedChunk
+			for _, c := range h.q.snapshot().chunks {
+				if c.c.Attempt == attempt {
+					chunks = append(chunks, c)
+				}
+			}
+			got := strings.Split(strings.TrimSuffix(decodeChunks(t, chunks), "\n"), "\n")
+			if len(got) != stored+1 {
+				t.Fatalf("attempt %d, leader %d: %d lines stored, want %d and the marker", attempt, leader, len(got), stored)
+			}
+			if got[stored-1] != text || !strings.Contains(got[stored], "limits.uploads.logMaxBytes") {
+				t.Errorf("the last two lines are %.40q and %q, want a line of the job and the marker", got[stored-1], got[stored])
+			}
+			if n := strings.Count(logged.String(), fmt.Sprintf("lines=%d", lines-stored)); n != 2*(attempt-1)+leader+1 {
+				t.Errorf("attempt %d, leader %d: %d warnings with the count of the lines that are not stored:\n%s", attempt, leader, n, logged.String())
+			}
+		}
 	}
 }
 
@@ -559,7 +635,7 @@ func TestCapturePendingCap(t *testing.T) {
 // first chunk with the next seq of the job.
 func TestCaptureRetryObservesStartup(t *testing.T) {
 	h := newHarness(t, func(o *Options) {
-		o.Resume = func(context.Context, uuid.UUID, int) (int, time.Time, error) { return 5, time.Time{}, nil }
+		o.Resume = func(context.Context, uuid.UUID, int) (int, time.Time, int64, error) { return 5, time.Time{}, 0, nil }
 	})
 	h.run()
 	cl := h.claim("app", 1)

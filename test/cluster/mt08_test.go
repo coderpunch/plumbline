@@ -238,7 +238,7 @@ func promValueAt(t *testing.T, base, query string, at time.Time) (float64, bool)
 // measured domain (MT-08, Spec 6.10 steps 9 and 11). Run it after cycle A and
 // after cycle B. It runs `plumbline depot kv-keys --domain <domainId>` in the
 // controller Pod (kubectl exec): the command uses the admin connection of the
-// controller, sends only SCAN and prints one JSON object.
+// controller, reads only key names and prints one JSON object.
 func TestMT08KVKeyCounts(t *testing.T) {
 	k := newKube(t)
 	domain := getenvDefault(envMT08Domain, "coderpunch")

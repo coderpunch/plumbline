@@ -11,7 +11,8 @@ import (
 
 // InfoSections are the INFO sections that the controller reads (Spec
 // 10.4.5): run_id is in server, used_memory and maxmemory in memory,
-// evicted_keys, keyspace_hits and keyspace_misses in stats.
+// evicted_keys, evicted_clients, rejected_connections, keyspace_hits and
+// keyspace_misses in stats.
 var InfoSections = []string{"server", "memory", "stats"}
 
 // Info holds the values of one INFO read (Spec 6.7 step 1, Spec 10.4.5).
@@ -42,11 +43,13 @@ func ParseInfo(text string) (Info, error) {
 		return Info{}, errors.New("kvadmin: INFO has no run_id")
 	}
 	for name, dst := range map[string]*uint64{
-		"used_memory":     &i.UsedMemory,
-		"maxmemory":       &i.MaxMemory,
-		"evicted_keys":    &i.EvictedKeys,
-		"keyspace_hits":   &i.KeyspaceHits,
-		"keyspace_misses": &i.KeyspaceMisses,
+		"used_memory":          &i.UsedMemory,
+		"maxmemory":            &i.MaxMemory,
+		"evicted_keys":         &i.EvictedKeys,
+		"evicted_clients":      &i.EvictedClients,
+		"rejected_connections": &i.RejectedConnections,
+		"keyspace_hits":        &i.KeyspaceHits,
+		"keyspace_misses":      &i.KeyspaceMisses,
 	} {
 		v, ok := fields[name]
 		if !ok {

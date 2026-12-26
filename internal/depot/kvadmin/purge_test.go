@@ -27,9 +27,9 @@ func seed(f *Fake, prefix string, n int) {
 	f.AddKeys(keys...)
 }
 
-// Spec 6.5 "Invalidation", Spec 10.10.16: the purge deletes only the keys of
-// the prefix plb:<domainId>: with SCAN MATCH and UNLINK in batches of at
-// most 1000; plb:<domainId>.cs<hex>: and plb:<domainId>x: stay.
+// Spec 6.5 "Invalidation": the purge deletes only the keys of the prefix
+// plb:<domainId>: in pages of 1000; plb:<domainId>.cs<hex>: and
+// plb:<domainId>x: stay.
 func TestPurgePrefixOnly(t *testing.T) {
 	f := NewFake()
 	seed(f, "plb:a:", 2500)
@@ -48,16 +48,16 @@ func TestPurgePrefixOnly(t *testing.T) {
 	if len(left) != 8 || slices.ContainsFunc(left, func(k string) bool { return strings.HasPrefix(k, "plb:a:") }) {
 		t.Errorf("keys left: %v", left)
 	}
-	sizes := f.UnlinkSizes()
+	sizes := f.PurgeSizes()
 	if slices.ContainsFunc(sizes, func(s int) bool { return s > PurgeBatch || s == 0 }) || len(sizes) != 3 {
-		t.Errorf("UNLINK sizes %v, want 3 batches of at most %d", sizes, PurgeBatch)
+		t.Errorf("page sizes %v, want 3 pages of at most %d", sizes, PurgeBatch)
 	}
 	if checks != len(sizes) {
-		t.Errorf("%d checks for %d batches: the check runs before each UNLINK", checks, len(sizes))
+		t.Errorf("%d checks for %d pages: the check runs before each page", checks, len(sizes))
 	}
 	for _, c := range f.Calls() {
-		if strings.HasPrefix(c, "SCAN") && c != "SCAN plb:a:* 1000" {
-			t.Errorf("call %q, want SCAN with MATCH plb:a:* COUNT 1000", c)
+		if c != "PURGE plb:a:* 1000" {
+			t.Errorf("call %q, want only the purge of plb:a:* with 1000 keys", c)
 		}
 	}
 	if _, err := Purge(context.Background(), f, "a*", 0, nil); !errors.Is(err, ErrInvalidDomain) {
@@ -65,7 +65,7 @@ func TestPurgePrefixOnly(t *testing.T) {
 	}
 }
 
-// The check between two batches stops the purge (a lost fence or a cancel).
+// The check between two pages stops the purge (a lost fence or a cancel).
 func TestPurgeStopsBetweenBatches(t *testing.T) {
 	f := NewFake()
 	seed(f, "plb:a:", 2500)
@@ -108,7 +108,7 @@ func isPermanent(err error) bool {
 
 // Spec 4.10.2, Spec 7.4 (M2 Q-10, Q-11): the handler of depot-kv-purge
 // decodes {"domain": ...} strictly, refuses a bad or unknown domain and a
-// controller without depot-kv at once, checks the fence before each UNLINK,
+// controller without depot-kv at once, checks the fence before each page,
 // and logs the count, never a key name. Spec 10.6 rule 2: both result lines
 // carry the task_id of the run.
 func TestPurgeHandler(t *testing.T) {
@@ -148,7 +148,7 @@ func TestPurgeHandler(t *testing.T) {
 		}
 	}
 
-	// A lost fence ends the term (leader.ErrNotLeader) between two batches.
+	// A lost fence ends the term (leader.ErrNotLeader) between two pages.
 	seed(f, "plb:coderpunch:", 10)
 	logs.Reset()
 	h = PurgeHandler(PurgeOptions{Admin: f, Known: known, Log: slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -162,10 +162,10 @@ func TestPurgeHandler(t *testing.T) {
 	if len(f.KeyNames()) != 10 {
 		t.Error("keys were deleted without the fence")
 	}
-	// A SCAN error retries (not permanent).
+	// An error of depot-kv retries (not permanent).
 	f.SetDown(true)
 	h = PurgeHandler(PurgeOptions{Admin: f, Known: known})
 	if err := h.Handle(context.Background(), purgeRun(t, `{"domain":"coderpunch"}`)); err == nil || isPermanent(err) {
-		t.Errorf("SCAN error: %v", err)
+		t.Errorf("error of depot-kv: %v", err)
 	}
 }

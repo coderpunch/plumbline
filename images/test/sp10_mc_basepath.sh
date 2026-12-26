@@ -223,9 +223,11 @@ show() { echo "$out" | grep -iE 'error|fail|warn|confidence' | head -n 20 | sed 
 # "<kind> <message>" of the first failed request to the closed Merge
 # Confidence endpoint: a line of apiErrorHandler of the CLI
 # (lib/util/merge-confidence/index.ts), or a line whose err has a network
-# code and the port 9443 or the host mchost:9443. The kind is err.code
-# (ECONNREFUSED, ETIMEDOUT, ECONNRESET, ...), else http-<statusCode>, else
-# other. It prints nothing without such a line.
+# code and the port 9443 or the host mchost:9443. The kind is
+# http-<statusCode> for an HTTP answer (err.response.statusCode: such an
+# error has a code too, ERR_NON_2XX_3XX_RESPONSE), else err.code
+# (ECONNREFUSED, ETIMEDOUT, ECONNRESET, ...), else other. It prints nothing
+# without such a line.
 closed_kind() {
   python3 -c '
 import json, sys
@@ -248,10 +250,12 @@ for line in sys.stdin:
     closed = str(err.get("port")) == "9443" or "mchost:9443" in json.dumps(err)
     if msg not in MSGS and not (code in NET and closed):
         continue
-    if isinstance(code, str) and code:
+    response = err.get("response")
+    status = response.get("statusCode") if isinstance(response, dict) else err.get("statusCode")
+    if isinstance(status, int) and status > 0:
+        kind = "http-%d" % status
+    elif isinstance(code, str) and code:
         kind = code
-    elif isinstance(err.get("statusCode"), (int, float)):
-        kind = "http-%d" % err["statusCode"]
     else:
         kind = "other"
     print(kind, msg)

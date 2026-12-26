@@ -284,24 +284,27 @@ func (q *fakeQueue) StoreChunk(ctx context.Context, f queue.Fence, c queue.Chunk
 }
 
 // resume is the ChunkResume of the stored chunks (logstore.Resume): the seq
-// after the highest stored seq of the job (all attempts, Spec 5.11.1) and
-// the last time of the newest row of the attempt.
-func (q *fakeQueue) resume(_ context.Context, id uuid.UUID, attempt int) (int, time.Time, error) {
+// after the highest stored seq of the job (all attempts, Spec 5.11.1), the
+// last time of the newest row and the stored bytes of the attempt.
+func (q *fakeQueue) resume(_ context.Context, id uuid.UUID, attempt int) (int, time.Time, int64, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	next, last, top := 0, time.Time{}, -1
+	next, last, top, stored := 0, time.Time{}, -1, int64(0)
 	for _, s := range q.chunks {
 		if s.c.JobID != id {
 			continue
 		}
 		for _, r := range s.c.Rows {
 			next = max(next, r.Seq+1)
+			if s.c.Attempt == attempt {
+				stored += int64(r.RawBytes)
+			}
 			if s.c.Attempt == attempt && r.Seq > top {
 				top, last = r.Seq, r.LastTime
 			}
 		}
 	}
-	return next, last, nil
+	return next, last, stored, nil
 }
 
 func (q *fakeQueue) MarkFinishing(ctx context.Context, f queue.Fence, id uuid.UUID, exit *int, reason string, grace time.Duration) error {

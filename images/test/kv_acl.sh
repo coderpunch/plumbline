@@ -7,9 +7,10 @@
 # image, and runs PackageCacheRedis of the CLI
 # (dist/util/cache/package/impl/redis.js) in the job image:
 #
-#   1. read and write user: the connect (AUTH, CLIENT SETINFO, PING) and GET,
-#      SET with EX and DEL of its prefix work; Valkey denies no command of it
-#      (ACL LOG has no entry with the reason command for it).
+#   1. read and write user: the connect (AUTH, PING) and GET, SET with EX and
+#      DEL of its prefix work; Valkey denies no command of it except CLIENT
+#      SETINFO, whose error the client ignores (ACL LOG has no other entry
+#      with the reason command for it).
 #   2. read and write user, other prefix: GET and SET get NOPERM (ST-11).
 #   3. read-only user: GET works; SET and DEL get NOPERM, and the cache set of
 #      the CLI only logs (it does not throw).
@@ -17,7 +18,7 @@
 # Usage: images/test/kv_acl.sh IMAGE
 #   IMAGE            the job image (or the CLI image of the pin)
 #   KV_JOB_COMMANDS  optional, for test V1: a command list in place of the
-#                    list of Section 6.3 ("get set del ping client|setinfo");
+#                    list of Section 6.3 ("get set del ping");
 #                    the read-only user gets it without set and del.
 #   VALKEY_IMAGE     optional: replaces the pin of images/test/dt01_tls.sh.
 set -euo pipefail
@@ -90,6 +91,18 @@ tls-auth-clients no
 save ""
 maxmemory 64mb
 maxmemory-policy allkeys-lru
+maxmemory-eviction-tenacity 40
+maxmemory-clients 128mb
+maxclients 500
+proto-max-bulk-len 16mb
+acllog-max-len 128
+rename-command HELLO ""
+activedefrag yes
+active-defrag-ignore-bytes 50mb
+active-defrag-threshold-lower 5
+active-defrag-threshold-upper 25
+active-defrag-cycle-min 5
+active-defrag-cycle-max 75
 aclfile /tls/users.acl
 EOF
 # The two user lines of Section 6.2, and a user of this test that reads ACL LOG.
@@ -98,6 +111,8 @@ EOF
   echo "user plumbline-admin on #$(sha "$admin_pw") $admin_acl"
   echo "user observer on #$(sha "$log_pw") resetchannels -@all +acl|log"
 } > "$tls/users.acl"
+# The configuration is the one of Section 6.2, with a smaller maxmemory and
+# with the ACL log on, because this test reads it.
 chmod 0755 "$work" "$tls"; chmod 0644 "$tls"/*
 docker network create --internal "$net" > /dev/null
 docker run -d --name "$id" --network "$net" --network-alias depot-kv -v "$tls:/tls:ro" \
@@ -208,18 +223,21 @@ want ro-rm '^err:NOPERM'
 want ro-set '^ok:$'
 want ro-read-after '^ok:v$'
 
-start "no command of the connect or of the read and write user is denied"
+start "no command of the connect or of the read and write user is denied, except CLIENT SETINFO"
 acllog="$(kv observer "$log_pw" ACL LOG 256)"
 # One entry: count reason context object username ...: print reason, object, username.
 entries="$(awk 'p { v[f]=$0; p=0; if (f=="username") print v["reason"], v["object"], v["username"]; next }
   /^(reason|object|username)$/ { f=$0; p=1 }' <<< "$acllog")"
+setinfo=0
 while read -r reason object user; do
   [ -n "$reason" ] || continue
+  [ "$reason $object" != "command client|setinfo" ] || { setinfo=1; continue; }
   case "$reason $user" in
     "command $rw_user" | "command $other_user") fail "command $object of the read and write user denied" ;;
     "command $ro_user") [ "$object" = set ] || [ "$object" = del ] || fail "command $object of the read-only user denied" ;;
   esac
 done <<< "$entries"
+[ "$setinfo" = 1 ] || fail "ACL LOG has no denied CLIENT SETINFO: $entries"
 grep -q "^command set $ro_user\$" <<< "$entries" || fail "ACL LOG has no denied SET of the read-only user: $entries"
 
 echo "kv_acl.sh ($image, $valkey_image): $tests tests, $failures failures"

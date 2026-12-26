@@ -145,9 +145,11 @@ func NewController(reg prometheus.Registerer) (*Controller, error) {
 		TaskDuration:            b.histogramVec("plumbline_task_duration_seconds"),
 		WrapperInputRefused:     b.counterVec("plumbline_job_wrapper_input_refused_total"),
 		kv: &kvCounters{
-			evicted: b.constDesc("plumbline_depot_kv_evicted_keys_total", kindCounter),
-			hits:    b.constDesc("plumbline_depot_kv_keyspace_hits_total", kindCounter),
-			misses:  b.constDesc("plumbline_depot_kv_keyspace_misses_total", kindCounter),
+			evicted:  b.constDesc("plumbline_depot_kv_evicted_keys_total", kindCounter),
+			clients:  b.constDesc("plumbline_depot_kv_evicted_clients_total", kindCounter),
+			rejected: b.constDesc("plumbline_depot_kv_rejected_connections_total", kindCounter),
+			hits:     b.constDesc("plumbline_depot_kv_keyspace_hits_total", kindCounter),
+			misses:   b.constDesc("plumbline_depot_kv_keyspace_misses_total", kindCounter),
 		},
 	}
 	b.add(m.kv)

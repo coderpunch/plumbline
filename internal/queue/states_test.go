@@ -704,3 +704,48 @@ func TestFinalizeRetries(t *testing.T) {
 		t.Fatalf("Finalize behind a stale fence = %v after %d attempts, want ErrNotLeader after 1", err, ff.calls)
 	}
 }
+
+// TestStoreChunkTransactions (Spec 3.3.6): a flush goes in transactions of at
+// most 1 MiB of compressed chunks, and of at least one chunk. After an error
+// the chunks before the refused part are stored, in their order.
+func TestStoreChunkTransactions(t *testing.T) {
+	s := setup(t)
+	repo := s.repo("a")
+	s.enqueue(t, repo, model.ReasonMainCommit, 1, queue.ChangeInserted)
+	c := s.mustClaim(t, repo)
+	s.start(t, c)
+	t0 := time.Now().UTC().Truncate(time.Second)
+	rows := func(from int, sizes ...int) (out []queue.ChunkRow) {
+		for i, n := range sizes {
+			at := t0.Add(time.Duration(from+i) * time.Second)
+			out = append(out, queue.ChunkRow{Seq: from + i, Data: make([]byte, n), RawBytes: n, LineCount: 1, FirstTime: at, LastTime: at})
+		}
+		return out
+	}
+	const kib = 1 << 10
+	// Four transactions: 0 and 1; 2; 3 alone above the limit; 4 and 5.
+	if err := s.q.StoreChunk(ctx, s.f, queue.Chunk{JobID: c.JobID, Attempt: 1,
+		Rows: rows(0, 512*kib, 512*kib, 600*kib, 1100*kib, 512*kib, 100*kib)}); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.Int(`SELECT count(DISTINCT xmin::text) FROM plumbline.job_log_chunk WHERE job_id = $1`, c.JobID); n != 4 {
+		t.Errorf("%d transactions, want 4", n)
+	}
+	if n := s.Int(`SELECT max(n) FROM (SELECT sum(length(data)) FILTER (WHERE seq <> 3) AS n FROM plumbline.job_log_chunk
+   WHERE job_id = $1 GROUP BY xmin::text) t`, c.JobID); n > 1<<20 {
+		t.Errorf("one transaction stored %d bytes, want at most 1 MiB", n)
+	}
+	a, err := s.q.GetActive(ctx, c.JobID)
+	if err != nil || a == nil || a.LastAlive == nil || !a.LastAlive.Equal(t0.Add(5*time.Second)) {
+		t.Fatalf("active row %+v %v; want last_alive of the newest chunk", a, err)
+	}
+
+	again := rows(6, 800*kib, 800*kib)
+	again[1].Seq = 5 // stored before: the unique key refuses the second transaction
+	if err := s.q.StoreChunk(ctx, s.f, queue.Chunk{JobID: c.JobID, Attempt: 1, Rows: again}); err == nil {
+		t.Fatal("a chunk with a stored seq was accepted")
+	}
+	if n := s.Int(`SELECT count(*) FROM plumbline.job_log_chunk WHERE job_id = $1`, c.JobID); n != 7 {
+		t.Errorf("%d chunks after the error, want the 6 of the first flush and the first of the second", n)
+	}
+}

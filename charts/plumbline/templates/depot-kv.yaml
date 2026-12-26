@@ -16,6 +16,7 @@ with an aclfile. */ -}}
 reads its CA from depotKv.tlsSecret (/tls/ca.crt, Spec 6.2), so the
 ConfigMap is not mounted. */}}
 {{- $_ := include "plumbline.caConfigMap" (list $ $comp) }}
+{{- include "plumbline.depotKvChecks" . }}
 {{- $conf := printf `port 0
 tls-port 6379
 tls-cert-file /tls/tls.crt
@@ -25,6 +26,18 @@ tls-auth-clients no
 save ""
 maxmemory %s
 maxmemory-policy allkeys-lru
+maxmemory-eviction-tenacity 40
+maxmemory-clients 128mb
+maxclients 500
+proto-max-bulk-len 16mb
+acllog-max-len 0
+rename-command HELLO ""
+activedefrag yes
+active-defrag-ignore-bytes 50mb
+active-defrag-threshold-lower 5
+active-defrag-threshold-upper 25
+active-defrag-cycle-min 5
+active-defrag-cycle-max 75
 aclfile /acl/users.acl` $vals.maxmemory }}
 apiVersion: v1
 kind: ConfigMap
@@ -85,6 +98,10 @@ spec:
         fsGroup: 999
         seccompProfile:
           type: RuntimeDefault
+        # The kernel counts the socket buffers for the memory limit (Spec 6.2).
+        sysctls:
+          - {name: net.ipv4.tcp_rmem, value: "4096 65536 131072"}
+          - {name: net.ipv4.tcp_wmem, value: "4096 16384 131072"}
       containers:
         - name: valkey
           image: {{ $vals.image.repository }}:{{ $vals.image.tag }}
@@ -97,6 +114,11 @@ spec:
           {{- else }}
           command: [valkey-server, /etc/valkey/valkey.conf]
           {{- end }}
+          env:
+            # The allocator of Valkey gives freed memory back to the kernel at
+            # once. By default it keeps it for up to 10 s, and a job that
+            # replaces many keys could pass the memory limit (Spec 6.2).
+            - {name: JE_MALLOC_CONF, value: "dirty_decay_ms:0"}
           ports:
             - {name: valkey, containerPort: 6379, protocol: TCP}
           {{- if $vals.restartOnCertificateChange }}

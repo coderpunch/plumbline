@@ -239,7 +239,7 @@ depotKv:
   enabled: true
   resources:
     requests: {cpu: 100m, memory: 1280Mi}
-    limits: {cpu: "1", memory: 1536Mi}
+    limits: {cpu: "1", memory: 2048Mi}
   nodeSelector: {}
   affinity: {}
   priorityClassName: ""
@@ -249,7 +249,10 @@ depotKv:
     repository: docker.io/valkey/valkey
     # Required with depotKv.enabled: <tag>@sha256:<index digest>.
     tag: ""
-  # Valkey maxmemory (Spec 6.2), initial.
+  # Valkey maxmemory (Spec 6.2), initial. Raise resources.limits.memory with
+  # it: the render fails below 2 times maxmemory or 512 MiB above it, because
+  # the connections and the deleted keys of a hostile job also use memory
+  # (ADR-040).
   maxmemory: 1gb
   # Required with depotKv.enabled: the Secret with the ACL file users.acl.
   aclSecret: ""

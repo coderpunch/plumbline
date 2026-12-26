@@ -243,7 +243,7 @@ func DefaultRemediatePreset() RenovateConfig {
 // DefaultJobCommands is the initial command list of the job ACL user of
 // depot-kv (Spec 6.3). Test V1 gives the final list.
 func DefaultJobCommands() []string {
-	return []string{"get", "set", "del", "ping", "client|setinfo"}
+	return []string{"get", "set", "del", "ping"}
 }
 
 // DefaultDepotHosts is the host list of the release (Spec 6.6).

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"slices"
 	"strings"
 	"sync"
@@ -28,8 +29,8 @@ type Fake struct {
 	acl     map[string][]string // user: the rules of its last ACL SETUSER
 	keys    map[string]bool
 	calls   []string
-	unlinks []int
-	cursors map[uint64]string // SCAN cursor: the last key name of its page
+	purges  []int
+	cursors map[uint64]string // cursor: the last key name of its page
 	next    uint64
 }
 
@@ -114,7 +115,8 @@ func (f *Fake) KeyNames() []string {
 }
 
 // Calls returns the commands in order: "INFO", "ACL SETUSER <user>",
-// "ACL DELUSER <user>", "ACL USERS", "SCAN <match> <count>", "UNLINK <n>".
+// "ACL DELUSER <user>", "ACL USERS", "PURGE <match> <batch>", "NAMES <match>
+// <batch>".
 func (f *Fake) Calls() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -128,11 +130,11 @@ func (f *Fake) ResetCalls() {
 	f.mu.Unlock()
 }
 
-// UnlinkSizes returns the key count of each UNLINK.
-func (f *Fake) UnlinkSizes() []int {
+// PurgeSizes returns the count of deleted keys of each page.
+func (f *Fake) PurgeSizes() []int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return slices.Clone(f.unlinks)
+	return slices.Clone(f.purges)
 }
 
 func (f *Fake) call(c string) error {
@@ -197,15 +199,13 @@ func (f *Fake) Users(context.Context) ([]string, error) {
 	return sortedKeys(f.acl), nil
 }
 
-// Scan supports only a MATCH pattern that ends with one '*' (a prefix), as
-// the purge and the key count send. It looks at count key names in sorted
-// order after the position of the cursor. A key deleted between two calls
-// does not move the position: as in Valkey, a key that exists during the
-// whole scan is returned.
-func (f *Fake) Scan(_ context.Context, cursor uint64, match string, count int64) (uint64, []string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if err := f.call(fmt.Sprintf("SCAN %s %d", match, count)); err != nil {
+// page returns the names of one page: at most batch names that match, in
+// sorted order after the position of the cursor. A key deleted between two
+// pages does not move the position: as in Valkey, a key that exists during
+// the whole scan is returned. It supports only a pattern that ends with one
+// '*' (a prefix), as the purge and the key count send.
+func (f *Fake) page(call string, cursor uint64, match string, batch int) (uint64, []string, error) {
+	if err := f.call(fmt.Sprintf("%s %s %d", call, match, batch)); err != nil {
 		return 0, nil, err
 	}
 	prefix, ok := strings.CutSuffix(match, "*")
@@ -219,39 +219,43 @@ func (f *Fake) Scan(_ context.Context, cursor uint64, match string, count int64)
 		}
 	}
 	var out []string
-	var seen int64
-	last := ""
 	for _, k := range sortedKeys(f.keys) {
-		if cursor != 0 && k <= after {
+		if !strings.HasPrefix(k, prefix) || cursor != 0 && k <= after {
 			continue
 		}
-		if seen == count {
+		if len(out) == batch {
 			f.next++
-			f.cursors[f.next] = last
+			f.cursors[f.next] = out[batch-1]
 			return f.next, out, nil
 		}
-		seen++
-		last = k
-		if strings.HasPrefix(k, prefix) {
-			out = append(out, k)
-		}
+		out = append(out, k)
 	}
 	return 0, out, nil
 }
 
-func (f *Fake) Unlink(_ context.Context, keys []string) (int64, error) {
+func (f *Fake) PurgePage(_ context.Context, cursor uint64, match string, batch int) (uint64, int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.call(fmt.Sprintf("UNLINK %d", len(keys))); err != nil {
-		return 0, err
+	next, keys, err := f.page("PURGE", cursor, match, batch)
+	if err != nil {
+		return 0, 0, err
 	}
-	f.unlinks = append(f.unlinks, len(keys))
-	var n int64
+	f.purges = append(f.purges, len(keys))
 	for _, k := range keys {
-		if f.keys[k] {
-			delete(f.keys, k)
-			n++
-		}
+		delete(f.keys, k)
 	}
-	return n, nil
+	return next, int64(len(keys)), nil
+}
+
+func (f *Fake) NamesPage(_ context.Context, cursor uint64, match string, batch int) (uint64, []Name, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	next, keys, err := f.page("NAMES", cursor, match, batch)
+	names := make([]Name, len(keys))
+	for i, k := range keys {
+		h := fnv.New64a()
+		_, _ = h.Write([]byte(k))
+		names[i] = Name{Start: k[:min(nameBytes, len(k))], Hash: h.Sum64()}
+	}
+	return next, names, err
 }

@@ -7,8 +7,9 @@
 #
 #   1. The admin password goes in on stdin into VALKEYCLI_AUTH: it is not on a
 #      command line, and valkey-cli prints no password warning.
-#   2. Only the keys of the prefix plb:DOMAIN_ID: go (more than one batch of
-#      1000); plb:DOMAIN_ID.cs<hex>: and plb:DOMAIN_IDx: stay.
+#   2. Only the keys of the prefix plb:DOMAIN_ID: go, also the ones whose names
+#      a shell cannot pass on (spaces, quotes, a line end, 1 MiB);
+#      plb:DOMAIN_ID.cs<hex>: and plb:DOMAIN_IDx: stay.
 #   3. The admin user needs no command outside its ACL line (ACL LOG is empty).
 #
 # Usage: images/test/kv_runbook.sh  (VALKEY_IMAGE in the environment replaces
@@ -40,7 +41,7 @@ trap cleanup EXIT
 # The shell part of the bash block of Section 10.10.16: the text between
 # "sh -c '" and the closing quote.
 body="$(sed -n '/^### 10.10.16/,/^### 10.10.17/p' "$spec_ops" \
-  | sed -n "/sh -c '\$/,/UNLINK'\$/p" | sed -e "1d" -e "s/'\$//")"
+  | sed -n "/sh -c '\$/,/'\$/p" | sed -e "1d" -e "s/'\$//")"
 if [ -z "$body" ] || ! grep -q 'VALKEYCLI_AUTH' <<< "$body"; then
   echo "kv_runbook.sh: no runbook command in Section 10.10.16"; exit 1
 fi
@@ -72,10 +73,22 @@ tls-auth-clients no
 save ""
 maxmemory 64mb
 maxmemory-policy allkeys-lru
+maxmemory-eviction-tenacity 40
+maxmemory-clients 128mb
+maxclients 500
+proto-max-bulk-len 16mb
+acllog-max-len 128
+rename-command HELLO ""
+activedefrag yes
+active-defrag-ignore-bytes 50mb
+active-defrag-threshold-lower 5
+active-defrag-threshold-upper 25
+active-defrag-cycle-min 5
+active-defrag-cycle-max 75
 aclfile /tls/users.acl
 EOF
 # The two user lines of Section 6.2, and a user of this test that writes the
-# keys and reads ACL LOG.
+# keys and reads ACL LOG. The ACL log is on for this, unlike in Section 6.2.
 {
   echo "user default off"
   echo "user plumbline-admin on #$admin_hash $admin_acl"
@@ -104,6 +117,10 @@ seed "plb:rb.cs0123456789ab:" 3
 seed "plb:rbx:" 3
 count() { kv plumbline-admin "$admin_pw" --scan --pattern "$1" | wc -l; }
 [ "$(count 'plb:rb:*')" -eq 2500 ] || { echo "kv_runbook.sh: the seed wrote $(count 'plb:rb:*') keys, want 2500"; exit 1; }
+{
+  printf '%s\n' 'SET "plb:rb:a b \" '"'"' \\ \n plb:rbx:x" v'
+  echo "SET plb:rb:$(head -c 1048576 /dev/zero | tr '\0' k) v"
+} | kv seed "$seed_pw" > /dev/null
 
 # ---------------------------------------------------------------- the runbook command
 start "runbook purge of plb:rb: with the password on stdin"
@@ -112,6 +129,7 @@ grep -q "$admin_pw" <<< "$cmd" && fail "the password is in the command text"
 rc=0
 out="$(printf '%s\n' "$admin_pw" | docker exec -i "$id" sh -c "$cmd" 2>&1)" || rc=$?
 [ "$rc" -eq 0 ] || fail "exit code $rc: $out"
+[ "$out" = 2502 ] || fail "the command printed ${out:0:300}, want 2502 deleted keys"
 grep -qi 'password' <<< "$out" && fail "valkey-cli printed a password warning: $out"
 grep -q "$admin_pw" <<< "$out" && fail "the output holds the password"
 

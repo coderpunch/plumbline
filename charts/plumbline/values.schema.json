@@ -2772,7 +2772,7 @@
         },
         "maxmemory": {
           "default": "1gb",
-          "description": "Valkey maxmemory (Spec 6.2), initial",
+          "description": "Valkey maxmemory (Spec 6.2), initial; not 0, and the memory limit of the container goes up with it",
           "pattern": "^[0-9]+([kKmMgG][bB]?|[bB])?$",
           "type": "string"
         },
@@ -2802,7 +2802,7 @@
           "default": {
             "limits": {
               "cpu": "1",
-              "memory": "1536Mi"
+              "memory": "2048Mi"
             },
             "requests": {
               "cpu": "100m",

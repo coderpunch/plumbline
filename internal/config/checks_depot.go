@@ -26,13 +26,14 @@ const FractionalRequestsPerSecond = false
 
 // jobCommandRe is the form of one entry of depot.kv.jobCommands: a Valkey
 // command, or a command and its subcommand joined by | (Spec 6.3: "+get",
-// "+client|setinfo").
+// "+object|encoding").
 var jobCommandRe = regexp.MustCompile(`^[a-z][a-z-]*(\|[a-z][a-z-]*)?$`)
 
 // CHK-22: depot.kv.address is host:port, without a scheme (the controller
 // and the job always use TLS, Spec 6.8). Each depot.kv.jobCommands entry is
-// a command or command|subcommand, not all; the list is not empty and
-// contains get, the read command of the Renovate back end (Spec 6.3).
+// a command or command|subcommand, not all and no form of client; the list
+// is not empty and contains get, the read command of the Renovate back end
+// (Spec 6.3).
 // Design choice: M2 Q-3 and Q-15.
 func chk22(in *checkInput) []Problem {
 	var out []Problem
@@ -47,6 +48,8 @@ func chk22(in *checkInput) []Problem {
 		switch {
 		case c == "all":
 			out = append(out, problem(fmt.Sprintf("depot.kv.jobCommands[%d]", i), "all is refused; Plumbline grants single commands (Spec 6.3)"))
+		case c == "client" || strings.HasPrefix(c, "client|"):
+			out = append(out, problem(fmt.Sprintf("depot.kv.jobCommands[%d]", i), "client is refused; Valkey counts the names of a connection for no memory limit (Spec 6.2)"))
 		case !jobCommandRe.MatchString(c):
 			out = append(out, problem(fmt.Sprintf("depot.kv.jobCommands[%d]", i), "%q must be a lowercase command or command|subcommand (Spec 6.3)", c))
 		}

@@ -13,15 +13,14 @@ import (
 	"github.com/coderpunch/plumbline/internal/tasks"
 )
 
-// PurgeBatch is the batch size of the prefix deletion: SCAN COUNT and the
-// largest UNLINK (Spec 6.5 "in batches of 1000 (initial)").
+// PurgeBatch is the number of key names that ends one page of the prefix
+// deletion and of the key count (Spec 6.5).
 const PurgeBatch = 1000
 
-// Purge deletes every key of the prefix plb:<domainId>: with SCAN MATCH
-// plb:<domainId>:* and UNLINK, at most batch keys in one UNLINK (Spec 6.5
-// "Invalidation", Spec 10.10.16). It reads key names only. check runs before
-// each UNLINK, so a cancel or a lost fence stops the deletion between two
-// batches; nil checks only ctx. It returns the count of deleted keys.
+// Purge deletes every key of the prefix plb:<domainId>: page by page, about
+// batch keys in one page (Spec 6.5 "Invalidation"). check runs before each
+// page, so a cancel or a lost fence stops the deletion between two pages;
+// nil checks only ctx. It returns the count of deleted keys.
 //
 // The prefix ends with ':', and a domain ID has no '*', '?', '[' or '\'
 // (jobconfig.DomainPattern), so the pattern matches only the keys of the
@@ -36,35 +35,16 @@ func Purge(ctx context.Context, admin Admin, domainID string, batch int, check f
 	if check == nil {
 		check = func(ctx context.Context) error { return ctx.Err() }
 	}
-	match := KeyPrefix(domainID) + "*"
-	var (
-		cursor  uint64
-		pending []string
-		deleted int64
-	)
+	var cursor uint64
+	var deleted int64
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := check(ctx); err != nil {
 			return deleted, err
 		}
-		next, keys, err := admin.Scan(ctx, cursor, match, int64(batch))
-		if err != nil {
+		next, n, err := admin.PurgePage(ctx, cursor, KeyPrefix(domainID)+"*", batch)
+		deleted += n
+		if err != nil || next == 0 {
 			return deleted, err
-		}
-		pending = append(pending, keys...)
-		for len(pending) >= batch || (next == 0 && len(pending) > 0) {
-			if err := check(ctx); err != nil {
-				return deleted, err
-			}
-			n := min(batch, len(pending))
-			c, err := admin.Unlink(ctx, pending[:n])
-			deleted += c
-			if err != nil {
-				return deleted, err
-			}
-			pending = pending[n:]
-		}
-		if next == 0 {
-			return deleted, nil
 		}
 		cursor = next
 	}
@@ -77,7 +57,7 @@ type PurgeOptions struct {
 	Admin Admin
 	// Known are the known trust domains (jobconfig.KnownDomainIDs, M2 Q-11).
 	Known map[string]struct{}
-	// Fencer checks the fence of the term before each UNLINK (Spec 4.10.3,
+	// Fencer checks the fence of the term before each page (Spec 4.10.3,
 	// ADR-005); nil checks only the context.
 	Fencer leader.Fencer
 	// Log: nil gives slog.Default().

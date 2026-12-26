@@ -8,6 +8,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"runtime"
 	"runtime/debug"
 	rtmetrics "runtime/metrics"
@@ -239,7 +241,22 @@ func TestMemoryBudgetPasses(t *testing.T) {
 // weights of the budget are upper bounds of the live heap of an operation,
 // and a list takes no goroutine for each element (worker_limit of the
 // gqlgen configuration), because the budget does not count the stacks.
+//
+// The measure runs in a process of its own whose collections stop the world.
+// A concurrent collection also counts as live what the operation makes in the
+// meantime, so on a busy machine its number can be above the budget.
 func TestBudgetCoversTheHeap(t *testing.T) {
+	const stw = "gcstoptheworld=1"
+	if os.Getenv("GODEBUG") != stw {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestBudgetCoversTheHeap$", "-test.v")
+		cmd.Env = append(os.Environ(), "GODEBUG="+stw)
+		out, err := cmd.CombinedOutput()
+		t.Logf("%s", out)
+		if err != nil {
+			t.Error(err)
+		}
+		return
+	}
 	defer debug.SetGCPercent(debug.SetGCPercent(10)) // the live heap is measured at the end of each collection
 	const heap, routines = "/gc/heap/live:bytes", "/sched/goroutines:goroutines"
 	read := func() (uint64, uint64) {

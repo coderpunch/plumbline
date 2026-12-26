@@ -173,3 +173,39 @@ tests:
             exp_annotations:
               summary: depot-kv deletes keys to free memory
               description: 'The L1 hit ratio goes down. Runbook: Section 10.10.10.'
+
+  # PlumblineDepotKvClientsClosed: more than 10 closed clients and refused
+  # connections together in 15 min. A few closed clients and a new leader
+  # that starts with the raw value of Valkey stay silent.
+  - interval: 1m
+    input_series:
+      - series: 'plumbline_depot_kv_evicted_clients_total{pod="plumbline-controller-0"}'
+        values: '0x20 7 7x60'
+      - series: 'plumbline_depot_kv_rejected_connections_total{pod="plumbline-controller-0"}'
+        values: '0x50 6 12x30'
+    alert_rule_test:
+      - alertname: PlumblineDepotKvClientsClosed
+        eval_time: 25m
+        exp_alerts: []
+      - alertname: PlumblineDepotKvClientsClosed
+        eval_time: 55m
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: depot-kv closes connections at its limits
+              description: 'A job takes the memory or the connections of depot-kv. Runbook: Section 10.10.10.'
+      - alertname: PlumblineDepotKvClientsClosed
+        eval_time: 75m
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'plumbline_depot_kv_evicted_clients_total{pod="plumbline-controller-0"}'
+        values: '500x10 stale'
+      - series: 'plumbline_depot_kv_evicted_clients_total{pod="plumbline-controller-1"}'
+        values: '_x12 500x30'
+      - series: 'plumbline_depot_kv_rejected_connections_total{pod="plumbline-controller-1"}'
+        values: '_x12 90x30'
+    alert_rule_test:
+      - alertname: PlumblineDepotKvClientsClosed
+        eval_time: 20m
+        exp_alerts: []

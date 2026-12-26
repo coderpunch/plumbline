@@ -51,8 +51,8 @@ func TestUserRulesGolden(t *testing.T) {
 		access string
 		want   string
 	}{
-		{jobconfig.KVReadWrite, "on resetpass #" + testHash + " resetkeys ~plb:coderpunch:* resetchannels -@all +get +set +del +ping +client|setinfo"},
-		{jobconfig.KVReadOnly, "on resetpass #" + testHash + " resetkeys %R~plb:coderpunch:* resetchannels -@all +get +ping +client|setinfo"},
+		{jobconfig.KVReadWrite, "on resetpass #" + testHash + " resetkeys ~plb:coderpunch:* resetchannels -@all +get +set +del +ping"},
+		{jobconfig.KVReadOnly, "on resetpass #" + testHash + " resetkeys %R~plb:coderpunch:* resetchannels -@all +get +ping"},
 	}
 	for _, tt := range tests {
 		got, err := UserRules("coderpunch", tt.access, cmds, testHash)

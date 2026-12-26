@@ -388,9 +388,9 @@ SELECT substring(data FROM $3::int FOR $4::int)
  WHERE repo_id = $1 AND generation = $2`
 )
 
-// restoreTries bounds the restarts of a restore whose generation an upload,
-// a roll back or a delete removes or replaces between the size read and the
-// data read.
+// restoreTries bounds the tries of a restore whose generation an upload, a
+// roll back or a delete removes or replaces between the size read and the
+// data read (Spec 6.2, initial).
 const restoreTries = 3
 
 // kindRestore marks the restores in Service.running. It is no upload kind: a
