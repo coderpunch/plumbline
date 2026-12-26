@@ -133,6 +133,18 @@ func (f *fakeDiscoverer) setAccount(id, accountID int64) {
 	}
 }
 
+// setSelection gives the installation id the repository selection sel
+// (all or selected, Spec 4.2.3); set always writes selected.
+func (f *fakeDiscoverer) setSelection(id int64, sel string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.insts {
+		if f.insts[i].Ref.ID == id {
+			f.insts[i].RepositorySelection = sel
+		}
+	}
+}
+
 func (f *fakeDiscoverer) drop(id int64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

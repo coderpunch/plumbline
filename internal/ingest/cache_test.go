@@ -80,6 +80,11 @@ func TestCacheBrotliBomb(t *testing.T) {
 		{"long string", []func(func(string)){lit(`{"configFileName":"`), rep("a", 3*n), lit(`"}`)}},
 		{"branches", []func(func(string)){lit(`{"branches":[`), rep(`{"automerge":false},`, n/8), lit(`{}],"scan":{"main":{"packageFiles":{"npm":[`),
 			rep("[],", n/2), lit(`[]]}}}}`)}},
+		// The keys of scan after the cap of ScanKeys, until one has package
+		// files (ScanBase), and branch names that fail the branch check:
+		// each key allocates only its string (16 bytes with -race, which
+		// turns the tiny allocator off).
+		{"scan keys", []func(func(string)){lit(`{"scan":{`), rep(`".x":{"packageFiles":{},"a":[]},`, n/32), lit(`"main":{"packageFiles":{"x":1}}}}`)}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -110,6 +115,7 @@ type cacheView struct {
 	HasScan           bool
 	ScanKeys          []string
 	ScanBase          string
+	ScanValid         string
 	AutomergeOK       bool
 	Automerge         []string
 	HasConfigFileName bool
@@ -119,7 +125,7 @@ type cacheView struct {
 }
 
 func viewOf(c *Cache) cacheView {
-	return cacheView{c.HasScan, c.ScanKeys, c.ScanBase, c.AutomergeOK, c.Automerge, c.HasConfigFileName,
+	return cacheView{c.HasScan, c.ScanKeys, c.ScanBase, c.ScanValid, c.AutomergeOK, c.Automerge, c.HasConfigFileName,
 		c.ConfigFileName, c.pullRequests, c.prFailed}
 }
 
@@ -140,10 +146,12 @@ func refView(payload []byte) (cacheView, error) {
 	if scan, ok := o.Object("scan"); ok {
 		w.HasScan, w.ScanKeys = true, []string{}
 		for _, m := range scan {
-			if len(w.ScanKeys) > MaxBaseBranches {
-				break
+			if len(w.ScanKeys) <= MaxBaseBranches {
+				w.ScanKeys = append(w.ScanKeys, m.Key)
 			}
-			w.ScanKeys = append(w.ScanKeys, m.Key)
+			if w.ScanValid == "" && pullreq.ValidBranch(m.Key) {
+				w.ScanValid = m.Key
+			}
 			bo, _ := m.Value.(Object)
 			if pf, _ := bo.Object("packageFiles"); len(pf) > 0 && w.ScanBase == "" {
 				w.ScanBase = m.Key
@@ -237,6 +245,12 @@ var cacheCorpus = []string{
 	`{"scan":[],"scan":{"a":{}}}`,
 	`{"scan":{"a":{"packageFiles":[1]},"b":{"packageFiles":{},"packageFiles":{"x":1}},"c":7,"a":{"packageFiles":{"y":null}}}}`,
 	`{"scan":{"m\u00e4in":{"packageFiles":{"k":0}}, "\ud83d\ude00":{}, "\ud800x":{}, "\udc00\ud800":{}}}`,
+	// The base branch of the report and the first valid key after the cap
+	// of the keys, and in it.
+	`{"scan":{` + strings.Repeat(`"k":{"packageFiles":{}},`, MaxBaseBranches+5) + `"late":{"packageFiles":{"npm":[]}},"later":{"packageFiles":{"x":1}}}}`,
+	`{"scan":{"first":{"packageFiles":{"npm":[]}},` + strings.Repeat(`"k":{"packageFiles":{"x":1}},`, MaxBaseBranches+5) + `"z":{}}}`,
+	`{"scan":{` + strings.Repeat(`"a..b":{},`, MaxBaseBranches+5) + `"late":{},"later":{}}}`,
+	`{"scan":{"a..b":{},"":{},".x":{},"ok":{}}}`,
 	`{"branches":{}}`,
 	`{"branches":null}`,
 	`{"branches":[1,"x",null,[],{"automerge":true,"branchName":"renovate/a"},{"automerge":"true","branchName":"renovate/b"},

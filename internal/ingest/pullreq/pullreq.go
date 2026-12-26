@@ -68,7 +68,7 @@ func ValidBranch(s string) bool {
 		strings.HasPrefix(s, "/") || strings.HasPrefix(s, "-") || strings.HasSuffix(s, "/") || strings.HasSuffix(s, ".") {
 		return false
 	}
-	for _, c := range strings.Split(s, "/") {
+	for c := range strings.SplitSeq(s, "/") {
 		if strings.HasPrefix(c, ".") || strings.HasSuffix(c, ".lock") {
 			return false
 		}

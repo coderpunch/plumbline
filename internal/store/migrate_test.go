@@ -573,6 +573,12 @@ func TestMigration0003Objects(t *testing.T) {
 	if len(migs) < 3 || migs[2].Name != "m5" || migs[2].MinBinarySchema != 1 || !migs[2].Transaction {
 		t.Fatalf("0003 = %+v", migs[2])
 	}
+	// The header cites Spec 3.2.15, whose text has landed, and no "until
+	// the text lands" note: the SHA-256 of the file freezes its comments at
+	// the release too (Spec 3.7.1, Spec 3.7.2 step 4).
+	if !strings.Contains(migs[2].SQL, "-- Spec 3.2.15 (ADR-039).") || strings.Contains(migs[2].SQL, "text lands") {
+		t.Error("the header of 0003 does not cite Spec 3.2.15, or still waits for its text")
+	}
 	body := sqlCommentRE.ReplaceAllString(migs[2].SQL, "")
 	for _, want := range []string{"CREATE TABLE plumbline.remediate_ecosystem", "CREATE TABLE plumbline.remediate_advisory_seen",
 		"DROP TABLE plumbline.remediate_state;"} {

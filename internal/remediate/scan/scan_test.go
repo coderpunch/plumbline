@@ -7,9 +7,14 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/pkgindex"
+	"github.com/coderpunch/plumbline/internal/queue"
 )
 
 // TestExportURL is Spec 4.11.3 step 2: the export comes from the mirror
@@ -76,5 +81,39 @@ func TestCut(t *testing.T) {
 func TestNewNeedsDependencies(t *testing.T) {
 	if _, err := New(Options{Config: config.Defaults(), Store: pkgindex.New()}); err == nil {
 		t.Error("New without a pool must fail")
+	}
+}
+
+// stubQueue is an Enqueuer that New only stores.
+type stubQueue struct{}
+
+func (stubQueue) Enqueue(context.Context, pgx.Tx, queue.EnqueueRequest) (queue.EnqueueResult, error) {
+	return queue.EnqueueResult{}, nil
+}
+
+// TestLockRuleValues is Spec 4.11.3 step 6: "Each repository is marked and
+// enqueued in its own short transaction with `lock_timeout` 2 s; a lock
+// timeout is retried with backoff, then the ecosystem fails". The release
+// values are checked against the spec, and New must copy them into the
+// handler: TestScanRowLock shortens the handler fields, so it cannot pin
+// the production values.
+func TestLockRuleValues(t *testing.T) {
+	if LockTimeout != 2*time.Second {
+		t.Errorf("LockTimeout = %s, want the 2 s of Spec 4.11.3 step 6", LockTimeout)
+	}
+	if LockAttempts < 2 {
+		t.Errorf("LockAttempts = %d: a lock timeout must be retried, so at least 2 tries", LockAttempts)
+	}
+	if LockBackoff <= 0 {
+		t.Errorf("LockBackoff = %s: the retry needs a backoff", LockBackoff)
+	}
+	h, err := New(Options{Pool: new(pgxpool.Pool), Queue: stubQueue{}, Config: config.Defaults(),
+		Fetch: HTTPFetcher{}, Store: pkgindex.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.lockTimeout != 2*time.Second || h.lockAttempts != LockAttempts || h.lockBackoff != LockBackoff {
+		t.Errorf("handler lock values %s, %d tries, backoff %s; want 2s, %d tries, backoff %s",
+			h.lockTimeout, h.lockAttempts, h.lockBackoff, LockAttempts, LockBackoff)
 	}
 }

@@ -72,3 +72,64 @@ func TestRawAndWriteError(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// slowWriter blocks each Write for a fixed time, as a stdout pipe that the
+// log reader of the container runtime does not drain.
+type slowWriter struct {
+	countWriter
+	delay time.Duration
+}
+
+func (w *slowWriter) Write(p []byte) (int, error) {
+	time.Sleep(w.delay)
+	return w.countWriter.Write(p)
+}
+
+// Spec 10.4.7 (code of plumbline_events_sink_errors_total: "`log`:
+// `write`") and Spec 7.9 Call bound (each call of a sink has a deadline;
+// 2 minutes for the log sink): a call whose deadline ends, before the first
+// line or between two lines, fails with the code write, never with a code
+// outside the value set of the log sink such as timeout (M5 review m5s3
+// logsink-ctx-error). The lines before the end were written; the retry
+// writes them again (U-25).
+func TestContextEndIsWriteError(t *testing.T) {
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	canceled, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+	for _, c := range []struct {
+		name  string
+		ctx   func() (context.Context, context.CancelFunc)
+		out   *slowWriter
+		lines int // lines written before the end
+		cause error
+	}{
+		{"deadline before the first line", func() (context.Context, context.CancelFunc) { return expired, func() {} },
+			&slowWriter{}, 0, context.DeadlineExceeded},
+		{"canceled before the first line", func() (context.Context, context.CancelFunc) { return canceled, func() {} },
+			&slowWriter{}, 0, context.Canceled},
+		{"deadline between two lines", func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 20*time.Millisecond)
+		}, &slowWriter{delay: 100 * time.Millisecond}, 1, context.DeadlineExceeded},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := c.ctx()
+			defer cancel()
+			s := New(Options{Out: c.out})
+			err := s.PublishTyped(ctx, []events.TypedEvent{event("1"), event("2"), event("3")})
+			if got := events.ErrorCode(err); got != events.CodeWrite {
+				t.Errorf("code %q (error %v), want %q", got, err, events.CodeWrite)
+			}
+			var se *events.SinkError
+			if !errors.As(err, &se) {
+				t.Errorf("error %T, want *events.SinkError", err)
+			}
+			if !errors.Is(err, c.cause) {
+				t.Errorf("error %v does not wrap %v", err, c.cause)
+			}
+			if c.out.writes != c.lines {
+				t.Errorf("%d lines written, want %d", c.out.writes, c.lines)
+			}
+		})
+	}
+}

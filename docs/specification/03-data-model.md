@@ -184,7 +184,7 @@ CREATE TABLE IF NOT EXISTS plumbline.schema_migrations (
 );
 ```
 
-The blocks of Section 3.2.4 to Section 3.2.12, after this one, are the migration file `0001_init.sql` in this order. Section 3.2.14 gives the migration file `0002_m3.sql` of M3.
+The blocks of Section 3.2.4 to Section 3.2.12, after this one, are the migration file `0001_init.sql` in this order. Section 3.2.14 gives the migration file `0002_m3.sql` of M3, and Section 3.2.15 gives the migration file `0003_m5.sql` of M5.
 
 ```sql
 SET search_path TO plumbline;
@@ -281,7 +281,7 @@ Column rules:
 | `repo.is_fork`, `repo.archived` | App Sync copies the GitHub flags. `is_fork` is for information only: no queue or scheduler rule reads it. The EE OpenAPI file has no fork field. |
 | `repo.private` | App Sync copies the GitHub field `private`. The RBAC rules of [Section 8.4](08-auth-rbac-ui.md) read it (ADR-034). The default `true` is the safe value for a row that App Sync did not fill yet. |
 | `repo.effective_*`, `config_file_name`, `dashboard_issue`, `package_files` | `plumbline-api` writes them from the last report. The webhook rules use them ([Section 4.5](04-discovery-scheduling.md)). |
-| `repo.vulnerable_at` | The `remediate-scan` task sets it. While the value is there, the scheduler adds the priority boost of ADR-021 ([Section 4.11](04-discovery-scheduling.md)). |
+| `repo.vulnerable_at` | The `remediate-scan` task sets it. While the value is there, the scheduler adds the priority boost of ADR-021, and the scan enqueues the repository again until a `remediate` job covers the mark (step 8 of [Section 4.11](04-discovery-scheduling.md)). |
 | `repo.last_job_id` | No foreign key, because history rows expire. |
 | `org.platform_key` | The GitHub account ID, the GitLab namespace ID or the Bitbucket Data Center project ID, as text ([Section 4.2](04-discovery-scheduling.md), ADR-032). |
 | `org.installation_id` | The GitHub App installation ID. `NULL` on GitLab and Bitbucket Data Center. |
@@ -879,7 +879,7 @@ CREATE INDEX event_outbox_created ON event_outbox (created_at);
 
 - The package index columns follow the GraphQL types `Usage`, `UpdateTarget` and `UpdateState` (`renovate-ce-ee/docs/graphql/packages.graphql:L128-L232`). `registryUrl` is not null and uses the sentinel `__unknown__`. The ingest writes `depName` into `package_name` if Renovate gives no `packageName`. Thus, the `packageNameContains` filter, "packageName, falling back to depName", reads one column.
 - `package_usage.replacement_name` `''` (an empty text) means: the dependency has an update with `updateType` `replacement`, but no valid `newName`. Renovate never reports an empty `newName`, so `''` is no real value. The filter `replacement_name IS NOT NULL` of [Section 7.7](07-api-reporting-events.md) then still matches the dependency, and the read gives `{"newName": null}`. (Design decision, ADR-039.)
-- `remediate_state` stays in this DDL as history: the file `0001_initial.sql` never changes. Migration 0003 replaces it (Section 3.2.15).
+- `remediate_state` stays in this DDL as history: the file `0001_init.sql` never changes. Migration 0003 replaces it (Section 3.2.15).
 - `package_usage_name` serves equal and prefix searches. A substring search over `package_name_lower` scans the rows of the scope. The P2 §8.2 target is 1 million usage rows. If the M5 measurement shows a slow search, a later migration can add a trigram index. (Design decision; not measured.)
 - [Section 8.3](08-auth-rbac-ui.md) defines the hash of `api_key.secret_hash` and of `ui_session.id_hash`. [Section 8.5](08-auth-rbac-ui.md) defines the session lifetime and the role names.
 - `ui_session.mode` is the sign-in mode that made the session: `oidc`, `github` or `gateway` (`ui.signInModes`, [Section 8.5](08-auth-rbac-ui.md)). An API key never makes a session. Thus, the list has no API key value.
@@ -966,7 +966,7 @@ GRANT SELECT, UPDATE ON leader_lease TO plumbline_api;
 GRANT UPDATE (raw_pending) ON job_log_chunk TO plumbline_api;
 ```
 
-- Migration 0003 drops `remediate_state` and grants the two tables of the OSV scan to `plumbline_api` (Section 3.2.15). The grant block above stays as the text of `0001_initial.sql`.
+- Migration 0003 drops `remediate_state` and grants the two tables of the OSV scan to `plumbline_api` (Section 3.2.15). The grant block above stays as the text of `0001_init.sql`.
 - The PostgreSQL documentation does not say if an insert into an identity column checks a right on its sequence. The sequence grants make this question moot.
 - `plumbline_controller` has no `SELECT` on `webhook_inbox.body`, `job_result.artifact_errors`, `job_artifact_part`, `repo_cache.data`, `api_key` or `ui_session`. Thus, the role that holds the GitHub App key cannot read uploaded logs, caches or webhook payloads (ADR-013).
 - `plumbline_controller` and `plumbline_webhook` have `SELECT` only on `webhook_inbox.delivery_id`. A `DELETE` needs `SELECT` on the columns that its condition reads (PostgreSQL DELETE documentation). Thus, the inbox worker of `plumbline-api` runs the 7-day retention of the inbox (Section 3.6.2), not the controller.
@@ -1149,7 +1149,9 @@ The caller computes the delay `$6`. The database clock adds it to `now()`.
 | --- | --- | --- |
 | Webhook (inbox worker) | `now()` + debounce, initial 10 s | ADR-004; P1 §4.3 |
 | Scheduler fire (HOT, COLD, CAPPED, ALL) | `fire_at` + random(0, spread), initial spread 10 min | ADR-004; P2 §4.3 |
-| `api-request`, `web-ui`, `package-api-request`, `remediate` | `now()` | Design decision |
+| Scheduler `always` ([Section 4.4.2](04-discovery-scheduling.md)) | The later of `now()` and `started_at` + `schedulers.alwaysMinInterval`, initial 5 min | U-05 |
+| `api-request`, `web-ui`, `package-api-request` | `now()` | Design decision |
+| `remediate` (task `remediate-scan`) | `now()` + random(0, spread), with the `spread` of the tenant of the repository, else `schedulers.remediate.spread` | [Section 4.7.2](04-discovery-scheduling.md), [Section 4.11.2](04-discovery-scheduling.md) (ADR-039) |
 | App Sync and start-up (`installed`, `repositories-added`, `repositories-added-sync`, `unsuspend`) | `now()` + random(0, spread) | Design decision: a new installation can add many repositories at one time. |
 | Retry (Section 3.3.8) | `now()` + the delay of [Section 5.10](05-execution.md): none for `infra-failure`, initial 60 s for `access-token-error` | ADR-022 |
 | Release for the quota (Section 3.3.14) | The later of the old value and `now()` + 30 s (initial). A release for the API server keeps the old value. | ADR-026 |
@@ -1693,7 +1695,7 @@ COMMIT;
 - A `claimed` row has no values yet in the columns that the step "Secret and Pod created" writes (Section 3.3.6). Thus, the statement resets only the columns of the claim.
 - If a follow-up entry exists, the `UPDATE` changes no row, or it fails with a unique violation of `job_one_pending`. The controller then rolls back and runs case B of Section 3.3.8 with the outcome `infra-failure`. The follow-up entry takes over, and its `attempts` value is 0. This is the only release that writes a history row. (Design decision.)
 
-Sources: ADR-004, ADR-008, ADR-013, ADR-015, ADR-021, ADR-022, ADR-026, ADR-029, ADR-037, OD-1; P2 §3.3, §4.6, §4.8, §4.9; P1 §4.3, §4.5; P3 §4.4; r1 EE-044 to EE-049, EE-055, U-14, U-15, U-17, U-23, U-24; J §3.4; prototype:internal/store/store.go:L1-L360; prototype:internal/pgqueue/pgqueue.go:L1-L331; prototype:internal/store/store_test.go:L61-L404; prototype:docs/components/queue-and-persistence.md; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-notify.html (accessed 2026-11-28).
+Sources: ADR-004, ADR-008, ADR-013, ADR-015, ADR-021, ADR-022, ADR-026, ADR-029, ADR-037, OD-1; ADR-039; P2 §3.3, §4.6, §4.8, §4.9; P1 §4.3, §4.5; P3 §4.4; r1 EE-044 to EE-049, EE-055, U-14, U-15, U-17, U-23, U-24; J §3.4; prototype:internal/store/store.go:L1-L360; prototype:internal/pgqueue/pgqueue.go:L1-L331; prototype:internal/store/store_test.go:L61-L404; prototype:docs/components/queue-and-persistence.md; https://www.postgresql.org/docs/18/sql-insert.html, https://www.postgresql.org/docs/18/sql-notify.html (accessed 2026-11-28).
 
 ## 3.4 Leader lease and fire records SQL
 
@@ -1837,7 +1839,7 @@ ON CONFLICT (name) DO UPDATE
 
 The event publisher of `plumbline-api` uses the row `events` with the same SQL. Its writes to `event_outbox.pending_sinks` and `job_log_chunk.raw_pending` run behind the fence with the lease name `events` (ADR-015). All other work of `plumbline-api` uses `SKIP LOCKED` tasks and needs no lease (ADR-005, U-19).
 
-With `events.sinks: []`, a replica of `plumbline-api` takes the lease `events` once at start, runs the cleanup of the sinks that the configuration no longer has ([Section 7.9](07-api-reporting-events.md)), and releases the lease. Its `plumbline_leader{lease="events"}` value is then 0. Thus no pending item waits for a sink that no role serves. (Design decision, ADR-039.)
+With `events.sinks: []`, a replica of `plumbline-api` takes the lease `events` once at start, runs the cleanup of the sinks that the configuration no longer has ([Section 7.9](07-api-reporting-events.md)), and releases the lease. Its `plumbline_leader{lease="events"}` value is then 0. The cleanup of each take changes only the rows and chunks that existed when the replica started. Thus a replica that still runs the old configuration during a rollout does not remove a new sink from the items of the writers of the new configuration, which start later. An item that a writer of the old configuration writes after the start of each new replica waits for a sink that no role serves. The retention deletes it after 7 days and does not count it as lost ([Section 3.6](03-data-model.md)). (Design decision, ADR-039.)
 
 Sources: ADR-005, ADR-015, ADR-016, ADR-025, ADR-026, ADR-039; P2 §3.4, §4.2, §4.3; P1 §8.1; J §3.4; r1 EE-016, EE-019, EE-032, EE-086, EE-087, U-04, U-18, U-19; Section 13.2 (MT-07), Section 13.6 (RISK-24); https://www.postgresql.org/docs/18/explicit-locking.html, https://www.postgresql.org/docs/18/transaction-iso.html (accessed 2026-11-28).
 
@@ -1986,8 +1988,8 @@ The names follow the EE suffix rule (ADR-016). The defaults are the EE defaults 
 | `webhook_inbox` | Delete rows with `received_at` older than 7 days | 7 days (P2 §3.5) | Inbox worker, `plumbline-api`, each hour (initial). The controller can read only `delivery_id` (Section 3.2.12). |
 | `scheduler_fire` | Delete rows older than 7 days. Keep the newest row of each scheduler. | 7 days | `history-cleanup`, controller |
 | `pool_check` | Keep the newest 10 rows of each pool. Never delete a row in the state `pending` or `running`, or the row of a checksum that a pool uses now. The configuration check runner deletes the rows of old checksums and of removed pools before this cleanup ([Section 5.16](05-execution.md)). | 10 rows (ADR-025) | `history-cleanup`, controller |
-| `event_outbox` | Delete rows older than 7 days. Add the rows with `pending_sinks` not empty to the counter of lost events. | 7 days (ADR-015) | `history-cleanup`, controller |
-| `job_log_chunk.raw_pending` | The publisher skips rows older than 7 days. In a fenced transaction, it sets `raw_pending` to `false` and adds them to the counter of lost events, `plumbline_events_dropped_total{stream="raw",sink="kafka"}` ([Section 10.4](10-operations.md)). A chunk that the publisher never reached, and that the cleanup deletes with `raw_pending`, counts in the counter of the controller with the same labels. Thus each lost chunk counts once. (Design decision, ADR-039.) | 7 days | Event publisher, `plumbline-api` |
+| `event_outbox` | Delete rows older than 7 days. Add each entry of `pending_sinks` that names a sink of the typed stream of the configuration to the counter of lost events of that sink. An entry of a sink that the configuration no longer has is an item that a writer of the old configuration wrote after the start of each replica of `plumbline-api` ([Section 7.9](07-api-reporting-events.md)); it is not counted. (Design decision, ADR-039.) | 7 days (ADR-015) | `history-cleanup`, controller |
+| `job_log_chunk.raw_pending` | The publisher skips rows older than 7 days. In a fenced transaction, it sets `raw_pending` to `false` and adds them to the counter of lost events, `plumbline_events_dropped_total{stream="raw",sink="kafka"}` ([Section 10.4](10-operations.md)). A chunk that the publisher never reached, and that the cleanup deletes with `raw_pending`, counts in the counter of the controller with the same labels while the raw stream of the configuration is on. Thus each lost chunk counts once. (Design decision, ADR-039.) | 7 days | Event publisher, `plumbline-api` |
 | `audit_log` | Delete rows older than 365 days | 365 days (P2 §3.5; owner choice) | `history-cleanup`, controller |
 | `ui_session` | Not valid after `expires_at`. Delete daily. | Session lifetime 12 h (U-35) | Task `session-expire`, `plumbline-api` |
 | `api_key` | A key that is not revoked and not expired stays. The revoke of the extension API keeps the row and sets `revoked_at`. The cleanup deletes a revoked or expired row 90 days after `revoked_at` or `expires_at`, the earlier of the two. | 90 days (initial, fixed in version 1) | Task `session-expire`, `plumbline-api` |
@@ -2051,7 +2053,7 @@ DELETE FROM plumbline.pool_check c
                  FROM plumbline.pool_check) x
         WHERE x.n > 10);
 
--- Outbox: delete, and count the rows that no sink received (lost events).
+-- Outbox: delete, and count the entries of pending_sinks of the configured sinks (lost events, Section 3.6.2).
 WITH gone AS (
     DELETE FROM plumbline.event_outbox
      WHERE id IN (SELECT id FROM plumbline.event_outbox

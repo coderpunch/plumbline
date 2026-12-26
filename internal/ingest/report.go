@@ -88,7 +88,8 @@ SELECT a.pool, o.id, o.tenant_id,
                          JOIN plumbline.job_attempt b ON b.job_id = ids.id
                          JOIN plumbline.job_result br ON br.job_id = b.job_id AND br.attempt = b.attempt
                         WHERE ids.id <> a.job_id AND b.repo_id = a.repo_id
-                          AND b.claimed_at > a.claimed_at AND br.report_present)
+                          AND b.claimed_at > a.claimed_at AND br.report_present),
+       a.claimed_at
   FROM plumbline.job_attempt a
   JOIN plumbline.repo r ON r.id = a.repo_id
   JOIN plumbline.org o ON o.id = r.org_id
@@ -101,6 +102,7 @@ type meta struct {
 	exitCode             *int64
 	cliStatus, cliResult *string
 	writes               bool
+	claimedAt            time.Time // job_attempt.claimed_at: the vulnerable_at clear (Spec 7.6)
 }
 
 // Report implements Reporter.
@@ -115,7 +117,7 @@ func (w *ReportWriter) Report(ctx context.Context, tx pgx.Tx, in Input) error {
 	}
 	var m meta
 	err := tx.QueryRow(ctx, metaSQL, in.JobID, in.Attempt).Scan(&m.pool, &m.orgID, &m.tenant, &m.reason,
-		&m.exitCode, &m.cliStatus, &m.cliResult, &m.writes)
+		&m.exitCode, &m.cliStatus, &m.cliResult, &m.writes, &m.claimedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		log.Warn("ingest: the attempt has no job_attempt row; only step 4 is written")
 		return nil
@@ -148,8 +150,7 @@ func (w *ReportWriter) Report(ctx context.Context, tx pgx.Tx, in Input) error {
 		}
 	}
 	// Step 6.
-	base, err := w.repository(ctx, tx, in, m, brs, items, warn)
-	if err != nil {
+	if err := w.repository(ctx, tx, in, m, brs, items, warn); err != nil {
 		return fmt.Errorf("step 6: %w", err)
 	}
 	// Step 7.
@@ -158,7 +159,7 @@ func (w *ReportWriter) Report(ctx context.Context, tx pgx.Tx, in Input) error {
 	}
 	// Step 8 (Spec 7.7 "Index writes").
 	if w.packages != nil {
-		idx := indexInput(in, m, base, brs, warn)
+		idx := indexInput(in, m, indexBaseBranch(in.Cache, in.Report), brs, warn)
 		if err := w.packages.Index(ctx, tx, idx); err != nil {
 			return fmt.Errorf("step 8: %w", err)
 		}
@@ -180,8 +181,8 @@ type prEvent struct {
 }
 
 // indexInput builds the input of the index writer (step 8) from the facts
-// of the attempt (meta), the base branch of step 6 ("" without one), the
-// checked report branches and the report packageFiles.
+// of the attempt (meta), the base branch of the index (indexBaseBranch, ""
+// without one), the checked report branches and the report packageFiles.
 func indexInput(in Input, m meta, base string, brs []branch, warn warnf) pkgindex.IndexInput {
 	idx := pkgindex.IndexInput{
 		RepoID:     in.RepoID,
@@ -330,13 +331,14 @@ const repoSQL = `
 UPDATE plumbline.repo
    SET default_branch = $2::text, effective_base_branches = $3::text[], effective_branch_prefix = $4::text,
        config_file_name = $5::text, dashboard_issue = $6::integer, package_files = $7::text[],
-       vulnerable_at = CASE WHEN $8::boolean THEN NULL ELSE vulnerable_at END, updated_at = now()
+       vulnerable_at = CASE WHEN $8::boolean AND vulnerable_at <= $9::timestamptz THEN NULL ELSE vulnerable_at END,
+       updated_at = now()
  WHERE id = $1
    AND (default_branch, effective_base_branches, effective_branch_prefix, config_file_name, dashboard_issue,
         package_files, vulnerable_at)
        IS DISTINCT FROM
        ($2::text, $3::text[], $4::text, $5::text, $6::integer, $7::text[],
-        CASE WHEN $8::boolean THEN NULL ELSE vulnerable_at END)`
+        CASE WHEN $8::boolean AND vulnerable_at <= $9::timestamptz THEN NULL ELSE vulnerable_at END)`
 
 // reportSQL writes the repo_report row of Spec 7.6 "Repository report"; an
 // update writes only when a value changes.
@@ -365,14 +367,15 @@ type stored struct {
 // row (Spec 7.6 "Repository report"), with the value checks of Spec 7.6. A
 // value that fails its check keeps the stored value of the repository, or
 // becomes NULL (a nullable repo_report column), with a warning; it never
-// stops the transaction. It returns the base branch of the report ("" without
-// one), the input of step 8.
+// stops the transaction. The base branch of the report of this step is the
+// input of the dashboard only; step 8 reads the base branch of the index
+// (indexBaseBranch, Spec 7.7 "Index writes").
 func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m meta, brs []branch, items *itemCap,
-	warn warnf) (string, error) {
+	warn warnf) error {
 	var s stored
 	if err := tx.QueryRow(ctx, storedSQL, in.RepoID).Scan(&s.defaultBranch, &s.baseBranches, &s.prefix, &s.configFile,
 		&s.dashboardIssue, &s.packageFiles, &s.problems, &s.automerge); err != nil {
-		return "", fmt.Errorf("reading the repository: %w", err)
+		return fmt.Errorf("reading the repository: %w", err)
 	}
 	rep := in.Report
 
@@ -386,7 +389,8 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 		}
 	}
 
-	// repo.effective_base_branches and the base branch of the report.
+	// repo.effective_base_branches and the base branch of the report, the
+	// input of the dashboard (step 8 reads indexBaseBranch).
 	baseBranches, base := s.baseBranches, ""
 	if keys, first, ok := scanBranches(in.Cache); ok {
 		valid := len(keys) <= MaxBaseBranches
@@ -463,14 +467,16 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 		}
 	}
 
-	// repo.vulnerable_at (Spec 4.11): cleared after a remediate job that
-	// passed; never by a dry run (Spec 7.6).
+	// repo.vulnerable_at (Spec 4.11.7): cleared after a remediate job that
+	// passed; never by a dry run (Spec 7.6). repoSQL clears it only when
+	// the mark is not after the claim of the attempt, so a match during
+	// the run keeps it for step 8 of Spec 4.11.3.
 	clearVulnerable := !in.DryRun && m.reason == "remediate" && m.exitCode != nil && *m.exitCode == 0 &&
 		m.cliResult != nil && (*m.cliResult == "done" || *m.cliResult == "automerged")
 
 	if _, err := tx.Exec(ctx, repoSQL, in.RepoID, defaultBranch, baseBranches, prefix, configFile, issue,
-		pkgNames, clearVulnerable); err != nil {
-		return "", fmt.Errorf("writing the repository: %w", err)
+		pkgNames, clearVulnerable, m.claimedAt); err != nil {
+		return fmt.Errorf("writing the repository: %w", err)
 	}
 
 	// repo_report.problems.
@@ -489,7 +495,7 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 		b, fits, err := MarshalLimit(list, MaxStoredJSONBytes)
 		switch {
 		case err != nil:
-			return "", err
+			return err
 		case !fits:
 			// Design choice: the limit of the JSON text is a check of the
 			// stored value only. The notes of the dashboard read the
@@ -520,7 +526,7 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 		}
 		b, fits, err := dashboard.MarshalLimit(d, MaxDashboardBytes)
 		if err != nil {
-			return "", err
+			return err
 		}
 		dashboardJSON = b
 		if !fits {
@@ -546,7 +552,7 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 		b, fits, err := MarshalLimit(v, MaxStoredJSONBytes)
 		switch {
 		case err != nil:
-			return "", err
+			return err
 		case !fits:
 			warn("libYearsWithStatus is above 4 MiB as JSON and fails its check; stored as NULL")
 		case !checkLibYears(v):
@@ -559,7 +565,7 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 	// repo_report.pr_summary: PostRunPullRequestSummary of the rows.
 	sum, err := pullreq.ReadSummary(ctx, tx, in.RepoID)
 	if err != nil {
-		return "", err
+		return err
 	}
 	sumJSON, _ := json.Marshal(sum)
 
@@ -576,9 +582,9 @@ func (w *ReportWriter) repository(ctx context.Context, tx pgx.Tx, in Input, m me
 
 	if _, err := tx.Exec(ctx, reportSQL, in.RepoID, in.JobID, m.cliStatus, m.cliResult, problemsJSON,
 		dashboardJSON, libyearsJSON, sumJSON, automerge); err != nil {
-		return "", fmt.Errorf("writing repo_report: %w", err)
+		return fmt.Errorf("writing repo_report: %w", err)
 	}
-	return base, nil
+	return nil
 }
 
 func dashboardBranches(brs []branch) []dashboard.Branch {

@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -377,18 +378,36 @@ func (c *controller) retention(ctx context.Context, r tasks.Run) error {
 	for target, n := range res.Deleted {
 		c.m.RetentionDeleted.WithLabelValues(target).Add(float64(n))
 	}
-	for sink, n := range res.LostTyped {
-		c.m.EventsDropped.WithLabelValues(events.StreamTyped, sink).Add(float64(n))
-	}
-	// Spec 3.6, Spec 10.4.5 (M5 Q-40): the deleted chunks with raw_pending
-	// that the publisher never reached.
-	if res.LostRaw > 0 {
-		c.m.EventsDropped.WithLabelValues(events.StreamRaw, events.SinkKafka).Add(float64(res.LostRaw))
+	for k, n := range lostEvents(c.cfg.Events, res) {
+		c.m.EventsDropped.WithLabelValues(k[0], k[1]).Add(float64(n))
 	}
 	if err == nil {
 		c.m.RetentionLastSuccess.WithLabelValues(retentionTask).Set(float64(c.d.Now().Unix()))
 	}
 	return err
+}
+
+// lostEvents returns the lost events of a retention run by stream and sink
+// for plumbline_events_dropped_total (Spec 3.6.2, Spec 10.4.5; M5 Q-40,
+// C-16): the deleted outbox entries of the sinks that take typed events in
+// the configuration, and the deleted chunks with raw_pending that the
+// publisher never reached, while the raw stream is on. An entry of a sink
+// or stream that the configuration no longer has is an item that a writer
+// of the old configuration wrote after the start of each plumbline-api
+// replica, which the bounded cleanup of Spec 7.9 "Configuration changes"
+// does not reach; it is not counted (M5 review m5s3 events-cleanup-rollout).
+func lostEvents(ev config.Events, res retention.Result) map[[2]string]int64 {
+	out := map[[2]string]int64{}
+	typed := events.TypedSinks(ev)
+	for sink, n := range res.LostTyped {
+		if slices.Contains(typed, sink) {
+			out[[2]string{events.StreamTyped, sink}] += n
+		}
+	}
+	if res.LostRaw > 0 && events.RawStreamOn(ev) {
+		out[[2]string{events.StreamRaw, events.SinkKafka}] += res.LostRaw
+	}
+	return out
 }
 
 // onTake sets plumbline_leader and starts the export of the leader metrics

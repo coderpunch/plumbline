@@ -22,9 +22,8 @@ const (
 	envET13Job       = "H3X_ET13_JOB"       // ET-13: a remediate job of the repository (optional): no wait for a new one
 )
 
-// Values of Spec 4.11.3 and Spec 4.6.
+// Values of Spec 4.11.3 and Spec 4.6 (remediateReason: et13_parse_test.go).
 const (
-	remediateReason      = "remediate"
 	remediatePriority    = 85
 	remediateRequestedBy = "system:remediate-scan"
 )

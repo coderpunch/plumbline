@@ -231,8 +231,8 @@ type IndexInput struct {
 	// DryRun is job_attempt.dry_run; a dry-run attempt writes the index
 	// (Spec 7.7; Design choice: M5 C-15).
 	DryRun bool
-	// BaseBranch is the base branch of the report; "" means no base branch:
-	// the writer writes nothing (Design choice: M5 Q-15).
+	// BaseBranch is the base branch of the index (Spec 7.7 "Index
+	// writes"); "" means no base branch: the writer writes nothing.
 	BaseBranch string
 	// Branches are the checked report branches by branchName.
 	Branches map[string]BranchState

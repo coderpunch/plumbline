@@ -4,7 +4,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -311,6 +313,76 @@ func TestPackagesRun(t *testing.T) {
 			t.Errorf("%s: the page shows the raw query", target)
 		}
 	}
+
+	// Spec 8.6 "Packages run" and Spec 7.7 "Index writes": the run form
+	// takes each value that the index can store, so that each filter can
+	// match a stored usage. A browser cuts typed and pasted text at
+	// maxlength without a message, and the cut value matches nothing
+	// (result=none). The caps of the index count bytes and maxlength counts
+	// UTF-16 code units; a string never has more code units than UTF-8
+	// bytes, so a maxlength of at least the cap admits every stored value.
+	// No field has a pattern or a type other than text, which a browser
+	// would also check (a stored registryUrl can be __unknown__).
+	caps := map[string]int{
+		"datasource": pkgindex.MaxDatasourceBytes, "packageName": pkgindex.MaxNameBytes, "registryUrl": pkgindex.MaxNameBytes,
+		"currentValue": pkgindex.MaxValueBytes, "currentDigest": pkgindex.MaxValueBytes, "lockedVersion": pkgindex.MaxValueBytes,
+	}
+	for _, target := range []string{"/ui/packages", "/ui/packages?datasource=npm&packageName=lodash", "/ui/orgs/acme/-/packages"} {
+		w := get(h, target)
+		var run string
+		for _, m := range formRE.FindAllStringSubmatch(w.Body.String(), -1) {
+			if strings.Contains(m[1], `data-testid="packages-run-form"`) {
+				run = m[2]
+			}
+		}
+		if w.Code != http.StatusOK || run == "" {
+			t.Fatalf("%s: %d, no run form", target, w.Code)
+		}
+		seen := map[string]int{}
+		for _, tag := range inputTagRE.FindAllString(run, -1) {
+			a := tagAttrs(tag)
+			limit, ok := caps[a["name"]]
+			if !ok {
+				continue
+			}
+			seen[a["name"]]++
+			if v, has := a["maxlength"]; has {
+				if n, err := strconv.Atoi(v); err != nil || n < limit {
+					t.Errorf("%s: field %s has maxlength %q, below the index cap of %d bytes", target, a["name"], v, limit)
+				}
+			}
+			if _, has := a["pattern"]; has {
+				t.Errorf("%s: field %s has a pattern", target, a["name"])
+			}
+			if typ, has := a["type"]; has && typ != "text" {
+				t.Errorf("%s: field %s has the type %q", target, a["name"], typ)
+			}
+		}
+		for name := range caps {
+			if seen[name] != 1 {
+				t.Errorf("%s: the run form has %d fields %s, want 1", target, seen[name], name)
+			}
+		}
+	}
+}
+
+var (
+	// inputTagRE matches an <input> tag of a page.
+	inputTagRE = regexp.MustCompile(`(?i)<input\b[^>]*>`)
+	// attrRE matches one attribute of a tag that html/template wrote: a
+	// name and an optional value in double quotes (html/template escapes a
+	// double quote in a value).
+	attrRE = regexp.MustCompile(`\s([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:="([^"]*)")?`)
+)
+
+// tagAttrs returns the attributes of a tag by name; a boolean attribute
+// has the value "".
+func tagAttrs(tag string) map[string]string {
+	out := map[string]string{}
+	for _, m := range attrRE.FindAllStringSubmatch(strings.TrimSuffix(tag, ">"), -1) {
+		out[strings.ToLower(m[1])] = m[2]
+	}
+	return out
 }
 
 // PKG-09, Spec 8.3 and Spec 8.7 "Order of the UI checks": a POST of the

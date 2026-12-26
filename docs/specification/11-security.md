@@ -327,7 +327,7 @@ Section 11.14 maps the threats to the tests.
 | TM-08 | E | A user gets more rights than the platform gives. | GitHub RBAC with the EE-172 map; `triage` gives `repo:read` (U-33). Caches keyed by the SHA-256 of the token: scope TTL 5 min, identity TTL 1 h (U-54). Lists show only items with access (U-34). | A removed GitHub permission can stay for up to 5 min. |
 | TM-09 | T | CSRF or the theft of a UI session | `HttpOnly`, `Secure`, `SameSite=Lax` cookies; CSRF tokens; a strict CSP; no CDN; sessions in PostgreSQL with a 12 h lifetime (ADR-012, ADR-014). | — |
 | TM-10 | I | The API shows private repository names, logs or reports. | API switches off by default (ADR-011). Logs need `repo:read`. Only the UI paths are on the internet (Section 11.2.3). | Logs contain repository data (Renovate spec Section 5.14). |
-| TM-11 | D | An expensive GraphQL query | Depth and cost limits (EE-164); page size limits (EE-105). | — |
+| TM-11 | D | An expensive GraphQL query | Depth and cost limits, the fields of introspection included (EE-164); page size limits (EE-105); a time limit checked before each field. | — |
 | TM-12 | R | An admin action leaves no trace. | One `audit_log` row for each admin action, kept 365 days (P2 §3.5). | — |
 
 ### 11.5.3 TB-3: job VM to the job API

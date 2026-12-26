@@ -4,8 +4,11 @@ import (
 	"context"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/coderpunch/plumbline/internal/events"
 )
 
 // SetFinalizeBackoff shortens the finalize back-off for tests.
@@ -34,4 +37,18 @@ func SetListenTimings(recycle, backoff time.Duration) (restore func()) {
 		defer listeners.mu.Unlock()
 		listeners.recycle, listeners.backoff = r, b
 	}
+}
+
+// HistoryEventBatch is the number of job.finished events of one statement
+// of the history inserts.
+const HistoryEventBatch = historyEventBatch
+
+// WriteFinishedEvent writes the job.finished event d of the job jobID of the
+// repository repoID in tx, as the history inserts write their events.
+func (q *PG) WriteFinishedEvent(ctx context.Context, tx pgx.Tx, repoID int64, jobID uuid.UUID, d events.JobFinished) error {
+	var f finishedEvents
+	if err := f.add(repoID, jobID, d); err != nil {
+		return err
+	}
+	return q.writeFinished(ctx, tx, f)
 }

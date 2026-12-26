@@ -246,8 +246,15 @@ type kafkaEntry struct {
 // bootstrap.servers. Each key of the two Kafka maps is in the table of
 // Spec 7.9 (KafkaKeys, M5 Q-6). With http, it needs events.http.url and the
 // key file. Each bad value of the two Kafka maps gives one problem line that
-// names the key, never the value (Spec 9.8 CHK-15, M5 Q-47, Q-48, Q-51); a
-// value that the decoder refused keeps the decoder line alone. The value none of events.sinks is refused with its own line (Q-61).
+// names the key, never the value (Spec 9.8 CHK-15, M5 Q-47, Q-48, Q-51). The
+// value none of events.sinks is refused with its own line (Q-61).
+//
+// A value that the decoder refused keeps the decoder line alone (UT-01):
+// an entry of a Kafka map or of events.sinks, a Kafka map or a parent of it
+// (for example the EE form of the map as one JSON string, which Spec 9.4
+// C.12 does not accept: the broker list is then unknown, not missing),
+// events.http.url and events.http.hmacSecretFile, which keep their
+// defaults. (M5 review chk15-failed-map.)
 func chk15(in *checkInput) []Problem {
 	var out []Problem
 	e := in.cfg.Events
@@ -255,6 +262,8 @@ func chk15(in *checkInput) []Problem {
 	for i, s := range e.Sinks {
 		p := fmt.Sprintf("events.sinks[%d]", i)
 		switch {
+		case in.refused(p):
+			continue
 		case s == "none":
 			out = append(out, problem(p, `"none" is the empty list: write [] (or an empty PLUMBLINE_EVENTS_SINKS) for no sink (Spec 7.9)`))
 			continue
@@ -325,21 +334,25 @@ func chk15(in *checkInput) []Problem {
 		}
 	}
 	out = append(out, kafkaCombinations(entries)...)
-	if seen["kafka"] && entries["g:metadata.broker.list"] == nil {
+	if seen["kafka"] && entries["g:metadata.broker.list"] == nil && !in.refused(kafkaGlobalPath) {
 		out = append(out, problem(kafkaGlobalPath, "the sink kafka needs metadata.broker.list or bootstrap.servers"))
 	}
 	if seen["http"] {
 		// The url type check of Spec 9.2 refuses a URL without https://
 		// (with the same dev-mode exception); no second line here (UT-01).
-		if e.HTTP.URL == "" {
+		if e.HTTP.URL == "" && !in.refused("events.http.url") {
 			out = append(out, problem("events.http.url", "the sink http needs a URL"))
 		}
-		if e.HTTP.HMACSecretFile == "" {
+		keyFile := string(e.HTTP.HMACSecretFile)
+		s, read := in.files[keyFile]
+		switch {
+		case in.refused("events.http.hmacSecretFile"):
+			// The key has its line already; after a refusal of the
+			// decoder, the default path is not the file of the operator.
+		case keyFile == "":
 			out = append(out, problem("events.http.hmacSecretFile", "the sink http needs the key file"))
-		} else if s, ok := in.files[string(e.HTTP.HMACSecretFile)]; ok {
-			if len(s) < 32 {
-				out = append(out, problem("events.http.hmacSecretFile", "has %d bytes; the key needs 32 bytes or more (Spec 9.3)", len(s)))
-			}
+		case read && len(s) < 32:
+			out = append(out, problem("events.http.hmacSecretFile", "has %d bytes; the key needs 32 bytes or more (Spec 9.3)", len(s)))
 		}
 	}
 	return out

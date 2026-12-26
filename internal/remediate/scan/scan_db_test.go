@@ -157,7 +157,9 @@ type job struct {
 
 func (v *env) jobs(t *testing.T) map[string]job {
 	t.Helper()
-	rows, err := v.e.Admin.Query(context.Background(), `SELECT r.full_name, j.priority, j.requested_by, j.trigger_ref, j.not_before
+	// A re-drive entry (Spec 4.11.3 step 8) has no trigger_ref.
+	rows, err := v.e.Admin.Query(context.Background(), `SELECT r.full_name, j.priority, coalesce(j.requested_by, ''),
+       coalesce(j.trigger_ref, ''), j.not_before
   FROM plumbline.job j JOIN plumbline.repo r ON r.id = j.repo_id WHERE j.reason = 'remediate'`)
 	if err != nil {
 		t.Fatal(err)

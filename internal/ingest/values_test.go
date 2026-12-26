@@ -468,3 +468,54 @@ func TestStorableMemory(t *testing.T) {
 		}
 	}
 }
+
+// TestIndexBaseBranch is the base branch of the package index for a decoded
+// repository cache and report (Spec 7.7 "Index writes", M5 Q-15): "Without a
+// base branch (no valid cache scan key and no valid report defaultBranch)",
+// and "A base branch that fails the branch check of Section 7.6 counts as no
+// base branch". The base branch of the report (Spec 7.6: the first scan key
+// with package files) comes first; with no scan key with package files, the
+// first scan key that passes the branch check, then the report
+// defaultBranch.
+func TestIndexBaseBranch(t *testing.T) {
+	filled := `{"packageFiles":{"npm":[{}]}}`
+	cut := strings.Repeat(`"k":{"packageFiles":{}},`, MaxBaseBranches+1)
+	long := strings.Repeat("b", 256)
+	for _, c := range []struct{ name, cache, report, want string }{
+		{"no cache", "", `{"defaultBranch":"main"}`, "main"},
+		{"no cache, no defaultBranch", "", `{}`, ""},
+		{"no cache, defaultBranch not a string", "", `{"defaultBranch":7}`, ""},
+		{"no cache, defaultBranch null", "", `{"defaultBranch":null}`, ""},
+		{"no cache, defaultBranch fails the branch check", "", `{"defaultBranch":"a..b"}`, ""},
+		{"scan not an object", `{"scan":[]}`, `{"defaultBranch":"main"}`, "main"},
+		{"base branch of the report", `{"scan":{"develop":{"packageFiles":{}},"main":` + filled + `}}`, `{"defaultBranch":"trunk"}`, "main"},
+		{"base branch of the report fails the branch check", `{"scan":{"` + long + `":` + filled + `,"main":{}}}`, `{"defaultBranch":"main"}`, ""},
+		{"later key fails the branch check", `{"scan":{"main":` + filled + `,"a..b":{}}}`, `{}`, "main"},
+		{"no package files: first valid key", `{"scan":{"a..b":{},"release":{"packageFiles":{}},"main":{}}}`, `{"defaultBranch":"main"}`, "release"},
+		{"no package files: packageFiles not an object", `{"scan":{"main":{"packageFiles":[1]}}}`, `{}`, "main"},
+		{"no package files, no valid key: defaultBranch", `{"scan":{"a..b":{"packageFiles":{}}}}`, `{"defaultBranch":"main"}`, "main"},
+		{"no keys: defaultBranch", `{"scan":{}}`, `{"defaultBranch":"main"}`, "main"},
+		{"no keys, no defaultBranch", `{"scan":{}}`, `{}`, ""},
+		{"package files after the cap of the keys", `{"scan":{` + cut + `"late":` + filled + `}}`, `{"defaultBranch":"main"}`, "late"},
+		{"no package files, more keys than the cap", `{"scan":{` + cut + `"late":{}}}`, `{"defaultBranch":"main"}`, "k"},
+		{"no package files: the first valid key after the cap", `{"scan":{` + strings.Repeat(`"a..b":{},`, MaxBaseBranches+1) +
+			`"late":{},"later":{}}}`, `{"defaultBranch":"main"}`, "late"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var cache *Cache
+			if c.cache != "" {
+				var err error
+				if cache, err = decodeCachePayload(strings.NewReader(c.cache), CachePayloadMaxBytes); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rep, ok := decodeObject(t, c.report).(Object)
+			if !ok {
+				t.Fatalf("report %s is not an object", c.report)
+			}
+			if got := indexBaseBranch(cache, rep); got != c.want {
+				t.Errorf("indexBaseBranch = %q, want %q", got, c.want)
+			}
+		})
+	}
+}

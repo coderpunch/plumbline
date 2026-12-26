@@ -151,6 +151,88 @@ func TestCHK15Values(t *testing.T) {
 	}
 }
 
+// TestCHK15RefusedValue is UT-01 (Spec 13.2: "Each rule CHK-01 to CHK-26 ...
+// must refuse its bad case with one problem line") for Spec 9.8 CHK-15: when
+// the decoder refuses a value that a rule of CHK-15 reads, or a parent of
+// it, the value keeps its default and the decoder line stands alone. The EE
+// form of a Kafka map as one JSON string is refused (Spec 9.2, Spec 9.4
+// C.12), and the broker list in that string is not "missing". A value that
+// the environment sets does not come from the file (Spec 9.1), so a fault of
+// that value keeps its own CHK-15 line. (M5 review chk15-failed-map.)
+func TestCHK15RefusedValue(t *testing.T) {
+	const eeSecret = "ee-literal-password"
+	eeJSON := `'{"metadata.broker.list":"k.events.svc:9092","sasl.password":"` + eeSecret + `"}'`
+	httpJSON := `'{"url":"https://hooks.example.com/"}'`
+	const hmacPath = "/etc/plumbline/secrets/events/http-hmac"
+	env := func(name, value string) func(*fixture) {
+		return func(f *fixture) { f.env[name] = value }
+	}
+	for _, tc := range []struct {
+		name       string
+		role       Role
+		yaml       string
+		mod        func(*fixture)
+		path, text string
+	}{
+		// The broker list rule: the map, or a parent of it, is refused.
+		{"global map as JSON string", RoleCheck, "events: {sinks: [kafka], kafka: {producerGlobalConfig: " + eeJSON + "}}\n", nil, kafkaGlobalPath, "must be a mapping"},
+		{"global map as JSON string, role api", RoleAPI, "events: {sinks: [kafka], kafka: {producerGlobalConfig: " + eeJSON + "}}\n", nil, kafkaGlobalPath, "must be a mapping"},
+		{"global map as list", RoleCheck, "events: {sinks: [kafka], kafka: {producerGlobalConfig: [\"metadata.broker.list=k.events.svc:9092\"]}}\n", nil, kafkaGlobalPath, "must be a mapping"},
+		{"global map null", RoleCheck, "events: {sinks: [kafka], kafka: {producerGlobalConfig: null}}\n", nil, kafkaGlobalPath, "no value"},
+		{"kafka as JSON string", RoleCheck, "events: {sinks: [kafka], kafka: " + eeJSON + "}\n", nil, "events.kafka", "must be a mapping"},
+		{"events as JSON string, sink kafka from the environment", RoleCheck, "events: " + eeJSON + "\n", env("PLUMBLINE_EVENTS_SINKS", "kafka"), "events", "must be a mapping"},
+		// The http rules: the URL and the key file.
+		{"http as JSON string", RoleCheck, "events: {sinks: [http], http: " + httpJSON + "}\n", nil, "events.http", "must be a mapping"},
+		{"http as JSON string, role api", RoleAPI, "events: {sinks: [http], http: " + httpJSON + "}\n", func(f *fixture) { f.files[hmacPath] = secret40 }, "events.http", "must be a mapping"},
+		{"url null", RoleCheck, "events: {sinks: [http], http: {url: null}}\n", nil, "events.http.url", "no value"},
+		{"url number", RoleCheck, "events: {sinks: [http], http: {url: 443}}\n", nil, "events.http.url", "quote the value"},
+		{"events as JSON string, sink http from the environment", RoleCheck, "events: '{\"sinks\":[\"http\"]}'\n", env("PLUMBLINE_EVENTS_SINKS", "http"), "events", "must be a mapping"},
+		// The key file keeps its default path, whose file is not the
+		// operator's; its length is not judged.
+		{"key file null", RoleAPI, "events: {sinks: [http], http: {url: \"https://hooks.example.com/\", hmacSecretFile: null}}\n", func(f *fixture) { f.files[hmacPath] = "short" }, "events.http.hmacSecretFile", "no value"},
+		// An entry of events.sinks.
+		{"sink number", RoleCheck, "events: {sinks: [1]}\n", nil, "events.sinks[0]", "quote the value"},
+		{"sink null", RoleCheck, "events: {sinks: [log, null]}\n", nil, "events.sinks[1]", "no value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(tc.role, minimalYAML+tc.yaml)
+			if tc.mod != nil {
+				tc.mod(f)
+			}
+			f.wantOneProblem(t, tc.path, tc.text)
+			wantNoValue(t, f, eeSecret)
+		})
+	}
+	// The environment wins over the file (Spec 9.1): the decoder line of the
+	// file and the CHK-15 line of the value of the environment.
+	for _, tc := range []struct {
+		name, yaml, envName, envValue string
+		decoderPath, path, text       string
+	}{
+		{"sinks", "events: {sinks: [1]}\n", "PLUMBLINE_EVENTS_SINKS", "syslog", "events.sinks[0]", "events.sinks[0]", "must be one of log, http, kafka"},
+		{"empty url", "events: {sinks: [http], http: " + httpJSON + "}\n", "PLUMBLINE_EVENTS_HTTP_URL", "", "events.http", "events.http.url", "the sink http needs a URL"},
+	} {
+		t.Run("environment "+tc.name, func(t *testing.T) {
+			f := newFixture(RoleCheck, minimalYAML+tc.yaml)
+			f.env[tc.envName] = tc.envValue
+			_, problems := f.load()
+			var lines []string
+			decoder, check := false, false
+			for _, p := range problems {
+				if p.Warning {
+					continue
+				}
+				lines = append(lines, p.String())
+				decoder = decoder || (p.Path == tc.decoderPath && !strings.Contains(p.Message, "CHK-15: "))
+				check = check || (p.Path == tc.path && strings.HasPrefix(p.Message, "CHK-15: ") && strings.Contains(p.Message, tc.text))
+			}
+			if len(lines) != 2 || !decoder || !check {
+				t.Errorf("want the decoder line at %s and the CHK-15 line at %s with %q, got %q", tc.decoderPath, tc.path, tc.text, lines)
+			}
+		})
+	}
+}
+
 // TestCHK15None is Spec 7.9 and Spec 9.8 CHK-15 (M5 Q-61): the value none of
 // events.sinks is refused with one line that says that "none" is the empty
 // list; another value names the accepted values; an empty environment value

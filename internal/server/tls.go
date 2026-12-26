@@ -579,6 +579,27 @@ func clientTLS(c *config.ClientHTTPSConfig, log *slog.Logger) (*tls.Config, *caP
 	return tc, ca, nil
 }
 
+// ClientRoots reads the ca value of the client HTTPS options c once (an
+// error stops the start) and returns a function that gives the current roots
+// of ClientTLS(c): nil (the system roots) without a ca value, else the ca
+// pool. A ca file value is read again when it changes (Spec 11.8.5 rule 3),
+// at most once each reloadCheckEvery; each change gives a new pool, so a
+// caller can compare the pointers. A file that does not load keeps the last
+// good pool, and log gets the error (Spec 11.8.2; nil logs nothing). An
+// outbound TLS client that is not an http.Client, such as the kafka sink,
+// calls it at each dial (Spec 7.9 "Kafka option rules", Trust).
+func ClientRoots(c *config.ClientHTTPSConfig, log *slog.Logger) (func() *x509.CertPool, error) {
+	if c == nil || len(c.CA) == 0 {
+		return func() *x509.CertPool { return nil }, nil
+	}
+	p, err := newCAPool(c.CA, !c.ReplaceSystemCAs, "ca")
+	if err != nil {
+		return nil, fmt.Errorf("ca: %w", err)
+	}
+	p.setLog(log)
+	return p.current, nil
+}
+
 // ClientCertSource returns the source of the client certificate of the
 // client HTTPS options (Spec 11.8.3), or nil without cert. A certificate
 // that does not load stops the start; the error names the file. The roles

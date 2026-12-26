@@ -70,7 +70,7 @@ func checkStubRequests(reqs []mend.Request, base string, want []string, placehol
 
 // mcErrors returns the Merge Confidence error lines of a debug log of the
 // CLI (renovate/lib/util/merge-confidence/index.ts apiErrorHandler): the
-// message, err.code and err.statusCode.
+// message, err.code and the HTTP status (httpStatus).
 func mcErrors(lines []map[string]any) []string {
 	var out []string
 	for _, l := range lines {
@@ -85,13 +85,30 @@ func mcErrors(lines []map[string]any) []string {
 			if c, ok := err["code"].(string); ok {
 				e += " code=" + c
 			}
-			if s, ok := num(err["statusCode"]); ok {
-				e += " statusCode=" + strconv.Itoa(int(s))
+			if s, ok := httpStatus(err); ok {
+				e += " statusCode=" + strconv.Itoa(s)
 			}
 		}
 		out = append(out, e)
 	}
 	return out
+}
+
+// httpStatus returns the HTTP status of an error line of the CLI. The
+// pinned CLI logs an HTTP error of got with err.code
+// ERR_NON_2XX_3XX_RESPONSE and the status only in err.response.statusCode:
+// got keeps the response in a property that is not enumerable and has no
+// statusCode of its own, and prepareError of lib/logger/utils.ts copies
+// err.response.statusCode to response. The status comes from there first,
+// then from err.statusCode.
+func httpStatus(err map[string]any) (int, bool) {
+	if resp, ok := err["response"].(map[string]any); ok {
+		if s, ok := num(resp["statusCode"]); ok {
+			return int(s), true
+		}
+	}
+	s, ok := num(err["statusCode"])
+	return int(s), ok
 }
 
 // errorKind classifies the Merge Confidence errors of a run for the record
@@ -171,9 +188,32 @@ func TestET14Helpers(t *testing.T) {
 	if k, ab := errorKind(mcErrors(lines)); k != "ECONNREFUSED" || ab {
 		t.Errorf("ECONNREFUSED: %s %v", k, ab)
 	}
-	lines = []map[string]any{{"msg": "merge confidence API failure: 5xx - aborting run", "err": map[string]any{"statusCode": 502.0}}}
-	if k, ab := errorKind(mcErrors(lines)); k != "http-502" || !ab {
-		t.Errorf("502: %s %v", k, ab)
+	// The pinned CLI (got 16) logs an HTTP error with err.code
+	// ERR_NON_2XX_3XX_RESPONSE and the status only in err.response.statusCode
+	// (renovate lib/logger/utils.ts prepareError): Spec 7.8 "No answer from
+	// Mend" is 502 or 504, and 403 is a rejected key (Spec 13.2 ET-14: the
+	// error kind of the CLI).
+	httpErr := func(status float64) map[string]any {
+		return map[string]any{"name": "HTTPError", "code": "ERR_NON_2XX_3XX_RESPONSE",
+			"message": "Request failed with status code", "response": map[string]any{"statusCode": status, "statusMessage": "x"}}
+	}
+	for _, c := range []struct {
+		msg  string
+		err  map[string]any
+		want string
+	}{
+		{"merge confidence API failure: 5xx - aborting run", httpErr(502), "http-502"},
+		{"merge confidence API failure: 5xx - aborting run", httpErr(504), "http-504"},
+		{"merge confidence API token rejected - aborting run", httpErr(403), "http-403"},
+		// A status of its own on err (an error of another client) counts too;
+		// err.response.statusCode comes first.
+		{"merge confidence API failure: 5xx - aborting run", map[string]any{"statusCode": 503.0}, "http-503"},
+		{"merge confidence API failure: 5xx - aborting run", map[string]any{"statusCode": 500.0, "response": map[string]any{"statusCode": 502.0}}, "http-502"},
+	} {
+		errs := mcErrors([]map[string]any{{"msg": c.msg, "err": c.err}})
+		if k, ab := errorKind(errs); k != c.want || !ab {
+			t.Errorf("%s %v: %s %v (%q), want %s and aborted", c.msg, c.err, k, ab, errs, c.want)
+		}
 	}
 	lines = []map[string]any{{"msg": "merge confidence API request failed - aborting run", "err": map[string]any{"code": "ETIMEDOUT"}}}
 	if k, ab := errorKind(mcErrors(lines)); k != "ETIMEDOUT" || !ab {

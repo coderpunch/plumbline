@@ -59,14 +59,20 @@ S3 host of the inline configuration (plumbline.s3Address) on the port of
 the endpoint must be covered (plumbline.egressCovered, ADR-039): an
 api.egressHosts entry, or an api.egressEndpoints entry for a
 <service>.<namespace>.svc host. An IPv4 endpoint host can be covered by
-neither, so the render fails for it. Without a known S3 host the two lists
-must not both be empty. */}}
-{{- $s3addr := include "plumbline.s3Address" . | fromJson }}
+neither, so the render fails for it; the message names the key and the IP
+host, never the endpoint value, which may hold credentials (Spec 9.3). The
+endpoint is read only when the store is s3. Without a known S3 host the two
+lists must not both be empty. */}}
 {{- $isS3 := eq (toString ((((.Values.config).logStore).type) | default "postgres")) "s3" }}
+{{- $s3addr := dict "host" "" "port" "443" }}
 {{- if $isS3 }}
+{{- $s3addr = include "plumbline.s3Address" . | fromJson }}
 {{- $endpoint := toString (((((.Values.config).logStore).s3).endpoint) | default "") }}
-{{- if and $endpoint (include "plumbline.ipv4" (include "plumbline.urlAddress" $endpoint | fromJson).host) }}
-{{- fail (printf "config.logStore.s3.endpoint %s has an IP address as host: neither api.egressHosts (toFQDNs) nor api.egressEndpoints can cover it, so the plumbline-api network policy would block the S3 store; use a <service>.<namespace>.svc host name with an api.egressEndpoints entry, or an external host name in api.egressHosts (Spec 10.9.4, Spec 12.4.5)" $endpoint) }}
+{{- if $endpoint }}
+{{- $ip := (include "plumbline.urlAddress" (dict "url" $endpoint "key" "config.logStore.s3.endpoint") | fromJson).host }}
+{{- if include "plumbline.ipv4" $ip }}
+{{- fail (printf "config.logStore.s3.endpoint has the IP address host %s: neither api.egressHosts (toFQDNs) nor api.egressEndpoints can cover it, so the plumbline-api network policy would block the S3 store; use a <service>.<namespace>.svc host name with an api.egressEndpoints entry, or an external host name in api.egressHosts (Spec 10.9.4, Spec 12.4.5)" $ip) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- $egressByPort := dict }}
@@ -103,7 +109,7 @@ host. */}}
 {{- $events := ((.Values.config).events) | default dict }}
 {{- $sinks := $events.sinks | default list }}
 {{- if and (has "http" $sinks) (($events.http).url) }}
-{{- $a := include "plumbline.urlAddress" $events.http.url | fromJson }}
+{{- $a := include "plumbline.urlAddress" (dict "url" $events.http.url "key" "config.events.http.url") | fromJson }}
 {{- if and $a.host (not (include "plumbline.egressCovered" (dict "host" $a.host "port" $a.port "pairs" $egressPairs "endpoints" .Values.api.egressEndpoints))) }}
 {{- fail (printf "neither api.egressHosts nor api.egressEndpoints covers %s:%s, the host and port of config.events.http.url: the plumbline-api network policy would block the sink http (Spec 10.9.4, Spec 12.4.5)" $a.host $a.port) }}
 {{- end }}
@@ -268,7 +274,7 @@ port 443) need egress on the depot-http side: depotHttp.egressHosts (port
 443) or a depotHttp.egressEndpoints entry. */}}
 {{- $mc := (((.Values.config).depot).mergeConfidence) | default dict }}
 {{- if $mc.enabled }}
-{{- $a := include "plumbline.urlAddress" ($mc.upstream | default "https://developer.mend.io/") | fromJson }}
+{{- $a := include "plumbline.urlAddress" (dict "url" ($mc.upstream | default "https://developer.mend.io/") "key" "config.depot.mergeConfidence.upstream") | fromJson }}
 {{- $pairs := list }}
 {{- range .Values.depotHttp.egressHosts }}{{ $pairs = append $pairs (printf "%s:443" .) }}{{ end }}
 {{- if not (include "plumbline.egressCovered" (dict "host" $a.host "port" $a.port "pairs" $pairs "endpoints" .Values.depotHttp.egressEndpoints)) }}

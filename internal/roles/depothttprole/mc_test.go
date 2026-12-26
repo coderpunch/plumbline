@@ -5,12 +5,15 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -212,5 +215,245 @@ func TestMergeConfidenceCAReload(t *testing.T) {
 	}
 	if got := fake.Requests(); len(got) == 0 || got[len(got)-1].Header.Get("Authorization") != "Bearer "+mcKey {
 		t.Error("the request after the reload has not the Mend key")
+	}
+}
+
+// mcConfig writes a configuration file with the given keys below
+// depot.mergeConfidence and points PLUMBLINE_CONFIG_FILE at it: these keys
+// have no variables (Spec 9.2).
+func mcConfig(t *testing.T, keys ...string) replicaOpt {
+	t.Helper()
+	body := "schemaVersion: 1\ngithub:\n  appId: 12345\ndepot:\n  mergeConfidence:\n"
+	for _, k := range keys {
+		body += "    " + k + "\n"
+	}
+	p := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return func(env map[string]string) { env["PLUMBLINE_CONFIG_FILE"] = p }
+}
+
+// mcResult is the answer to one lookup.
+type mcResult struct {
+	status  int
+	body    string
+	header  http.Header
+	elapsed time.Duration
+	err     error
+}
+
+// lookup sends GET path to the mirror listener with a deadline. It never
+// calls t.Fatal, so a goroutine of the test may call it.
+func (r *replica) lookup(path string, timeout time.Duration) mcResult {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.url(server.ListenerMirror, path), nil)
+	if err != nil {
+		return mcResult{err: err}
+	}
+	start := time.Now()
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return mcResult{err: err, elapsed: time.Since(start)}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, err := io.ReadAll(resp.Body)
+	return mcResult{status: resp.StatusCode, body: string(b), header: resp.Header, elapsed: time.Since(start), err: err}
+}
+
+// waitFor waits up to 5 s until cond is true.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout: %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestMergeConfidenceResponseStoreRole is Spec 6.12 "Single flight and the
+// response store" and Spec 11.12.2 rule 8 at the role level (OD-4,
+// FR-SUB-011; m5s3 mc-role-wiring-test): the role passes
+// depot.mergeConfidence.responseCacheTTL to the proxy. With the default 0s
+// the proxy stores no answer, so the same lookup twice in a row reaches Mend
+// twice. With 10m the second lookup is an answer of the store: it counts in
+// plumbline_mc_proxy_requests_total and not as coalesced (Spec 6.12,
+// ADR-039).
+func TestMergeConfidenceResponseStoreRole(t *testing.T) {
+	const path = "/mc/api/mc/json/npm/lodash/4.17.20/4.17.21"
+	for _, c := range []struct {
+		name     string
+		keys     []string // nil: the release defaults
+		upstream int
+	}{
+		{"default 0s stores nothing", nil, 2},
+		{"responseCacheTTL 10m", []string{"responseCacheTTL: 10m"}, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ca := newTestCA(t)
+			fake, addr := startMend(t, ca)
+			fake.Set(strings.TrimPrefix(path, "/mc/"), mend.Answer{Body: `{"confidence":"high"}`})
+			var opts []replicaOpt
+			if c.keys != nil {
+				opts = append(opts, mcConfig(t, c.keys...))
+			}
+			r := mcReplica(t, ca, addr, ca.pool, opts...)
+			r.waitReady(server.ListenerMirror, 200, "ready")
+			for i := 1; i <= 2; i++ {
+				if resp, body := r.get(path); resp.StatusCode != 200 || body != `{"confidence":"high"}` {
+					t.Fatalf("lookup %d: %d %q", i, resp.StatusCode, body)
+				}
+			}
+			if got := fake.Count(); got != c.upstream {
+				t.Errorf("%d requests reached Mend for two lookups in a row, want %d", got, c.upstream)
+			}
+			if got := r.metric("plumbline_mc_proxy_requests_total", map[string]string{"path": "json", "code": "200"}); got != 2 {
+				t.Errorf("requests_total{json,200} = %v, want 2", got)
+			}
+			if got := r.metric("plumbline_mc_proxy_coalesced_total", nil); got != 0 {
+				t.Errorf("coalesced_total = %v, want 0: no lookup joined one in flight", got)
+			}
+		})
+	}
+}
+
+// TestMergeConfidenceBudgetRole is Spec 6.12 "Configuration" and Spec
+// 11.12.2 rule 11 at the role level (m5s3 mc-role-wiring-test): the role
+// passes depot.mergeConfidence.budget and maxQueueWait to the proxy. With
+// concurrency 1 a second lookup does not reach Mend while the first one is
+// in flight. It waits up to maxQueueWait for the slot: with 2s it gets its
+// answer when the first lookup ends; with 100ms it gets 429
+// budget-exceeded with Retry-After, not before maxQueueWait.
+func TestMergeConfidenceBudgetRole(t *testing.T) {
+	const (
+		first  = "/mc/api/mc/json/npm/a/1.0.0/1.0.1"
+		second = "/mc/api/mc/json/npm/b/2.0.0/2.0.1"
+	)
+	// start runs a replica with the keys, holds Mend and sends the first
+	// lookup; it returns when that lookup is in flight at Mend.
+	start := func(t *testing.T, keys ...string) (*mend.Server, *replica, chan mcResult) {
+		t.Helper()
+		ca := newTestCA(t)
+		fake, addr := startMend(t, ca)
+		r := mcReplica(t, ca, addr, ca.pool, mcConfig(t, keys...))
+		r.waitReady(server.ListenerMirror, 200, "ready")
+		fake.Hold()
+		t.Cleanup(fake.Release)
+		a := make(chan mcResult, 1)
+		go func() { a <- r.lookup(first, 10*time.Second) }()
+		waitFor(t, "the first lookup in flight at Mend", func() bool { return fake.InFlight() == 1 })
+		return fake, r, a
+	}
+
+	t.Run("maxQueueWait 2s waits for the slot", func(t *testing.T) {
+		fake, r, a := start(t, "budget: {concurrency: 1}", "maxQueueWait: 2s")
+		b := make(chan mcResult, 1)
+		go func() { b <- r.lookup(second, 10*time.Second) }()
+		time.Sleep(300 * time.Millisecond)
+		if n, most := fake.Count(), fake.MaxInFlight(); n != 1 || most != 1 {
+			t.Errorf("while the first lookup is in flight: %d requests reached Mend, %d at once; want 1 (budget concurrency 1)", n, most)
+		}
+		fake.Release()
+		for _, res := range []mcResult{<-a, <-b} {
+			if res.err != nil || res.status != 200 {
+				t.Errorf("lookup: %d %q %v, want 200 (the second one waits up to maxQueueWait 2s)", res.status, res.body, res.err)
+			}
+		}
+		if n := fake.Count(); n != 2 {
+			t.Errorf("%d requests reached Mend, want 2", n)
+		}
+	})
+
+	t.Run("maxQueueWait 100ms ends the wait", func(t *testing.T) {
+		fake, r, a := start(t, "budget: {concurrency: 1}", "maxQueueWait: 100ms")
+		res := r.lookup(second, 5*time.Second)
+		fake.Release()
+		if res.err != nil || res.status != http.StatusTooManyRequests || !strings.Contains(res.body, mcproxy.CodeBudgetExceeded) {
+			t.Fatalf("second lookup over the budget: %d %q %v, want 429 %s", res.status, res.body, res.err, mcproxy.CodeBudgetExceeded)
+		}
+		if s, err := strconv.Atoi(res.header.Get("Retry-After")); err != nil || s < 1 {
+			t.Errorf("Retry-After %q, want whole seconds, at least 1", res.header.Get("Retry-After"))
+		}
+		if res.elapsed < 80*time.Millisecond {
+			t.Errorf("429 after %s, before maxQueueWait 100ms", res.elapsed)
+		}
+		if res := <-a; res.err != nil || res.status != 200 {
+			t.Errorf("first lookup: %d %q %v, want 200", res.status, res.body, res.err)
+		}
+		if n := fake.Count(); n != 1 {
+			t.Errorf("%d requests reached Mend, want 1: the refused lookup must not reach it", n)
+		}
+	})
+}
+
+// TestMergeConfidenceUpstreamTimeoutRole is Spec 6.12 "Status
+// pass-through" at the role level (m5s3 mc-role-wiring-test): the role
+// passes depot.mergeConfidence.upstreamTimeout to the proxy, so a Mend
+// server that sends no answer gives 504 upstream-timeout after that time
+// (300ms here), well before the deadline of the test client.
+func TestMergeConfidenceUpstreamTimeoutRole(t *testing.T) {
+	ca := newTestCA(t)
+	fake, addr := startMend(t, ca)
+	fake.Set(mend.PathAvailability, mend.Answer{Hang: true})
+	r := mcReplica(t, ca, addr, ca.pool, mcConfig(t, "upstreamTimeout: 300ms"))
+	r.waitReady(server.ListenerMirror, 200, "ready")
+	res := r.lookup("/mc/api/mc/availability", 5*time.Second)
+	if res.err != nil || res.status != http.StatusGatewayTimeout || !strings.Contains(res.body, mcproxy.CodeUpstreamTimeout) {
+		t.Fatalf("a Mend server that does not answer: %d %q %v after %s, want 504 %s (upstreamTimeout 300ms)",
+			res.status, res.body, res.err, res.elapsed, mcproxy.CodeUpstreamTimeout)
+	}
+	if res.elapsed < 250*time.Millisecond || res.elapsed > 3*time.Second {
+		t.Errorf("504 after %s, want about 300ms (upstreamTimeout)", res.elapsed)
+	}
+}
+
+// TestMergeConfidenceConnectTimeoutRole pins the design choice of
+// depothttprole (Spec 6.12 gives no connect timeout; m5s3
+// mc-role-wiring-test): depot.http.upstreamConnectTimeout bounds the TCP
+// connection and the TLS handshake to Mend. A Mend address that accepts the
+// connection and never answers the handshake gives 502 upstream-error
+// (Spec 6.12 "Status pass-through": connection or TLS error) after that
+// time (200ms here), not 504 after upstreamTimeout (5s).
+func TestMergeConfidenceConnectTimeoutRole(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	ca := newTestCA(t)
+	r := mcReplica(t, ca, ln.Addr().String(), ca.pool, mcConfig(t, "upstreamTimeout: 5s"), func(env map[string]string) {
+		env["PLUMBLINE_DEPOT_HTTP_UPSTREAM_CONNECT_TIMEOUT"] = "200ms"
+	})
+	r.waitReady(server.ListenerMirror, 200, "ready")
+	res := r.lookup("/mc/api/mc/availability", 8*time.Second)
+	if res.err != nil || res.status != http.StatusBadGateway || !strings.Contains(res.body, mcproxy.CodeUpstreamError) {
+		t.Fatalf("a TLS handshake that never ends: %d %q %v after %s, want 502 %s (depot.http.upstreamConnectTimeout 200ms)",
+			res.status, res.body, res.err, res.elapsed, mcproxy.CodeUpstreamError)
+	}
+	if res.elapsed > 3*time.Second {
+		t.Errorf("502 after %s, want about 200ms (depot.http.upstreamConnectTimeout), well before upstreamTimeout 5s", res.elapsed)
 	}
 }

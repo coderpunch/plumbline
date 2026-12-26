@@ -11,10 +11,12 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/99designs/gqlgen/complexity"
+	"github.com/99designs/gqlgen/graphql"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/vektah/gqlparser/v2/ast"
@@ -38,6 +40,7 @@ type fakeStore struct {
 	hasNext  bool
 	err      error
 	block    bool // wait for the end of the context
+	blockOK  bool // wait for the end of the context, then answer
 	panicMsg string
 
 	calls       int
@@ -54,7 +57,7 @@ func (f *fakeStore) enter(ctx context.Context, s pkgindex.Scope, first int) erro
 	f.mu.Lock()
 	f.calls++
 	f.lastScope, f.lastFirst = s, first
-	block, err, p := f.block, f.err, f.panicMsg
+	block, blockOK, err, p := f.block, f.blockOK, f.err, f.panicMsg
 	f.mu.Unlock()
 	if p != "" {
 		panic(p)
@@ -62,6 +65,9 @@ func (f *fakeStore) enter(ctx context.Context, s pkgindex.Scope, first int) erro
 	if block {
 		<-ctx.Done()
 		return ctx.Err()
+	}
+	if blockOK {
+		<-ctx.Done()
 	}
 	return err
 }
@@ -407,14 +413,30 @@ func doublingFragments(root, on string, n int, inline bool) string {
 	return b.String()
 }
 
-// UT-14 (Spec 7.7 "Complexity limit" and "Time limit"; Spec 11 TM-11 "An
-// expensive GraphQL query": depth and cost limits): a chain of 40
+// schemaChain returns a document whose fragment Fk on the root type on
+// selects __schema { __typename } and spreads F(k+1) twice, so that the
+// expanded document has 2^(n+1)-1 __schema fields. The cost rule of gqlgen
+// gives each of them the cost 0.
+func schemaChain(on string, n int) string {
+	var b strings.Builder
+	b.WriteString("{ ...F0 }")
+	for k := range n {
+		fmt.Fprintf(&b, " fragment F%d on %s { __schema { __typename } ...F%d ...F%d }", k, on, k+1, k+1)
+	}
+	fmt.Fprintf(&b, " fragment F%d on %s { __schema { __typename } }", n, on)
+	return b.String()
+}
+
+// UT-14 (Spec 7.7 "Complexity limit" and "Time limit"; Spec 11.5.2 TM-11
+// "An expensive GraphQL query": depth and cost limits): a chain of 40
 // fragments that each spread the next one twice is a document of about
 // 2 KB whose expanded form has 2^40 fields. The cost check does not expand
 // the fragments again for each spread, so the request gets 400
 // COMPLEXITY_LIMIT_EXCEEDED at once, in both modes, on the Query, the
 // RepositoryQuery and the Usage type, with spreads and with inline
-// fragments; the cost in the message is the saturated cost of gqlgen.
+// fragments, and also when the fragments select only __schema, which the
+// gqlgen rule counts as 0; the cost in the message stops at the largest
+// int instead of wrapping around.
 func TestComplexityFragmentChain(t *testing.T) {
 	const n = 40
 	cases := []struct {
@@ -430,6 +452,11 @@ func TestComplexityFragmentChain(t *testing.T) {
 		// A cost above the int range must not wrap around in the list
 		// cost: 2^58 leaves times first 64 is 2^64.
 		{"list cost overflow", pkgindex.EndpointSystem, doublingFragments("searchPackages(first: 64) { $ }", "PackageConnection", 58, false)},
+		// The __schema subtree costs 1 plus its children, as every other
+		// field (Spec 7.7 "Complexity limit"); the walker of gqlgen would
+		// take 2^40 steps for the cost 0.
+		{"Query __schema", pkgindex.EndpointSystem, schemaChain("Query", n)},
+		{"RepositoryQuery __schema", pkgindex.EndpointRepo, schemaChain("RepositoryQuery", n)},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -464,19 +491,23 @@ func TestComplexityFragmentChain(t *testing.T) {
 // gives the cost of gqlgen (complexity.Calculate with the complexity
 // functions of the Server) for documents with fragment spreads, inline
 // fragments, the default and explicit first, a variable first and
-// introspection, so that it refuses exactly the documents that gqlgen
-// refuses.
+// introspection, except that each field of the subtree of __schema costs 1
+// plus its children where gqlgen gives the subtree the cost 0. The limit
+// at the cost admits a document, one below refuses it.
 func TestCostMatchesGqlgen(t *testing.T) {
 	cases := []struct {
 		endpoint pkgindex.Endpoint
 		query    string
 		vars     map[string]any
+		schema   int // the number of fields of the __schema subtrees
 	}{
-		{pkgindex.EndpointSystem, "{ searchUsages { nodes { ...U } } } fragment U on Usage { packageName updateTargets { ...T } } fragment T on UpdateTarget { updateType updateState { state } }", nil},
-		{pkgindex.EndpointSystem, "query($n: Int) { a: searchPackages(first: $n) { nodes { ...P } pageInfo { hasNextPage } } b: searchUsages(first: 7) { ... on UsageConnection { nodes { ...on Usage { manager } } } } } fragment P on PackageSummary { datasource packageName }", map[string]any{"n": 33}},
-		{pkgindex.EndpointSystem, "{ __schema { types { name } } __type(name: \"Usage\") { name fields { name type { name } } } __typename }", nil},
-		{pkgindex.EndpointSystem, doublingFragments("searchUsages(first: 2) { nodes { $ } }", "Usage", 5, true), nil},
-		{pkgindex.EndpointRepo, "{ ...R } fragment R on RepositoryQuery { searchUsages(first: 3) { nodes { ...U ...U } } } fragment U on Usage { packageName repository { fullName } }", nil},
+		{pkgindex.EndpointSystem, "{ searchUsages { nodes { ...U } } } fragment U on Usage { packageName updateTargets { ...T } } fragment T on UpdateTarget { updateType updateState { state } }", nil, 0},
+		{pkgindex.EndpointSystem, "query($n: Int) { a: searchPackages(first: $n) { nodes { ...P } pageInfo { hasNextPage } } b: searchUsages(first: 7) { ... on UsageConnection { nodes { ...on Usage { manager } } } } } fragment P on PackageSummary { datasource packageName }", map[string]any{"n": 33}, 0},
+		{pkgindex.EndpointSystem, "{ __schema { types { name } } __type(name: \"Usage\") { name fields { name type { name } } } __typename }", nil, 3},
+		{pkgindex.EndpointSystem, "{ ...S __schema { queryType { name } } } fragment S on Query { __schema { ...T types { ... on __Type { name } } } } fragment T on __Schema { directives { name } }", nil, 8},
+		{pkgindex.EndpointSystem, doublingFragments("searchUsages(first: 2) { nodes { $ } }", "Usage", 5, true), nil, 0},
+		{pkgindex.EndpointRepo, "{ ...R } fragment R on RepositoryQuery { searchUsages(first: 3) { nodes { ...U ...U } } } fragment U on Usage { packageName repository { fullName } }", nil, 0},
+		{pkgindex.EndpointRepo, "{ __schema { queryType { name fields { name } } } searchUsages(first: 2) { nodes { packageName } } }", nil, 5},
 	}
 	for _, c := range cases {
 		e := newEnv(t)
@@ -496,17 +527,194 @@ func TestCostMatchesGqlgen(t *testing.T) {
 		if verr != nil {
 			t.Fatal(verr)
 		}
-		want := complexity.Calculate(context.Background(), eng.es, op, vars)
+		want := complexity.Calculate(context.Background(), eng.es, op, vars) + c.schema
 		if got := operationCost(context.Background(), eng.es, op, vars); got != want {
-			t.Errorf("%s: cost %d, gqlgen %d", c.query, got, want)
+			t.Errorf("%s: cost %d, want gqlgen + %d = %d", c.query, got, c.schema, want)
 		}
-		// The limit at the cost admits the document, one below refuses it.
 		for _, limit := range []int{want, want - 1} {
 			e := newEnv(t, func(o *Options) { o.MaxCost = limit })
 			a := e.do(call{endpoint: c.endpoint, query: c.query, vars: c.vars})
 			if refused := a.code0() == CodeComplexityExceeded; refused != (limit < want) {
 				t.Errorf("%s at maxCost %d (cost %d): %d %.300s", c.query, limit, want, a.code, a.body)
 			}
+		}
+	}
+}
+
+// aliasStep is one step of an aliased introspection chain: its fragment
+// has the type condition on and k aliases of field.
+type aliasStep struct{ on, field string }
+
+// aliasChain returns root, in which $ is the spread of the first fragment,
+// and one fragment for each step: k aliases of the field of the step, each
+// with the spread of the next fragment. The last fragment, on leafOn,
+// holds k aliases of name. Aliases are distinct response keys, so each
+// step multiplies the answer by k for each element of the lists on the way
+// (Spec 11.5.2 TM-11).
+func aliasChain(root string, k int, steps []aliasStep, leafOn string) string {
+	var b strings.Builder
+	b.WriteString(strings.Replace(root, "$", "...A0", 1))
+	for i, st := range steps {
+		fmt.Fprintf(&b, " fragment A%d on %s {", i, st.on)
+		for j := range k {
+			fmt.Fprintf(&b, " a%d: %s { ...A%d }", j, st.field, i+1)
+		}
+		b.WriteString(" }")
+	}
+	fmt.Fprintf(&b, " fragment A%d on %s {", len(steps), leafOn)
+	for j := range k {
+		fmt.Fprintf(&b, " n%d: name", j)
+	}
+	b.WriteString(" }")
+	return b.String()
+}
+
+// UT-14 (Spec 7.7 "Complexity limit" and "Introspection"; Spec 11.5.2
+// TM-11 "An expensive GraphQL query"): the fields of the subtree of
+// __schema cost 1 plus their children, as every other field, where the
+// gqlgen rule gives the subtree the cost 0. Aliased introspection chains
+// within the depth, selection and validation limits, whose answer would
+// take gigabytes, get 400 COMPLEXITY_LIMIT_EXCEEDED at once on the system
+// and the repository endpoint, in both modes. The standard introspection
+// query of the GraphQL tools costs 199 and passes at the initial limit on
+// the three endpoints.
+func TestIntrospectionCost(t *testing.T) {
+	fieldsType := []aliasStep{{"__Type", "fields(includeDeprecated: true)"}, {"__Field", "type"}}
+	ofType := aliasStep{"__Type", "ofType"}
+	long := []aliasStep{{"__Schema", "types"}, fieldsType[0], fieldsType[1], ofType, ofType, ofType, fieldsType[0], fieldsType[1]}
+	for range 6 {
+		long = append(long, ofType)
+	}
+	refused := []struct {
+		name  string
+		query string
+	}{
+		{"fields, type and ofType, 4 aliases", aliasChain("{ __schema { types { $ } } }", 4,
+			[]aliasStep{fieldsType[0], fieldsType[1], ofType, ofType, fieldsType[0], fieldsType[1]}, "__Type")},
+		{"fields and type, 30 aliases", aliasChain("{ __schema { types { $ } } }", 30, fieldsType, "__Type")},
+		{"fields, type, ofType and fields, 7 aliases", aliasChain("{ __schema { types { $ } } }", 7,
+			[]aliasStep{fieldsType[0], fieldsType[1], ofType, fieldsType[0]}, "__Field")},
+		{"14 steps, 3 aliases", aliasChain("{ __schema { $ } }", 3, long, "__Type")},
+	}
+	for _, c := range refused {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			doc, err := parser.ParseQueryWithTokenLimit(&ast.Source{Input: c.query}, ParserTokenLimit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The document passes every limit before the cost.
+			if data, intro := operationDepth(doc, doc.Operations[0]); data != 0 || intro > IntrospectionMaxDepth {
+				t.Fatalf("depth %d/%d", data, intro)
+			}
+			if n := documentSelections(doc); n > MaxSelections {
+				t.Fatalf("%d selections", n)
+			}
+			for _, eng := range []engine{e.srv.packages, e.srv.repository} {
+				if errs := validator.ValidateWithRules(eng.schema, doc, rules.NewDefaultRules()); len(errs) > 0 {
+					t.Fatalf("validation: %v", errs)
+				}
+			}
+			for _, ep := range []pkgindex.Endpoint{pkgindex.EndpointSystem, pkgindex.EndpointRepo} {
+				for _, mode := range []string{"strict", "ee"} {
+					start := time.Now()
+					a := e.do(call{endpoint: ep, query: c.query, mode: mode})
+					e.checkShape(a)
+					if a.code != http.StatusBadRequest || a.code0() != CodeComplexityExceeded || len(a.errs) != 1 ||
+						!strings.HasSuffix(a.errs[0].Message, ", which exceeds the limit of 10000") {
+						t.Fatalf("%s %s: got %d %.300s", ep, mode, a.code, a.body)
+					}
+					if took := time.Since(start); took > time.Second {
+						t.Fatalf("%s %s: %v", ep, mode, took)
+					}
+				}
+				if n := testutil.ToFloat64(e.api.GraphQLRequests.WithLabelValues(string(ep), "rejected-cost")); n != 2 {
+					t.Fatalf("%s: rejected-cost count %v", ep, n)
+				}
+			}
+		})
+	}
+
+	// A chain within the limit runs.
+	e := newEnv(t)
+	small := aliasChain("{ __schema { types { $ } } }", 3, []aliasStep{fieldsType[0], fieldsType[1], ofType, fieldsType[0]}, "__Field")
+	if a := e.do(call{query: small}); a.code != http.StatusOK || len(a.errs) != 0 {
+		t.Fatalf("small chain: %d %.300s", a.code, a.body)
+	}
+
+	// The standard introspection query: cost 199 on each endpoint.
+	for _, eng := range []engine{e.srv.packages, e.srv.repository} {
+		doc, err := parser.ParseQuery(&ast.Source{Input: gqlschema.IntrospectionQuery})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if errs := validator.ValidateWithRules(eng.schema, doc, rules.NewDefaultRules()); len(errs) > 0 {
+			t.Fatal(errs)
+		}
+		if c := operationCost(context.Background(), eng.es, doc.Operations[0], nil); c != 199 {
+			t.Errorf("cost of the standard introspection query: %d, want 199", c)
+		}
+	}
+	for _, ep := range []pkgindex.Endpoint{pkgindex.EndpointSystem, pkgindex.EndpointOrg, pkgindex.EndpointRepo} {
+		for _, mode := range []string{"strict", "ee"} {
+			if a := e.do(call{endpoint: ep, query: gqlschema.IntrospectionQuery, mode: mode}); a.code != http.StatusOK || len(a.errs) != 0 {
+				t.Errorf("%s %s: %d %.300s", ep, mode, a.code, a.body)
+			}
+		}
+	}
+
+	// The boundary: __schema with 39 __typename costs 40 (gqlgen: 0).
+	q := "{ __schema { " + strings.Repeat("__typename ", 39) + "} }"
+	for _, limit := range []int{40, 39} {
+		e := newEnv(t, func(o *Options) { o.MaxCost = limit })
+		a := e.do(call{query: q})
+		e.checkShape(a)
+		switch {
+		case limit == 40 && (a.code != http.StatusOK || len(a.errs) != 0):
+			t.Errorf("maxCost 40: %d %s", a.code, a.body)
+		case limit == 39 && (a.code != http.StatusBadRequest || a.code0() != CodeComplexityExceeded ||
+			a.errs[0].Message != "operation has complexity 40, which exceeds the limit of 39"):
+			t.Errorf("maxCost 39: %d %s", a.code, a.body)
+		}
+	}
+}
+
+// expiringCtx reports the end of the time limit from its second Err call
+// on: the first call is the check of the gqlgen response handler before
+// the operation starts (executor.DispatchOperation).
+type expiringCtx struct {
+	context.Context
+	calls atomic.Int32
+}
+
+func (c *expiringCtx) Err() error {
+	if c.calls.Add(1) > 1 {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// UT-14 (Spec 7.7 "Time limit"; Spec 11.5.2 TM-11): the resolvers of the
+// introspection fields and the marshalling of gqlgen do not read the
+// context, so the engine checks it before each field resolves: after the
+// end of the time limit, a field gets the error "time limit" and null, and
+// its children do not resolve.
+func TestTimeLimitStopsIntrospection(t *testing.T) {
+	e := newEnv(t)
+	for _, eng := range []engine{e.srv.packages, e.srv.repository} {
+		ctx := graphql.StartOperationTrace(context.Background())
+		opCtx, errs := eng.exec.CreateOperationContext(ctx, &graphql.RawParams{Query: "{ __schema { types { name fields { name } } } }"})
+		if errs != nil {
+			t.Fatal(errs)
+		}
+		handler, hctx := eng.exec.DispatchOperation(&expiringCtx{Context: ctx}, opCtx)
+		resp := handler(hctx)
+		if resp == nil {
+			t.Fatal("no response")
+		}
+		if string(resp.Data) != "null" || len(resp.Errors) != 1 || resp.Errors[0].Message != "time limit" ||
+			resp.Errors[0].Extensions["code"] != CodeInternal || resp.Errors[0].Path.String() != "__schema" {
+			t.Fatalf("data %.200s, errors %v", resp.Data, resp.Errors)
 		}
 	}
 }
@@ -601,6 +809,50 @@ func TestSelectionLimit(t *testing.T) {
 		if a := e.do(call{query: q}); a.code != http.StatusOK || len(a.errs) != 0 {
 			t.Errorf("%.60s: %d %.300s", q, a.code, a.body)
 		}
+	}
+}
+
+// aliases returns a query with n aliases of the root field sel.
+func aliases(n int, sel string) string {
+	var b strings.Builder
+	b.WriteString("{")
+	for i := range n {
+		fmt.Fprintf(&b, " a%d: %s", i, sel)
+	}
+	b.WriteString(" }")
+	return b.String()
+}
+
+// UT-14 (Spec 7.7 "Parser limit": "A response holds at most 100 errors:
+// the first 100"; ADR-039): the cap holds for the errors of the operation
+// too, not only for the parse and validation errors. Each aliased root
+// field whose resolver fails adds one error, and the selection limit
+// allows about 250 of them.
+func TestResponseErrorCap(t *testing.T) {
+	for _, c := range []struct {
+		name, query, code, msg string
+		block                  bool
+	}{
+		{"first below 1", aliases(150, "searchPackages(first: 0) { nodes { datasource } }"), CodeBadUserInput, "first must be from 1 to 10000", false},
+		{"bad cursor", aliases(240, `searchUsages(first: 1, after: "x") { __typename }`), CodeInvalidCursor, "", false},
+		{"time limit", aliases(150, "searchPackages(first: 1) { nodes { datasource } }"), CodeInternal, "time limit", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for _, mode := range []string{"strict", "ee"} {
+				e := newEnv(t, func(o *Options) { o.TimeLimit = 50 * time.Millisecond })
+				e.store.block = c.block
+				a := e.do(call{query: c.query, mode: mode})
+				e.checkShape(a)
+				if a.code != http.StatusOK || string(a.data) != "null" || len(a.errs) != MaxResponseErrors {
+					t.Fatalf("%s: got %d, data %s, %d errors", mode, a.code, a.data, len(a.errs))
+				}
+				for _, ge := range a.errs {
+					if ge.Extensions["code"] != c.code || (c.msg != "" && ge.Message != c.msg) {
+						t.Fatalf("%s: error %+v", mode, ge)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -1199,6 +1451,25 @@ func TestFaults(t *testing.T) {
 		a := e.do(call{query: q})
 		if a.code != 200 || a.code0() != CodeInternal || a.errs[0].Message != "time limit" || string(a.data) != "null" {
 			t.Fatalf("%d %s", a.code, a.body)
+		}
+		if n := testutil.ToFloat64(e.api.GraphQLRequests.WithLabelValues("system", "error")); n != 1 {
+			t.Fatalf("metric %v", n)
+		}
+	})
+	t.Run("time limit after the store", func(t *testing.T) {
+		// The store answers after the end of the time limit: the fields
+		// below the root field do not resolve ("null for the fields that
+		// did not finish").
+		e := newEnv(t, func(o *Options) { o.TimeLimit = 30 * time.Millisecond })
+		e.store.blockOK = true
+		e.store.usages = []pkgindex.Usage{{Repository: "acme/a", PackageName: "lodash"}}
+		a := e.do(call{query: "{ searchUsages { nodes { packageName } } }"})
+		e.checkShape(a)
+		if a.code != 200 || len(a.errs) != 1 || a.code0() != CodeInternal || a.errs[0].Message != "time limit" || string(a.data) != "null" {
+			t.Fatalf("%d %s", a.code, a.body)
+		}
+		if p := fmt.Sprint(a.errs[0].Path); p != "[searchUsages nodes]" {
+			t.Fatalf("path %s", p)
 		}
 		if n := testutil.ToFloat64(e.api.GraphQLRequests.WithLabelValues("system", "error")); n != 1 {
 			t.Fatalf("metric %v", n)

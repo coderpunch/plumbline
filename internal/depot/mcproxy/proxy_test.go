@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -582,7 +583,11 @@ func TestStoreBounds(t *testing.T) {
 }
 
 // TestStatusPassThrough is UT-17 (Spec 6.12 "Status pass-through", M5
-// Q-89, Q-91, Q-93, C-10): each row of the table.
+// Q-89, Q-91, Q-93, C-10): each row of the table. "No answer after
+// upstreamTimeout" is 504 both before the headers (hang, slow-headers) and
+// after them, while the body stalls (slow-body): upstreamTimeout bounds the
+// request with its body (Spec 6.12 "Single flight"). A connection that ends
+// in the body (drop-mid-body) is a connection error: 502.
 func TestStatusPassThrough(t *testing.T) {
 	f := newFixture(t, "/", func(o *Options) { o.UpstreamTimeout = 300 * time.Millisecond })
 	// Spec 6.12 "Status pass-through": a 200 body of at most 64 KiB
@@ -619,8 +624,10 @@ func TestStatusPassThrough(t *testing.T) {
 		{name: "301", ans: mend.Answer{Status: 301, Location: "/x"}, status: 502, code: CodeUpstreamError},
 		{name: "304", ans: mend.Answer{Status: 304}, status: 502, code: CodeUpstreamError},
 		{name: "hang", ans: mend.Answer{Hang: true}, status: 504, code: CodeUpstreamTimeout},
-		{name: "slow-body", ans: mend.Answer{Delay: time.Second}, status: 504, code: CodeUpstreamTimeout},
+		{name: "slow-headers", ans: mend.Answer{Delay: time.Second}, status: 504, code: CodeUpstreamTimeout},
+		{name: "slow-body", ans: mend.Answer{BodyDelay: time.Second}, status: 504, code: CodeUpstreamTimeout},
 		{name: "drop", ans: mend.Answer{Drop: true}, status: 502, code: CodeUpstreamError},
+		{name: "drop-mid-body", ans: mend.Answer{Body: `{"confidence":"high"}`, DropMidBody: true}, status: 502, code: CodeUpstreamError},
 	}
 	for _, c := range cases {
 		f.fake.Set("api/mc/json/npm/"+c.name+"/1/2", c.ans)
@@ -649,8 +656,55 @@ func TestStatusPassThrough(t *testing.T) {
 			t.Errorf("%s: Retry-After %q, want %q", c.name, got, c.retry)
 		}
 	}
-	if f.count(PathJSON, "502") != 5 || f.count(PathJSON, "504") != 2 {
+	if f.count(PathJSON, "502") != 6 || f.count(PathJSON, "504") != 3 {
 		t.Errorf("requests_total 502 %v 504 %v", f.count(PathJSON, "502"), f.count(PathJSON, "504"))
+	}
+}
+
+// TestNoContentTypeAdded is UT-17 (Spec 6.12 "Status pass-through": "A
+// status of Mend passes with its status, its Content-Type, its Retry-After
+// and its body"): a body of Mend without a Content-Type reaches the job
+// without a Content-Type. The HTTP server of the proxy must not add one that
+// it sniffed from the body. The proxy runs behind a real net/http server
+// here, because httptest.ResponseRecorder never sniffs after an explicit
+// WriteHeader.
+func TestNoContentTypeAdded(t *testing.T) {
+	f := newFixture(t, "/")
+	srv := httptest.NewServer(f.proxy)
+	t.Cleanup(srv.Close)
+	cases := []struct {
+		name   string
+		ans    mend.Answer
+		status int
+		ctype  string // "": no Content-Type key
+	}{
+		{name: "json-200", ans: mend.Answer{Body: `{"confidence":"high"}`, NoContentType: true}, status: 200},
+		{name: "json-401", ans: mend.Answer{Status: 401, Body: `{"error":"bad key"}`, NoContentType: true}, status: 401},
+		{name: "html-404", ans: mend.Answer{Status: 404, Body: "<html>not found</html>", NoContentType: true}, status: 404},
+		{name: "typed-200", ans: mend.Answer{Body: `{"confidence":"low"}`, ContentType: "application/json; charset=utf-8"},
+			status: 200, ctype: "application/json; charset=utf-8"},
+	}
+	for _, c := range cases {
+		f.fake.Set("api/mc/json/npm/"+c.name+"/1/2", c.ans)
+		resp, err := srv.Client().Get(srv.URL + "/mc/api/mc/json/npm/" + c.name + "/1/2")
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || resp.StatusCode != c.status || string(body) != c.ans.Body {
+			t.Errorf("%s: %d %q %v", c.name, resp.StatusCode, body, err)
+		}
+		v, ok := resp.Header["Content-Type"]
+		switch {
+		case c.ctype == "" && ok:
+			t.Errorf("%s: Content-Type %q, but Mend sent none", c.name, v)
+		case c.ctype != "" && resp.Header.Get("Content-Type") != c.ctype:
+			t.Errorf("%s: Content-Type %q, want %q", c.name, v, c.ctype)
+		}
+	}
+	if f.fake.Count() != len(cases) {
+		t.Errorf("upstream requests %d, want %d", f.fake.Count(), len(cases))
 	}
 }
 
@@ -786,9 +840,10 @@ func TestConnectTimeoutIsUpstreamError(t *testing.T) {
 			}
 		})
 	}
-	// (c) The hang and slow-body rows of TestStatusPassThrough keep 504
-	// upstream-timeout; a dial that is still open when upstreamTimeout ends
-	// is "no answer after upstreamTimeout" too.
+	// (c) The hang and slow-headers rows of TestStatusPassThrough (no
+	// headers) and its slow-body row (headers, then a body that stalls) keep
+	// 504 upstream-timeout; a dial that is still open when upstreamTimeout
+	// ends is "no answer after upstreamTimeout" too.
 	t.Run("dial-past-upstream-timeout", func(t *testing.T) {
 		f := newFixture(t, "/", func(o *Options) {
 			o.UpstreamTimeout = 200 * time.Millisecond

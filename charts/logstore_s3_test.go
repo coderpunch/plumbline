@@ -47,14 +47,26 @@ func apiPolicyFQDNs(t *testing.T, docs []object) map[string]string {
 // (ADR-039): an api.egressHosts entry, or an api.egressEndpoints entry for a
 // <service>.<namespace>.svc host. An IPv4 endpoint host can be covered by
 // neither (toFQDNs needs a DNS answer), so the render fails and names
-// config.logStore.s3.endpoint.
+// config.logStore.s3.endpoint and the IP host. A refusal never shows the
+// value of the endpoint: user information in it is a credential (Spec 9.3,
+// Spec 10.9.4 "never a secret value"; m5s3 chart-s3-ip-secret).
 func TestS3EgressHosts(t *testing.T) {
 	const (
 		ipEndpoint  = "config.logStore.s3.url=s3://logs/p,config.logStore.s3.endpoint=https://10.0.0.5:9000,config.logStore.s3.forcePathStyle=true"
 		svcEndpoint = "config.logStore.s3.url=s3://logs/p,config.logStore.s3.endpoint=https://minio.storage.svc:9000,config.logStore.s3.forcePathStyle=true"
 		minioPeer   = "api.egressEndpoints[0].namespace=storage,api.egressEndpoints[0].matchLabels.app=minio,api.egressEndpoints[0].ports[0]=9000"
-		ipRefused   = "config.logStore.s3.endpoint https://10.0.0.5:9000 has an IP address as host"
+		ipRefused   = "config.logStore.s3.endpoint has the IP address host 10.0.0.5:"
+		// s3Secret is the secret key of the user information of the
+		// endpoints below; no refusal may show it.
+		s3Secret   = "wJalrXUtnFEMI-K7MDENG-bPxRfiCY"
+		pathStyle  = "config.logStore.s3.url=s3://logs/p,config.logStore.s3.forcePathStyle=true"
+		unreadable = "config.logStore.s3.endpoint has no host name or IP address with an optional port after the scheme"
 	)
+	// endpoint sets config.logStore.s3.endpoint as a JSON string, so that the
+	// characters of a secret are not --set syntax.
+	endpoint := func(url string) []string {
+		return []string{"--set", pathStyle, "--set-json", `config.logStore.s3.endpoint="` + url + `"`}
+	}
 	refused := []struct {
 		name string
 		args []string
@@ -75,12 +87,31 @@ func TestS3EgressHosts(t *testing.T) {
 			"has no entry minio.storage.svc"},
 		{"svc endpoint, peer on another port", []string{"--set", svcEndpoint + "," + strings.ReplaceAll(minioPeer, "=9000", "=9001")},
 			"has no entry minio.storage.svc"},
+		// User information in the endpoint: the IPv4 refusal names the key
+		// and the IP host only.
+		{"IPv4 endpoint with user information", endpoint("https://ak:" + s3Secret + "@10.0.0.5:9000"), ipRefused},
+		// The chart reads the host as the URL parser of Go does: after the
+		// last "@" of the authority. User information that urlParse cannot
+		// parse (a space, a bad escape) is dropped before the host is read,
+		// so no parse error shows it.
+		{"user information with a space", append(endpoint("https://ak:"+s3Secret+" x@10.0.0.5:9000"), "--set", "api.egressHosts={s3.example}"), ipRefused},
+		{"user information with a bad escape", append(endpoint("https://ak:"+s3Secret+"%zz@s3.example:9000"), "--set", "api.egressHosts={other.example}"),
+			"has no entry s3.example, the S3 host of config.logStore.s3, on the port 9000"},
+		// A "/", "?" or "#" in the secret ends the authority for Go: the rest
+		// of it is no host and port, so the render fails and names only the
+		// key.
+		{"user information with a slash", endpoint("https://ak:" + s3Secret + "/x@s3.example:9000"), unreadable},
+		{"user information with a hash", endpoint("https://ak:" + s3Secret + "#x@s3.example:9000"), unreadable},
+		{"no host", endpoint("https:///bucket"), unreadable},
 	}
 	for _, c := range refused {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := render(t, mainChart, append(append([]string{}, s3Base...), c.args...)...)
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Errorf("error %v, want one with %q", err, c.want)
+			}
+			if strings.Contains(errString(err), s3Secret) {
+				t.Errorf("the refusal shows the secret of the endpoint (Spec 9.3, Spec 10.9.4): %v", err)
 			}
 		})
 	}

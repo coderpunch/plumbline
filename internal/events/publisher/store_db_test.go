@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/klauspost/compress/zstd"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/dbtest"
@@ -107,6 +108,17 @@ func (e *pgEnv) pending(t *testing.T) map[int64][]string {
 		out[id] = s
 	}
 	return out
+}
+
+// bounds reads the bounds of the cleanup now, as a replica that starts
+// after the rows and chunks of the test does.
+func (e *pgEnv) bounds(t *testing.T) Bounds {
+	t.Helper()
+	b, err := e.store.Bounds(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func ids(rows []Row) []int64 {
@@ -239,7 +251,8 @@ func TestPGCleanupRollbackCountsNothing(t *testing.T) {
 	ctx := context.Background()
 	e.outbox(t, 3, "log", "http")
 	bad := &PGStore{Pool: e.pool, Fencer: failAfterFence{inner: leader.PoolFencer{Pool: e.pool}}}
-	d, err := bad.Cleanup(ctx, e.fence, []string{"log"}, true)
+	b := e.bounds(t)
+	d, err := bad.Cleanup(ctx, e.fence, b, []string{"log"}, true)
 	if !errors.Is(err, errCommit) {
 		t.Fatalf("cleanup error %v", err)
 	}
@@ -251,7 +264,7 @@ func TestPGCleanupRollbackCountsNothing(t *testing.T) {
 			t.Errorf("row %d changed by a rolled-back batch: %v", id, sinks)
 		}
 	}
-	d, err = e.store.Cleanup(ctx, e.fence, []string{"log"}, true)
+	d, err = e.store.Cleanup(ctx, e.fence, b, []string{"log"}, true)
 	if err != nil || fmt.Sprint(d.Typed) != "map[http:3]" {
 		t.Errorf("the next cleanup: %v %v", d.Typed, err)
 	}
@@ -275,7 +288,7 @@ func TestPGFence(t *testing.T) {
 		if _, err := e.store.AckRaw(ctx, f, []int64{1}); !isNotLeader(err) {
 			t.Errorf("raw ack with %+v: %v", f, err)
 		}
-		if _, err := e.store.Cleanup(ctx, f, nil, false); !isNotLeader(err) {
+		if _, err := e.store.Cleanup(ctx, f, e.bounds(t), nil, false); !isNotLeader(err) {
 			t.Errorf("cleanup with %+v: %v", f, err)
 		}
 	}
@@ -476,7 +489,8 @@ func TestPGCleanup(t *testing.T) {
 	e.outbox(t, 1, "log")
 	e.chunk(t, e.jobLive, 0, zframe(t, "{}\n"), time.Minute)
 	e.chunk(t, e.jobLive, 1, zframe(t, "{}\n"), time.Minute)
-	d, err := e.store.Cleanup(ctx, e.fence, []string{"log", "kafka"}, true)
+	b := e.bounds(t)
+	d, err := e.store.Cleanup(ctx, e.fence, b, []string{"log", "kafka"}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -492,7 +506,7 @@ func TestPGCleanup(t *testing.T) {
 		t.Errorf("pending %v", lists)
 	}
 	// sinks [] with the raw stream off: everything goes.
-	d, err = e.store.Cleanup(ctx, e.fence, nil, false)
+	d, err = e.store.Cleanup(ctx, e.fence, b, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,6 +518,183 @@ func TestPGCleanup(t *testing.T) {
 	_ = e.admin.QueryRow(ctx, `SELECT count(*) FROM plumbline.job_log_chunk WHERE raw_pending`).Scan(&raw)
 	if open != 0 || raw != 0 {
 		t.Errorf("open %d raw %d", open, raw)
+	}
+}
+
+// Spec 7.9 "Configuration changes", Spec 3.4.7 (M5 review m5s3
+// events-cleanup-rollout): the cleanup changes only the rows with created_at
+// before Bounds.Start and the chunks up to Bounds.Chunk; the zero bounds
+// change nothing; Bounds reads the clock of the database and the highest
+// chunk_id.
+func TestPGCleanupBounds(t *testing.T) {
+	e := newPG(t)
+	ctx := context.Background()
+	e.outbox(t, 2, "log", "http")
+	first := e.chunk(t, e.jobLive, 0, zframe(t, "{}\n"), time.Minute)
+	b := e.bounds(t)
+	var dbNow time.Time
+	_ = e.admin.QueryRow(ctx, `SELECT now()`).Scan(&dbNow)
+	if b.Chunk != first || b.Start.IsZero() || b.Start.After(dbNow) {
+		t.Fatalf("bounds %+v, want chunk %d and a start of the database clock before %v", b, first, dbNow)
+	}
+	e.outbox(t, 3, "log", "http")
+	later := e.chunk(t, e.jobLive, 1, zframe(t, "{}\n"), time.Minute)
+	// The zero value changes nothing; each bound limits only its table.
+	if d, err := e.store.Cleanup(ctx, e.fence, Bounds{}, nil, false); err != nil || len(d.Typed) != 0 || d.Raw != 0 {
+		t.Errorf("the zero bounds changed items: %+v %v", d, err)
+	}
+	if d, err := e.store.Cleanup(ctx, e.fence, Bounds{Chunk: b.Chunk}, nil, true); err != nil || len(d.Typed) != 0 {
+		t.Errorf("a zero start removed sinks: %+v %v", d, err)
+	}
+	if d, err := e.store.Cleanup(ctx, e.fence, Bounds{Start: b.Start}, []string{"log", "http"}, false); err != nil || d.Raw != 0 {
+		t.Errorf("a zero chunk bound cleared raw_pending: %+v %v", d, err)
+	}
+	d, err := e.store.Cleanup(ctx, e.fence, b, []string{"log"}, false)
+	if err != nil || fmt.Sprint(d.Typed) != "map[http:2]" || d.Raw != 1 {
+		t.Errorf("cleanup inside the bounds: %+v %v, want http 2 and raw 1", d, err)
+	}
+	p := e.pending(t)
+	var lists []string
+	for _, id := range slices.Sorted(maps.Keys(p)) {
+		lists = append(lists, fmt.Sprint(p[id]))
+	}
+	if fmt.Sprint(lists) != "[[log] [log] [log http] [log http] [log http]]" {
+		t.Errorf("pending %v: the rows after the start must keep http", lists)
+	}
+	var raw []int64
+	rows, err := e.admin.Query(ctx, `SELECT chunk_id FROM plumbline.job_log_chunk WHERE raw_pending ORDER BY chunk_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id int64
+		_ = rows.Scan(&id)
+		raw = append(raw, id)
+	}
+	if !slices.Equal(raw, []int64{later}) {
+		t.Errorf("chunks with raw_pending %v, want only the chunk after the start %d", raw, later)
+	}
+}
+
+// boundsSignal is the Store of a publisher; it sends the bounds that Run
+// read.
+type boundsSignal struct {
+	*PGStore
+	read chan Bounds
+}
+
+func (b boundsSignal) Bounds(ctx context.Context) (Bounds, error) {
+	got, err := b.PGStore.Bounds(ctx)
+	if err == nil {
+		b.read <- got
+	}
+	return got, err
+}
+
+// Spec 7.9 "Configuration changes", Spec 3.4.7, FR-EVT-002 (M5 review m5s3
+// events-cleanup-rollout): during a rollout, a replica that still runs the
+// old configuration takes the lease after writers of the new configuration
+// (the sink kafka added, with the raw stream) wrote rows and chunks. The
+// cleanup of its take removes kafka and clears raw_pending only in the
+// items that existed when the old replica started, and counts only those;
+// the rows and chunks of the new writers keep kafka and raw_pending. The
+// old configuration has the sink http (loops), or no sink (cleanup only).
+func TestPGOldConfigurationTakeKeepsNewItems(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		sinks []string
+		// The pending lists of the 2 rows before and the 3 rows after the
+		// start of the old replica, and its dropped counts.
+		before, after string
+		dropped       map[string]float64
+	}{
+		{name: "old sinks [http]", sinks: []string{"http"}, before: "[]", after: "[kafka]",
+			dropped: map[string]float64{"typed/kafka": 2, "typed/http": 0, "raw/kafka": 1}},
+		{name: "old sinks []", sinks: []string{}, before: "[]", after: "[http kafka]",
+			dropped: map[string]float64{"typed/kafka": 2, "typed/http": 2, "raw/kafka": 1}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newPG(t)
+			ctx := context.Background()
+			// Before the start of the old replica: items of a configuration
+			// with kafka and the raw stream.
+			e.outbox(t, 2, "http", "kafka")
+			oldChunk := e.chunk(t, e.jobLive, 0, zframe(t, "{}\n"), time.Minute)
+			// A replica of the new configuration holds the lease (e.fence).
+			var sinks []events.Sink
+			var httpSink *recordSink
+			for _, n := range c.sinks {
+				httpSink = &recordSink{name: n}
+				sinks = append(sinks, httpSink)
+			}
+			m := newMetrics(t, c.sinks, false)
+			st := boundsSignal{PGStore: e.store, read: make(chan Bounds, 1)}
+			p, err := New(Options{Store: st, Lease: leader.NewStore(e.pool), Holder: "api-old/0123456789abcdef",
+				Timings: leader.Timings{TTL: 2 * time.Second, RenewEvery: 200 * time.Millisecond, TakeEvery: 50 * time.Millisecond, LockTimeout: time.Second},
+				Sinks:   sinks, Events: config.Events{Sinks: c.sinks, Typed: true}, Metrics: m, Idle: 20 * time.Millisecond})
+			if err != nil {
+				t.Fatal(err)
+			}
+			runCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- p.Run(runCtx) }()
+			select {
+			case <-st.read:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the old replica did not read its bounds")
+			}
+			// After the start of the old replica: the writers of the new
+			// configuration.
+			e.outbox(t, 3, "http", "kafka")
+			newChunk := e.chunk(t, e.jobLive, 1, zframe(t, "{}\n"), time.Minute)
+			// The replica of the new configuration stops; the old replica
+			// takes the lease.
+			if err := leader.NewStore(e.pool).Release(ctx, e.fence); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(15 * time.Second)
+			if httpSink != nil {
+				// The loops start after the cleanup of the take.
+				for n, _ := httpSink.count(); n < 5; n, _ = httpSink.count() {
+					if time.Now().After(deadline) {
+						t.Fatalf("the old replica sent %d of 5 rows to http", n)
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				cancel()
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Until(deadline)):
+				t.Fatal("Run did not return")
+			}
+			pend := e.pending(t)
+			var lists []string
+			for _, id := range slices.Sorted(maps.Keys(pend)) {
+				lists = append(lists, fmt.Sprint(pend[id]))
+			}
+			want := []string{c.before, c.before, c.after, c.after, c.after}
+			if !slices.Equal(lists, want) {
+				t.Errorf("pending %v, want %v: the old replica must keep the sinks of the rows written after its start", lists, want)
+			}
+			for id, wantRaw := range map[int64]bool{oldChunk: false, newChunk: true} {
+				var raw bool
+				_ = e.admin.QueryRow(ctx, `SELECT raw_pending FROM plumbline.job_log_chunk WHERE chunk_id = $1`, id).Scan(&raw)
+				if raw != wantRaw {
+					t.Errorf("chunk %d (before %d, after %d): raw_pending %v, want %v", id, oldChunk, newChunk, raw, wantRaw)
+				}
+			}
+			for k, v := range c.dropped {
+				stream, sink, _ := strings.Cut(k, "/")
+				if got := testutil.ToFloat64(m.EventsDropped.WithLabelValues(stream, sink)); got != v {
+					t.Errorf("dropped{%s} = %v, want %v (only the items before the start)", k, got, v)
+				}
+			}
+		})
 	}
 }
 

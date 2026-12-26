@@ -29,7 +29,8 @@ type Check struct {
 // checkInput is what a check reads. files holds the content of the secret
 // files of the role that CHK-03 read, by path. failed holds the key paths
 // that already have a problem from the decoder or the type checks, so a
-// check can give no second line for the same fault (UT-01).
+// check can give no second line for the same fault (UT-01). envSet holds the
+// key paths whose value the environment set (Spec 9.1).
 type checkInput struct {
 	cfg       *Config
 	role      Role
@@ -39,9 +40,39 @@ type checkInput struct {
 	schema    StructureChecker
 	files     map[string]string
 	failed    map[string]bool
+	envSet    map[string]bool
 }
 
 func (in *checkInput) devMode() bool { return in.cfg.Process.DevMode }
+
+// refused reports whether the value of the key path p comes from the file
+// and the decoder or a type check refused p or a parent of p (failed). A
+// value that the decoder refused keeps its default, so a check that reads it
+// gives no second line for the same fault (UT-01). A value that the
+// environment set for p or for a parent does not come from the file (Spec
+// 9.1), so refused reports false for it. p is a path of the schema tree: a
+// key of a free-form map can hold a dot, so the walk does not start at an
+// entry of such a map.
+func (in *checkInput) refused(p string) bool {
+	hit := false
+	for ; p != ""; p = parentPath(p) {
+		if in.envSet[p] {
+			return false
+		}
+		hit = hit || in.failed[p]
+	}
+	return hit
+}
+
+// parentPath returns the key path of the parent of p: "events.http" for
+// "events.http.url", "events.sinks" for "events.sinks[0]", and "" for a key
+// of the top level.
+func parentPath(p string) string {
+	if i := strings.LastIndexAny(p, ".["); i >= 0 {
+		return p[:i]
+	}
+	return ""
+}
 
 // Checks are CHK-01 to CHK-26 of Spec 9.8, in order (CHK-26: ADR-037,
 // M3 Q-76, Q-78). Load runs each check
@@ -85,6 +116,7 @@ func (l *loader) runChecks() {
 		schema:    l.opts.RenovateSchema,
 		files:     map[string]string{},
 		failed:    map[string]bool{},
+		envSet:    l.envSet,
 	}
 	for _, p := range l.problems {
 		if !p.Warning && p.Path != "" {

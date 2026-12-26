@@ -81,6 +81,9 @@ type Publisher struct {
 	raw   events.Sink   // the kafka sink when the raw stream is on, else nil
 	all   []events.Sink
 	dec   *zstd.Decoder
+	// bounds limit the cleanup of each take of this process; Run reads
+	// them before it starts the elector, so a take never sees them change.
+	bounds Bounds
 }
 
 // New checks the options and returns the publisher.
@@ -144,15 +147,19 @@ func New(o Options) (*Publisher, error) {
 // load warning of Spec 7.9) is treated as sinks [].
 func (p *Publisher) CleanupOnly() bool { return len(p.typed) == 0 && p.raw == nil }
 
-// Run blocks until ctx ends. It runs the elector of the lease events with
-// the publisher as its handler; at the end the elector releases the lease
-// and Run closes the sinks. With CleanupOnly it returns after the first
-// cleanup that passed; plumbline_leader{lease="events"} then stays 0
-// (Spec 3.4.7, Spec 7.9 "Configuration changes").
+// Run blocks until ctx ends. It first reads the bounds of the cleanup
+// (readBounds), then runs the elector of the lease events with the
+// publisher as its handler; at the end the elector releases the lease and
+// Run closes the sinks. With CleanupOnly it returns after the first cleanup
+// that passed; plumbline_leader{lease="events"} then stays 0 (Spec 3.4.7,
+// Spec 7.9 "Configuration changes").
 func (p *Publisher) Run(ctx context.Context) error {
 	defer p.dec.Close()
 	defer p.closeSinks(ctx)
 	p.setLeader(false)
+	if !p.readBounds(ctx) {
+		return nil // ctx ended before the bounds were read; no take happened
+	}
 	ec := leader.ElectorConfig{Store: p.o.Lease, Lease: leader.LeaseEvents, Holder: p.o.Holder, Timings: p.o.Timings, Log: p.o.Log}
 	if p.CleanupOnly() {
 		rctx, cancel := context.WithCancel(ctx)
@@ -174,6 +181,39 @@ func (p *Publisher) Run(ctx context.Context) error {
 		return err
 	}
 	return el.Run(ctx, p)
+}
+
+// readBounds reads the bounds of the cleanup one time, when the process
+// starts and before its first take (Spec 7.9 "Configuration changes", Spec
+// 3.4.7; M5 review m5s3 events-cleanup-rollout): the cleanup of each take of
+// this process changes only the rows and chunks that existed then. A
+// replica that still runs the old configuration during a rollout started
+// before each writer of the new configuration, so it never removes a new
+// sink from their rows or clears raw_pending of their chunks. A failed read
+// waits as a failed send does (Spec 7.9 "Pacing") and reads again; the
+// process takes no lease before the read passed. It returns false when ctx
+// ends first.
+//
+// Design choice: the bounds are read when the publisher starts, after the
+// pool opened and the schema wait passed (Spec 3.7.2); the configuration of
+// the process was read a moment before. Spec 7.9 names the start of the
+// replica, not a time measured on the clock of the Pod.
+func (p *Publisher) readBounds(ctx context.Context) bool {
+	for n := 1; ; n++ {
+		b, err := p.o.Store.Bounds(ctx)
+		if err == nil {
+			p.bounds = b
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		p.log.Warn("reading the start bounds of the event cleanup failed; the publisher reads them again", "error", err.Error())
+		sleep(ctx, p.backoff(n))
+		if ctx.Err() != nil {
+			return false
+		}
+	}
 }
 
 type handlerFunc func(context.Context, leader.Term)
@@ -226,18 +266,23 @@ func (p *Publisher) Lead(ctx context.Context, term leader.Term) {
 }
 
 // cleanup removes the sinks that are not configured from pending_sinks and
-// clears raw_pending when the raw stream is off; it counts these items as
-// dropped (Spec 7.9 "Configuration changes"; Design choice: M5 Q-56). The
-// series of a sink that is no longer configured has no 0 sample before, so
-// it first appears with the count; the alert PlumblineEventsDropped uses the
-// first-event form (Spec 10.5.2). A failure other than the fence is logged;
-// the next take runs the cleanup again.
+// clears raw_pending when the raw stream is off, in the rows and chunks
+// inside the bounds of this process (readBounds); it counts these items as
+// dropped (Spec 7.9 "Configuration changes"; Design choice: M5 Q-56). Each
+// take of the process runs it again with the same bounds, so a row of a
+// writer of the old configuration that committed after the last take is
+// still removed. An item that such a writer adds after the start of every
+// replica stays until the retention deletes it; the retention does not
+// count it (Spec 3.6.2). The series of a sink that is no longer configured
+// has no 0 sample before, so it first appears with the count; the alert
+// PlumblineEventsDropped uses the first-event form (Spec 10.5.2). A failure
+// other than the fence is logged; the next take runs the cleanup again.
 func (p *Publisher) cleanup(ctx context.Context, f leader.Fence) error {
 	typed := make([]string, 0, len(p.typed))
 	for _, s := range p.typed {
 		typed = append(typed, s.Name())
 	}
-	d, err := p.o.Store.Cleanup(ctx, f, typed, p.raw != nil)
+	d, err := p.o.Store.Cleanup(ctx, f, p.bounds, typed, p.raw != nil)
 	for sink, n := range d.Typed {
 		p.dropped(events.StreamTyped, sink, n)
 	}

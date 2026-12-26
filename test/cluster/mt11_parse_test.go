@@ -7,8 +7,10 @@ package cluster
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Environment variables of MT-11 (Spec 13.2).
@@ -74,6 +76,33 @@ func mt11Keys() []string {
 	return out
 }
 
+// newestFinishedJob is the job of an MT-11 row without @<jobId>: the newest
+// finished job with the reason in the pages of getRepoJobs (Spec 7.3.4,
+// newest addedAt first) that next returns; next gives one page and whether
+// another page follows (Spec 7.2 cursor). The walk stops at the first
+// finished job with the reason or after the last page. It also returns the
+// newer jobs with the reason that are still active: the scan delays a
+// remediate job by random(0, spread) (Spec 4.11.3), and such a job has no
+// values yet. newestJob, which ET-13 and SP-11 use to wait for an active
+// job, stays as it is.
+func newestFinishedJob(next func() ([]repoJob, bool), reason string) (job repoJob, skipped []repoJob, ok bool) {
+	for {
+		page, more := next()
+		for _, j := range page {
+			if j.Reason != reason {
+				continue
+			}
+			if j.finished() {
+				return j, skipped, true
+			}
+			skipped = append(skipped, j)
+		}
+		if !more {
+			return repoJob{}, skipped, false
+		}
+	}
+}
+
 // mt11Row is one row of the MT-11 record table.
 type mt11Row struct {
 	Manager, Repo, Job, Outcome string
@@ -81,9 +110,31 @@ type mt11Row struct {
 	Missing                     string // why the row has no value
 }
 
-// mt11Result is the Result column: the fixes that the CLI makes and the
-// advisories without a fix.
-func (r mt11Row) result() string {
+// splitPRs sorts the pull requests of a job for the record: fix holds the
+// vulnerability fixes of the CLI (isFixPR, every package); other holds the
+// pull requests with a branch and a title that are not fixes, the ordinary
+// updates of the run (Spec 4.11.4: the remediate preset is the top layer of
+// an ordinary run); unclassified holds the pull requests that the log
+// cannot classify, because one of their two "PR created" lines is missing
+// (no branch or no title).
+func splitPRs(prs []createdPR) (fix, other, unclassified []createdPR) {
+	for _, p := range prs {
+		switch {
+		case isFixPR(p):
+			fix = append(fix, p)
+		case p.Ref == "" || p.Title == "":
+			unclassified = append(unclassified, p)
+		default:
+			other = append(other, p)
+		}
+	}
+	return fix, other, unclassified
+}
+
+// result is the Result column: the fixes that the CLI makes, the
+// advisories without a fix, the pull requests that are not fixes (link
+// renders one pull request) and the outcome.
+func (r mt11Row) result(link func(int) string) string {
 	if r.Missing != "" {
 		return "not measured: " + r.Missing
 	}
@@ -106,28 +157,44 @@ func (r mt11Row) result() string {
 	if len(noFix) > 0 {
 		parts = append(parts, "no fixed version: "+strings.Join(noFix, "; "))
 	}
+	_, other, unclassified := splitPRs(r.Log.PRs)
+	if len(other) > 0 {
+		parts = append(parts, "other pull requests: "+prLinks(other, link))
+	}
+	if len(unclassified) > 0 {
+		parts = append(parts, fmt.Sprintf("unclassified pull requests (a %q line without the branch or the title): %s", msgPRCreated, prLinks(unclassified, link)))
+	}
 	parts = append(parts, "outcome "+r.Outcome)
 	return strings.Join(parts, "; ")
 }
 
+// prLinks renders pull requests with link, comma-separated.
+func prLinks(prs []createdPR, link func(int) string) string {
+	out := make([]string, 0, len(prs))
+	for _, p := range prs {
+		out = append(out, link(p.Number))
+	}
+	return strings.Join(out, ", ")
+}
+
 // mt11Table renders the rows as the table of docs/milestones/M5.md Section
-// 7.3. The owner adds the transitive or direct judgment of each fix from
-// the pull requests.
+// 7.3. The column "Fix pull request" has only the vulnerability fixes of
+// the CLI; the Result cell lists the other pull requests of the job. The
+// owner adds the transitive or direct judgment of each fix from the pull
+// requests.
 func mt11Table(repoURL func(string) string, rows []mt11Row) string {
 	var b strings.Builder
 	b.WriteString("| Manager | Advisory | `remediate` job | Fix pull request | Result |\n")
 	b.WriteString("| --- | --- | --- | --- | --- |\n")
 	for _, r := range rows {
+		link := func(n int) string { return fmt.Sprintf("[#%d](%s/pull/%d)", n, repoURL(r.Repo), n) }
 		adv := strings.Join(r.Log.advisories(), ", ")
-		var prs []string
-		for _, n := range r.Log.prNumbers() {
-			prs = append(prs, fmt.Sprintf("[#%d](%s/pull/%d)", n, repoURL(r.Repo), n))
-		}
+		fix, _, _ := splitPRs(r.Log.PRs)
 		job := r.Job
 		if r.Repo != "" {
 			job = strings.TrimSpace(r.Repo + " " + r.Job)
 		}
-		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n", r.Manager, cell(adv), cell(job), cell(strings.Join(prs, ", ")), cell(r.result()))
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n", r.Manager, cell(adv), cell(job), cell(prLinks(fix, link)), cell(r.result(link)))
 	}
 	return b.String()
 }
@@ -154,18 +221,37 @@ func TestMT11RecordTable(t *testing.T) {
 			t.Errorf("%q is accepted", bad)
 		}
 	}
+	// Spec 13.2 MT-11 ("Record which fixes the CLI makes"): the column "Fix
+	// pull request" has only the vulnerability fixes of the CLI (isFixPR).
+	// A remediate job is an ordinary run with the preset on top (Spec
+	// 4.11.4), so its other pull requests are ordinary updates; they stay
+	// visible in the Result cell, as do the pull requests that the log
+	// cannot classify (a "PR created" line without the branch or the title).
 	rows := []mt11Row{
 		{Manager: "npm", Repo: "o/web", Job: "j1", Outcome: "success", Log: remediateLog{
 			Findings: []vulnFinding{{Advisory: "GHSA-1", Package: "lodash", Version: "4.17.15", Fix: "4.17.21"},
 				{Advisory: "GHSA-2", Package: "a|b", Version: "1.0.0", NoFix: true}},
 			PRs: []createdPR{{Number: 7}}}},
 		{Manager: "Maven", Missing: "no repository in " + envMT11Repos},
+		{Manager: "Yarn", Repo: "o/yarn", Job: "j2", Outcome: "success", Log: remediateLog{
+			Findings: []vulnFinding{{Advisory: "GHSA-3", Package: "lodash", Version: "4.17.15", Fix: "4.17.21"}},
+			PRs: []createdPR{
+				{Number: 7, Title: "Update dependency foo to v2", Ref: "renovate/foo-2.x"},
+				{Number: 8, Title: "Update dependency lodash to v4.17.21 [SECURITY]", Ref: "renovate/npm-lodash-vulnerability"},
+			}}},
+		{Manager: "pip", Repo: "o/py", Job: "j3", Outcome: "success", Log: remediateLog{
+			Findings: []vulnFinding{{Advisory: "GHSA-4", Package: "django", Version: "3.2.0", NoFix: true}},
+			PRs:      []createdPR{{Number: 3, Title: "Update dependency foo to v2", Ref: "renovate/foo-2.x"}}}},
 	}
 	table := mt11Table(func(r string) string { return "https://github.com/" + r }, rows)
 	want := "| Manager | Advisory | `remediate` job | Fix pull request | Result |\n" +
 		"| --- | --- | --- | --- | --- |\n" +
-		"| npm | GHSA-1, GHSA-2 | o/web j1 | [#7](https://github.com/o/web/pull/7) | fix: lodash 4.17.15 -> 4.17.21; no fixed version: a\\|b 1.0.0; outcome success |\n" +
-		"| Maven | - | - | - | not measured: no repository in H3X_MT11_REPOS |\n"
+		"| npm | GHSA-1, GHSA-2 | o/web j1 | - | fix: lodash 4.17.15 -> 4.17.21; no fixed version: a\\|b 1.0.0; " +
+		"unclassified pull requests (a \"PR created\" line without the branch or the title): [#7](https://github.com/o/web/pull/7); outcome success |\n" +
+		"| Maven | - | - | - | not measured: no repository in H3X_MT11_REPOS |\n" +
+		"| Yarn | GHSA-3 | o/yarn j2 | [#8](https://github.com/o/yarn/pull/8) | fix: lodash 4.17.15 -> 4.17.21; " +
+		"other pull requests: [#7](https://github.com/o/yarn/pull/7); outcome success |\n" +
+		"| pip | GHSA-4 | o/py j3 | - | no fixed version: django 3.2.0; other pull requests: [#3](https://github.com/o/py/pull/3); outcome success |\n"
 	if table != want {
 		t.Errorf("table\n%s\nwant\n%s", table, want)
 	}
@@ -179,5 +265,63 @@ func TestMT11RecordTable(t *testing.T) {
 	table = mt11Table(func(r string) string { return "https://github.com/" + r }, []mt11Row{row})
 	if c := strings.Count(table, "/pull/7)"); c != 1 {
 		t.Errorf("the pull request #7 is listed %d times, want once:\n%s", c, table)
+	}
+	if !strings.Contains(table, "| [#7](https://github.com/o/web/pull/7) |") {
+		t.Errorf("the merged lines of #7 are not the fix pull request:\n%s", table)
+	}
+}
+
+// TestMT11JobSelection checks the job of an MT-11 row without @<jobId> on
+// fixed pages of getRepoJobs (Spec 7.3.4, newest addedAt first): the newest
+// finished remediate job, also on a later page (Spec 7.2 cursor), so that a
+// newer remediate job that is still pending or running (the scan delays it
+// by random(0, spread), Spec 4.11.3) does not hide the values of a finished
+// one. It needs no h3xinfra.
+func TestMT11JobSelection(t *testing.T) {
+	done := time.Unix(900, 0)
+	fin := func(id, reason string) repoJob {
+		return repoJob{JobID: id, Reason: reason, Status: "success", CompletedAt: &done}
+	}
+	act := func(id, reason, status string) repoJob { return repoJob{JobID: id, Reason: reason, Status: status} }
+	for _, c := range []struct {
+		name    string
+		pages   [][]repoJob
+		want    string // "" for none
+		skipped []string
+		reads   int // pages read
+	}{
+		{"newer pending remediate job", [][]repoJob{{act("p", remediateReason, "pending"), fin("f", remediateReason)}}, "f", []string{"p"}, 1},
+		{"newer running remediate job", [][]repoJob{{act("r", remediateReason, "running"), fin("h", "schedule-hot"), fin("f", remediateReason)}}, "f", []string{"r"}, 1},
+		{"finished remediate job on a later page", [][]repoJob{
+			{fin("h1", "schedule-hot"), act("r", remediateReason, "running")}, {fin("h2", "schedule-cold")}, {fin("f", remediateReason), fin("g", remediateReason)},
+		}, "f", []string{"r"}, 3},
+		{"the walk stops at the first finished one", [][]repoJob{{fin("f", remediateReason)}, {fin("g", remediateReason)}}, "f", nil, 1},
+		{"no finished remediate job", [][]repoJob{{act("p", remediateReason, "pending")}, {fin("h", "schedule-hot")}}, "", []string{"p"}, 2},
+		{"no job", [][]repoJob{nil}, "", nil, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			reads := 0
+			next := func() ([]repoJob, bool) {
+				if reads >= len(c.pages) {
+					t.Fatalf("page %d read after the last page", reads+1)
+				}
+				reads++
+				return c.pages[reads-1], reads < len(c.pages)
+			}
+			j, skipped, ok := newestFinishedJob(next, remediateReason)
+			if ok != (c.want != "") || j.JobID != c.want {
+				t.Errorf("job %q %v, want %q", j.JobID, ok, c.want)
+			}
+			var ids []string
+			for _, s := range skipped {
+				ids = append(ids, s.JobID)
+			}
+			if !slices.Equal(ids, c.skipped) {
+				t.Errorf("skipped %v, want %v", ids, c.skipped)
+			}
+			if reads != c.reads {
+				t.Errorf("%d pages read, want %d", reads, c.reads)
+			}
+		})
 	}
 }

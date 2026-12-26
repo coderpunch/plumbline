@@ -647,6 +647,36 @@ func TestOneLineForOneFault(t *testing.T) {
 		wantOneProblem(t, "pools[0].renovateConfig.dryRun", "CHK-09: ", "use pools[].dryRun")
 }
 
+// TestURLCredentialsNotShown: a `url` value with user information gives one
+// problem line (UT-01) that never shows the password (Spec 9.3 "It never
+// logs the content"; Spec 9.2 type url), also when the value fails another
+// check of the type first (no https, no parse, no host).
+func TestURLCredentialsNotShown(t *testing.T) {
+	const password = "s3cr3t-pw"
+	for _, c := range []struct{ name, url, text string }{
+		{"https", "https://user:" + password + "@x.example.com/", "must not hold credentials"},
+		{"http without dev mode", "http://user:" + password + "@x.example.com/", "must not hold credentials"},
+		{"other scheme", "ftp://user:" + password + "@x.example.com/", "must not hold credentials"},
+		{"bad port", "https://user:" + password + "@x.example.com:bad/", "is not an absolute URL"},
+		{"bad escape in the user", "https://us%zzer:" + password + "@x.example.com/", "is not an absolute URL"},
+		{"no scheme", "user:" + password + "@x.example.com", "is not an absolute URL"},
+		{"no https, '@' in the path", "ftp://x.example.com/" + password + "@y", "must use https://"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := with(newFixture(RoleAPI, minimalYAML+"events: {sinks: [http], http: {url: \""+c.url+"\"}}\n"), func(f *fixture) {
+				f.files["/etc/plumbline/secrets/events/http-hmac"] = secret40
+			})
+			f.wantOneProblem(t, "events.http.url", c.text)
+			_, problems := f.load()
+			for _, p := range problems {
+				if strings.Contains(p.String(), password) {
+					t.Errorf("the problem line shows the password: %s", p)
+				}
+			}
+		})
+	}
+}
+
 // TestCHK21: each tenant secret value for redact has 8 characters or more.
 func TestCHK21(t *testing.T) {
 	yaml := minimalYAML + `tenants:

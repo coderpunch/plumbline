@@ -324,22 +324,27 @@ VALUES ($1, 41, 'Update dependency chalk to v5', 'renovate/chalk-5.x', 'merged',
 }
 
 // TestReportVulnerableAndDryRun checks Spec 7.6 "Repository report" and
-// Spec 4.11 for repo.vulnerable_at: only a remediate job with exit code 0
-// and the result done or automerged clears it; a dry run (Q-57,
-// job_attempt.dry_run) never clears it and writes no pull_request rows
-// (step 5 is skipped), but writes the repository report.
+// Spec 4.11.7 for repo.vulnerable_at: only a remediate job with exit code
+// 0 and the result done or automerged clears it, and only when the mark is
+// not after the claim of the attempt (a match during the run keeps it); a
+// dry run (Q-57, job_attempt.dry_run) never clears it and writes no
+// pull_request rows (step 5 is skipped), but writes the repository report.
 func TestReportVulnerableAndDryRun(t *testing.T) {
+	// The fixture attempt was claimed at 2026-11-28T10:30Z (ActiveJob).
 	for _, c := range []struct {
 		name    string
 		reason  string
 		exit    int
 		dry     bool
+		marked  string // vulnerable_at
 		cleared bool
 	}{
-		{"remediate done", "remediate", 0, false, true},
-		{"remediate failed", "remediate", 1, false, false},
-		{"hourly done", "hourly", 0, false, false},
-		{"remediate dry run", "remediate", 0, true, false},
+		{"remediate done", "remediate", 0, false, "2026-11-28T10:00:00Z", true},
+		{"remediate done, marked at the claim", "remediate", 0, false, "2026-11-28T10:30:00Z", true},
+		{"remediate done, marked during the run", "remediate", 0, false, "2026-11-28T10:31:00Z", false},
+		{"remediate failed", "remediate", 1, false, "2026-11-28T10:00:00Z", false},
+		{"hourly done", "hourly", 0, false, "2026-11-28T10:00:00Z", false},
+		{"remediate dry run", "remediate", 0, true, "2026-11-28T10:00:00Z", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newReportEnv(t, reportConfig())
@@ -347,7 +352,7 @@ func TestReportVulnerableAndDryRun(t *testing.T) {
 			e.Exec(t, `UPDATE plumbline.job SET reason = $2 WHERE id = $1`, j.ID, c.reason)
 			e.Exec(t, `UPDATE plumbline.job_result SET exit_code_reported = $2 WHERE job_id = $1`, j.ID, c.exit)
 			e.Exec(t, `UPDATE plumbline.job_attempt SET dry_run = $2 WHERE job_id = $1`, j.ID, c.dry)
-			e.Exec(t, `UPDATE plumbline.repo SET vulnerable_at = now() WHERE id = $1`, j.RepoID)
+			e.Exec(t, `UPDATE plumbline.repo SET vulnerable_at = $2 WHERE id = $1`, j.RepoID, c.marked)
 			if err := e.g.Run(context.Background(), j.ID); err != nil {
 				t.Fatal(err)
 			}

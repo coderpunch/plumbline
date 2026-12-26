@@ -409,6 +409,11 @@ func TestRoleMetricsAndProbes(t *testing.T) {
 			// rollup-repair of the controller.
 			`plumbline_tasks_total{action="rollup-repair",result="retried",type="internal"} 0`,
 			`plumbline_scheduler_fires_total{result="fired",scheduler="rollup-repair"} 0`,
+			// M5 (Spec 4.11.3; m5s3 remediate-cron-test): the controller
+			// registers the scheduler remediate-scan also while the
+			// remediate scheduler is off, as here; the take zero-inits the
+			// series of each name of the scheduler (Spec 10.4.5).
+			`plumbline_scheduler_fires_total{result="fired",scheduler="remediate-scan"} 0`,
 			`plumbline_job_wrapper_input_refused_total{pool="default"} 0`,
 			`plumbline_github_requests_total{code="200",endpoint="/app",role="controller"} 1`} {
 			if !strings.Contains(m, want) {

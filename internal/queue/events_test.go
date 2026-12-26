@@ -40,26 +40,65 @@ func eventsOf(ev []queuetest.Event, typ string) []queuetest.Event {
 // TestJobQueuedEvent: Spec 7.9, job.queued: the enqueue writes one event in
 // its transaction for the upsert results inserted and updated, none for
 // unchanged (M5T-06 writer part; supports IT-20). The data has the merged
-// values of the row and the effective queue; the event names the job, the
-// organization and the repository, and pending_sinks are the typed sinks.
+// values of the row (Spec 3.3.2: the higher priority and its reason win,
+// the earlier not_before wins) and the effective queue; the event names the
+// job, the organization and the repository, and pending_sinks are the typed
+// sinks. notBefore is the merged not_before of the row, not added_at and
+// not the not_before of the request.
 func TestJobQueuedEvent(t *testing.T) {
 	s := setupEvents(t)
 	repo := s.repo("a")
 	s.Exec(`INSERT INTO plumbline.worker_queue (name) VALUES ('big')`)
 	s.Exec(`INSERT INTO plumbline.queue_assignment (scope, target, queue_name) VALUES ('org', 'acme', 'big')`)
 
-	first := s.enqueue(t, repo, model.ReasonScheduleHot, 10, queue.ChangeInserted)
-	s.enqueue(t, repo, model.ReasonScheduleHot, 10, queue.ChangeUnchanged)
-	s.enqueue(t, repo, model.ReasonAPIRequest, 50, queue.ChangeUpdated)
+	enqueue := func(reason model.Reason, prio int, delay time.Duration, want string) queue.EnqueueResult {
+		t.Helper()
+		r, err := s.aq.Enqueue(ctx, nil, queue.EnqueueRequest{RepoID: repo, Reason: string(reason), Priority: prio, Delay: delay})
+		if err != nil || r.Change != want {
+			t.Fatalf("Enqueue(%s, %d, %s) = %+v, %v; want %s", reason, prio, delay, r, err, want)
+		}
+		return r
+	}
+	// stored returns the not_before and added_at of the pending row in the
+	// time format of the data (RFC 3339 UTC with milliseconds and Z; Spec 7.9
+	// field rules, Design choice: M5 Q-43).
+	stored := func() (notBefore, added string) {
+		t.Helper()
+		const format = "2006-01-02T15:04:05.000Z"
+		var nb, at time.Time
+		s.Scan(`SELECT not_before, added_at FROM plumbline.job WHERE repo_id = $1 AND state = 'pending'`, []any{repo}, &nb, &at)
+		return nb.UTC().Format(format), at.UTC().Format(format)
+	}
+
+	// The insert with a delay: not_before is 10 minutes after added_at.
+	first := enqueue(model.ReasonScheduleHot, 10, 10*time.Minute, queue.ChangeInserted)
+	inserted, added := stored()
+	enqueue(model.ReasonScheduleHot, 10, 10*time.Minute, queue.ChangeUnchanged)
+	// A higher priority with a later not_before: the row keeps its
+	// not_before (LEAST), which differs from the value of the request.
+	enqueue(model.ReasonAPIRequest, 50, 20*time.Minute, queue.ChangeUpdated)
+	kept, _ := stored()
+	// An earlier not_before with a lower priority: the row takes the
+	// not_before of the request and keeps its reason and priority.
+	enqueue(model.ReasonMainCommit, 1, time.Minute, queue.ChangeUpdated)
+	earlier, _ := stored()
+	if inserted == added || kept != inserted || earlier >= kept {
+		t.Fatalf("stored not_before %s (added_at %s), %s, %s: want a delayed insert, kept, then earlier",
+			inserted, added, kept, earlier)
+	}
 
 	ev := s.Events()
-	if got := queuetest.EventTypes(ev); !slices.Equal(got, []string{events.TypeJobQueued, events.TypeJobQueued}) {
-		t.Fatalf("events %v, want two job.queued (none for unchanged)", got)
+	if got := queuetest.EventTypes(ev); !slices.Equal(got, []string{events.TypeJobQueued, events.TypeJobQueued, events.TypeJobQueued}) {
+		t.Fatalf("events %v, want three job.queued (none for unchanged)", got)
 	}
 	for i, want := range []struct {
-		change, reason string
-		priority       float64
-	}{{"inserted", "schedule-hot", 10}, {"updated", "api-request", 50}} {
+		change, reason, notBefore string
+		priority                  float64
+	}{
+		{"inserted", "schedule-hot", inserted, 10},
+		{"updated", "api-request", kept, 50},
+		{"updated", "api-request", earlier, 50},
+	} {
 		e := ev[i]
 		if e.Key != "acme/a" || e.Org != "acme" || e.Repository != "acme/a" || e.JobID != first.JobID.String() {
 			t.Errorf("event %d: key %q org %q repository %q job %q", i, e.Key, e.Org, e.Repository, e.JobID)
@@ -71,8 +110,8 @@ func TestJobQueuedEvent(t *testing.T) {
 		if d["change"] != want.change || d["reason"] != want.reason || d["priority"] != want.priority || d["queueName"] != "big" {
 			t.Errorf("event %d: data %v, want change %s reason %s priority %v queue big", i, d, want.change, want.reason, want.priority)
 		}
-		if nb, ok := d["notBefore"].(string); !ok || len(nb) != len("2026-11-28T10:21:44.310Z") || nb[len(nb)-1] != 'Z' {
-			t.Errorf("event %d: notBefore %v, want RFC 3339 UTC with milliseconds", i, d["notBefore"])
+		if d["notBefore"] != want.notBefore {
+			t.Errorf("event %d: notBefore %v, want the merged not_before %s of the row", i, d["notBefore"], want.notBefore)
 		}
 	}
 
@@ -80,8 +119,8 @@ func TestJobQueuedEvent(t *testing.T) {
 	if _, err := s.aq.Enqueue(ctx, nil, queue.EnqueueRequest{RepoID: repo, Reason: "nope", Priority: 1}); err == nil {
 		t.Fatal("enqueue with an invalid reason: no error")
 	}
-	if n := len(s.Events()); n != 2 {
-		t.Errorf("%d events after a refused enqueue, want 2", n)
+	if n := len(s.Events()); n != 3 {
+		t.Errorf("%d events after a refused enqueue, want 3", n)
 	}
 }
 
@@ -176,6 +215,75 @@ func TestJobLifecycleEvents(t *testing.T) {
 	}
 }
 
+// TestFinalizeEEStatusMap: Spec 7.9, repo.status_changed: "data.from and
+// data.to are EE values (new becomes unknown, kernel-out-of-memory becomes
+// resource-limit). The event is written only when the two differ." The
+// finalize stores the internal value in repo.status (Spec 3.2.4) and writes
+// the EE value. A RepoStatus "" leaves repo.status unchanged (Spec 3.3.7 $6).
+//
+// The repositoryStatus of job.finished pins a design choice: it is the OA
+// RepositoryStatus value of the status after the finalize, like
+// repo.status_changed (Spec 7.9 "Typed event schema" names the field only).
+func TestFinalizeEEStatusMap(t *testing.T) {
+	for _, c := range []struct {
+		name             string
+		from, to         model.RepoStatus // from "" keeps the status new of a new row
+		outcome          model.Outcome
+		stored           model.RepoStatus
+		finished         string
+		changed          bool
+		wantFrom, wantTo string
+	}{
+		{name: "new to unknown", to: model.RepoStatusUnknown, outcome: model.OutcomeUnknownError,
+			stored: model.RepoStatusUnknown, finished: "unknown"},
+		{name: "new unchanged", outcome: model.OutcomeInfraFailure, stored: model.RepoStatusNew, finished: "unknown"},
+		{name: "resource-limit to kernel-out-of-memory", from: model.RepoStatusResourceLimit, to: model.RepoStatusKernelOutOfMemory,
+			outcome: model.OutcomeKernelOutOfMemory, stored: model.RepoStatusKernelOutOfMemory, finished: "resource-limit"},
+		{name: "kernel-out-of-memory to resource-limit", from: model.RepoStatusKernelOutOfMemory, to: model.RepoStatusResourceLimit,
+			outcome: model.OutcomeResourceLimit, stored: model.RepoStatusResourceLimit, finished: "resource-limit"},
+		{name: "onboarding to kernel-out-of-memory", from: model.RepoStatusOnboarding, to: model.RepoStatusKernelOutOfMemory,
+			outcome: model.OutcomeKernelOutOfMemory, stored: model.RepoStatusKernelOutOfMemory, finished: "resource-limit",
+			changed: true, wantFrom: "onboarding", wantTo: "resource-limit"},
+		{name: "new to activated", to: model.RepoStatusActivated, outcome: model.OutcomeSuccess,
+			stored: model.RepoStatusActivated, finished: "activated", changed: true, wantFrom: "unknown", wantTo: "activated"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := setupEvents(t)
+			repo := s.repo("a")
+			if c.from != "" {
+				s.Exec(`UPDATE plumbline.repo SET status = $2 WHERE id = $1`, repo, string(c.from))
+			}
+			s.enqueue(t, repo, model.ReasonMainCommit, 1, queue.ChangeInserted)
+			j := s.mustClaim(t, repo)
+			if err := s.q.Finalize(ctx, s.f, queue.Final{JobID: j.JobID, Outcome: c.outcome, Termination: c.outcome.Termination(),
+				ErrName: c.outcome.ErrName(), RepoStatus: c.to}); err != nil {
+				t.Fatal(err)
+			}
+			var stored string
+			s.Scan(`SELECT status FROM plumbline.repo WHERE id = $1`, []any{repo}, &stored)
+			if stored != string(c.stored) {
+				t.Errorf("repo.status %q, want the internal value %q", stored, c.stored)
+			}
+			ev := s.Events()
+			want := []string{events.TypeJobQueued, events.TypeJobFinished}
+			if c.changed {
+				want = append(want, events.TypeRepoStatusChanged)
+			}
+			if got := queuetest.EventTypes(ev); !slices.Equal(got, want) {
+				t.Fatalf("events %v, want %v (repo.status_changed only when the EE values differ)", got, want)
+			}
+			if rs := ev[1].Data["repositoryStatus"]; rs != c.finished {
+				t.Errorf("job.finished repositoryStatus %v, want the OA RepositoryStatus value %q (design choice)", rs, c.finished)
+			}
+			if c.changed {
+				if d := ev[2].Data; d["from"] != c.wantFrom || d["to"] != c.wantTo || ev[2].JobID != j.JobID.String() {
+					t.Errorf("repo.status_changed data %v job %q, want %s -> %s of job %s", d, ev[2].JobID, c.wantFrom, c.wantTo, j.JobID)
+				}
+			}
+		})
+	}
+}
+
 // TestHistoryEventsOfJobsThatNeverRan: Spec 7.9, job.finished: the role that
 // writes the job_history row writes the event, with durationMs null for a
 // job that never ran (Design choice: M5 Q-41): the cancel of a pending job
@@ -245,8 +353,11 @@ func TestHistoryEventsOfJobsThatNeverRan(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("job.finished events\n got %v\nwant %v", got, want)
 	}
+	// Design choice (see TestFinalizeEEStatusMap): repositoryStatus is the
+	// OA RepositoryStatus value; the status new of a new repository is
+	// unknown.
 	if rs := fin[0].Data["repositoryStatus"]; rs != "unknown" {
-		t.Errorf("repositoryStatus of a new repository = %v, want unknown", rs)
+		t.Errorf("repositoryStatus of a new repository = %v, want the OA RepositoryStatus value unknown (design choice)", rs)
 	}
 }
 

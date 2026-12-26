@@ -10,25 +10,34 @@ import (
 
 // operationCost is the cost of op under the complexity limit of Spec 7.7
 // ("Complexity limit"): the rule of gqlgen (complexity.Calculate of
-// gqlgen v0.17.98) with the complexity functions of es, on the validated
-// document and the coerced variables.
+// gqlgen v0.17.98, the walker of its extension FixedComplexityLimit) with
+// the complexity functions of es, on the validated document and the
+// coerced variables, with one change: the field __schema costs 1 plus its
+// children, as every other field.
 //
-// Spec 7.7 "Complexity limit" (ADR-039) and Spec 11 TM-11: the gqlgen
-// walker expands each fragment spread again for each place where it
-// occurs and does not read the context, so a chain of n fragments that
-// each spread the next one twice takes 2^n steps, and neither the time
-// limit nor the client stops it. This walker gives the same cost (it
-// copies the rule: a field whose type is __Schema costs nothing; a scalar
-// or enum field costs 1; an object, interface or union field costs 1 plus
-// its children, or the complexity function of the field when it gives at
-// least 1; a field of an interface costs the maximum over the
-// implementations; every sum saturates at the largest int), but it walks
+// The rule copied: a scalar or enum field costs 1; an object, interface or
+// union field costs 1 plus its children, or the complexity function of the
+// field when it gives at least 1; a field of an interface costs the
+// maximum over the implementations; every sum saturates at the largest
+// int. The change (Spec 7.7 "Complexity limit", ADR-039): gqlgen gives a
+// field whose type is __Schema, and its whole subtree, the cost 0
+// (complexity/complexity.go:L48-L50). Nothing else bounds the width of
+// that subtree (the depth limit bounds its nesting, MaxSelections counts
+// each fragment once, and the introspection resolvers do not read the
+// context), so a chain of aliases or of doubling fragments under __schema
+// would answer gigabytes for the cost 0 (Spec 11.5.2 TM-11).
+//
+// The walker of gqlgen expands each fragment spread again for each place
+// where it occurs and does not read the context, so a chain of n fragments
+// that each spread the next one twice takes 2^n steps, and neither the
+// time limit nor the client stops it. This walker computes the cost of
 // each named fragment once: the cost of a fragment does not depend on the
 // place of the spread, because the validation binds the fields of a
-// fragment to its type condition. So it refuses exactly the documents that
-// gqlgen refuses, in a time linear in the document. Serve runs it before
-// the executor; the gqlgen limit then walks only documents whose expanded
-// form has at most maxCost fields.
+// fragment to its type condition. So it runs in a time linear in the
+// document, and the engine runs no other cost walker (Spec 7.7 "Complexity
+// limit", ADR-039). Each field costs at least 1 plus its children, so a
+// document within the limit has at most maxCost fields once its fragments
+// are expanded.
 func operationCost(ctx context.Context, es graphql.ExecutableSchema, op *ast.OperationDefinition, vars map[string]any) int {
 	w := costWalker{ctx: ctx, es: es, schema: es.Schema(), vars: vars, memo: map[string]int{}}
 	return w.selectionSet(op.SelectionSet)
@@ -51,9 +60,6 @@ func (w *costWalker) selectionSet(set ast.SelectionSet) int {
 		switch s := sel.(type) {
 		case *ast.Field:
 			def := w.schema.Types[s.Definition.Type.Name()]
-			if def.Name == "__Schema" {
-				continue
-			}
 			var child int
 			switch def.Kind {
 			case ast.Object, ast.Interface, ast.Union:

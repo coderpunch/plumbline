@@ -22,20 +22,28 @@ func (u URL) check(devMode bool) error {
 		return nil
 	}
 	p, err := url.Parse(string(u))
+	// The problem line never shows a password (Spec 9.3): user information
+	// is refused first, and a value with an '@' that fails another check is
+	// not shown. Design choice: the '@' test also hides a value that does
+	// not parse, whose user information url.Parse cannot find.
+	if err == nil && p.User != nil {
+		return errors.New("a URL must not hold credentials")
+	}
+	shown := strconv.Quote(string(u))
+	if strings.Contains(string(u), "@") {
+		shown = "the value (not shown: it has an '@')"
+	}
 	if err != nil || !p.IsAbs() || p.Host == "" {
-		return fmt.Errorf("%q is not an absolute URL", string(u))
+		return fmt.Errorf("%s is not an absolute URL", shown)
 	}
 	switch p.Scheme {
 	case "https":
 	case "http":
 		if !devMode {
-			return fmt.Errorf("%q must use https:// (http:// only with PLUMBLINE_DEV_MODE=true)", string(u))
+			return fmt.Errorf("%s must use https:// (http:// only with PLUMBLINE_DEV_MODE=true)", shown)
 		}
 	default:
-		return fmt.Errorf("%q must use https://", string(u))
-	}
-	if p.User != nil {
-		return fmt.Errorf("a URL must not hold credentials")
+		return fmt.Errorf("%s must use https://", shown)
 	}
 	return nil
 }

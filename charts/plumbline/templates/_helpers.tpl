@@ -772,8 +772,10 @@ the endpoint. host is the endpoint host, else s3.<region>.amazonaws.com;
 with the virtual host style (no forcePathStyle and a bucket name without a
 dot) the bucket comes in front. port is the endpoint port, else 443 (80 for
 an http:// endpoint of the development mode). host is "" when the inline
-configuration does not give it. charts/ops_test.go keeps the rule equal to
-the store.
+configuration does not give it. The endpoint is read through
+plumbline.urlOrigin, so no user information reaches a message.
+TestS3AddressMatchesStore (charts/logstore_s3_test.go) keeps the rule equal
+to the store.
 Call: include "plumbline.s3Address" . | fromJson
 */}}
 {{- define "plumbline.s3Address" -}}
@@ -782,7 +784,7 @@ Call: include "plumbline.s3Address" . | fromJson
 {{- $host := "" -}}
 {{- $port := "443" -}}
 {{- if $s3.endpoint -}}
-{{- $u := urlParse (toString $s3.endpoint) -}}
+{{- $u := urlParse (include "plumbline.urlOrigin" (dict "url" $s3.endpoint "key" "config.logStore.s3.endpoint")) -}}
 {{- $parts := splitList ":" $u.host -}}
 {{- $host = first $parts -}}
 {{- if gt (len $parts) 1 -}}
@@ -800,14 +802,43 @@ Call: include "plumbline.s3Address" . | fromJson
 {{- end -}}
 
 {{/*
-The host and the port of a URL (Spec 10.9.4 render rules for the event
-sinks and the Merge Confidence upstream, ADR-039) as JSON {"host", "port"}:
-the port of the URL, else 443 (80 for an http:// URL of the development
-mode, as plumbline.s3Address). host is lowercase and has no brackets.
-Call: include "plumbline.urlAddress" "https://h:8443/x" | fromJson
+The origin <scheme>://<authority> of a URL value (Spec 10.9.4 render rules,
+ADR-039): the value without its user information, path, query and
+fragment. The authority is read as the URL parser of Go reads it: after
+"://", up to the first "/", "?" or "#", after the last "@" of that part.
+Spec 9.3 allows no secret in a configuration value, and the role refuses a
+URL with user information at start without printing it; the chart reads
+hosts and ports only from this origin, so neither its messages nor a parse
+error of urlParse (which prints the whole string) show a credential.
+Design choice: when the authority without user information is not a host
+or an IP literal with an optional port (for example a "/" in a password
+ends it early), the render fails, and the message names only the key,
+never the value. Without the rule urlParse failed for most such values with
+the whole value in its message.
+Call: include "plumbline.urlOrigin" (dict "url" "https://u:p@h:9000/x" "key" "config.logStore.s3.endpoint")
+gives https://h:9000
+*/}}
+{{- define "plumbline.urlOrigin" -}}
+{{- $s := toString .url -}}
+{{- $scheme := regexFind "^[a-zA-Z][a-zA-Z0-9+.-]*://" $s -}}
+{{- $hostPort := regexReplaceAll "(?s)^.*@" (regexFind "^[^/?#]*" (trimPrefix $scheme $s)) "" -}}
+{{- if not (and $scheme (regexMatch "^(\\[[^\\]]*\\]|[^:\\[\\]\\s\\x00-\\x1f\\x7f]+)(:[0-9]*)?$" $hostPort)) -}}
+{{- fail (printf "%s has no host name or IP address with an optional port after the scheme, so the chart cannot check the network policy for it; the message does not show the value, which may hold credentials (Spec 9.3, Spec 10.9.4)" .key) -}}
+{{- end -}}
+{{- printf "%s%s" $scheme $hostPort -}}
+{{- end -}}
+
+{{/*
+The host and the port of a URL value (Spec 10.9.4 render rules for the
+event sinks and the Merge Confidence upstream, ADR-039) as JSON {"host",
+"port"}: the port of the URL, else 443 (80 for an http:// URL of the
+development mode, as plumbline.s3Address). host is lowercase and has no
+brackets. The URL is read through plumbline.urlOrigin; key is the
+configuration key of the value for its failure message.
+Call: include "plumbline.urlAddress" (dict "url" "https://h:8443/x" "key" "config.events.http.url") | fromJson
 */}}
 {{- define "plumbline.urlAddress" -}}
-{{- $u := urlParse (toString .) -}}
+{{- $u := urlParse (include "plumbline.urlOrigin" .) -}}
 {{- $host := $u.host -}}
 {{- $port := ternary "80" "443" (eq $u.scheme "http") -}}
 {{- $p := regexFind ":[0-9]+$" $host -}}

@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -294,6 +295,129 @@ func TestReportStep8PackageFiles(t *testing.T) {
 			}
 			if c.warning != "" && !strings.Contains(e.logs.String(), c.warning) {
 				t.Errorf("no warning %q (%s)", c.warning, e.logs)
+			}
+		})
+	}
+}
+
+// indexJob adds an active job of the fixture repository with exit code 0,
+// the debug log of the fixtures (cli_result done) and a report whose entry
+// has the members of entry. cache is the payload of the stored repository
+// cache, or "" for none.
+func (e *renv) indexJob(t *testing.T, entry, cache string) logstoretest.Job {
+	t.Helper()
+	j := e.ActiveJob(t, fixtureRepo)
+	e.Exec(t, `INSERT INTO plumbline.job_result (job_id, attempt, repo_id, exit_code_reported) VALUES ($1, 1, $2, 0)`,
+		j.ID, j.RepoID)
+	e.upload(t, j, logstore.KindReport, `{"repositories":{"`+fixtureRepo+`":{"status":"activated"`+entry+`}}}`)
+	e.upload(t, j, logstore.KindDebugLog, string(readFixture(t, "log.ndjson")))
+	if cache != "" {
+		e.storeCache(t, j.RepoID, 1, j.ID, generateCache(t, []byte(cache)))
+	}
+	return j
+}
+
+// Spec 7.7 "Index writes" (M5 Q-15): "Without a base branch (no valid cache
+// scan key and no valid report defaultBranch), the writer writes nothing",
+// and "A base branch that fails the branch check of Section 7.6 counts as no
+// base branch". The base branch of the index is the base branch of the
+// report of Spec 7.6 (the first scan key with package files) if it passes
+// the branch check. If no scan key has package files, it is the first scan
+// key that passes the check, else the valid report defaultBranch. A scan
+// key that fails the check, and more than MaxBaseBranches keys, fail only
+// the list of repo.effective_base_branches. Steps 6 and 7 keep the reading
+// of Spec 7.6: the deps of the dashboard have the base branch of the report
+// only when the list of the scan keys passes its check.
+func TestReportStep8BaseBranch(t *testing.T) {
+	filled := `{"packageFiles":{"npm":[{"packageFile":"package.json"}]}}`
+	emptyKeys := func(n int) string {
+		keys := make([]string, n)
+		for i := range keys {
+			keys[i] = fmt.Sprintf(`"b%d":{"packageFiles":{}}`, i)
+		}
+		return strings.Join(keys, ",")
+	}
+	for _, c := range []struct {
+		name          string
+		cache         string // payload of the repository cache; "" is none
+		defaultBranch string // JSON value of the report defaultBranch; "" is absent
+		want          string // IndexInput.BaseBranch
+		dashboard     string // the keys of the dashboard deps (Spec 7.6, unchanged)
+	}{
+		{"no repository cache", "", `"main"`, "main", "main"},
+		{"cache without scan", `{"branches":[]}`, `"main"`, "main", "main"},
+		{"first scan key with package files", `{"scan":{"develop":{"packageFiles":{}},"main":` + filled + `}}`, `"trunk"`, "main", "main"},
+		{"scan keys without package files", `{"scan":{"main":{"packageFiles":{}}}}`, `"main"`, "main", ""},
+		{"scan keys without package files, no defaultBranch", `{"scan":{"main":{"packageFiles":{}}}}`, "", "main", ""},
+		{"first valid scan key before defaultBranch", `{"scan":{"release":{"packageFiles":{}},"main":{}}}`, `"main"`, "release", ""},
+		{"scan without keys", `{"scan":{}}`, `"main"`, "main", ""},
+		{"scan key without package files fails the branch check", `{"scan":{"bad..x":{"packageFiles":{}},"main":{}}}`, "", "main", ""},
+		{"later scan key fails the branch check", `{"scan":{"main":` + filled + `,"bad..x":{}}}`, `"trunk"`, "main", ""},
+		{"base branch of the report fails the branch check", `{"scan":{"bad..x":` + filled + `,"main":{}}}`, `"main"`, "", ""},
+		{"more than 100 keys, package files in the cap", `{"scan":{"first":` + filled + `,` + emptyKeys(150) + `}}`, `"main"`, "first", ""},
+		{"more than 100 keys, package files above the cap", `{"scan":{` + emptyKeys(MaxBaseBranches+1) + `,"late":` + filled + `}}`, `"main"`, "late", ""},
+		{"no valid scan key and no defaultBranch", `{"scan":{"bad..x":{}}}`, "", "", ""},
+		{"no repository cache, defaultBranch fails the branch check", "", `"bad..x"`, "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newReportEnv(t, reportConfig())
+			idx := &captureIndexer{}
+			e.rw.packages = idx
+			entry := `,"packageFiles":{"npm":[{"packageFile":"package.json","deps":[{"depName":"lodash","datasource":"npm"}]}]}`
+			if c.defaultBranch != "" {
+				entry += `,"defaultBranch":` + c.defaultBranch
+			}
+			j := e.indexJob(t, entry, c.cache)
+			if err := e.g.Run(context.Background(), j.ID); err != nil {
+				t.Fatal(err)
+			}
+			if len(idx.got) != 1 {
+				t.Fatalf("%d index calls, want 1 (%s)", len(idx.got), e.logs)
+			}
+			if got := idx.got[0].BaseBranch; got != c.want {
+				t.Errorf("base branch of the index %q, want %q (%s)", got, c.want, e.logs)
+			}
+			if got := e.text(t, `SELECT coalesce(string_agg(k, ',' ORDER BY k), '') FROM plumbline.repo_report rr,
+       jsonb_object_keys(rr.dashboard->'deps') AS k WHERE rr.repo_id = $1`, j.RepoID); got != c.dashboard {
+				t.Errorf("deps of the dashboard have the base branches %q, want %q", got, c.dashboard)
+			}
+		})
+	}
+}
+
+// Spec 7.7 "Index writes": "An empty object deletes the rows of the
+// repository." The owner removes the last manifest of a repository: the
+// next job has a repository cache whose scan keys all have an empty
+// packageFiles, and a report packageFiles {}. A valid scan key, or a valid
+// report defaultBranch, is a base branch (M5 Q-15), so the write deletes
+// the rows of the last indexed scan; without a valid one the rows stay.
+func TestReportStep8EmptyPackageFiles(t *testing.T) {
+	for _, c := range []struct {
+		name, entry, cache string
+		left               int64
+	}{
+		{"scan keys without package files", `,"defaultBranch":"main","packageFiles":{}`,
+			`{"scan":{"main":{"packageFiles":{}}}}`, 0},
+		{"scan keys without package files, no defaultBranch", `,"packageFiles":{}`,
+			`{"scan":{"develop":{"packageFiles":{}},"main":{"packageFiles":{}}}}`, 0},
+		{"scan without keys", `,"defaultBranch":"main","packageFiles":{}`, `{"scan":{}}`, 0},
+		{"no base branch", `,"packageFiles":{}`, `{"scan":{"bad..x":{"packageFiles":{}}}}`, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newReportEnv(t, reportConfig())
+			e.rw.packages = pkgindex.NewIndexer(pkgindex.Options{Config: indexerConfig(), Log: e.rw.log})
+			j := e.indexJob(t, c.entry, c.cache)
+			e.Exec(t, `INSERT INTO plumbline.package_usage (repo_id, job_id, base_branch, package_file, manager, package_name,
+       datasource, registry_url) VALUES ($1, $2, 'main', 'package.json', 'npm', 'lodash', 'npm', $3)`,
+				j.RepoID, uuid.New(), pkgindex.UnknownRegistry)
+			if err := e.g.Run(context.Background(), j.ID); err != nil {
+				t.Fatal(err)
+			}
+			if n := e.Int(t, `SELECT count(*) FROM plumbline.package_usage WHERE repo_id = $1`, j.RepoID); n != c.left {
+				t.Errorf("%d package_usage rows after the ingest, want %d (%s)", n, c.left, e.logs)
+			}
+			if c.left > 0 && !strings.Contains(e.logs.String(), "the report has no base branch") {
+				t.Errorf("no warning about the base branch (%s)", e.logs)
 			}
 		})
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/dbtest"
+	"github.com/coderpunch/plumbline/internal/pkgindex"
 	"github.com/coderpunch/plumbline/internal/queue"
 	"github.com/coderpunch/plumbline/internal/remediate/osvtest"
 	"github.com/coderpunch/plumbline/internal/tasks"
@@ -213,7 +215,10 @@ func TestScanModifiedNanoseconds(t *testing.T) {
 	if _, ok := v.jobs(t)["acme/web"]; !ok {
 		t.Fatal("the first run must enqueue acme/web")
 	}
+	// The remediate job ran and its ingest cleared the mark (Spec 7.6), so
+	// the re-drive of step 8 has nothing to enqueue; a second match would.
 	v.e.Exec(`DELETE FROM plumbline.job`)
+	v.e.Exec(`UPDATE plumbline.repo SET vulnerable_at = NULL`)
 	if err := v.run(t); err != nil {
 		t.Fatal(err)
 	}
@@ -279,6 +284,136 @@ func TestScanSeenPruneUnused(t *testing.T) {
 		if n := v.e.Int(`SELECT count(*) FROM plumbline.remediate_advisory_seen WHERE advisory_id = $1`, id); n != want {
 			t.Errorf("%s: %d rows, want %d", id, n, want)
 		}
+	}
+}
+
+// TestScanSeenRefresh is Spec 4.11.3 step 7: "Each advisory of the window
+// gets a new seen time, so the delete never removes a row that a later run
+// reads." An ecosystem whose watermark stands still (no newer advisory for
+// more than 48 h, for example Hex or Hackage) keeps the same advisories in
+// its window on each run. Their seen rows must get a new seen_at on each
+// run, also when the run skips them as seen; else the prune of Spec 3.6.2
+// deletes them, and the next run enqueues each matching repository again.
+func TestScanSeenRefresh(t *testing.T) {
+	v := newEnv(t)
+	v.usage("acme/web", "npm", "lodash", "dependencies")
+	v.setWatermark("npm", fixtureWatermark, time.Now())
+	v.fetch.exports["npm"] = osvtest.New().AddRecord(record("GHSA-seen-FIXTURE", inWindow, "CRITICAL", [2]string{"npm", "lodash"})).Zip()
+	v.e.Exec(`INSERT INTO plumbline.remediate_advisory_seen VALUES ('npm', 'GHSA-seen-FIXTURE', $1::timestamptz, now() - interval '47 hours')`, inWindow)
+	fresh := func(step string) {
+		t.Helper()
+		if n := v.e.Int(`SELECT count(*) FROM plumbline.remediate_advisory_seen
+ WHERE advisory_id = 'GHSA-seen-FIXTURE' AND modified = $1::timestamptz AND seen_at > now() - interval '1 minute'`, inWindow); n != 1 {
+			t.Errorf("%s: the seen row of the advisory in the window has no new seen_at (rows with a fresh seen_at: %d, rows: %d)",
+				step, n, v.e.Int(`SELECT count(*) FROM plumbline.remediate_advisory_seen WHERE advisory_id = 'GHSA-seen-FIXTURE'`))
+		}
+	}
+	noJob := func(step string) {
+		t.Helper()
+		if j := v.jobs(t); len(j) != 0 {
+			t.Errorf("%s: the seen advisory enqueued again: %v", step, j)
+		}
+	}
+	// Run 1: the advisory is seen (no job), and its row gets a new seen_at.
+	if err := v.run(t); err != nil {
+		t.Fatal(err)
+	}
+	noJob("run 1")
+	fresh("run 1")
+	if l := v.ecoLog("npm"); !strings.Contains(l, "skippedSeen=1 ") {
+		t.Errorf("run 1 must skip the advisory as seen: %s", l)
+	}
+	// Run 2 with the row older than the retention (48 h): the run reads it
+	// as seen, and its refresh comes before the prune of the same
+	// transaction, so the row stays.
+	v.e.Exec(`UPDATE plumbline.remediate_advisory_seen SET seen_at = now() - interval '49 hours' WHERE advisory_id = 'GHSA-seen-FIXTURE'`)
+	if err := v.run(t); err != nil {
+		t.Fatal(err)
+	}
+	noJob("run 2")
+	fresh("run 2")
+	// Run 3: the advisory is still seen; no second enqueue.
+	if err := v.run(t); err != nil {
+		t.Fatal(err)
+	}
+	noJob("run 3")
+	if v.scans(ResultSuccess) != 3 {
+		t.Errorf("success %v, want 3", v.scans(ResultSuccess))
+	}
+}
+
+// changingStore is the package index of the scan with one change of the
+// database right after the first MatchByName call that returns a usage of
+// datasource npm: the change falls between the match (step 5) and the
+// enqueue (step 6) of the ecosystem npm. The ecosystems are scanned in byte
+// order (Go, PyPI, crates.io, npm): a change at an earlier call would land
+// before the npm match, and the match would already leave the repository
+// out.
+type changingStore struct {
+	pkgindex.Store
+	once   sync.Once
+	change func()
+}
+
+func (s *changingStore) MatchByName(ctx context.Context, q pkgindex.Querier, keys []pkgindex.NameKey) ([]pkgindex.NameMatch, error) {
+	ms, err := s.Store.MatchByName(ctx, q, keys)
+	if err == nil && slices.ContainsFunc(ms, func(m pkgindex.NameMatch) bool { return m.Datasource == "npm" }) {
+		s.once.Do(s.change)
+	}
+	return ms, err
+}
+
+// TestScanEligibilityRecheck is Spec 4.11.3 step 5 ("Skip a repository of a
+// suspended or removed organization (Section 7.7)") with Spec 4.7.2 (an
+// enqueue needs an enabled repository in an organization that is not
+// suspended): the queue upsert checks nothing, so the enqueue transaction
+// checks the filter of the match again (markSQL). A repository whose state
+// changes between the match and its enqueue (for example App Sync during a
+// long catch-up) gets no job and no vulnerable_at. Each case changes one
+// item of the filter; the other matched repositories, also those of the
+// ecosystem PyPI that the scan reads before npm, are still enqueued.
+func TestScanEligibilityRecheck(t *testing.T) {
+	cases := []struct{ name, repo, change string }{
+		{"repository disabled", "acme/ax", `UPDATE plumbline.repo SET enabled = false, disabled_reason = 'filter' WHERE full_name = 'acme/ax'`},
+		{"repository removed", "acme/ax", `UPDATE plumbline.repo SET state = 'removed', removed_at = now() WHERE full_name = 'acme/ax'`},
+		{"organization suspended", "beta/web", `UPDATE plumbline.org SET suspended = true WHERE name = 'beta'`},
+		{"organization disabled", "beta/web", `UPDATE plumbline.org SET enabled = false WHERE name = 'beta'`},
+		{"organization removed", "beta/web", `UPDATE plumbline.org SET removed_at = now() WHERE name = 'beta'`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			v := newEnv(t)
+			v.usage("acme/web", "npm", "lodash", "dependencies") // CRITICAL
+			v.usage("acme/ax", "npm", "axios", "dependencies")   // HIGH
+			v.usage("beta/web", "npm", "lodash", "dependencies") // CRITICAL meets the CRITICAL of beta
+			v.usage("acme/py", "pypi", "foo_bar", "")            // PyPI HIGH, scanned before npm
+			for _, eco := range []string{"npm", "PyPI"} {
+				v.setWatermark(eco, fixtureWatermark, time.Now())
+				v.fetch.exports[eco] = osvtest.Load(eco).Zip()
+			}
+			changed := false
+			v.h.o.Store = &changingStore{Store: v.h.o.Store, change: func() { v.e.Exec(c.change); changed = true }}
+			if err := v.run(t); err != nil {
+				t.Fatal(err)
+			}
+			if !changed {
+				t.Fatal("the change after the npm match did not run")
+			}
+			jobs := v.jobs(t)
+			for _, repo := range []string{"acme/web", "acme/ax", "beta/web", "acme/py"} {
+				_, job := jobs[repo]
+				marked := v.e.Int(`SELECT count(*) FROM plumbline.repo WHERE full_name = $1 AND vulnerable_at IS NOT NULL`, repo) == 1
+				if repo == c.repo {
+					if job || marked {
+						t.Errorf("%s changed after the match: job %v, vulnerable_at set %v; want neither", repo, job, marked)
+					}
+					continue
+				}
+				if !job || !marked {
+					t.Errorf("%s: job %v, vulnerable_at set %v; want both", repo, job, marked)
+				}
+			}
+		})
 	}
 }
 

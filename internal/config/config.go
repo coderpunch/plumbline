@@ -168,7 +168,7 @@ func LoadWith(path string, opts Options) (*Config, []Problem) {
 	if opts.Role == RoleCheck {
 		opts.SkipSecretFiles = true
 	}
-	l := &loader{cfg: Defaults(), opts: opts, env: newEnv(opts.Getenv, opts.Environ)}
+	l := &loader{cfg: Defaults(), opts: opts, env: newEnv(opts.Getenv, opts.Environ), envSet: map[string]bool{}}
 	l.cfg.Process.Role = opts.Role
 	l.cfg.Process.ConfigFile = path
 	l.run(path)
@@ -183,6 +183,9 @@ type loader struct {
 	opts     Options
 	env      env
 	problems []Problem
+	// envSet holds the key paths whose value the environment set: the
+	// environment wins over the file (Spec 9.1).
+	envSet map[string]bool
 }
 
 func (l *loader) add(path, format string, args ...any) {
@@ -194,6 +197,12 @@ func (l *loader) warn(path, format string, args ...any) {
 }
 
 func (l *loader) addAll(ps []Problem) { l.problems = append(l.problems, ps...) }
+
+// setByEnv records that the environment set the key path p (Spec 9.1).
+func (l *loader) setByEnv(p string) {
+	l.cfg.set[p] = true
+	l.envSet[p] = true
+}
 
 func (l *loader) run(path string) {
 	// Layer 2: the YAML file (Spec 9.1).

@@ -154,11 +154,15 @@ func eventsFleet(t *testing.T, sinks string, o fleetOptions) (*fleet, *eventRece
 // controller deletes an event older than 7 days and counts it in
 // plumbline_events_dropped_total{stream="typed",sink="http"}; it also
 // deletes a log chunk with raw_pending whose last_time is older than 7
-// days (not one of 6 days) and counts it in {stream="raw",sink="kafka"};
-// raw chunks with raw_pending of a configuration without the raw stream
-// are dropped at the take with {stream="raw",sink="kafka"} of the api.
-// The 7-day skip of the publisher with the raw stream on is in IT-21
-// (TestIT21SinksFleet).
+// days (not one of 6 days), and does not count it, because the
+// configuration has no raw stream (Spec 3.6.2, M5 Q-40, C-16). The cleanup
+// of the configuration changes at a take changes only the items that
+// existed when the replica started (Spec 7.9 "Configuration changes", M5
+// review m5s3 events-cleanup-rollout): the take of the survivor leaves the
+// raw chunks with raw_pending of the test, which came after its start, and
+// a replica that starts after them drops them at its take with
+// {stream="raw",sink="kafka"}. The 7-day skip of the publisher with the
+// raw stream on is in IT-21 (TestIT21SinksFleet).
 func TestIT20EventOutboxAndPublisher(t *testing.T) {
 	t.Parallel()
 	f, rec := eventsFleet(t, "[http]", fleetOptions{YAML: apiYAML, Sync: "sync:\n  enqueueOnStartup: disabled\n"})
@@ -225,7 +229,8 @@ func TestIT20EventOutboxAndPublisher(t *testing.T) {
 	f.exec(`INSERT INTO plumbline.event_outbox (type, schema_version, event_key, payload, created_at, pending_sinks)
 VALUES ('queue.changed', 1, 'it20-old', '{"data":{"queue":"it20-old","change":"created"}}', now() - interval '8 days', '{http}')`)
 	// Raw chunks with raw_pending: the configuration has no raw stream (no
-	// sink kafka), so the take of the publisher drops them.
+	// sink kafka), so the take of a replica that started after them drops
+	// them.
 	chunks := f.count(`SELECT count(*) FROM plumbline.job_log_chunk WHERE job_id = $1`, id)
 	if chunks == 0 {
 		t.Fatal("the job has no log chunks")
@@ -235,8 +240,8 @@ VALUES ('queue.changed', 1, 'it20-old', '{"data":{"queue":"it20-old","change":"c
 	// copies of the chunks with raw_pending, one set 8 days old and one set
 	// 6 days old. The job has a debug log, so the chunk TTL is
 	// retention.liveLogChunkDays (2 days): the retention of the controller
-	// deletes the 8-day set and counts it in {stream="raw",sink="kafka"},
-	// and keeps the 6-day set, which the publisher never reached.
+	// deletes the 8-day set, and keeps the 6-day set, which the publisher
+	// never reached.
 	f.exec(`INSERT INTO plumbline.job_log_chunk (job_id, attempt, seq, data, raw_bytes, line_count, first_time, last_time, raw_pending)
 SELECT k.job_id, k.attempt, k.seq + o.n, k.data, k.raw_bytes, k.line_count, now() - o.age, now() - o.age, true
   FROM plumbline.job_log_chunk k, (VALUES (1000, interval '8 days'), (2000, interval '6 days')) AS o (n, age)
@@ -251,8 +256,10 @@ SELECT k.job_id, k.attempt, k.seq + o.n, k.data, k.raw_bytes, k.line_count, now(
 	if v, _ := metricValue(m, "plumbline_events_dropped_total", `sink="http",stream="typed"`); v != 1 {
 		t.Errorf("controller: plumbline_events_dropped_total{typed,http} %v, want 1", v)
 	}
-	if v, _ := metricValue(m, "plumbline_events_dropped_total", `sink="kafka",stream="raw"`); v != float64(chunks) {
-		t.Errorf("controller: plumbline_events_dropped_total{raw,kafka} %v, want %d (the deleted chunks with raw_pending)", v, chunks)
+	// Spec 3.6.2 (M5 Q-40, C-16): the controller counts the deleted chunks
+	// with raw_pending only while the raw stream is on.
+	if v, _ := metricValue(m, "plumbline_events_dropped_total", `sink="kafka",stream="raw"`); v != 0 {
+		t.Errorf("controller: plumbline_events_dropped_total{raw,kafka} %v, want 0: the configuration has no raw stream", v)
 	}
 	if n := f.count(`SELECT count(*) FROM plumbline.job_log_chunk WHERE job_id = $1 AND seq >= 2000 AND raw_pending`, id); n != chunks {
 		t.Errorf("%d chunks of 6 days with raw_pending are left, want %d: the retention keeps them until 7 days (Spec 3.6.3)", n, chunks)
@@ -262,16 +269,19 @@ SELECT k.job_id, k.attempt, k.seq + o.n, k.data, k.raw_bytes, k.line_count, now(
 	f.exec(`UPDATE plumbline.leader_lease SET expires_at = now() WHERE name = 'events'`)
 	eventually(t, 60*time.Second, survivor+" takes the lease and drains the outbox", func() bool {
 		h, _ := f.scalar(`SELECT holder FROM plumbline.leader_lease WHERE name = 'events'`).(string)
-		return strings.HasPrefix(h, survivor+"/") && f.count(`SELECT count(*) FROM plumbline.event_outbox WHERE pending_sinks <> '{}'`) == 0 &&
-			f.count(`SELECT count(*) FROM plumbline.job_log_chunk WHERE raw_pending`) == 0
+		return strings.HasPrefix(h, survivor+"/") && f.count(`SELECT count(*) FROM plumbline.event_outbox WHERE pending_sinks <> '{}'`) == 0
 	})
 	m = apis[survivor].metrics(t)
 	if v, _ := metricValue(m, "plumbline_leader", `lease="events"`); v != 1 {
 		t.Errorf("%s: plumbline_leader{lease=\"events\"} %v, want 1", survivor, v)
 	}
-	// The chunks of the job and the 6-day copies.
-	if v, _ := metricValue(m, "plumbline_events_dropped_total", `sink="kafka",stream="raw"`); v != float64(2*chunks) {
-		t.Errorf("%s: plumbline_events_dropped_total{raw,kafka} %v, want %d", survivor, v, 2*chunks)
+	// Spec 7.9 "Configuration changes": the chunks of the job and the 6-day
+	// copies came after the start of the survivor; its take leaves them.
+	if n := f.count(`SELECT count(*) FROM plumbline.job_log_chunk WHERE raw_pending`); n != 2*chunks {
+		t.Errorf("%s: %d chunks with raw_pending after its take, want %d: the take changes only the items before the start", survivor, n, 2*chunks)
+	}
+	if v, _ := metricValue(m, "plumbline_events_dropped_total", `sink="kafka",stream="raw"`); v != 0 {
+		t.Errorf("%s: plumbline_events_dropped_total{raw,kafka} %v, want 0", survivor, v)
 	}
 
 	// At-least-once: every event of the outbox arrived one or more times.
@@ -306,6 +316,19 @@ SELECT k.job_id, k.attempt, k.seq + o.n, k.data, k.raw_bytes, k.line_count, now(
 		if !rec.hasType(typ) {
 			t.Errorf("no event %s arrived", typ)
 		}
+	}
+
+	// Spec 7.9 "Configuration changes": a replica that starts after the
+	// chunks drops them at its take, with the count of the chunks of the
+	// job and the 6-day copies. The stop of the survivor releases the lease.
+	late := f.start("api-2", config.RoleAPI, seam)
+	f.stopRole(apis[survivor])
+	eventually(t, 60*time.Second, "api-2 takes the lease and clears raw_pending", func() bool {
+		h, _ := f.scalar(`SELECT holder FROM plumbline.leader_lease WHERE name = 'events'`).(string)
+		return strings.HasPrefix(h, "api-2/") && f.count(`SELECT count(*) FROM plumbline.job_log_chunk WHERE raw_pending`) == 0
+	})
+	if v, _ := metricValue(late.metrics(t), "plumbline_events_dropped_total", `sink="kafka",stream="raw"`); v != float64(2*chunks) {
+		t.Errorf("api-2: plumbline_events_dropped_total{raw,kafka} %v, want %d", v, 2*chunks)
 	}
 }
 

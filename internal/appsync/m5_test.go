@@ -83,6 +83,66 @@ func TestOrgEvents(t *testing.T) {
 	}
 }
 
+// TestOrgUpdateWritesNoOrgEvent: Spec 7.9 "Writers of the outbox"
+// (org.installed: a new organization row, or an update that clears
+// removed_at or sets a new installation_id; ADR-039): an update of the org
+// row of a known installation that is not a new installation writes no org
+// event. Each case changes a field that App Sync writes at each sync (Spec
+// 4.2.3 name and repositorySelection; Spec 4.2.2 a configuration that moves
+// the organization to another tenant), and the test checks that the sync
+// did change the row: a sync that changes no row cannot show the rule.
+func TestOrgUpdateWritesNoOrgEvent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// change changes the installation and returns the configuration of
+		// the second sync.
+		change func(ev *env) *config.Config
+		want   string // the org rows after the second sync
+	}{
+		{"account rename", func(ev *env) *config.Config {
+			// The same installation and account ID with a new account login.
+			ev.disc.set(10, "acme-next", false, repo(1, "acme-next/a"))
+			cfg := baseConfig()
+			cfg.Tenants = []config.Tenant{{ID: "t1", Orgs: []string{"acme-next", "beta"}}}
+			return cfg
+		}, "t1 acme-next 10 selected installed"},
+		{"repository selection change", func(ev *env) *config.Config {
+			ev.disc.setSelection(10, "all")
+			return baseConfig()
+		}, "t1 acme 10 all installed"},
+		{"tenant move", func(*env) *config.Config {
+			cfg := baseConfig()
+			cfg.Tenants = []config.Tenant{{ID: "t1", Orgs: []string{"beta"}}, {ID: "t2", Orgs: []string{"acme"}}}
+			return cfg
+		}, "t2 acme 10 selected installed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := newEnv(t)
+			ev.disc.set(10, "acme", false, repo(1, "acme/a"))
+			if _, err := ev.syncerWithOutbox(baseConfig()).Sync(ctx, ev.fence, Request{}); err != nil {
+				t.Fatalf("first sync: %v", err)
+			}
+			installed := ev.orgEvents()
+			if want := []string{"org.installed acme 10 selected"}; !slices.Equal(installed, want) {
+				t.Fatalf("first sync: org events %q, want %q", installed, want)
+			}
+			if _, err := ev.syncerWithOutbox(tc.change(ev)).Sync(ctx, ev.fence, Request{}); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			var rows string
+			ev.e.Scan(`SELECT string_agg(concat_ws(' ', tenant_id, name, installation_id, coalesce(repository_selection, 'null'),
+                         CASE WHEN removed_at IS NULL THEN 'installed' ELSE 'removed' END), ', ' ORDER BY id)
+  FROM plumbline.org`, nil, &rows)
+			if rows != tc.want {
+				t.Fatalf("%s: org rows %q, want %q", tc.name, rows, tc.want)
+			}
+			if got := ev.orgEvents(); !slices.Equal(got, installed) {
+				t.Fatalf("%s: org events\n got %q\nwant %q (an update of a known installation writes no org event)", tc.name, got, installed)
+			}
+		})
+	}
+}
+
 // TestOrgEventsWithoutTypedSink: Spec 7.9: without an outbox App Sync
 // writes no event row.
 func TestOrgEventsWithoutTypedSink(t *testing.T) {

@@ -6,16 +6,20 @@
 package kafkacfg
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
+	"net"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -76,11 +80,16 @@ type Options struct {
 	// ClientHTTPS is the client HTTPS configuration of the role (Spec
 	// 11.8.3): without ssl.ca.location the TLS client trusts the system
 	// roots and its CAs; ssl.ca.location adds to that pool (Spec 7.9 trust
-	// rule). nil: the system roots.
+	// rule). A ca file is read again when it changes (Spec 11.8.5 rule 3).
+	// nil: the system roots.
 	ClientHTTPS *config.ClientHTTPSConfig
 	// ReadFile reads the ssl.*.location files at the start (Spec 7.9: a new
 	// certificate needs a restart). nil: os.ReadFile.
 	ReadFile func(string) ([]byte, error)
+	// Log gets the error of a ca file of ClientHTTPS that does not load
+	// again; the dialer keeps the last good roots (Spec 11.8.2). nil logs
+	// nothing.
+	Log *slog.Logger
 }
 
 // Build parses the two maps and returns the franz-go options of the kafka
@@ -385,11 +394,14 @@ func (st Settings) Opts(o Options) ([]kgo.Opt, error) {
 		opts = append(opts, kgo.RecordDeliveryTimeout(st.MessageTimeout))
 	}
 	if st.Protocol == "ssl" || st.Protocol == "sasl_ssl" {
-		tc, err := st.tlsConfig(o)
+		d, err := st.tlsDialer(o)
 		if err != nil {
 			return nil, err
 		}
-		opts = append(opts, kgo.DialTLSConfig(tc))
+		// kgo.Dialer, not kgo.DialTLSConfig: franz-go clones a fixed
+		// tls.Config at each dial, so its roots would never change (Spec
+		// 11.8.5 rule 3). franz-go refuses both options together.
+		opts = append(opts, kgo.Dialer(d.DialContext))
 	}
 	if m := st.mechanism(); m != nil {
 		opts = append(opts, kgo.SASL(m))
@@ -434,41 +446,55 @@ func (st Settings) mechanism() sasl.Mechanism {
 	return nil
 }
 
-// tlsConfig builds the TLS of the broker connections: TLS 1.2 or newer,
-// the roots of the client HTTPS options plus ssl.ca.location, and the
-// client certificate of ssl.certificate.location and ssl.key.location
-// (Spec 7.9 option rules).
+// dialTimeout bounds the TCP connect of one broker connection: the default
+// dial timeout of franz-go (10 s), which kgo.Dialer replaces.
+const dialTimeout = 10 * time.Second
+
+// tlsDialer dials the brokers with TLS (Spec 7.9 "Kafka option rules"): TLS
+// 1.2 or newer, the client certificate of ssl.certificate.location and
+// ssl.key.location, and as roots the system roots and the CAs of the client
+// HTTPS options (Spec 11.8.3) plus the CAs of ssl.ca.location. Each dial
+// takes the current roots of the client HTTPS options, so a changed ca file
+// applies to the next broker connection without a restart, as for each other
+// outbound TLS client of the role (Spec 11.8.5 rule 3). The ssl.*.location
+// files are read once at the start: a new certificate there needs a restart
+// (Spec 7.9 "Location keys", ADR-016).
 //
 // Design choice: the client certificate of the client HTTPS options is
 // not used for Kafka; the spec names only its trust for this client, and a
 // broker certificate is set with the ssl.* keys.
-func (st Settings) tlsConfig(o Options) (*tls.Config, error) {
+type tlsDialer struct {
+	base  *tls.Config           // MinVersion and the client certificate; never changed
+	roots func() *x509.CertPool // the current roots of the client HTTPS options; nil: the system roots
+	extra []byte                // the PEM of ssl.ca.location; nil without the key
+	net   *net.Dialer
+
+	mu   sync.Mutex
+	from *x509.CertPool // the roots that pool was built from
+	pool *x509.CertPool // from plus extra; nil before the first build
+}
+
+// tlsDialer reads the files of the ssl.* keys and the client HTTPS options.
+// Each error names the key and never shows a value.
+func (st Settings) tlsDialer(o Options) (*tlsDialer, error) {
 	read := o.ReadFile
 	if read == nil {
 		read = os.ReadFile
 	}
-	base, err := server.ClientTLS(o.ClientHTTPS)
+	roots, err := server.ClientRoots(o.ClientHTTPS, o.Log)
 	if err != nil {
 		return nil, fmt.Errorf("the client HTTPS options: %w", err)
 	}
-	tc := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: base.RootCAs}
+	d := &tlsDialer{base: &tls.Config{MinVersion: tls.VersionTLS12}, roots: roots, net: &net.Dialer{Timeout: dialTimeout}}
 	if st.CALocation != "" {
 		pem, err := read(st.CALocation)
 		if err != nil {
 			return nil, fmt.Errorf("%s.ssl.ca.location: cannot read the file", globalPath)
 		}
-		pool := tc.RootCAs
-		if pool == nil {
-			if pool, err = x509.SystemCertPool(); err != nil || pool == nil {
-				pool = x509.NewCertPool()
-			}
-		} else {
-			pool = pool.Clone()
-		}
-		if !pool.AppendCertsFromPEM(pem) {
+		if !x509.NewCertPool().AppendCertsFromPEM(pem) {
 			return nil, fmt.Errorf("%s.ssl.ca.location: the file has no PEM certificate", globalPath)
 		}
-		tc.RootCAs = pool
+		d.extra = pem
 	}
 	if st.CertLocation != "" {
 		cert, err := read(st.CertLocation)
@@ -483,9 +509,50 @@ func (st Settings) tlsConfig(o Options) (*tls.Config, error) {
 		if err != nil {
 			return nil, err
 		}
-		tc.Certificates = []tls.Certificate{pair}
+		d.base.Certificates = []tls.Certificate{pair}
 	}
-	return tc, nil
+	return d, nil
+}
+
+// rootCAs returns the roots of a dial: the current roots of the client
+// HTTPS options, with the CAs of ssl.ca.location added. The merged pool is
+// built again only when the roots of the client HTTPS options changed.
+func (d *tlsDialer) rootCAs() *x509.CertPool {
+	cur := d.roots()
+	if d.extra == nil {
+		return cur // nil: the system roots
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pool != nil && cur == d.from {
+		return d.pool
+	}
+	var pool *x509.CertPool
+	if cur != nil {
+		pool = cur.Clone()
+	} else if sys, err := x509.SystemCertPool(); err == nil && sys != nil {
+		pool = sys
+	} else {
+		pool = x509.NewCertPool()
+	}
+	pool.AppendCertsFromPEM(d.extra) // checked at the start
+	d.from, d.pool = cur, pool
+	return pool
+}
+
+// DialContext is the dial function of the client (kgo.Dialer): the TLS
+// handshake with the current roots, and the server name from the broker
+// address, as franz-go does for kgo.DialTLSConfig. Verification is always on
+// (EE-235).
+func (d *tlsDialer) DialContext(ctx context.Context, network, host string) (net.Conn, error) {
+	name, _, err := net.SplitHostPort(host)
+	if err != nil {
+		return nil, fmt.Errorf("unable to split host:port for dialing: %w", err)
+	}
+	tc := d.base.Clone()
+	tc.RootCAs = d.rootCAs()
+	tc.ServerName = name
+	return (&tls.Dialer{NetDialer: d.net, Config: tc}).DialContext(ctx, network, host)
 }
 
 // KeyPair loads the client certificate and its key. An encrypted key needs

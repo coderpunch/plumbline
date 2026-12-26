@@ -18,6 +18,7 @@ import (
 
 	"github.com/coderpunch/plumbline/internal/config"
 	"github.com/coderpunch/plumbline/internal/events"
+	"github.com/coderpunch/plumbline/internal/events/sinks/logsink"
 	"github.com/coderpunch/plumbline/internal/leader"
 	"github.com/coderpunch/plumbline/internal/metrics"
 )
@@ -35,6 +36,12 @@ type fakeStore struct {
 	rawReads int
 	notLead  bool // each fenced write fails the fence
 	dropped  Dropped
+
+	bounds        Bounds   // the result of Bounds
+	boundsErrs    int      // the next calls of Bounds that fail
+	boundsReads   int      // the calls of Bounds
+	cleanupBounds []Bounds // the bounds of each Cleanup
+	calls         []string // the order of the Bounds and Cleanup calls
 }
 
 type fakeRow struct {
@@ -146,13 +153,30 @@ func (s *fakeStore) AckRaw(_ context.Context, _ leader.Fence, ids []int64) (int6
 	return n, nil
 }
 
-func (s *fakeStore) Cleanup(_ context.Context, _ leader.Fence, typed []string, rawOn bool) (Dropped, error) {
+var errBounds = errors.New("injected bounds failure")
+
+func (s *fakeStore) Bounds(context.Context) (Bounds, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.boundsReads++
+	if s.boundsErrs > 0 {
+		s.boundsErrs--
+		s.calls = append(s.calls, "bounds failed")
+		return Bounds{}, errBounds
+	}
+	s.calls = append(s.calls, "bounds")
+	return s.bounds, nil
+}
+
+func (s *fakeStore) Cleanup(_ context.Context, _ leader.Fence, b Bounds, typed []string, rawOn bool) (Dropped, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.notLead {
 		return Dropped{}, leader.ErrNotLeader
 	}
 	s.cleanups = append(s.cleanups, fmt.Sprintf("%v raw=%v", typed, rawOn))
+	s.cleanupBounds = append(s.cleanupBounds, b)
+	s.calls = append(s.calls, "cleanup")
 	return s.dropped, nil
 }
 
@@ -302,6 +326,56 @@ func TestTypedFailureAndRetry(t *testing.T) {
 	}
 	if v := testutil.ToFloat64(m.EventsSinkErrors.WithLabelValues("http", "503")); v != 2 {
 		t.Errorf("sink_errors{http,503} = %v", v)
+	}
+}
+
+// stallWriter blocks its first Write for a fixed time (a stdout pipe that
+// the log reader of the container runtime does not drain); the other writes
+// pass at once.
+type stallWriter struct {
+	mu     sync.Mutex
+	stall  time.Duration
+	writes int
+}
+
+func (w *stallWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.writes++
+	first := w.writes == 1
+	w.mu.Unlock()
+	if first {
+		time.Sleep(w.stall)
+	}
+	return len(p), nil
+}
+
+// Spec 7.9 Call bound (2 minutes for the log sink, here shortened) and Spec
+// 10.4.7 (the code of the log sink is write): when stdout blocks past the
+// deadline of the call, the failure counts in
+// plumbline_events_sink_errors_total{sink="log",code="write"} and the
+// failure record holds write, never timeout (M5 review m5s3
+// logsink-ctx-error). The next call writes the rows again (U-25).
+func TestLogSinkDeadlineIsWriteError(t *testing.T) {
+	st := newStore()
+	st.addRows(3, "log")
+	m := newMetrics(t, []string{"log"}, false)
+	w := &stallWriter{stall: 150 * time.Millisecond}
+	p, err := New(Options{Store: st, Lease: &fakeLease{}, Sinks: []events.Sink{logsink.New(logsink.Options{Out: w})},
+		Events: config.Events{Sinks: []string{"log"}, Typed: true}, Metrics: m,
+		Idle: 5 * time.Millisecond, BackoffMin: 5 * time.Millisecond, BackoffMax: 20 * time.Millisecond,
+		PublishTimeout: 30 * time.Millisecond, jitter: func(d time.Duration) time.Duration { return d }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead(t, p, func() bool { return st.pending("log") == 0 })
+	if len(st.fails) != 1 || st.fails[0] != "log:write:[1 2 3]" {
+		t.Errorf("failure records %v, want [log:write:[1 2 3]]", st.fails)
+	}
+	if v := testutil.ToFloat64(m.EventsSinkErrors.WithLabelValues("log", "write")); v != 1 {
+		t.Errorf("sink_errors{log,write} = %v, want 1", v)
+	}
+	if n := testutil.CollectAndCount(m.EventsSinkErrors); n != 1 {
+		t.Errorf("%d series of plumbline_events_sink_errors_total, want only {log,write}", n)
 	}
 }
 
@@ -879,6 +953,106 @@ func TestRunSinksEmptyWaitsForTheLease(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return")
+	}
+}
+
+// Spec 7.9 "Configuration changes", Spec 3.4.7 (M5 review m5s3
+// events-cleanup-rollout): Run reads the bounds of the cleanup one time,
+// before the first take. While the read fails, the process reads again
+// after the wait of a failed send and takes no lease. The cleanup of each
+// take of the process gets these bounds, also at a later take after the
+// lease went to another replica; with sinks [] the one cleanup gets them.
+func TestRunBoundsTheCleanup(t *testing.T) {
+	want := Bounds{Start: time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC), Chunk: 42}
+	for _, c := range []struct {
+		name  string
+		sinks []string
+	}{{"with sinks", []string{"log"}}, {"sinks []", []string{}}} {
+		t.Run(c.name, func(t *testing.T) {
+			st := newStore()
+			st.bounds, st.boundsErrs = want, 1000
+			lease := &fakeLease{}
+			var sinks []events.Sink
+			for _, n := range c.sinks {
+				sinks = append(sinks, &fakeSink{name: n})
+			}
+			p, err := New(Options{Store: st, Lease: lease, Holder: "api-0/0123456789abcdef", Timings: timings(), Sinks: sinks,
+				Events: config.Events{Sinks: c.sinks, Typed: true}, Idle: 5 * time.Millisecond,
+				BackoffMin: 5 * time.Millisecond, BackoffMax: 10 * time.Millisecond})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- p.Run(ctx) }()
+			waitFor := func(what string, ok func() bool) {
+				t.Helper()
+				deadline := time.Now().Add(5 * time.Second)
+				for !ok() {
+					if time.Now().After(deadline) {
+						t.Fatalf("%s: not reached in 5 s", what)
+					}
+					time.Sleep(2 * time.Millisecond)
+				}
+			}
+			locked := func(f func() bool) func() bool {
+				return func() bool { st.mu.Lock(); defer st.mu.Unlock(); return f() }
+			}
+			waitFor("3 failed reads of the bounds", locked(func() bool { return st.boundsReads >= 3 }))
+			time.Sleep(50 * time.Millisecond) // more than 2 take periods of the elector
+			lease.mu.Lock()
+			takes := lease.takes
+			lease.mu.Unlock()
+			if takes != 0 {
+				t.Fatalf("%d takes of the lease before the bounds were read", takes)
+			}
+			st.mu.Lock()
+			st.boundsErrs = 0
+			st.mu.Unlock()
+			waitFor("the first cleanup", locked(func() bool { return len(st.cleanupBounds) == 1 }))
+			if len(c.sinks) > 0 {
+				// The lease goes to another replica and comes back: a
+				// later take of the same process.
+				lease.mu.Lock()
+				lease.holder = "api-1/0123456789abcdef"
+				lease.mu.Unlock()
+				time.Sleep(150 * time.Millisecond) // the renew fails; the term ends
+				lease.mu.Lock()
+				lease.holder = ""
+				lease.mu.Unlock()
+				waitFor("the cleanup of the second take", locked(func() bool { return len(st.cleanupBounds) == 2 }))
+				cancel()
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Run did not return")
+			}
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			for i, b := range st.cleanupBounds {
+				if b != want {
+					t.Errorf("cleanup %d: bounds %+v, want %+v (the read at the start)", i, b, want)
+				}
+			}
+			var reads []string
+			for _, call := range st.calls {
+				if call == "bounds" || call == "cleanup" {
+					reads = append(reads, call)
+				}
+			}
+			wantCalls := []string{"bounds", "cleanup"}
+			if len(c.sinks) > 0 {
+				wantCalls = append(wantCalls, "cleanup")
+			}
+			if !slices.Equal(reads, wantCalls) {
+				t.Errorf("calls %v, want %v: one read of the bounds before the first cleanup", reads, wantCalls)
+			}
+		})
 	}
 }
 

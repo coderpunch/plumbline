@@ -38,11 +38,17 @@
 <h2>Run for the repositories that use a package</h2>
 <form method="post" action="{{.RunPath}}" data-testid="packages-run-form">
 <input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
+{{/* Design choice: the maxlength of each field is at least the index cap of
+Spec 7.7 "Index writes" (datasource 64 bytes, packageName and registryUrl 300
+bytes, each other value 4096 bytes). maxlength counts UTF-16 code units, and a
+string never has more code units than UTF-8 bytes, so the form takes each
+stored value. A browser cuts longer text without a message, and a cut value
+matches no usage (Spec 8.6 "Packages run"). */ -}}
 <label for="run-datasource">Datasource</label> <input id="run-datasource" name="datasource" value="{{.Datasource}}" required maxlength="256">
 <label for="run-package">Package name</label> <input id="run-package" name="packageName" value="{{.PackageName}}" required maxlength="1024">
 <label for="run-registry">Registry URL (optional)</label> <input id="run-registry" name="registryUrl" value="{{.RegistryURL}}" maxlength="2048">
-<label for="run-value">Current value (optional)</label> <input id="run-value" name="currentValue" maxlength="1024">
-<label for="run-digest">Current digest (optional)</label> <input id="run-digest" name="currentDigest" maxlength="1024">
-<label for="run-locked">Locked version (optional)</label> <input id="run-locked" name="lockedVersion" maxlength="1024">
+<label for="run-value">Current value (optional)</label> <input id="run-value" name="currentValue" maxlength="4096">
+<label for="run-digest">Current digest (optional)</label> <input id="run-digest" name="currentDigest" maxlength="4096">
+<label for="run-locked">Locked version (optional)</label> <input id="run-locked" name="lockedVersion" maxlength="4096">
 <button type="submit" data-testid="packages-run">Run</button>
 </form>{{end}}{{end}}

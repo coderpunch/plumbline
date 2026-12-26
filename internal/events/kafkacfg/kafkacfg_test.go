@@ -80,8 +80,10 @@ func TestDefaults(t *testing.T) {
 	if got := cl.OptValue(kgo.ProducerBatchCompression).([]kgo.CompressionCodec); len(got) != 1 || got[0] != kgo.NoCompression() {
 		t.Errorf("compression %v, want none", got)
 	}
-	if cl.OptValue(kgo.DialTLSConfig).(*tls.Config) != nil {
-		t.Error("plaintext must not dial TLS")
+	// Spec 7.9: plaintext dials without TLS.
+	b := newBroker(t, &tls.Config{Certificates: []tls.Certificate{newPKI(t).serverCert(t)}})
+	if isTLS, err := connect(t, cl, b.addr); err != nil || isTLS {
+		t.Errorf("plaintext: TLS %v (error %v), want a connection without TLS", isTLS, err)
 	}
 	if got := cl.OptValue(kgo.SASL).([]sasl.Mechanism); len(got) != 0 {
 		t.Errorf("sasl %v", got)
@@ -249,6 +251,8 @@ type testPKI struct {
 	caPEM, certPEM, keyPEM  []byte
 	key                     *ecdsa.PrivateKey
 	caPath, certPath, keyAt string
+	caCert                  *x509.Certificate
+	caKey                   *ecdsa.PrivateKey
 }
 
 func newPKI(t *testing.T) *testPKI {
@@ -269,7 +273,7 @@ func newPKI(t *testing.T) *testPKI {
 		t.Fatal(err)
 	}
 	keyDER, _ := x509.MarshalPKCS8PrivateKey(key)
-	p := &testPKI{dir: t.TempDir(), key: key,
+	p := &testPKI{dir: t.TempDir(), key: key, caCert: caCert, caKey: caKey,
 		caPEM:   pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
 		certPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
 		keyPEM:  pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
@@ -314,10 +318,14 @@ func (p *testPKI) pkcs8Key(t *testing.T, password string) []byte {
 }
 
 // UT-15 (Spec 7.9 option rules: location keys, trust, key password): the
-// TLS dialer has TLS 1.2 or newer, the CA of ssl.ca.location added to the
-// pool, and the client key in each supported form.
+// TLS dialer offers TLS 1.2 or newer, trusts the CA of ssl.ca.location, and
+// sends the client certificate with the key in each supported form. The
+// broker has a certificate of the CA of ssl.ca.location and requires a
+// client certificate of that CA.
 func TestTLS(t *testing.T) {
 	p := newPKI(t)
+	b := newBroker(t, &tls.Config{Certificates: []tls.Certificate{p.serverCert(t)},
+		ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: p.caPool()})
 	const pw = "key-password-1"
 	legacy := p.write(t, "legacy.pem", p.legacyKey(t, pw))
 	enc := p.write(t, "pkcs8.pem", p.pkcs8Key(t, pw))
@@ -363,21 +371,30 @@ func TestTLS(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			tc := newClient(t, opts).OptValue(kgo.DialTLSConfig).(*tls.Config)
-			if tc == nil || tc.MinVersion != tls.VersionTLS12 || len(tc.Certificates) != 1 {
-				t.Fatalf("tls %+v", tc)
+			isTLS, err := connectOpts(t, opts, b.addr)
+			if err != nil || !isTLS {
+				t.Fatalf("handshake: TLS %v, error %v; want the CA of ssl.ca.location trusted and the client certificate sent", isTLS, err)
 			}
-			leaf, _ := x509.ParseCertificate(tc.Certificates[0].Certificate[0])
-			if _, err := leaf.Verify(x509.VerifyOptions{Roots: tc.RootCAs, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
-				t.Errorf("the pool does not hold ssl.ca.location: %v", err)
+			if v := b.lowestVersion(); v != tls.VersionTLS12 {
+				t.Errorf("the lowest offered TLS version is %#x, want TLS 1.2 (%#x)", v, tls.VersionTLS12)
 			}
 		})
+	}
+	// The broker refuses a client without a certificate, so a handshake
+	// above shows that the client sent its certificate.
+	g := map[string]string{"bootstrap.servers": "b:9093", "security.protocol": "ssl", "ssl.ca.location": p.caPath}
+	opts, err := Build(kafkaCfg(g, nil), config.KafkaSecrets{}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := connectOpts(t, opts, b.addr); err == nil {
+		t.Error("the broker accepted a client without a certificate")
 	}
 }
 
 // UT-15 (Spec 7.9 trust rule): without ssl.ca.location the dialer trusts
-// the CAs of the client HTTPS options (Spec 11.8.3); a file that cannot be
-// read names its key.
+// the CAs of the client HTTPS options (Spec 11.8.3) and no other CA; a file
+// that cannot be read names its key.
 func TestTrustClientHTTPS(t *testing.T) {
 	p := newPKI(t)
 	g := map[string]string{"bootstrap.servers": "b:9093", "security.protocol": "ssl"}
@@ -385,25 +402,20 @@ func TestTrustClientHTTPS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tc := newClient(t, opts).OptValue(kgo.DialTLSConfig).(*tls.Config)
-	leaf, _ := x509.ParseCertificate(mustBlock(t, p.certPEM))
-	if _, err := leaf.Verify(x509.VerifyOptions{Roots: tc.RootCAs, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+	cl := newClient(t, opts)
+	b := newBroker(t, &tls.Config{Certificates: []tls.Certificate{p.serverCert(t)}})
+	if _, err := connect(t, cl, b.addr); err != nil {
 		t.Errorf("the client HTTPS CA is not trusted: %v", err)
+	}
+	other := newBroker(t, &tls.Config{Certificates: []tls.Certificate{newPKI(t).serverCert(t)}})
+	if _, err := connect(t, cl, other.addr); err == nil {
+		t.Error("a broker of an unknown CA passed: verification is off")
 	}
 	g["ssl.ca.location"] = "/nonexistent/ca.pem"
 	_, err = Build(kafkaCfg(g, nil), config.KafkaSecrets{}, Options{ReadFile: func(string) ([]byte, error) { return nil, errors.New("gone") }})
 	if err == nil || !strings.Contains(err.Error(), "ssl.ca.location: cannot read the file") {
 		t.Errorf("error %v", err)
 	}
-}
-
-func mustBlock(t *testing.T, b []byte) []byte {
-	t.Helper()
-	blk, _ := pem.Decode(b)
-	if blk == nil {
-		t.Fatal("no PEM block")
-	}
-	return blk.Bytes
 }
 
 // UT-15 (Spec 7.9 "Kafka sink": security.protocol gives the TLS dialer and
@@ -415,6 +427,8 @@ func mustBlock(t *testing.T, b []byte) []byte {
 // mechanism.
 func TestSASLAndTLS(t *testing.T) {
 	const user, pass = "svc-user", "pa55-word"
+	p := newPKI(t)
+	b := newBroker(t, &tls.Config{Certificates: []tls.Certificate{p.serverCert(t)}})
 	cases := []struct {
 		protocol, mechanism string
 		tls                 bool
@@ -429,17 +443,17 @@ func TestSASLAndTLS(t *testing.T) {
 			g := map[string]string{"bootstrap.servers": "b:9092", "security.protocol": c.protocol, "sasl.mechanisms": c.mechanism,
 				"sasl.username": "file:///etc/plumbline/secrets/kafka/user", "sasl.password": "file:///etc/plumbline/secrets/kafka/password"}
 			s := config.KafkaSecrets{Global: map[string]config.Secret{"sasl.username": config.NewSecret(user), "sasl.password": config.NewSecret(pass)}}
-			opts, err := Build(kafkaCfg(g, nil), s, Options{})
+			opts, err := Build(kafkaCfg(g, nil), s, Options{ClientHTTPS: &config.ClientHTTPSConfig{CA: []string{string(p.caPEM)}}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			cl := newClient(t, opts)
-			tc := cl.OptValue(kgo.DialTLSConfig).(*tls.Config)
-			if c.tls && (tc == nil || tc.MinVersion != tls.VersionTLS12) {
-				t.Errorf("%s: TLS dialer %+v, want TLS 1.2 or newer", c.protocol, tc)
+			isTLS, err := connect(t, cl, b.addr)
+			if c.tls && (err != nil || !isTLS || b.lowestVersion() != tls.VersionTLS12) {
+				t.Errorf("%s: TLS %v, error %v, lowest offered version %#x; want a TLS connection with TLS 1.2 or newer", c.protocol, isTLS, err, b.lowestVersion())
 			}
-			if !c.tls && tc != nil {
-				t.Errorf("%s: TLS dialer set", c.protocol)
+			if !c.tls && (err != nil || isTLS) {
+				t.Errorf("%s: TLS %v (error %v), want a connection without TLS", c.protocol, isTLS, err)
 			}
 			ms := cl.OptValue(kgo.SASL).([]sasl.Mechanism)
 			if len(ms) != 1 || ms[0].Name() != c.mechanism {
@@ -469,6 +483,7 @@ func TestSSLKeysIgnoredWithSASLPlaintext(t *testing.T) {
 		"sasl.username": "u", "sasl.password": "file:///etc/plumbline/secrets/kafka/password"}
 	s := config.KafkaSecrets{Global: map[string]config.Secret{"sasl.password": config.NewSecret("pw-value"), "ssl.key.password": config.NewSecret("kp-value")}}
 	missing := filepath.Join(t.TempDir(), "missing.pem")
+	b := newBroker(t, &tls.Config{Certificates: []tls.Certificate{newPKI(t).serverCert(t)}})
 	for name, extra := range map[string]map[string]string{
 		"ssl.ca.location":          {"ssl.ca.location": missing},
 		"certificate without key":  {"ssl.certificate.location": missing},
@@ -481,8 +496,8 @@ func TestSSLKeysIgnoredWithSASLPlaintext(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			if tc := newClient(t, opts).OptValue(kgo.DialTLSConfig).(*tls.Config); tc != nil {
-				t.Error("sasl_plaintext must not dial TLS")
+			if isTLS, err := connectOpts(t, opts, b.addr); err != nil || isTLS {
+				t.Errorf("sasl_plaintext: TLS %v (error %v), want a connection without TLS", isTLS, err)
 			}
 		})
 	}
@@ -490,7 +505,7 @@ func TestSSLKeysIgnoredWithSASLPlaintext(t *testing.T) {
 
 // UT-15 (Spec 7.9 trust rule, M5 Q-49): ssl.ca.location adds its CAs to the
 // pool of the system roots and the CAs of the client HTTPS options; a
-// broker certificate of either CA verifies.
+// broker of either CA passes the handshake, a broker of a third CA does not.
 func TestTrustAddsToClientHTTPS(t *testing.T) {
 	one, two := newPKI(t), newPKI(t) // two separate CAs
 	g := map[string]string{"bootstrap.servers": "b:9093", "security.protocol": "ssl", "ssl.ca.location": two.caPath}
@@ -498,11 +513,15 @@ func TestTrustAddsToClientHTTPS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tc := newClient(t, opts).OptValue(kgo.DialTLSConfig).(*tls.Config)
+	cl := newClient(t, opts)
 	for name, p := range map[string]*testPKI{"client HTTPS CA": one, "ssl.ca.location": two} {
-		leaf, _ := x509.ParseCertificate(mustBlock(t, p.certPEM))
-		if _, err := leaf.Verify(x509.VerifyOptions{Roots: tc.RootCAs, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
-			t.Errorf("a certificate of the %s is not trusted: %v", name, err)
+		b := newBroker(t, &tls.Config{Certificates: []tls.Certificate{p.serverCert(t)}})
+		if _, err := connect(t, cl, b.addr); err != nil {
+			t.Errorf("a broker of the %s is not trusted: %v", name, err)
 		}
+	}
+	third := newBroker(t, &tls.Config{Certificates: []tls.Certificate{newPKI(t).serverCert(t)}})
+	if _, err := connect(t, cl, third.addr); err == nil {
+		t.Error("a broker of a third CA passed: verification is off")
 	}
 }

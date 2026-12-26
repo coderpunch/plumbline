@@ -547,6 +547,43 @@ func scanBranches(c *Cache) (keys []string, base string, ok bool) {
 	return c.ScanKeys, c.ScanBase, true
 }
 
+// indexBaseBranch is the base branch of the package index (step 8, Spec
+// 7.7 "Index writes"), or "" without one: then the index writer writes
+// nothing, and the rows stay.
+//
+//   - It is the base branch of the report (Spec 7.6 "Repository report": the
+//     first scan key with package files) if that passes the branch check of
+//     Spec 7.6. If it fails the check, there is no base branch (Spec 7.7: "A
+//     base branch that fails the branch check of Section 7.6 counts as no
+//     base branch").
+//   - If no scan key has package files, it is the first scan key that passes
+//     the branch check, else the report defaultBranch if that passes the
+//     check (Spec 7.7: "no valid cache scan key and no valid report
+//     defaultBranch"). Thus the report packageFiles {} of a repository whose
+//     base branches have no package files deletes the rows.
+//
+// Spec 7.7 "Index writes" (ADR-039): unlike steps 6 and 7 (repository),
+// this rule does not check the scan keys as one list: more than
+// MaxBaseBranches keys, or a key that fails the branch check, keep the
+// stored effective_base_branches and give the dashboard no base branch,
+// but here only the key that fails is passed over.
+func indexBaseBranch(c *Cache, rep Object) string {
+	if c != nil && c.HasScan {
+		switch {
+		case c.ScanBase != "" && pullreq.ValidBranch(c.ScanBase):
+			return c.ScanBase
+		case c.ScanBase != "":
+			return ""
+		case c.ScanValid != "":
+			return c.ScanValid
+		}
+	}
+	if v, ok := rep.String("defaultBranch"); ok && pullreq.ValidBranch(v) {
+		return v
+	}
+	return ""
+}
+
 // automergeBranches returns the names of the repository cache branches with
 // automerge: true (repo_report.automerge_branches; renovate/lib/util/cache/
 // repository/types.ts:L68-L72). ok is false without a cache, or when the

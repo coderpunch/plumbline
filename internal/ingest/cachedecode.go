@@ -29,11 +29,16 @@ import (
 type Cache struct {
 	// HasScan is true when scan is an object. ScanKeys are its keys in
 	// document order, at most MaxBaseBranches+1 (one more key fails the
-	// check of Spec 7.6, so the rest is not kept). ScanBase is the first of
-	// ScanKeys whose value has a packageFiles object with a member.
-	HasScan  bool
-	ScanKeys []string
-	ScanBase string
+	// check of Spec 7.6, so the rest is not kept). ScanBase is the first key
+	// of scan whose value has a packageFiles object with a member: the base
+	// branch of the report (Spec 7.6 "Repository report"). ScanValid is the
+	// first key of scan that passes the branch check of Spec 7.6. Both come
+	// from all keys, also after the cap of ScanKeys: the package index reads
+	// them also when the list of the keys fails its check (indexBaseBranch).
+	HasScan   bool
+	ScanKeys  []string
+	ScanBase  string
+	ScanValid string
 
 	// AutomergeOK is false when branches is not a list or when its
 	// automerge branches fail their check (a branch name, at most
@@ -173,18 +178,24 @@ func (s *jsonScanner) cachePayload() (*Cache, error) {
 	return c, nil
 }
 
-// cacheScan reads scan: its keys, and for each the emptiness of the first
-// packageFiles member of its value (Spec 7.6 "Repository report").
+// cacheScan reads scan: its keys, the first key that passes the branch
+// check, and until a key has package files, the emptiness of the first
+// packageFiles member of each value (Spec 7.6 "Repository report").
 func (s *jsonScanner) cacheScan(c *Cache, depth int) error {
 	if b, err := s.peek(); err != nil || b != '{' {
 		return s.skip(depth)
 	}
 	c.HasScan, c.ScanKeys = true, []string{}
 	return s.object(depth, func(key string, depth int) error {
-		if len(c.ScanKeys) > MaxBaseBranches {
+		if len(c.ScanKeys) <= MaxBaseBranches {
+			c.ScanKeys = append(c.ScanKeys, key)
+		}
+		if c.ScanValid == "" && pullreq.ValidBranch(key) {
+			c.ScanValid = key
+		}
+		if c.ScanBase != "" {
 			return s.skip(depth)
 		}
-		c.ScanKeys = append(c.ScanKeys, key)
 		filled := false
 		err := s.path(depth, []string{"packageFiles"}, func(depth int) error {
 			if b, err := s.peek(); err != nil || b != '{' {
@@ -195,7 +206,7 @@ func (s *jsonScanner) cacheScan(c *Cache, depth int) error {
 				return s.skip(depth)
 			})
 		})
-		if filled && c.ScanBase == "" {
+		if filled {
 			c.ScanBase = key
 		}
 		return err

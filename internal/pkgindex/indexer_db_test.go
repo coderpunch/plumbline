@@ -366,9 +366,12 @@ func TestIndexHostileReport(t *testing.T) {
 	}
 }
 
-// Spec 7.7 "Index writes": the write uses batched INSERTs ... RETURNING id;
-// each update target belongs to its usage also across the batch boundaries
-// of the usages (1000) and of the targets (5000).
+// Spec 7.7 "Index writes" and Spec 7.6 step 2 ("batches of at most 1000
+// usages, 5000 update targets and 4 MiB of values"): the write uses
+// batched INSERTs ... RETURNING id; each update target belongs to its usage
+// and keeps its ordinal also across the batch boundaries of the usages
+// (1000 usages, 5000 targets, batchBytes) and of the targets (5000 targets,
+// batchBytes).
 func TestIndexBatches(t *testing.T) {
 	e := newStoreEnv(t)
 	x := NewIndexer(Options{Config: indexConfig(), Log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))})
@@ -397,22 +400,54 @@ SELECT count(*) FROM (SELECT package_name, row_number() OVER (ORDER BY id) - 1 A
 		t.Fatalf("%d usages out of the order of the report", bad)
 	}
 
-	// A batch also ends at batchBytes of values: with a package file and
-	// a branch name of about 4000 bytes each, a batch ends after about 520
-	// usages; the targets still belong to their usages.
+	// A batch of usages also ends at batchBytes of values: with a package
+	// file and a newValue of 4000 bytes each, a usage and its target have
+	// about 8040 bytes of values, so a batch ends after about 520 usages
+	// (and not at usageBatch); the targets still belong to their usages.
 	file := strings.Repeat("f", 4000)
+	val := strings.Repeat("v", 4000)
 	big := make([]string, 1200)
 	for i := range big {
-		b := fmt.Sprintf("renovate/%s/%d", strings.Repeat("b", 3980), i)
-		big[i] = fmt.Sprintf(`{"depName": "d%d", "datasource": "npm", "updates": [{"branchName": %q}]}`, i, b)
+		big[i] = fmt.Sprintf(`{"depName": "d%d", "datasource": "npm", "updates": [{"branchName": "renovate/x/%d", "newValue": %q}]}`, i, i, val)
 	}
 	e.index(t, x, e.input(t, "acme/alpha", `{"npm": [{"packageFile": "`+file+`", "deps": [`+strings.Join(big, ",")+`]}]}`))
 	if got := e.usagesOf(t, "acme/alpha"); got != len(big) {
 		t.Fatalf("%d usages, want %d", got, len(big))
 	}
+	if got := e.count(t, `SELECT count(*) FROM plumbline.package_update_target`); got != len(big) {
+		t.Fatalf("%d targets, want %d", got, len(big))
+	}
 	if bad := e.count(t, `
 SELECT count(*) FROM plumbline.package_update_target t JOIN plumbline.package_usage u ON u.id = t.usage_id
- WHERE split_part(t.branch_name, '/', 3) <> substr(u.package_name, 2) OR t.ordinal <> 0`); bad != 0 {
-		t.Fatalf("%d update targets of the wrong usage", bad)
+ WHERE split_part(t.branch_name, '/', 3) <> substr(u.package_name, 2) OR t.ordinal <> 0
+    OR length(t.to_value) IS DISTINCT FROM 4000 OR length(u.package_file) <> 4000`); bad != 0 {
+		t.Fatalf("%d update targets of the wrong usage or value", bad)
+	}
+
+	// A batch of targets also ends at batchBytes of values within the
+	// targets of one usage (TestTargetBatchBytes counts the statements):
+	// one usage with MaxTargets targets of 4 values of MaxValueBytes each
+	// keeps all its targets, with the ordinals 0 to MaxTargets-1.
+	v := strings.Repeat("v", MaxValueBytes)
+	ups := make([]string, MaxTargets)
+	for i := range ups {
+		ups[i] = fmt.Sprintf(`{"updateType": %q, "newVersion": %q, "newDigest": %q, "newValue": %q, "branchName": "renovate/t-%d"}`, v, v, v, v, i)
+	}
+	e.index(t, x, e.input(t, "acme/alpha", `{"npm": [{"packageFile": "package.json", "deps": [
+		{"depName": "big", "datasource": "npm", "updates": [`+strings.Join(ups, ",")+`]}]}]}`))
+	if got := e.usagesOf(t, "acme/alpha"); got != 1 {
+		t.Fatalf("%d usages, want 1", got)
+	}
+	if got := e.count(t, `
+SELECT count(*) FROM plumbline.package_update_target t JOIN plumbline.package_usage u ON u.id = t.usage_id
+ WHERE u.package_name = 'big'`); got != MaxTargets {
+		t.Fatalf("%d targets of the usage, want %d", got, MaxTargets)
+	}
+	if bad := e.count(t, `
+SELECT count(*) FROM plumbline.package_update_target
+ WHERE branch_name <> 'renovate/t-' || ordinal OR ordinal NOT BETWEEN 0 AND $1
+    OR length(update_type) IS DISTINCT FROM $2 OR length(to_version) IS DISTINCT FROM $2
+    OR length(to_digest) IS DISTINCT FROM $2 OR length(to_value) IS DISTINCT FROM $2`, MaxTargets-1, MaxValueBytes); bad != 0 {
+		t.Fatalf("%d update targets of the wrong ordinal or value", bad)
 	}
 }

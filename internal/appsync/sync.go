@@ -529,11 +529,14 @@ func (r *syncRun) upsertOrg(in platform.Installation, tenant string, cur *orgRow
 			return err
 		}
 		tag, err := tx.Exec(r.ctx, orgUpdateSQL, o.id, tenant, key, in.Ref.Account, in.Ref.ID, sel)
+		// Spec 7.9: only a reinstall (a new installation_id) or the return
+		// of a removed row writes org.installed (Design choice: M5 Q-46).
+		// isNew is the guard: orgUpdateSQL also changes the row of a known
+		// installation for a rename, a new repository_selection or a
+		// tenant move, and these write no event.
 		if err != nil || !isNew || tag.RowsAffected() == 0 {
 			return err
 		}
-		// Spec 7.9: a reinstall (a new installation_id) or the return of a
-		// removed row writes org.installed (Design choice: M5 Q-46).
 		return r.orgEvent(tx, events.TypeOrgInstalled, o.id)
 	})
 	if err != nil {

@@ -2,6 +2,8 @@ package queue
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -77,10 +79,32 @@ const historyReturning = `
 RETURNING id, repo_id, reason, outcome, termination,
           (SELECT r.status FROM plumbline.repo r WHERE r.id = repo_id)`
 
+// historyEventBatch is the number of events of one statement of
+// insertFinishedSQL: a history insert of n rows writes its events in
+// ceil(n/historyEventBatch) statements.
+const historyEventBatch = 5000
+
+// insertFinishedSQL writes the job.finished events of the rows of one
+// history insert in one statement, in the row layout of
+// events.Outbox.WriteForRepo (Design choice: M5 Q-43): event_key
+// <org>/<repo>, and the payload members org, repository, data and jobId.
+// $4, $5 and $6 are the repo_id, the job ID and the data (JSON text) of each
+// event, in the order of the rows.
+const insertFinishedSQL = `INSERT INTO plumbline.event_outbox (type, schema_version, event_key, payload, pending_sinks)
+SELECT $1, $2, r.full_name,
+       jsonb_build_object('org', o.name, 'repository', r.full_name, 'data', t.data::jsonb)
+         || jsonb_build_object('jobId', t.job_id),
+       $3::text[]
+  FROM unnest($4::bigint[], $5::text[], $6::text[]) WITH ORDINALITY AS t (repo_id, job_id, data, ord)
+  JOIN plumbline.repo r ON r.id = t.repo_id
+  JOIN plumbline.org o ON o.id = r.org_id
+ ORDER BY t.ord`
+
 // writeHistory runs one history insert of Spec 3.3.9 (sql, args) in tx and
 // returns the number of rows. With an outbox it runs the statement with
 // historyReturning and writes job.finished for each row (Spec 7.9: "The
-// role that writes the job_history row").
+// role that writes the job_history row"), with one statement for each
+// historyEventBatch rows (writeFinished).
 func (q *PG) writeHistory(ctx context.Context, tx pgx.Tx, sql string, args ...any) (int64, error) {
 	if !q.outbox.Enabled() {
 		ct, err := tx.Exec(ctx, sql, args...)
@@ -90,34 +114,76 @@ func (q *PG) writeHistory(ctx context.Context, tx pgx.Tx, sql string, args ...an
 	if err != nil {
 		return 0, err
 	}
-	type finished struct {
-		id     uuid.UUID
-		repoID int64
-		data   events.JobFinished
-	}
-	var done []finished
+	var fin finishedEvents
 	for rows.Next() {
 		var (
-			f      finished
+			id     uuid.UUID
+			repoID int64
+			d      events.JobFinished
 			status model.RepoStatus
 		)
-		if err := rows.Scan(&f.id, &f.repoID, &f.data.Reason, &f.data.PlumblineOutcome, &f.data.Status, &status); err != nil {
+		if err := rows.Scan(&id, &repoID, &d.Reason, &d.PlumblineOutcome, &d.Status, &status); err == nil {
+			d.RepositoryStatus = string(status.EEStatus())
+			err = fin.add(repoID, id, d)
+		}
+		if err != nil {
 			rows.Close()
 			return 0, err
 		}
-		f.data.RepositoryStatus = string(status.EEStatus())
-		done = append(done, f)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
-	for _, f := range done {
-		if err := q.outbox.WriteForRepo(ctx, tx, events.TypeJobFinished, f.repoID, &f.id, f.data); err != nil {
-			return 0, err
+	if err := q.writeFinished(ctx, tx, fin); err != nil {
+		return 0, err
+	}
+	return int64(len(fin.repoIDs)), nil
+}
+
+// finishedEvents are job.finished events as the arrays of
+// insertFinishedSQL.
+type finishedEvents struct {
+	repoIDs []int64
+	jobIDs  []string
+	data    []string
+}
+
+// add appends the event of the job jobID of the repository repoID.
+//
+// Design choice: the data is the JSON text of json.Marshal, as in
+// events.Outbox.WriteForRepo. Its replacement of an escaped U+0000 never
+// applies here: each value comes from a text column, and PostgreSQL text
+// holds no U+0000.
+func (f *finishedEvents) add(repoID int64, jobID uuid.UUID, d events.JobFinished) error {
+	b, err := json.Marshal(d)
+	if err != nil {
+		return fmt.Errorf("encoding the %s event: %w", events.TypeJobFinished, err)
+	}
+	f.repoIDs = append(f.repoIDs, repoID)
+	f.jobIDs = append(f.jobIDs, jobID.String())
+	f.data = append(f.data, string(b))
+	return nil
+}
+
+// writeFinished writes the events f in tx with one statement of
+// insertFinishedSQL for each historyEventBatch events. A repository row
+// that does not exist fails the write with events.ErrNoRow, as in
+// events.Outbox.WriteForRepo.
+func (q *PG) writeFinished(ctx context.Context, tx pgx.Tx, f finishedEvents) error {
+	sinks := q.outbox.Sinks()
+	for lo := 0; lo < len(f.repoIDs); lo += historyEventBatch {
+		hi := min(lo+historyEventBatch, len(f.repoIDs))
+		tag, err := tx.Exec(ctx, insertFinishedSQL, events.TypeJobFinished, events.SchemaVersion, sinks,
+			f.repoIDs[lo:hi], f.jobIDs[lo:hi], f.data[lo:hi])
+		if err != nil {
+			return fmt.Errorf("writing the %s events: %w", events.TypeJobFinished, err)
+		}
+		if n := tag.RowsAffected(); n != int64(hi-lo) {
+			return fmt.Errorf("writing %d %s events: %d rows: %w", hi-lo, events.TypeJobFinished, n, events.ErrNoRow)
 		}
 	}
-	return int64(len(done)), nil
+	return nil
 }
 
 // finalReasonSQL reads the reason of the history row that the finalize of

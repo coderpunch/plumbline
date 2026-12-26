@@ -23,6 +23,10 @@ const (
 	eventsHTTP = "api.secretMounts.eventsHttp=plumbline-events-http"
 )
 
+// existingConfigMap replaces the inline configuration with a ConfigMap of
+// the operator (Spec 10.9.4).
+var existingConfigMap = "config.existingConfigMap=x,config.checksum=" + strings.Repeat("a", 64)
+
 // noPolicies is the minimal values with the network policies off: the
 // mount rules apply whatever networkPolicies.enabled says.
 func noPolicies() []string {
@@ -136,6 +140,22 @@ func TestM5RenderRules(t *testing.T) {
 		{"depot-http egress entry at an IP address", m5Depot("--set", "depotHttp.secretMounts.mergeConfidenceKey=plumbline-mc",
 			"--set", strings.TrimSuffix(depotEgress, "}")+",10.1.2.5}"),
 			[]string{"depotHttp.egressHosts", "10.1.2.5", "IP address", "depotHttp.egressEndpoints"}},
+		// A URL value never shows its user information: the chart reads the
+		// host after the last "@" of the authority, as the URL parser of Go
+		// does, and a refusal names the host and port only (Spec 9.3; m5s3
+		// chart-s3-ip-secret). When a "/" or "#" of a password ends the
+		// authority early, the render fails and names only the key.
+		{"http sink url with user information", m5API(append(m5Events(`{"sinks":["http"],"http":{"url":"https://u:`+secretValue+` x@hooks.example.com/e"}}`),
+			"--set", eventsHTTP)...), []string{"hooks.example.com:443", "config.events.http.url"}},
+		{"http sink url with a slash in the password", m5API(append(m5Events(`{"sinks":["http"],"http":{"url":"https://u:`+secretValue+`/x@hooks.example.com/e"}}`),
+			"--set", eventsHTTP, "--set", "api.egressHosts={hooks.example.com}")...),
+			[]string{"config.events.http.url has no host name or IP address with an optional port", "Spec 10.9.4"}},
+		{"mc upstream with user information", m5Depot("--set", "depotHttp.secretMounts.mergeConfidenceKey=plumbline-mc",
+			"--set-json", `config.depot.mergeConfidence.upstream="https://u:`+secretValue+`%zz@mc.example.com/"`),
+			[]string{"mc.example.com:443", "config.depot.mergeConfidence.upstream"}},
+		{"mc upstream with a hash in the password", m5Depot("--set", "depotHttp.secretMounts.mergeConfidenceKey=plumbline-mc",
+			"--set-json", `config.depot.mergeConfidence.upstream="https://u:`+secretValue+`#x@developer.mend.io/"`),
+			[]string{"config.depot.mergeConfidence.upstream has no host name or IP address with an optional port", "Spec 10.9.4"}},
 		// The rules apply only when the component renders (Spec 10.9.4; m5s1
 		// chart-component-tests): api off with sinks that no egress entry
 		// covers, no HMAC mount and an unmounted file:// value.
@@ -160,9 +180,23 @@ func TestM5RenderRules(t *testing.T) {
 		{"mc key extra mount", m5Depot("--set-json", `depotHttp.extraSecretMounts=[{"secret":"mc","mountPath":"/etc/plumbline/mc"}]`), nil},
 		{"mc key elsewhere", m5Depot("--set", "config.depot.mergeConfidence.keyFile=/etc/other/key"), nil},
 		{"mc without key mount no policies", inlineDepot("--set", "config.depot.mergeConfidence.enabled=true"), []string{"depotHttp.secretMounts.mergeConfidenceKey"}},
-		// Inline configuration only: config.existingConfigMap skips every rule.
+		// Inline configuration only: config.existingConfigMap skips every
+		// sink and Merge Confidence rule (the roles check CHK-15 and CHK-16,
+		// and IN-17 reviews the lists).
 		{"existing ConfigMap", m5API(append(m5Events(`{"sinks":["http","kafka"],"http":{"url":"https://hooks.example.com/e"},"kafka":{"producerGlobalConfig":{"metadata.broker.list":"k1:9092","sasl.password":"file:///x/p"}}}`),
-			"--set", "config.existingConfigMap=x,config.checksum="+strings.Repeat("a", 64))...), nil},
+			"--set", existingConfigMap)...), nil},
+		// The IPv4 rule for egressHosts entries reads only chart values, so it
+		// applies whatever the configuration source: with
+		// config.existingConfigMap no role check sees the lists, and IN-17
+		// compares only depotHttp.egressHosts with depot.http.hosts (Spec
+		// 10.9.4, Spec 12.4.5; m5s3 chart-ip-existingcm).
+		{"existing ConfigMap, api egress entry at an IP address", m5API("--set", existingConfigMap, "--set", "api.egressHosts={hooks.example.com,10.1.2.3}"),
+			[]string{"api.egressHosts", "10.1.2.3", "IP address", "api.egressEndpoints", "Spec 10.9.4"}},
+		{"existing ConfigMap, depot-http egress entry at an IP address", m5API("--set", existingConfigMap, "--set", "depotHttp.enabled=true",
+			"--set", strings.TrimSuffix(depotEgress, "}")+",10.1.2.5}"),
+			[]string{"depotHttp.egressHosts", "10.1.2.5", "IP address", "depotHttp.egressEndpoints", "Spec 10.9.4"}},
+		{"existing ConfigMap, host name entries", m5API("--set", existingConfigMap, "--set", "depotHttp.enabled=true", "--set", depotEgress,
+			"--set", "api.egressHosts={hooks.example.com,k1.example.com:9093}"), nil},
 		// Values schema of egressEndpoints.
 		{"endpoint without labels", m5API("--set-json", `api.egressEndpoints=[{"namespace":"n","matchLabels":{},"ports":[1]}]`), []string{"matchLabels"}},
 		{"endpoint without ports", m5API("--set-json", `api.egressEndpoints=[{"namespace":"n","matchLabels":{"a":"b"},"ports":[]}]`), []string{"ports"}},

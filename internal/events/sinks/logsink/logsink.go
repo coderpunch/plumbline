@@ -62,12 +62,19 @@ type line struct {
 // The line is always JSON at level info, whatever PLUMBLINE_LOG_LEVEL and
 // PLUMBLINE_LOG_FORMAT say (Spec 7.9 "Log sink"). A failed write returns
 // a SinkError with the code write; the lines before it were written.
+//
+// The deadline of the call (Spec 7.9 Call bound) is checked between two
+// lines, not during a Write: a Write that blocks is not abandoned, because
+// the stdout writer is shared with every log line of the role. A call that
+// ends at its deadline also returns a SinkError with the code write, the
+// only code of the log sink (Spec 10.4.7); the publisher counts nothing
+// when its own term ends (M5 review m5s3 logsink-ctx-error).
 func (s *Sink) PublishTyped(ctx context.Context, evs []events.TypedEvent) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, e := range evs {
 		if err := ctx.Err(); err != nil {
-			return err
+			return &events.SinkError{Code: events.CodeWrite, Err: err}
 		}
 		b, err := json.Marshal(line{
 			Time: s.o.Now().UTC().Format(events.TimeFormat), Level: "info", Msg: Msg,

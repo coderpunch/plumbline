@@ -223,7 +223,7 @@ func (l *loader) applyEnv() {
 			l.add(f.name, "%s (%s): %v", f.name, f.path, err)
 			continue
 		}
-		l.cfg.set[f.path] = true
+		l.setByEnv(f.path)
 	}
 	if raw, ok := l.env.lookup(envCacheTTLOverrides); ok {
 		l.applyCacheTTLOverrides(raw)
@@ -326,10 +326,10 @@ func (l *loader) applyCacheTTLOverrides(raw string) {
 		switch strings.TrimSpace(k) {
 		case "rbac":
 			l.cfg.RBAC.CacheTTL.RBAC = d
-			l.cfg.set["rbac.cacheTtl.rbac"] = true
+			l.setByEnv("rbac.cacheTtl.rbac")
 		case "rbac-identity":
 			l.cfg.RBAC.CacheTTL.RBACIdentity = d
-			l.cfg.set["rbac.cacheTtl.rbacIdentity"] = true
+			l.setByEnv("rbac.cacheTtl.rbacIdentity")
 		default:
 			l.add(envCacheTTLOverrides, "unknown name %q; the names are rbac and rbac-identity", k)
 		}

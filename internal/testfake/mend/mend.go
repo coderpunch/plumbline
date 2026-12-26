@@ -6,10 +6,11 @@
 // The fake serves any base path (for example "/" as developer.mend.io, or
 // "/mend/"). It records each request with its raw request target
 // (RequestURI) and all its headers, and answers each path as a test
-// programs it: status, body, Content-Type, Retry-After, Location, a delay,
-// a hang until the client leaves, a body above 64 KiB, a dropped
-// connection, or a hold until the test releases it. It counts the requests
-// in flight for the single-flight checks.
+// programs it: status, body, Content-Type or none, Retry-After, Location, a
+// delay before the headers or before the body, a hang until the client
+// leaves, a body above 64 KiB, a connection that drops before the headers
+// or in the body, or a hold until the test releases it. It counts the
+// requests in flight for the single-flight checks.
 //
 // Test only. Start serves it on an httptest TLS server for one Go test; New
 // returns the handler for a command (test/kind/fakes, mode mend, M5 Q-102)
@@ -48,17 +49,27 @@ type Answer struct {
 	// ContentType is the Content-Type; "" is application/json when the
 	// answer has a body.
 	ContentType string `json:"contentType,omitempty"`
+	// NoContentType sends no Content-Type, also with a body; it wins over
+	// ContentType. The HTTP server of the fake then sniffs none either.
+	NoContentType bool `json:"noContentType,omitempty"`
 	// RetryAfter is the Retry-After header value.
 	RetryAfter string `json:"retryAfter,omitempty"`
 	// Location is the Location header value (a 3xx answer).
 	Location string `json:"location,omitempty"`
 	// Delay waits before the headers (in JSON: nanoseconds).
 	Delay time.Duration `json:"delay,omitempty"`
+	// BodyDelay sends the headers at once and waits before the body (in
+	// JSON: nanoseconds): a body that stalls after the headers.
+	BodyDelay time.Duration `json:"bodyDelay,omitempty"`
 	// Hang never answers: the handler waits until the client leaves or the
-	// server closes.
+	// server closes, then drops the connection.
 	Hang bool `json:"hang,omitempty"`
 	// Drop closes the connection without an answer.
 	Drop bool `json:"drop,omitempty"`
+	// DropMidBody sends the headers with the Content-Length of the whole
+	// body and the first half of the body, then closes the connection. The
+	// answer needs a body.
+	DropMidBody bool `json:"dropMidBody,omitempty"`
 }
 
 // DefaultJSON is the default body of a lookup (Spec 7.8 "Response").
@@ -249,14 +260,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	path, inBase := strings.CutPrefix(target, s.base)
 	a, programmed, hold := s.answer(path)
-	if hold != nil {
-		select {
-		case <-hold:
-		case <-r.Context().Done():
-			return
-		case <-s.closing:
-			return
-		}
+	if hold != nil && !await(s, w, r, hold) {
+		return
 	}
 	if !programmed {
 		switch {
@@ -266,33 +271,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if a.Delay > 0 {
-		t := time.NewTimer(a.Delay)
-		defer t.Stop()
-		select {
-		case <-t.C:
-		case <-r.Context().Done():
-			return
-		case <-s.closing:
-			return
-		}
+	if a.Delay > 0 && !s.sleep(w, r, a.Delay) {
+		return
 	}
 	switch {
 	case a.Hang:
-		select {
-		case <-r.Context().Done():
-		case <-s.closing:
-		}
+		// Never ready: no answer until the client leaves or the server
+		// closes.
+		await[struct{}](s, w, r, nil)
 		return
 	case a.Drop:
-		if hj, ok := w.(http.Hijacker); ok {
-			if c, _, err := hj.Hijack(); err == nil {
-				_ = c.Close()
-				return
-			}
-		}
-		// HTTP/2 has no hijack: abort the stream.
-		panic(http.ErrAbortHandler)
+		drop(w)
+		return
 	}
 	status := a.Status
 	if status == 0 {
@@ -309,9 +299,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body += strings.Repeat(" ", a.Size-len(body))
 	}
 	h := w.Header()
-	if a.ContentType != "" {
+	switch {
+	case a.NoContentType:
+		// A nil entry: net/http sends no Content-Type and sniffs none.
+		h["Content-Type"] = nil
+	case a.ContentType != "":
 		h.Set("Content-Type", a.ContentType)
-	} else if body != "" {
+	case body != "":
 		h.Set("Content-Type", "application/json")
 	}
 	if a.RetryAfter != "" {
@@ -322,7 +316,57 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	h.Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
+	if a.BodyDelay > 0 {
+		// The headers go out now; the body waits.
+		_ = http.NewResponseController(w).Flush()
+		if !s.sleep(w, r, a.BodyDelay) {
+			return
+		}
+	}
+	if a.DropMidBody {
+		_, _ = w.Write([]byte(body[:len(body)/2]))
+		_ = http.NewResponseController(w).Flush()
+		drop(w)
+		return
+	}
 	_, _ = w.Write([]byte(body))
+}
+
+// await waits until ready has a value or is closed; a nil ready is never
+// ready. When the client leaves or the server closes first, await drops the
+// connection and reports false, so the fake sends no answer. A plain return
+// of the handler would make net/http send a 200 with an empty body, and a
+// client that still closes its side can read it: net/http Transport uses a
+// response that races with the end of the request context. Then a hang
+// would look like an answer.
+func await[T any](s *Server, w http.ResponseWriter, r *http.Request, ready <-chan T) bool {
+	select {
+	case <-ready:
+		return true
+	case <-r.Context().Done():
+	case <-s.closing:
+	}
+	drop(w)
+	return false
+}
+
+// sleep waits d with the rules of await.
+func (s *Server) sleep(w http.ResponseWriter, r *http.Request, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	return await(s, w, r, t.C)
+}
+
+// drop closes the connection of the request after what the handler flushed:
+// HTTP/1 by a hijack; HTTP/2, which has no hijack, by a reset of the stream.
+func drop(w http.ResponseWriter) {
+	if hj, ok := w.(http.Hijacker); ok {
+		if c, _, err := hj.Hijack(); err == nil {
+			_ = c.Close()
+			return
+		}
+	}
+	panic(http.ErrAbortHandler)
 }
 
 // AdminHandler serves the control views of the fake for a command

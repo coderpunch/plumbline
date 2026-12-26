@@ -234,13 +234,28 @@ VALUES ('api', 'internal', 'remediate-scan', 'cron', 50, 'remediate-scan', now()
 }
 
 // TestIT24RemediateScanOff is the tenant part of IT-24 (Spec 4.11.2, Spec
-// 4.5.4 row 43): with the scheduler off for the only tenant, a signed
-// security_advisory delivery is ignored and adds no task, and the
-// scheduler has no remediate-scan fire.
+// 4.5.4 row 43): with the global switch on and the scheduler off for the
+// only tenant, the remediate scheduler is off for every tenant, so the
+// scheduler has no remediate-scan fire: the state sync of the controller
+// (Spec 3.4.5) writes the value off to the scheduler_state row
+// remediate-scan. A signed security_advisory delivery is ignored and adds
+// no task.
 func TestIT24RemediateScanOff(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, fleetOptions{YAML: remediateYAML, Tenant: "remediate:\n  enabled: false\n"})
 	_, _, hook := f.startAll()
+	// The value, not the absence of a task: the default cron "15 * * * *"
+	// of schedulers.remediate.cron fires once an hour, and the first check
+	// of a term skips a fire before configured_at (Spec 3.4.5), so a
+	// scheduler that wrongly stayed on adds no task during the test. Nor
+	// next_fire_at: only a recorded fire writes it (Spec 3.4.4). The wait
+	// for the row also fails when the controller drops the entry.
+	eventually(t, 60*time.Second, "the scheduler_state row remediate-scan", func() bool {
+		return f.count(`SELECT count(*) FROM plumbline.scheduler_state WHERE name = 'remediate-scan'`) == 1
+	})
+	if c, _ := f.scalar(`SELECT cron FROM plumbline.scheduler_state WHERE name = 'remediate-scan'`).(string); c != "off" {
+		t.Errorf("scheduler_state.cron of remediate-scan %q with the scheduler off for every tenant, want off (Spec 4.11.2)", c)
+	}
 	if r := f.securityAdvisory(hook, "it24-off-1"); r != "ignored" {
 		t.Errorf("security_advisory with the scheduler off: inbox result %s, want ignored", r)
 	}

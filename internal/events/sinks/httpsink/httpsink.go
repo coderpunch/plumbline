@@ -110,10 +110,10 @@ const (
 
 // PublishBound implements events.PublishBounder: the longest time of one
 // POST with its retries, 3 attempts of events.http.timeout and 2 waits of
-// up to 60 s, plus a margin. The publisher gives each call one POST (it
-// slices the rows by events.http.batchMaxEvents), so the 3 attempts of the
-// rule fit in the deadline of the call. Design choice: M5 review
-// http-sink-publish-timeout.
+// up to 60 s, plus a margin of 10 s (Spec 7.9 "Run rules of the publisher",
+// Call bound: 3 × events.http.timeout + 2 × 60 s + 10 s). The publisher
+// gives each call one POST (it slices the rows by events.http.batchMaxEvents),
+// so the 3 attempts of the rule fit in the deadline of the call.
 func (s *Sink) PublishBound() time.Duration {
 	return retryAttempts*s.o.Timeout + (retryAttempts-1)*maxRetryWait + boundMargin
 }

@@ -82,8 +82,8 @@ func buildSinks(d *rolebase.Deps, cfg *config.Config, client *http.Client) ([]ev
 			}
 			out = append(out, s)
 		case events.SinkKafka:
-			opts, err := kafkacfg.Build(cfg.Events.Kafka, cfg.Secrets.Kafka,
-				kafkacfg.Options{ClientHTTPS: cfg.Process.ClientHTTPS, ReadFile: d.ReadFile})
+			opts, err := kafkacfg.Build(cfg.Events.Kafka, cfg.Secrets.Kafka, kafkacfg.Options{ClientHTTPS: cfg.Process.ClientHTTPS,
+				ReadFile: d.ReadFile, Log: d.Log.With("component", "events", "sink", name)})
 			if err != nil {
 				return nil, fmt.Errorf("the event sink kafka: %w", err)
 			}

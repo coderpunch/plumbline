@@ -45,8 +45,9 @@ import (
 
 // The extensions.code values of Spec 7.7 "Transport and limits" that
 // Plumbline sets itself; GRAPHQL_PARSE_FAILED and GRAPHQL_VALIDATION_FAILED
-// are the codes of gqlgen (errcode) and COMPLEXITY_LIMIT_EXCEEDED the code
-// of its extension FixedComplexityLimit.
+// are the codes of gqlgen (errcode), and COMPLEXITY_LIMIT_EXCEEDED is the
+// code of its extension FixedComplexityLimit, which the cost check of
+// Serve sets in its place.
 const (
 	CodeBadUserInput       = "BAD_USER_INPUT"
 	CodeInvalidCursor      = "INVALID_CURSOR"
@@ -104,7 +105,8 @@ const MaxSelections = 500
 
 // MaxResponseErrors is the largest number of errors of a response: a
 // document within MaxSelections can still have tens of thousands of
-// conflicting pairs. The first MaxResponseErrors errors are kept (Spec 7.7
+// conflicting pairs, and an operation one error for each of its aliased
+// root fields. The first MaxResponseErrors errors are kept (Spec 7.7
 // "Parser limit", ADR-039).
 const MaxResponseErrors = 100
 
@@ -198,13 +200,16 @@ func New(o Options) (*Server, error) {
 }
 
 // newExecutor makes the gqlgen executor of one schema: introspection on
-// (Spec 7.7 "Introspection"), the complexity limit (Spec 7.7 "Complexity
-// limit"), the parser token limit, the recover function and the error
-// presenter.
+// (Spec 7.7 "Introspection"), the time limit of each field (Spec 7.7
+// "Time limit"), the parser token limit, the recover function and the
+// error presenter. The complexity limit is the check of operationCost in
+// Serve, before the executor (Spec 7.7 "Complexity limit", ADR-039): the
+// gqlgen extension FixedComplexityLimit is not used, because its walker
+// expands each fragment spread again and does not read the context.
 func (s *Server) newExecutor(es graphql.ExecutableSchema) engine {
 	e := executor.New(es)
 	e.Use(extension.Introspection{})
-	e.Use(extension.FixedComplexityLimit(s.o.MaxCost))
+	e.AroundFields(s.fieldTimeLimit)
 	e.SetParserTokenLimit(ParserTokenLimit)
 	e.SetQueryCache(checkedDocument{})
 	e.SetRecoverFunc(s.recover)
@@ -230,6 +235,20 @@ func listCost(child int, first *int) int {
 		return math.MaxInt
 	}
 	return 1 + child*n
+}
+
+// fieldTimeLimit runs before each field resolves (gqlgen calls the field
+// middleware for every field, also for the fields of introspection, whose
+// resolvers and marshalling do not read the context). After the end of the
+// time limit or of the client connection, the field gets the error of
+// timeLimitOrInternal and null, and its children do not resolve (Spec 7.7
+// "Time limit": "The engine checks the context of the request before
+// each field resolves"; Spec 11.5.2 TM-11; ADR-039).
+func (s *Server) fieldTimeLimit(ctx context.Context, next graphql.Resolver) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, s.timeLimitOrInternal(ctx, err)
+	}
+	return next(ctx)
 }
 
 // recover turns a panic of a resolver into an internal error; the value
@@ -383,13 +402,9 @@ func (s *Server) Serve(w http.ResponseWriter, r *http.Request, c pkgindex.GraphQ
 	ctx = context.WithValue(ctx, documentKey{}, checked{query: params.Query, doc: doc})
 	opCtx, errs := eng.exec.CreateOperationContext(ctx, params)
 	if errs != nil {
-		// A variable that does not coerce, or the complexity limit: 400 in
-		// both modes (Spec 7.7 "Request errors").
-		result := resultError
-		if hasCode(errs, CodeComplexityExceeded) {
-			result = resultRejectedCost
-		}
-		s.count(c.Endpoint, result)
+		// A variable that does not coerce: 400 in both modes (Spec 7.7
+		// "Request errors").
+		s.count(c.Endpoint, resultError)
 		writeResponse(w, r, http.StatusBadRequest, errs, nil)
 		return
 	}
@@ -446,7 +461,7 @@ func (s *Server) check(ctx context.Context, eng engine, body []byte, jsonMode bo
 		if jsonMode {
 			status = http.StatusOK
 		}
-		return &outcome{status, errs[:min(len(errs), MaxResponseErrors)], resultError}
+		return &outcome{status, errs, resultError}
 	}
 	requestError := func(code, msg string) *outcome {
 		return &outcome{http.StatusBadRequest, gqlerror.List{codedError(code, msg)}, resultError}
@@ -501,28 +516,21 @@ func (s *Server) check(ctx context.Context, eng engine, body []byte, jsonMode bo
 	if ge := checkVariables(op, params.Variables); ge != nil {
 		return nil, nil, &outcome{http.StatusBadRequest, gqlerror.List{ge}, resultError}
 	}
-	// Spec 7.7 "Complexity limit": the cost of gqlgen on the coerced
-	// variables, without the exponential walk of nested fragment spreads
-	// (operationCost). A variable that does not coerce is left to the
-	// executor, which answers it as before.
+	// Spec 7.7 "Complexity limit": the cost rule of gqlgen with the
+	// subtree of __schema counted, on the coerced variables, without the
+	// exponential walk of nested fragment spreads (operationCost). A
+	// variable that does not coerce is left to the executor, which answers
+	// it as before.
 	if vars, err := validator.VariableValues(schema, op, params.Variables); err == nil {
 		if cost := operationCost(ctx, eng.es, op, vars); cost > s.o.MaxCost {
-			// The error of the gqlgen extension FixedComplexityLimit.
+			// The message and the code of the gqlgen extension
+			// FixedComplexityLimit.
 			ge := gqlerror.Errorf("operation has complexity %d, which exceeds the limit of %d", cost, s.o.MaxCost)
 			errcode.Set(ge, CodeComplexityExceeded)
 			return nil, nil, &outcome{http.StatusBadRequest, gqlerror.List{ge}, resultRejectedCost}
 		}
 	}
 	return params, doc, nil
-}
-
-func hasCode(errs gqlerror.List, code string) bool {
-	for _, e := range errs {
-		if c, _ := e.Extensions["code"].(string); c == code {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Server) count(e pkgindex.Endpoint, result string) {
@@ -540,8 +548,12 @@ type response struct {
 }
 
 // writeResponse writes a GraphqlResponse with the negotiated media type
-// (Spec 7.7 "Response media type"; Design choice: M5 Q-30).
+// (Spec 7.7 "Response media type"; Design choice: M5 Q-30) and the first
+// MaxResponseErrors errors (Spec 7.7 "Parser limit"): the validation of a
+// document within MaxSelections, and an operation with one failing
+// resolver for each of hundreds of aliased root fields, give more.
 func writeResponse(w http.ResponseWriter, r *http.Request, status int, errs gqlerror.List, data json.RawMessage) {
+	errs = errs[:min(len(errs), MaxResponseErrors)]
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)

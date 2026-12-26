@@ -39,6 +39,26 @@ type Dropped struct {
 	Raw   int64
 }
 
+// Bounds limit the cleanup of the configuration changes to the items that
+// existed when the replica started (Spec 7.9 "Configuration changes", Spec
+// 3.4.7; M5 review m5s3 events-cleanup-rollout). A writer that runs a newer
+// configuration starts after each replica that still runs the old one, so
+// its rows and chunks are outside the bounds of such a replica, and the
+// cleanup of that replica never removes a new sink or clears a new
+// raw_pending. The zero value removes nothing.
+type Bounds struct {
+	// Start is the clock of the database when the replica started. The
+	// cleanup changes the event_outbox rows with created_at before it
+	// (created_at is the now() of the writing transaction).
+	Start time.Time
+	// Chunk is the highest job_log_chunk.chunk_id when the replica started.
+	// The cleanup changes the chunks up to it: a chunk_id comes from an
+	// identity with CACHE 1, so it grows in the order of the inserts.
+	// (first_time and last_time are the times of the log lines, not of the
+	// insert.)
+	Chunk int64
+}
+
 // Store is the SQL of the publisher. The reads run in short transactions
 // without the fence; each write runs in a short transaction behind the
 // fence of the lease events (Spec 7.9 "Publisher", Spec 3.4.7). A fenced
@@ -63,10 +83,13 @@ type Store interface {
 	// AckRaw sets raw_pending to false; it returns the number of chunks
 	// that still had it.
 	AckRaw(ctx context.Context, f leader.Fence, ids []int64) (int64, error)
+	// Bounds reads the bounds of the cleanup: the clock of the database and
+	// the highest chunk_id, in one read (Spec 7.9 "Configuration changes").
+	Bounds(ctx context.Context) (Bounds, error)
 	// Cleanup removes the sinks that are not in typedSinks from
 	// pending_sinks, and clears raw_pending when rawOn is false (Spec 7.9
-	// "Configuration changes").
-	Cleanup(ctx context.Context, f leader.Fence, typedSinks []string, rawOn bool) (Dropped, error)
+	// "Configuration changes"), only in the rows and chunks inside b.
+	Cleanup(ctx context.Context, f leader.Fence, b Bounds, typedSinks []string, rawOn bool) (Dropped, error)
 }
 
 // The SQL of Spec 7.9 "Publisher" (schema-qualified; the limit is a
@@ -123,12 +146,17 @@ const (
 	ackRawSQL = `UPDATE plumbline.job_log_chunk SET raw_pending = false
  WHERE chunk_id = ANY ($1) AND raw_pending`
 
+	// Spec 7.9 "Configuration changes": the bounds of the replica, read one
+	// time before its first take.
+	boundsSQL = `SELECT now(), coalesce((SELECT max(chunk_id) FROM plumbline.job_log_chunk), 0)`
+
 	// Spec 7.9 "Configuration changes" (Design choice: M5 Q-56): one batch
-	// of rows that name a sink that is not configured; the result counts
-	// the removed entries by sink.
+	// of rows that name a sink that is not configured and that existed at
+	// the start of the replica ($3, Bounds.Start); the result counts the
+	// removed entries by sink.
 	cleanupTypedSQL = `WITH o AS (
     SELECT id, pending_sinks FROM plumbline.event_outbox
-     WHERE pending_sinks <> '{}' AND NOT (pending_sinks <@ $1::text[])
+     WHERE pending_sinks <> '{}' AND NOT (pending_sinks <@ $1::text[]) AND created_at < $3
      ORDER BY id
      LIMIT $2
        FOR UPDATE
@@ -141,9 +169,12 @@ const (
 )
 SELECT s, count(*) FROM u, unnest(u.before) AS s WHERE NOT (s = ANY ($1::text[])) GROUP BY s`
 
+	// Spec 7.9 "Configuration changes": one batch of the chunks with
+	// raw_pending up to the highest chunk_id at the start of the replica
+	// ($2, Bounds.Chunk).
 	cleanupRawSQL = `WITH c AS (
     SELECT chunk_id FROM plumbline.job_log_chunk
-     WHERE raw_pending
+     WHERE raw_pending AND chunk_id <= $2
      ORDER BY chunk_id
      LIMIT $1
        FOR UPDATE
@@ -269,9 +300,16 @@ func (s *PGStore) AckRaw(ctx context.Context, f leader.Fence, ids []int64) (int6
 	return s.fencedExec(ctx, f, ackRawSQL, ids)
 }
 
+// Bounds implements Store.
+func (s *PGStore) Bounds(ctx context.Context) (Bounds, error) {
+	var b Bounds
+	err := s.Pool.QueryRow(ctx, boundsSQL).Scan(&b.Start, &b.Chunk)
+	return b, err
+}
+
 // Cleanup implements Store. It runs in fenced batches of cleanupBatch rows
-// until no row is left.
-func (s *PGStore) Cleanup(ctx context.Context, f leader.Fence, typedSinks []string, rawOn bool) (Dropped, error) {
+// until no row inside b is left.
+func (s *PGStore) Cleanup(ctx context.Context, f leader.Fence, b Bounds, typedSinks []string, rawOn bool) (Dropped, error) {
 	d := Dropped{Typed: map[string]int64{}}
 	if typedSinks == nil {
 		typedSinks = []string{}
@@ -284,7 +322,7 @@ func (s *PGStore) Cleanup(ctx context.Context, f leader.Fence, typedSinks []stri
 		var batch map[string]int64
 		err := s.fencer().WithFence(ctx, f, func(tx pgx.Tx) error {
 			batch = map[string]int64{}
-			rows, err := tx.Query(ctx, cleanupTypedSQL, typedSinks, cleanupBatch)
+			rows, err := tx.Query(ctx, cleanupTypedSQL, typedSinks, cleanupBatch, b.Start)
 			if err != nil {
 				return err
 			}
@@ -312,7 +350,7 @@ func (s *PGStore) Cleanup(ctx context.Context, f leader.Fence, typedSinks []stri
 		}
 	}
 	for !rawOn {
-		n, err := s.fencedExec(ctx, f, cleanupRawSQL, cleanupBatch)
+		n, err := s.fencedExec(ctx, f, cleanupRawSQL, cleanupBatch, b.Chunk)
 		if err != nil {
 			return d, fmt.Errorf("clearing raw_pending: %w", err)
 		}

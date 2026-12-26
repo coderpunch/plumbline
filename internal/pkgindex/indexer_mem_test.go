@@ -16,12 +16,14 @@ import (
 // memQuerier is a Querier for the memory test of step 8: it answers the
 // INSERTs of the write, keeps a buffer of the size of the values of the
 // last statement (as pgx keeps the buffer of the statement it encoded) and
-// records, at each statement, the largest statement and the live heap.
+// records the largest statement, the bytes of the values of each target
+// statement and, at each every-th statement (never for 0), the live heap.
 type memQuerier struct {
 	buf               []byte
 	usages, targets   int
 	maxStmt, maxHeap  int
 	statements, every int
+	targetStmts       []int
 }
 
 // argBytes is the number of bytes of the text values of a statement.
@@ -46,17 +48,18 @@ func argBytes(args []any) int {
 	return n
 }
 
-func (q *memQuerier) measure(args []any) {
+func (q *memQuerier) measure(args []any) int {
 	n := argBytes(args)
 	q.maxStmt = max(q.maxStmt, n)
 	q.buf = make([]byte, n)
 	q.statements++
-	if q.statements%q.every == 0 {
+	if q.every > 0 && q.statements%q.every == 0 {
 		runtime.GC()
 		var m runtime.MemStats
 		runtime.ReadMemStats(&m)
 		q.maxHeap = max(q.maxHeap, int(m.HeapAlloc))
 	}
+	return n
 }
 
 func (q *memQuerier) Query(_ context.Context, _ string, args ...any) (pgx.Rows, error) {
@@ -67,8 +70,8 @@ func (q *memQuerier) Query(_ context.Context, _ string, args ...any) (pgx.Rows, 
 }
 
 func (q *memQuerier) Exec(_ context.Context, _ string, args ...any) (pgconn.CommandTag, error) {
-	q.measure(args)
-	q.targets += len(args[1].([]int64))
+	q.targetStmts = append(q.targetStmts, q.measure(args))
+	q.targets += len(args[1].([]int64)) // the usages of the targets
 	return pgconn.CommandTag{}, nil
 }
 
@@ -178,5 +181,45 @@ func TestStep8Memory(t *testing.T) {
 				t.Errorf("a statement has %d bytes of values, above %d", q.maxStmt, batchBytes+14*MaxValueBytes)
 			}
 		})
+	}
+}
+
+// Spec 7.6 step 2 ("writes the index in batches of at most 1000 usages,
+// 5000 update targets and 4 MiB of values") and Spec 7.7 "Index writes": a
+// batch of update targets also ends at batchBytes of values, within the
+// targets of one usage. One usage with MaxTargets targets, each with
+// updateType, newVersion, newDigest and newValue of MaxValueBytes, has
+// about 16 MiB of target values: they go in more than one statement, and
+// each statement holds at most batchBytes of values plus one target.
+func TestTargetBatchBytes(t *testing.T) {
+	v := strings.Repeat("v", MaxValueBytes)
+	ups := make([]any, MaxTargets)
+	for i := range ups {
+		ups[i] = testObject{{"updateType", v}, {"newVersion", v}, {"newDigest", v}, {"newValue", v},
+			{"branchName", fmt.Sprintf("renovate/t-%d", i)}}
+	}
+	files := []ManagerFiles{{Manager: "npm", Files: []any{testObject{{"packageFile", "package.json"},
+		{"deps", []any{testObject{{"depName", "big"}, {"datasource", "npm"}, {"updates", ups}}}}}}}}
+	q := &memQuerier{}
+	b := &batch{ctx: context.Background(), q: q, repoID: 1, jobID: uuid.New(), base: "main", now: time.Now()}
+	var warns []string
+	if err := mapPackageFiles(files, nil, func(w string) { warns = append(warns, w) }, b.add); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.flush(); err != nil {
+		t.Fatal(err)
+	}
+	// All targets are written: no value fails its check.
+	if len(warns) != 0 || q.usages != 1 || q.targets != MaxTargets {
+		t.Fatalf("%d usages, %d targets, warnings %q", q.usages, q.targets, warns)
+	}
+	one := 4*MaxValueBytes + len(fmt.Sprintf("renovate/t-%d", MaxTargets-1)) + len(StateUnknown)
+	if len(q.targetStmts) < 2 {
+		t.Fatalf("%d target statements for %d bytes of target values, want more than 1", len(q.targetStmts), MaxTargets*one)
+	}
+	for i, n := range q.targetStmts {
+		if n > batchBytes+one {
+			t.Errorf("target statement %d has %d bytes of values, above %d", i, n, batchBytes+one)
+		}
 	}
 }

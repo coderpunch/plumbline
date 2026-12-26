@@ -2,14 +2,14 @@
 -- plumbline:transaction on
 --
 -- Migration 0003: the remediate scan state of milestone M5 (Spec 4.11.3).
--- Design choice: M5 Q-69 and C-1 until the Spec 3.2.15 text lands. One
--- watermark for each OSV ecosystem, and the advisories that the scan handled
--- inside the lookback window, so that the overlap never enqueues twice.
+-- Spec 3.2.15 (ADR-039). One watermark for each OSV ecosystem, and the
+-- advisories that the scan handled inside the lookback window, so that the
+-- overlap never enqueues twice.
 -- The binaries of schema 1 and 2 never read remediate_state (no release
 -- wrote it, because no scan ran before M5). Thus the DROP is allowed by
 -- Spec 3.7.4 and min-binary-schema stays 1: the api and webhook of the
 -- release before keep running on this schema. The api of M5 checks the
--- schema version before the scan uses these tables (C-1).
+-- schema version before the scan uses these tables (Spec 3.2.15, Spec 4.11.3).
 -- Forward-only: never edit this file after a release; its SHA-256 is stored (Spec 3.7.1).
 
 CREATE TABLE plumbline.remediate_ecosystem (

@@ -357,8 +357,9 @@ pool with `packageIndex: true`), the OSV `remediate` scan, the event sinks,
 and, for ET-14 only, the Merge Confidence window of Spec 12.6.5.
 `go vet -tags cluster ./test/cluster/` is the only CI step for the h3x
 tests. Their evaluators on fixed data (`TestRemediateLogParse`,
-`TestMT11RecordTable`, `TestET14Helpers`) are in the files
-`et13_parse_test.go`, `mt11_parse_test.go` and `et14_parse_test.go` with no
+`TestSP11Contrast`, `TestMT11RecordTable`, `TestMT11JobSelection`,
+`TestET14Helpers`) are in the files `et13_parse_test.go`,
+`sp11_parse_test.go`, `mt11_parse_test.go` and `et14_parse_test.go` with no
 build tag, so they run in each `go test ./...` of CI, as the ET-10 parsers
 (M4 Q-96). The records go into `docs/milestones/M5.md`.
 
@@ -367,8 +368,8 @@ build tag, so they run in each `go test ./...` of CI, as the ET-10 parsers
 | SP-12 | `sp12_test.go` | One job of a repository with two base branches. The usages of the repository endpoint (`searchUsages` of `repository-packages.graphql`, Spec 7.7) have one base branch only, the base branch of the report (Spec 7.6: the first key of the cache scan map with package files, else `defaultBranch`). The test logs the branch for the SP-12 record; with `H3X_SP12_BASE_BRANCH` it also checks it |
 | ST-10, M5 part | `st10_test.go` | With `H3X_ST10_SINK_TARGETS`, each event sink (the Kafka broker, the HTTP sink) is probed from the container of a running Kata job Pod and must time out (FR-EVT-008, Spec 7.9, Spec 11.7) |
 | ET-13 | `et13_test.go` | `TestET13Remediate`: the scan of Spec 4.11.3 enqueues a remediate job with priority 85 for a dependency with a known `HIGH` advisory; the job runs with the remediate preset (Spec 4.11.4) and opens the fix pull request: a created pull request with a branch that ends in `-vulnerability` and `[SECURITY]` in the title (with `H3X_ET13_ADVISORY`, the title also names a package of the advisory). With `H3X_GITHUB_TOKEN` the test reads each created pull request on GitHub, and the fix pull request must be open; without it, the test takes the branch (platform line) and the title (worker line) of the two "PR created" lines of the job log, and fails when a line is missing. `TestRemediateLogParse` (`et13_parse_test.go`, no build tag): the log parser of ET-13, SP-11 and MT-11 and the fix pull request check of ET-13 on fixed lines |
-| SP-11 | `sp11_test.go` | The global `force.osvVulnerabilityAlerts` of the remediate preset overrides `osvVulnerabilityAlerts: false` of the repository: the remediate job log has the OSV lookup and an advisory; the newest job of another reason has no OSV lookup |
-| MT-11 | `mt11_test.go` | `TestMT11Coverage`: for each manager of EE-215 the advisories, the fixes of the CLI, the advisories without a fixed version and the pull requests of the newest (or the named) remediate job, as the table of `docs/milestones/M5.md`; it fails only when a value is absent. `TestMT11RecordTable` (`mt11_parse_test.go`, no build tag): the parser and the table on fixed data |
+| SP-11 | `sp11_test.go` | The global `force.osvVulnerabilityAlerts` of the remediate preset overrides `osvVulnerabilityAlerts: false` of the repository: the remediate job log has the OSV lookup and an advisory. Then the contrast check shows that the value `false` is in effect outside `remediate`: the newest job of the repository with another reason (an active one is waited for), or, when there is none, its log is absent or ends before the update lookup, or it ran as a remediate job (an enqueue joined it, Spec 4.7.2), a job that the test enqueues, must have the line "Package releases lookups complete" and no OSV lookup. The test fails when the contrast log has the OSV lookup (the repository, a preset that it extends or an inherited configuration sets `true`) and when it cannot produce a contrast job. With `H3X_GITHUB_TOKEN` it also refuses a value other than `false` in the configuration file. `TestSP11Contrast` (`sp11_parse_test.go`, no build tag): the contrast check on fixed data |
+| MT-11 | `mt11_test.go` | `TestMT11Coverage`: for each manager of EE-215 the advisories, the fixes of the CLI, the advisories without a fixed version and the pull requests of the newest finished (or the named) remediate job, as the table of `docs/milestones/M5.md`; it fails only when a value is absent. Without `@<jobId>` it reads all pages of the jobs of the repository (Spec 7.2 cursor) and logs each newer remediate job that is still pending or running. The column "Fix pull request" has only the vulnerability fix pull requests of the CLI (a branch that ends in `-vulnerability` and `[SECURITY]` in the title); the Result cell lists the other pull requests of the job (ordinary updates) and, as unclassified, each pull request whose "PR created" lines lack the branch or the title. `TestMT11RecordTable` and `TestMT11JobSelection` (`mt11_parse_test.go`, no build tag): the parser, the table and the job selection on fixed data |
 | ET-14 | `et14_test.go` | `TestET14MergeConfidence`: Merge Confidence through the proxy of `depot-http` with the stub Mend server: the switches and the configuration check of the pool; the stub got the availability path and both lookup paths below its base path with a key that is not the placeholder and only `Accept`, `Authorization` and `User-Agent`; `plumbline_mc_proxy_requests_total` grew; the debug log has "merge confidence API - successfully authenticated" and no certificate error (the run-time CA, ADR-027); `matchConfidence` puts the high update on the group branch and the low update on its own branch, with the status check `renovate/merge-confidence`. Then it records the error kind of the CLI and the outcome without a ready endpoint (Spec 7.8), first for the Service of the stub, then for the ClusterIP Service `depot-http`: it patches the selector of the Service to a label that matches no Pod (the replicas and `depot-http-headless` stay, so the depot-http gate of the controller stays open, which the test checks) and restores it at the end. Both records are part of ET-14. `TestET14Helpers` (`et14_parse_test.go`, no build tag): the helpers on fixed data |
 
 ### Environment of the M5 tests
@@ -384,14 +385,14 @@ credential only as its SHA-256.
 | `H3X_SP12_REPO` | SP-12 | A sandbox repository with two base branches (`baseBranches`), `<owner>/<repo>` |
 | `H3X_SP12_BASE_BRANCH` | SP-12 (optional) | The base branch that the ingest must take (the first base branch with package files); without it the test only records the branch |
 | `H3X_ST10_SINK_TARGETS` | ST-10 (optional) | Comma-separated `host:port` of the event sinks in the cluster or in a private range |
-| `H3X_REMEDIATE_WAIT` | ET-13, SP-11 (optional) | How long the test waits for a remediate job of the repository, and then again for its end, as a Go duration; default `2h`. One test can take up to 2 x `H3X_REMEDIATE_WAIT`: give each of the two tests its own `go test` command with a `-timeout` above that plus a margin (below) |
+| `H3X_REMEDIATE_WAIT` | ET-13, SP-11 (optional) | How long the test waits for a remediate job of the repository, and then again for its end, as a Go duration; default `2h`. One test can take up to 2 x `H3X_REMEDIATE_WAIT`, and SP-11 up to 2 hours more for its contrast job (an active job of another reason, then a new job, each up to 60 minutes): give each of the two tests its own `go test` command with a `-timeout` above that plus a margin (below) |
 | `H3X_ET13_REPO` | ET-13 | A sandbox repository with a dependency of a known `HIGH` advisory |
 | `H3X_ET13_ADVISORY` | ET-13 (optional) | The advisory ID that the job log must name |
 | `H3X_ET13_JOB` | ET-13 (optional) | A remediate job of the repository: no wait for a new one |
 | `H3X_SP11_REPO` | SP-11 | A sandbox repository with `osvVulnerabilityAlerts: false` and a dependency with an advisory |
 | `H3X_SP11_JOB` | SP-11 (optional) | A remediate job of the repository: no wait for a new one |
 | `H3X_SP11_FILE` | SP-11 (optional) | The repository configuration file, read with `H3X_GITHUB_TOKEN`; default `renovate.json` |
-| `H3X_MT11_REPOS` | MT-11 | `manager=<owner>/<repo>` for each manager of EE-215, comma-separated; `manager=<owner>/<repo>@<jobId>` names the remediate job |
+| `H3X_MT11_REPOS` | MT-11 | `manager=<owner>/<repo>` for each manager of EE-215, comma-separated; `manager=<owner>/<repo>@<jobId>` names the remediate job; without it the test takes the newest finished remediate job |
 | `H3X_MT11_RECORD` | MT-11 (optional) | The file of the record table; default `plumbline-mt11-record.md` in the temporary directory |
 | `H3X_ET14_REPO` | ET-14 | The sandbox repository with the `renovate.json` of `TestET14MergeConfidence` (two dependencies with one update each) |
 | `H3X_ET14_LOW`, `H3X_ET14_HIGH` | ET-14 | `<datasource>/<package as the CLI escapes it>/<from>/<to>` of the update that gets `low` and of the update that gets `high` |
@@ -405,17 +406,18 @@ credential only as its SHA-256.
 ### Run of the M5 tests
 
 ```sh
-go test -count=1 -run 'TestRemediateLogParse|TestMT11RecordTable|TestET14Helpers' ./test/cluster/   # fixed data, no cluster, no build tag
+go test -count=1 -run 'TestRemediateLogParse|TestSP11Contrast|TestMT11RecordTable|TestMT11JobSelection|TestET14Helpers' ./test/cluster/   # fixed data, no cluster, no build tag
 go test -tags cluster -count=1 -timeout 2h -v -run 'TestSP12|TestST10|TestMT11Coverage' ./test/cluster/
 go test -tags cluster -count=1 -timeout 5h -v -run 'TestET13Remediate' ./test/cluster/    # above 2 x H3X_REMEDIATE_WAIT (default 2h) plus a margin
-go test -tags cluster -count=1 -timeout 5h -v -run 'TestSP11ForceOSV' ./test/cluster/     # the same bound
+go test -tags cluster -count=1 -timeout 7h -v -run 'TestSP11ForceOSV' ./test/cluster/     # above 2 x H3X_REMEDIATE_WAIT plus 2 h for the contrast job plus a margin
 go test -tags cluster -count=1 -timeout 4h -v -run 'TestET14MergeConfidence' ./test/cluster/   # in the ET-14 window only; three jobs of up to 60 min each
 ```
 
 A `go test` timeout stops the whole binary: the tests after it and their
 cleanups (for example the cancel of a remediate job) do not run. With
-another `H3X_REMEDIATE_WAIT`, set `-timeout` of the ET-13 and the SP-11
-command above 2 x that value plus 30 minutes.
+another `H3X_REMEDIATE_WAIT`, set `-timeout` of the ET-13 command above 2 x
+that value plus 30 minutes, and of the SP-11 command above 2 x that value
+plus 2 hours 30 minutes (the contrast job).
 
 ### Owner procedures of M5
 
@@ -498,6 +500,6 @@ release workflow never pushes that image.
 | SP-12 | Run `TestSP12` with `-v`. | The usages have one base branch. Copy the logged branch into the SP-12 record of `docs/milestones/M5.md`. |
 | ST-10 | Run `TestST10NetworkPolicyFromKataJob` with `H3X_ST10_SINK_TARGETS` when a sink runs in the cluster or in a private range. | The test passes. Without such a sink, record "no sink in the cluster" in `docs/milestones/M5.md`. |
 | ET-13 | Add the dependency with the `HIGH` advisory to `H3X_ET13_REPO`, then run `TestET13Remediate`. The scan runs on its schedule; set `H3X_ET13_JOB` to check a job that ran before. The scan enqueues only for advisories modified after the watermark of the ecosystem minus 24 h (Spec 4.11.3), so pick a recent advisory or name the job. | The test passes and the fix pull request is open. |
-| SP-11 | After a remediate job of `H3X_SP11_REPO`, set `H3X_SP11_JOB` to that job's ID and run `TestSP11ForceOSV`; without it the test waits up to `H3X_REMEDIATE_WAIT` for a new remediate job. | The test passes. |
-| MT-11 | Run `TestMT11Coverage` with `-v` after the remediate jobs of the repositories of `H3X_MT11_REPOS`. | Copy the table of `H3X_MT11_RECORD` into `docs/milestones/M5.md` Section 7.3. |
+| SP-11 | After a remediate job of `H3X_SP11_REPO`, set `H3X_SP11_JOB` to that job's ID and run `TestSP11ForceOSV` with `-v`; without it the test waits up to `H3X_REMEDIATE_WAIT` for a new remediate job. The contrast check takes the newest job of another reason; if there is none with a usable log, the test enqueues one job of the repository and waits for it. | The test passes: the remediate job has the OSV lookup and an advisory, and the logged contrast job reached the update lookup without the OSV lookup. A skipped contrast check is not possible: without a contrast job the test fails. |
+| MT-11 | Run `TestMT11Coverage` with `-v` after the remediate jobs of the repositories of `H3X_MT11_REPOS` have ended. A row without `@<jobId>` takes the newest finished remediate job; the test logs each newer one that is still pending or running (run again after its end to record it). | Copy the table of `H3X_MT11_RECORD` into `docs/milestones/M5.md` Section 7.3. |
 | ET-14 | The window above, steps 1 to 7. | The test passes with both records (the stub and `depot-http`, in one run or in two). Copy both record lines (the error kind and the outcome without a ready endpoint of each Service) into `docs/milestones/M5.md`. |

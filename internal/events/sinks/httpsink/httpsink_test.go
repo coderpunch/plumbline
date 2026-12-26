@@ -272,24 +272,29 @@ func TestTimeoutAndNetwork(t *testing.T) {
 	}
 }
 
-// Spec 7.9 "HTTP sink" (3 attempts; a Retry-After of up to 60 s replaces
-// the wait; events.http.timeout applies to each attempt), M5 review
-// http-sink-publish-timeout: the bound of one call holds the 3 attempts of
-// the timeout and 2 waits of 60 s, so the rule is never cut by the
-// deadline of the publisher, also with a long events.http.timeout.
+// Spec 7.9 "Run rules of the publisher", Call bound: "For the http sink it
+// is 3 × events.http.timeout + 2 × 60 s + 10 s, so that the 3 attempts of
+// the retry rule fit" (3 attempts; a Retry-After of up to 60 s replaces the
+// wait; events.http.timeout applies to each attempt). The value is exact:
+// the rule is never cut by the deadline of the publisher, also with a long
+// events.http.timeout, and the deadline is not longer than the spec states
+// (M5 review m5s3 httpsink-bound-test).
 func TestPublishBound(t *testing.T) {
-	for _, timeout := range []time.Duration{0, 10 * time.Second, 60 * time.Second, 5 * time.Minute} {
-		s, err := New(Options{URL: "https://sink.example/x", Secret: config.NewSecret(testKey), Timeout: timeout})
+	for _, c := range []struct {
+		timeout time.Duration // events.http.timeout; 0 gives the initial 10 s
+		want    time.Duration
+	}{
+		{0, 3*10*time.Second + 2*60*time.Second + 10*time.Second},
+		{10 * time.Second, 3*10*time.Second + 2*60*time.Second + 10*time.Second},
+		{60 * time.Second, 3*60*time.Second + 2*60*time.Second + 10*time.Second},
+		{5 * time.Minute, 3*5*time.Minute + 2*60*time.Second + 10*time.Second},
+	} {
+		s, err := New(Options{URL: "https://sink.example/x", Secret: config.NewSecret(testKey), Timeout: c.timeout})
 		if err != nil {
 			t.Fatal(err)
 		}
-		per := timeout
-		if per <= 0 {
-			per = 10 * time.Second // the initial events.http.timeout
-		}
-		need := 3*per + 2*60*time.Second // the worst case of the rule
-		if got := s.PublishBound(); got <= need || got > need+30*time.Second {
-			t.Errorf("timeout %v: PublishBound %v, want above %v (with a small margin)", timeout, got, need)
+		if got := s.PublishBound(); got != c.want {
+			t.Errorf("timeout %v: PublishBound %v, want %v (3 × timeout + 2 × 60 s + 10 s)", c.timeout, got, c.want)
 		}
 	}
 }

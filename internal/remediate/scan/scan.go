@@ -2,7 +2,9 @@
 // EE-214, EE-217): it reads the OSV export of each ecosystem that the
 // package index uses through the mirror path of depot-http, matches the
 // new advisories against the index of the enabled repositories, and
-// enqueues each matched repository with reason remediate (85).
+// enqueues each matched repository with reason remediate (85). It enqueues
+// again each marked repository whose mark no remediate job covers (the
+// re-drive of step 8).
 package scan
 
 import (
@@ -267,14 +269,21 @@ func (h *Handler) Handle(ctx context.Context, r tasks.Run) error {
 	ecos := remediate.Ecosystems(dss)
 	var errs []error
 	allFirst := len(ecos) > 0
+	enqueued := map[int64]bool{} // the repositories that the steps 6 of this run enqueued
 	for _, eco := range ecos {
-		first, err := h.scanEcosystem(ctx, log.With("ecosystem", eco), eco)
+		first, err := h.scanEcosystem(ctx, log.With("ecosystem", eco), eco, enqueued)
 		if err != nil {
 			log.Warn("remediate-scan: the scan of an ecosystem failed", "ecosystem", eco, "error", err)
 			errs = append(errs, fmt.Errorf("ecosystem %s: %w", eco, err))
 			continue
 		}
 		allFirst = allFirst && first
+	}
+	// Step 8: the re-drive of the marks that no remediate job covers. It
+	// does not depend on the ecosystems, so it also runs after a failed one.
+	if err := h.redrive(ctx, log, enqueued); err != nil {
+		log.Warn("remediate-scan: the re-drive failed", "error", err)
+		errs = append(errs, fmt.Errorf("re-drive: %w", err))
 	}
 	// Spec 3.6.2: the expired seen rows of the ecosystems that the index no
 	// longer uses (no run reads them; an ecosystem in use prunes its own
@@ -346,8 +355,9 @@ type counts struct {
 
 // scanEcosystem runs steps 2 to 7 for one ecosystem. first is true for the
 // first scan of the ecosystem (no remediate_ecosystem row): it sets the
-// watermark to the current time and enqueues nothing.
-func (h *Handler) scanEcosystem(ctx context.Context, log *slog.Logger, eco string) (first bool, err error) {
+// watermark to the current time and enqueues nothing. It adds each
+// repository that it enqueues to enqueued.
+func (h *Handler) scanEcosystem(ctx context.Context, log *slog.Logger, eco string, enqueued map[int64]bool) (first bool, err error) {
 	var watermark, lastScan time.Time
 	err = h.o.Pool.QueryRow(ctx, selectEcosystemSQL, eco).Scan(&watermark, &lastScan)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -426,7 +436,7 @@ func (h *Handler) scanEcosystem(ctx context.Context, log *slog.Logger, eco strin
 	if err != nil {
 		return false, err
 	}
-	if err := h.enqueue(ctx, eco, matches, window, newest, watermark, &c); err != nil {
+	if err := h.enqueue(ctx, eco, matches, window, newest, watermark, &c, enqueued); err != nil {
 		return false, err
 	}
 	log.Info("remediate-scan: ecosystem scanned",
@@ -465,15 +475,53 @@ ON CONFLICT (ecosystem, advisory_id) DO UPDATE SET modified = EXCLUDED.modified,
 	// in use ($1: the ecosystems of the run).
 	pruneUnusedSQL = `DELETE FROM plumbline.remediate_advisory_seen
  WHERE NOT (ecosystem = ANY($1::text[])) AND seen_at < now() - make_interval(secs => $2)`
+	// eligibleSQL is the filter of MatchByName for the repository r of the
+	// organization o: the enabled repositories of Spec 7.7 without a
+	// suspended or removed organization.
+	eligibleSQL = `r.enabled AND r.removed_at IS NULL AND o.enabled AND NOT o.suspended AND o.removed_at IS NULL`
 	// markSQL sets vulnerable_at at a match (Spec 4.11.7) and reads the
-	// full name. It checks again the filter of MatchByName (the enabled
-	// repositories of Spec 7.7 without a suspended or removed
-	// organization), so a change after the match gives no entry.
+	// full name. It checks eligibleSQL again, so a change after the match
+	// gives no entry.
 	markSQL = `UPDATE plumbline.repo r SET vulnerable_at = now()
   FROM plumbline.org o
- WHERE r.id = $1 AND o.id = r.org_id AND r.enabled AND r.removed_at IS NULL AND o.enabled
-   AND NOT o.suspended AND o.removed_at IS NULL
+ WHERE r.id = $1 AND o.id = r.org_id AND ` + eligibleSQL + `
 RETURNING r.full_name`
+	// coveredSQL is true when the mark of the repository r (r.vulnerable_at)
+	// needs no re-drive (Spec 4.11.3 step 8): a remediate entry of the
+	// repository is pending; or a remediate job of it was claimed at or
+	// after the mark, whatever its result (it ran with the overlay of Spec
+	// 4.11.4 after the scan had read the advisory: the clock of both values
+	// is the database); or a pending remediate entry was cancelled at or
+	// after the mark (a decision of a user, Spec 3.3.9; a purge is none).
+	// The two job parts read the partial indexes job_one_pending and
+	// job_one_active; a job claimed at or after the mark completed after
+	// it, so the history part reads job_history_repo from the mark on.
+	coveredSQL = `(EXISTS (SELECT 1 FROM plumbline.job j
+                 WHERE j.repo_id = r.id AND j.state = 'pending' AND j.reason = 'remediate')
+     OR EXISTS (SELECT 1 FROM plumbline.job j
+                 WHERE j.repo_id = r.id AND j.state <> 'pending' AND j.reason = 'remediate'
+                   AND j.claimed_at >= r.vulnerable_at)
+     OR EXISTS (SELECT 1 FROM plumbline.job_history h
+                 WHERE h.repo_id = r.id AND h.completed_at >= r.vulnerable_at AND h.reason = 'remediate'
+                   AND (h.claimed_at >= r.vulnerable_at OR (h.claimed_at IS NULL AND h.outcome = 'cancelled'))))`
+	// redriveSQL reads the marks of step 8: the eligible repositories with
+	// vulnerable_at whose mark no remediate job covers, with the name of the
+	// organization (the tenant switch of Spec 4.11.2).
+	redriveSQL = `SELECT r.id, o.name
+  FROM plumbline.repo r
+  JOIN plumbline.org o ON o.id = r.org_id
+ WHERE r.vulnerable_at IS NOT NULL AND ` + eligibleSQL + `
+   AND NOT ` + coveredSQL + `
+ ORDER BY r.id`
+	// recheckSQL checks one repository of redriveSQL again in the
+	// transaction of its enqueue, so a change after the read (a disabled
+	// repository, a clear of vulnerable_at, a remediate entry) gives no
+	// entry, and reads its full name.
+	recheckSQL = `SELECT r.full_name
+  FROM plumbline.repo r
+  JOIN plumbline.org o ON o.id = r.org_id
+ WHERE r.id = $1 AND r.vulnerable_at IS NOT NULL AND ` + eligibleSQL + `
+   AND NOT ` + coveredSQL
 )
 
 func (h *Handler) loadSeen(ctx context.Context, eco string) (map[string]time.Time, error) {
@@ -558,8 +606,10 @@ func (h *Handler) match(ctx context.Context, keys []pkgindex.NameKey, byKey map[
 // 55P03), so a repository row that another transaction holds never keeps
 // the rows of the other repositories locked; the transaction of the last
 // repository (or the only one, without a match) also writes the seen set,
-// the watermark and the prune.
-func (h *Handler) enqueue(ctx context.Context, eco string, ms []match, window map[string]time.Time, newest, watermark time.Time, c *counts) error {
+// the watermark and the prune. It adds each enqueued repository to
+// enqueued.
+func (h *Handler) enqueue(ctx context.Context, eco string, ms []match, window map[string]time.Time, newest, watermark time.Time,
+	c *counts, enqueued map[int64]bool) error {
 	if newest.IsZero() {
 		newest = watermark
 	}
@@ -568,7 +618,6 @@ func (h *Handler) enqueue(ctx context.Context, eco string, ms []match, window ma
 	for i, id := range ids {
 		mods[i] = window[id]
 	}
-	reason := model.ReasonRemediate
 	n := max(len(ms), 1)
 	for i := range n {
 		last := i == n-1
@@ -580,7 +629,7 @@ func (h *Handler) enqueue(ctx context.Context, eco string, ms []match, window ma
 		err := h.shortTx(ctx, timeout, func(ctx context.Context, tx pgx.Tx) error {
 			change = ""
 			if i < len(ms) {
-				ch, err := h.enqueueOne(ctx, tx, ms[i], reason)
+				ch, err := h.enqueueOne(ctx, tx, ms[i])
 				if err != nil {
 					return err
 				}
@@ -607,18 +656,24 @@ func (h *Handler) enqueue(ctx context.Context, eco string, ms []match, window ma
 		}
 		if change != "" {
 			c.enqueued++
-			if h.o.JobsEnqueued != nil {
-				h.o.JobsEnqueued.WithLabelValues(string(reason), change).Inc()
-			}
+			enqueued[ms[i].repoID] = true
+			h.countEnqueue(change)
 		}
 	}
 	return nil
 }
 
+// countEnqueue counts one enqueue in plumbline_jobs_enqueued_total.
+func (h *Handler) countEnqueue(change string) {
+	if h.o.JobsEnqueued != nil {
+		h.o.JobsEnqueued.WithLabelValues(string(model.ReasonRemediate), change).Inc()
+	}
+}
+
 // enqueueOne marks one matched repository and enqueues it (steps 6). change
 // is "" for a repository that is disabled, removed or suspended since the
 // match.
-func (h *Handler) enqueueOne(ctx context.Context, tx pgx.Tx, m match, reason model.Reason) (change string, err error) {
+func (h *Handler) enqueueOne(ctx context.Context, tx pgx.Tx, m match) (change string, err error) {
 	var fullName string
 	err = tx.QueryRow(ctx, markSQL, m.repoID).Scan(&fullName)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -627,18 +682,95 @@ func (h *Handler) enqueueOne(ctx context.Context, tx pgx.Tx, m match, reason mod
 	if err != nil {
 		return "", fmt.Errorf("setting vulnerable_at of repository %d: %w", m.repoID, err)
 	}
-	s := h.o.Config.RemediateFor(m.org)
+	return h.enqueueRemediate(ctx, tx, m.repoID, m.org, fullName, cut(m.first.id, MaxTriggerRefBytes))
+}
+
+// enqueueRemediate enqueues a repository with reason remediate (Spec 4.11.3
+// "Fields of the enqueue"): the priority of Spec 4.6 with the offset of the
+// repository rules, the spread of the tenant as the delay, requested_by
+// system:remediate-scan and triggerRef ("" is NULL). It returns the change
+// of the upsert (Spec 3.3.2).
+func (h *Handler) enqueueRemediate(ctx context.Context, tx pgx.Tx, repoID int64, org, fullName, triggerRef string) (string, error) {
+	reason := model.ReasonRemediate
 	res, err := h.o.Queue.Enqueue(ctx, tx, queue.EnqueueRequest{
-		RepoID: m.repoID, Reason: string(reason),
-		Priority:    rules.Priority(h.o.Config, reason, m.org, h.resolver.Resolve(fullName).PriorityOffset, true),
-		Delay:       h.o.Jitter(s.Spread),
+		RepoID: repoID, Reason: string(reason),
+		Priority:    rules.Priority(h.o.Config, reason, org, h.resolver.Resolve(fullName).PriorityOffset, true),
+		Delay:       h.o.Jitter(h.o.Config.RemediateFor(org).Spread),
 		RequestedBy: RequestedBy,
-		TriggerRef:  cut(m.first.id, MaxTriggerRefBytes),
+		TriggerRef:  triggerRef,
 	})
 	if err != nil {
-		return "", fmt.Errorf("enqueue of repository %d: %w", m.repoID, err)
+		return "", fmt.Errorf("enqueue of repository %d: %w", repoID, err)
 	}
 	return res.Change, nil
+}
+
+// redrive runs step 8 (Spec 4.11.3, ADR-039). The upsert of Spec 3.3.2
+// keeps the reason of a pending entry with a higher priority (with the
+// table of Spec 4.6: pr-update, onboarding-update, dependency-dashboard,
+// rebase-request, api-request and web-ui), whether that entry came before
+// or after the enqueue of step 6, so that job runs without the overlay of
+// Spec 4.11.4 and its ingest keeps vulnerable_at (Spec 7.6), and the seen
+// set keeps the advisory from a second match. Thus redrive
+// enqueues again with reason remediate each eligible repository with
+// vulnerable_at whose tenant has the scheduler on and whose mark no
+// remediate job covers (coveredSQL), each in its own short transaction
+// that checks the repository again (recheckSQL). It keeps vulnerable_at.
+// It skips the repositories in enqueued: their enqueue of this run is the
+// newest one. Design choice: the entry has no trigger_ref, because the
+// scan keeps no advisory of an earlier run.
+func (h *Handler) redrive(ctx context.Context, log *slog.Logger, enqueued map[int64]bool) error {
+	type mark struct {
+		repoID int64
+		org    string
+	}
+	rows, err := h.o.Pool.Query(ctx, redriveSQL)
+	if err != nil {
+		return fmt.Errorf("reading the marked repositories: %w", err)
+	}
+	marks, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (mark, error) {
+		var m mark
+		err := row.Scan(&m.repoID, &m.org)
+		return m, err
+	})
+	if err != nil {
+		return fmt.Errorf("reading the marked repositories: %w", err)
+	}
+	var candidates, tenantOff, n int
+	for _, m := range marks {
+		if enqueued[m.repoID] {
+			continue
+		}
+		candidates++
+		if !h.o.Config.RemediateFor(m.org).Enabled {
+			tenantOff++
+			continue
+		}
+		var change string
+		err := h.shortTx(ctx, queue.WriteTimeout, func(ctx context.Context, tx pgx.Tx) error {
+			change = ""
+			var fullName string
+			err := tx.QueryRow(ctx, recheckSQL, m.repoID).Scan(&fullName)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("checking repository %d: %w", m.repoID, err)
+			}
+			change, err = h.enqueueRemediate(ctx, tx, m.repoID, m.org, fullName, "")
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if change != "" {
+			n++
+			h.countEnqueue(change)
+		}
+	}
+	log.Info("remediate-scan: re-drive of the marked repositories",
+		"candidates", candidates, "skippedTenantOff", tenantOff, "enqueued", n)
+	return nil
 }
 
 // shortTx runs fn in a transaction with SET LOCAL lock_timeout and a call
