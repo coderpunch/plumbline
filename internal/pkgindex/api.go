@@ -164,8 +164,67 @@ type UpdateTarget struct {
 	IndexedAt                    time.Time
 }
 
+// The fixed parts of Usage.Bytes and PackageSummary.Bytes: more than the
+// structs and the string headers of a row, and of the same row as a value
+// of the GraphQL schema (internal/pkgapi/model). The part of a target is
+// larger than its structs, because the answer has two objects for a target.
+const (
+	usageBytes   = 768
+	targetBytes  = 512
+	packageBytes = 160
+)
+
+// Bytes is the size of the usage and its update targets for the limits of a
+// response (Spec 7.7 "Pagination", "Memory budget"): a fixed part for the
+// usage and for each target, and the length of each value in JSON, which is
+// never less than its memory.
+func (u *Usage) Bytes() int {
+	n := usageBytes
+	for _, s := range []string{u.Repository, u.PackageName, u.Datasource, u.RegistryURL, u.BaseBranch, u.PackageFilePath,
+		u.Manager, u.DepType} {
+		n += JSONLen(s)
+	}
+	for _, p := range []*string{u.DepName, u.CurrentValue, u.CurrentDigest, u.LockedVersion, u.SourceURL, u.SkipReason,
+		u.DeprecationMessage, u.ReplacementName} {
+		n += optJSONLen(p)
+	}
+	for i := range u.UpdateTargets {
+		t := &u.UpdateTargets[i]
+		n += targetBytes + optJSONLen(t.UpdateType) + optJSONLen(t.ToVersion) + optJSONLen(t.ToDigest) +
+			optJSONLen(t.ToValue) + JSONLen(t.BranchName) + JSONLen(t.State)
+	}
+	return n
+}
+
+// JSONLen is the largest length of s as a JSON string of a response: a
+// control character has at most 6 bytes, a quote and a backslash have 2.
+func JSONLen(s string) int {
+	n := len(s) + 2
+	for i := range len(s) {
+		switch c := s[i]; {
+		case c < 0x20:
+			n += 5
+		case c == '"' || c == '\\':
+			n++
+		}
+	}
+	return n
+}
+
+func optJSONLen(p *string) int {
+	if p == nil {
+		return 0
+	}
+	return JSONLen(*p)
+}
+
 // PackageSummary is one distinct triple of searchPackages.
 type PackageSummary struct{ Datasource, PackageName, RegistryURL string }
+
+// Bytes is the size of the triple, as Usage.Bytes.
+func (p *PackageSummary) Bytes() int {
+	return packageBytes + JSONLen(p.Datasource) + JSONLen(p.PackageName) + JSONLen(p.RegistryURL)
+}
 
 // Page is one page of a search; HasNext is true if row first+1 exists
 // (Spec 7.7 "Pagination").

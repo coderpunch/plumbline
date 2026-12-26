@@ -337,6 +337,36 @@ func TestMapShape(t *testing.T) {
 	}
 }
 
+// Spec 7.7 "Index writes": the values of the update targets of one usage
+// have at most 1 MiB together; above it, the first targets are indexed with
+// one warning, also if a later target is small.
+func TestMapTargetBytes(t *testing.T) {
+	v := strings.Repeat("v", MaxValueBytes)
+	big := func(i int) string {
+		return fmt.Sprintf(`{"updateType": %q, "newVersion": %q, "newDigest": %q, "newValue": %q, "branchName": "renovate/b-%d"}`, v, v, v, v, i)
+	}
+	for _, c := range []struct{ targets, want, warns int }{{63, 63, 0}, {64, 63, 1}, {200, 63, 1}} {
+		ups := make([]string, c.targets)
+		for i := range ups {
+			ups[i] = big(i)
+		}
+		if c.warns > 0 {
+			ups = append(ups, `{"branchName": "renovate/small"}`)
+		}
+		rows, warns := mapOne(t, "npm", "package.json", `{"depName": "a", "datasource": "npm", "updates": [`+strings.Join(ups, ",")+`]}`)
+		if len(rows) != 1 || len(rows[0].targets) != c.want || rows[0].targets[c.want-1].branchName != "renovate/b-62" || len(warns) != c.warns {
+			t.Fatalf("%d targets of 16 KiB: %d indexed, warnings %v", c.targets, len(rows[0].targets), warns)
+		}
+		n := 0
+		for i := range rows[0].targets {
+			n += rows[0].targets[i].bytes()
+		}
+		if n > MaxTargetBytes {
+			t.Fatalf("%d bytes of target values", n)
+		}
+	}
+}
+
 // Spec 7.7 "Index writes": at most 1000 update targets for each usage and
 // 100000 usages for each repository; above a cap the first entries are
 // indexed with a warning.

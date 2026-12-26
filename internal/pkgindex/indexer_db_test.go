@@ -425,29 +425,33 @@ SELECT count(*) FROM plumbline.package_update_target t JOIN plumbline.package_us
 	}
 
 	// A batch of targets also ends at batchBytes of values within the
-	// targets of one usage (TestTargetBatchBytes counts the statements):
-	// one usage with MaxTargets targets of 4 values of MaxValueBytes each
-	// keeps all its targets, with the ordinals 0 to MaxTargets-1.
+	// targets of a usage (TestTargetBatchBytes counts the statements): five
+	// usages with 63 targets of 4 values of MaxValueBytes each keep all
+	// their targets, with the ordinals 0 to 62.
+	const targets = 63 // just below MaxTargetBytes
 	v := strings.Repeat("v", MaxValueBytes)
-	ups := make([]string, MaxTargets)
+	ups := make([]string, targets)
 	for i := range ups {
 		ups[i] = fmt.Sprintf(`{"updateType": %q, "newVersion": %q, "newDigest": %q, "newValue": %q, "branchName": "renovate/t-%d"}`, v, v, v, v, i)
 	}
-	e.index(t, x, e.input(t, "acme/alpha", `{"npm": [{"packageFile": "package.json", "deps": [
-		{"depName": "big", "datasource": "npm", "updates": [`+strings.Join(ups, ",")+`]}]}]}`))
-	if got := e.usagesOf(t, "acme/alpha"); got != 1 {
-		t.Fatalf("%d usages, want 1", got)
+	big = make([]string, 5)
+	for i := range big {
+		big[i] = fmt.Sprintf(`{"depName": "big%d", "datasource": "npm", "updates": [%s]}`, i, strings.Join(ups, ","))
+	}
+	e.index(t, x, e.input(t, "acme/alpha", `{"npm": [{"packageFile": "package.json", "deps": [`+strings.Join(big, ",")+`]}]}`))
+	if got := e.usagesOf(t, "acme/alpha"); got != len(big) {
+		t.Fatalf("%d usages, want %d", got, len(big))
 	}
 	if got := e.count(t, `
-SELECT count(*) FROM plumbline.package_update_target t JOIN plumbline.package_usage u ON u.id = t.usage_id
- WHERE u.package_name = 'big'`); got != MaxTargets {
-		t.Fatalf("%d targets of the usage, want %d", got, MaxTargets)
+SELECT count(*) FROM (SELECT usage_id FROM plumbline.package_update_target GROUP BY usage_id HAVING count(DISTINCT ordinal) = $1) s`,
+		targets); got != len(big) {
+		t.Fatalf("%d usages with %d targets, want %d", got, targets, len(big))
 	}
 	if bad := e.count(t, `
 SELECT count(*) FROM plumbline.package_update_target
  WHERE branch_name <> 'renovate/t-' || ordinal OR ordinal NOT BETWEEN 0 AND $1
     OR length(update_type) IS DISTINCT FROM $2 OR length(to_version) IS DISTINCT FROM $2
-    OR length(to_digest) IS DISTINCT FROM $2 OR length(to_value) IS DISTINCT FROM $2`, MaxTargets-1, MaxValueBytes); bad != 0 {
+    OR length(to_digest) IS DISTINCT FROM $2 OR length(to_value) IS DISTINCT FROM $2`, targets-1, MaxValueBytes); bad != 0 {
 		t.Fatalf("%d update targets of the wrong ordinal or value", bad)
 	}
 }

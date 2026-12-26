@@ -187,19 +187,23 @@ func TestStep8Memory(t *testing.T) {
 // Spec 7.6 step 2 ("writes the index in batches of at most 1000 usages,
 // 5000 update targets and 4 MiB of values") and Spec 7.7 "Index writes": a
 // batch of update targets also ends at batchBytes of values, within the
-// targets of one usage. One usage with MaxTargets targets, each with
+// targets of a usage. A batch of five usages with 63 targets each, with
 // updateType, newVersion, newDigest and newValue of MaxValueBytes, has
-// about 16 MiB of target values: they go in more than one statement, and
-// each statement holds at most batchBytes of values plus one target.
+// about 5 MiB of target values (each usage just below MaxTargetBytes): they
+// go in more than one statement, and each statement holds at most
+// batchBytes of values plus one target.
 func TestTargetBatchBytes(t *testing.T) {
 	v := strings.Repeat("v", MaxValueBytes)
-	ups := make([]any, MaxTargets)
+	ups := make([]any, 63)
 	for i := range ups {
 		ups[i] = testObject{{"updateType", v}, {"newVersion", v}, {"newDigest", v}, {"newValue", v},
 			{"branchName", fmt.Sprintf("renovate/t-%d", i)}}
 	}
-	files := []ManagerFiles{{Manager: "npm", Files: []any{testObject{{"packageFile", "package.json"},
-		{"deps", []any{testObject{{"depName", "big"}, {"datasource", "npm"}, {"updates", ups}}}}}}}}
+	deps := make([]any, 5)
+	for i := range deps {
+		deps[i] = testObject{{"depName", fmt.Sprintf("big%d", i)}, {"datasource", "npm"}, {"updates", ups}}
+	}
+	files := []ManagerFiles{{Manager: "npm", Files: []any{testObject{{"packageFile", "package.json"}, {"deps", deps}}}}}
 	q := &memQuerier{}
 	b := &batch{ctx: context.Background(), q: q, repoID: 1, jobID: uuid.New(), base: "main", now: time.Now()}
 	var warns []string
@@ -210,12 +214,12 @@ func TestTargetBatchBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	// All targets are written: no value fails its check.
-	if len(warns) != 0 || q.usages != 1 || q.targets != MaxTargets {
+	if len(warns) != 0 || q.usages != len(deps) || q.targets != len(deps)*len(ups) {
 		t.Fatalf("%d usages, %d targets, warnings %q", q.usages, q.targets, warns)
 	}
-	one := 4*MaxValueBytes + len(fmt.Sprintf("renovate/t-%d", MaxTargets-1)) + len(StateUnknown)
+	one := 4*MaxValueBytes + len("renovate/t-62") + len(StateUnknown)
 	if len(q.targetStmts) < 2 {
-		t.Fatalf("%d target statements for %d bytes of target values, want more than 1", len(q.targetStmts), MaxTargets*one)
+		t.Fatalf("%d target statements for %d bytes of target values, want more than 1", len(q.targetStmts), q.targets*one)
 	}
 	for i, n := range q.targetStmts {
 		if n > batchBytes+one {

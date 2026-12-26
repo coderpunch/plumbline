@@ -728,10 +728,9 @@ const fullUsageQuery = `{ searchUsages { nodes { repository { fullName } package
 
 // UT-14 (Spec 7.7 "Parser limit"; Spec 11 TM-11 "An expensive GraphQL
 // query"; Spec 10.2 the memory limit of the api): a document with more
-// than 500 selections (fields and fragment spreads), counted as written,
-// gets 400
-// GRAPHQL_VALIDATION_FAILED before the validation, in both modes, at
-// once; a response holds at most 100 errors; the standard introspection
+// than 300 selections (fields and fragment spreads), counted as written,
+// gets 400 GRAPHQL_VALIDATION_FAILED before the validation, in both modes,
+// at once; a response holds at most 100 errors; the standard introspection
 // query and a query of all Usage fields stay within the limit.
 func TestSelectionLimit(t *testing.T) {
 	const grj = "application/graphql-response+json"
@@ -745,10 +744,10 @@ func TestSelectionLimit(t *testing.T) {
 	}{
 		{"1600 conflicting alias pairs", pairs(1600), 3202},
 		{"9990 duplicate fields", "{ searchPackages { nodes { " + strings.Repeat("datasource ", 9990) + "} } }", 9992},
-		{"501 selections", "{ " + strings.Repeat("__typename ", 501) + "}", 501},
-		{"501 selections in fragments", "{ ...F } fragment F on Query { " + strings.Repeat("__typename ", 499) + "} fragment G on Query { __typename }", 501},
-		{"501 fields in inline fragments", "{ " + strings.Repeat("... { __typename } ", 500) + "__typename }", 501},
-		{"501 fragment spreads", "{ " + strings.Repeat("...F ", 500) + "} fragment F on Query { __typename }", 501},
+		{"301 selections", "{ " + strings.Repeat("__typename ", 301) + "}", 301},
+		{"301 selections in fragments", "{ ...F } fragment F on Query { " + strings.Repeat("__typename ", 299) + "} fragment G on Query { __typename }", 301},
+		{"301 fields in inline fragments", "{ " + strings.Repeat("... { __typename } ", 300) + "__typename }", 301},
+		{"301 fragment spreads", "{ " + strings.Repeat("...F ", 300) + "} fragment F on Query { __typename }", 301},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			doc, err := parser.ParseQueryWithTokenLimit(&ast.Source{Input: c.query}, ParserTokenLimit)
@@ -765,7 +764,7 @@ func TestSelectionLimit(t *testing.T) {
 				took := time.Since(start)
 				e.checkShape(a)
 				if a.code != http.StatusBadRequest || a.code0() != "GRAPHQL_VALIDATION_FAILED" || len(a.errs) != 1 ||
-					!strings.Contains(a.errs[0].Message, "above the limit of 500") {
+					!strings.Contains(a.errs[0].Message, "above the limit of 300") {
 					t.Fatalf("%s %q: got %d %.300s", m.mode, m.accept, a.code, a.body)
 				}
 				// The check is linear in the document; the validation of
@@ -781,14 +780,14 @@ func TestSelectionLimit(t *testing.T) {
 	}
 
 	// Within the limit, the validation runs and the response keeps the
-	// first 100 of its 240 x 240 conflict errors.
+	// first 100 of its 140 x 140 conflict errors.
 	t.Run("errors capped", func(t *testing.T) {
 		for _, m := range []struct {
 			mode, accept string
 			want         int
 		}{{"strict", "", 400}, {"ee", grj, 400}, {"ee", "", 200}} {
 			e := newEnv(t)
-			a := e.do(call{query: pairs(240), mode: m.mode, accept: m.accept})
+			a := e.do(call{query: pairs(140), mode: m.mode, accept: m.accept})
 			e.checkShape(a)
 			if a.code != m.want || a.code0() != "GRAPHQL_VALIDATION_FAILED" || len(a.errs) != MaxResponseErrors || len(a.body) > 64<<10 {
 				t.Fatalf("%s %q: got %d, %d errors, %d bytes", m.mode, m.accept, a.code, len(a.errs), len(a.body))
@@ -827,15 +826,15 @@ func aliases(n int, sel string) string {
 // the first 100"; ADR-039): the cap holds for the errors of the operation
 // too, not only for the parse and validation errors. Each aliased root
 // field whose resolver fails adds one error, and the selection limit
-// allows about 250 of them.
+// allows about 150 of them.
 func TestResponseErrorCap(t *testing.T) {
 	for _, c := range []struct {
 		name, query, code, msg string
 		block                  bool
 	}{
-		{"first below 1", aliases(150, "searchPackages(first: 0) { nodes { datasource } }"), CodeBadUserInput, "first must be from 1 to 10000", false},
-		{"bad cursor", aliases(240, `searchUsages(first: 1, after: "x") { __typename }`), CodeInvalidCursor, "", false},
-		{"time limit", aliases(150, "searchPackages(first: 1) { nodes { datasource } }"), CodeInternal, "time limit", true},
+		{"first below 1", aliases(140, "searchPackages(first: 0) { __typename }"), CodeBadUserInput, "first must be from 1 to 10000", false},
+		{"bad cursor", aliases(140, `searchUsages(first: 1, after: "x") { __typename }`), CodeInvalidCursor, "", false},
+		{"time limit", aliases(140, "searchPackages(first: 1) { __typename }"), CodeInternal, "time limit", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			for _, mode := range []string{"strict", "ee"} {

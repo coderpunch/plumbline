@@ -3,6 +3,8 @@ package pkgindex
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -119,5 +121,38 @@ func TestWriteBadRequest(t *testing.T) {
 		if got := w.Body.String(); got != `{"errors":[{"message":"bad \"org\"","extensions":{"code":"BAD_REQUEST"}}]}` {
 			t.Errorf("body %s", got)
 		}
+	}
+}
+
+// Spec 7.7 "Pagination", "Memory budget": the size of a usage counts each
+// value of the usage and of its update targets, so a new field cannot stay
+// out of the limits.
+func TestBytesCountsEachValue(t *testing.T) {
+	const n = 1000
+	grow := func(name string, v reflect.Value, size func() int) {
+		t.Helper()
+		for i := range v.NumField() {
+			f, before := v.Field(i), size()
+			switch s := strings.Repeat("x", n); f.Interface().(type) {
+			case string:
+				f.SetString(s)
+			case *string:
+				f.Set(reflect.ValueOf(&s))
+			default:
+				continue
+			}
+			if d := size() - before; d < n || d > n+2 {
+				t.Errorf("%s.%s: %d bytes more for a value of %d bytes", name, v.Type().Field(i).Name, d, n)
+			}
+		}
+	}
+	var u Usage
+	grow("Usage", reflect.ValueOf(&u).Elem(), u.Bytes)
+	u = Usage{UpdateTargets: make([]UpdateTarget, 2)}
+	grow("UpdateTarget", reflect.ValueOf(&u.UpdateTargets[1]).Elem(), u.Bytes)
+	var p PackageSummary
+	grow("PackageSummary", reflect.ValueOf(&p).Elem(), p.Bytes)
+	if one, two := (&Usage{UpdateTargets: make([]UpdateTarget, 1)}).Bytes(), (&Usage{UpdateTargets: make([]UpdateTarget, 2)}).Bytes(); two-one < 512 {
+		t.Errorf("an empty update target has %d bytes", two-one)
 	}
 }

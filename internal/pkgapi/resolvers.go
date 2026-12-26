@@ -67,6 +67,30 @@ func invalidCursor() error {
 	return codedError(CodeInvalidCursor, "the cursor does not decode or belongs to other filters")
 }
 
+// readPage reads one page of a root field from the index, one at a time on
+// the connection of the request, and takes its size from the memory budget
+// (Spec 7.7 "Memory budget"). Above the budget it reads no more page.
+func readPage[T any](ctx context.Context, s *Server, req *request, size func(*T) int,
+	read func() (pkgindex.Page[T], error)) (pkgindex.Page[T], error) {
+	req.mu.Lock()
+	defer req.mu.Unlock()
+	if req.budget.over.Load() {
+		return pkgindex.Page[T]{}, errOverBudget
+	}
+	page, err := read()
+	if err != nil {
+		return pkgindex.Page[T]{}, s.timeLimitOrInternal(ctx, err)
+	}
+	var n int64
+	for i := range page.Items {
+		n += int64(size(&page.Items[i]))
+	}
+	if !req.budget.spend(n) {
+		return pkgindex.Page[T]{}, errOverBudget
+	}
+	return page, nil
+}
+
 // SearchPackages resolves searchPackages (Spec 7.7 "Filter semantics").
 func (q queryResolver) SearchPackages(ctx context.Context, packageNameContains, registryURL *string,
 	abandoned, deprecated, replacementAvailable *bool, first *int, after *string,
@@ -89,11 +113,11 @@ func (q queryResolver) SearchPackages(ctx context.Context, packageNameContains, 
 	}
 	var page pkgindex.Page[pkgindex.PackageSummary]
 	if req.scope.Kind != pkgindex.ScopeEmpty { // Spec 7.2 rule 5: an empty scope lists nothing
-		req.mu.Lock()
-		page, err = q.s.o.Store.SearchPackages(ctx, req.q, req.scope, f, key, n)
-		req.mu.Unlock()
+		page, err = readPage(ctx, q.s, req, (*pkgindex.PackageSummary).Bytes, func() (pkgindex.Page[pkgindex.PackageSummary], error) {
+			return q.s.o.Store.SearchPackages(ctx, req.q, req.scope, f, key, n)
+		})
 		if err != nil {
-			return nil, q.s.timeLimitOrInternal(ctx, err)
+			return nil, err
 		}
 	}
 	out := &model.PackageConnection{Nodes: make([]*model.PackageSummary, 0, len(page.Items)), PageInfo: &model.PageInfo{HasNextPage: page.HasNext}}
@@ -143,11 +167,11 @@ func (q queryResolver) SearchUsages(ctx context.Context, datasource, packageName
 	}
 	var page pkgindex.Page[pkgindex.Usage]
 	if req.scope.Kind != pkgindex.ScopeEmpty {
-		req.mu.Lock()
-		page, err = q.s.o.Store.SearchUsages(ctx, req.q, req.scope, f, key, n, selectsUpdateTargets(ctx))
-		req.mu.Unlock()
+		page, err = readPage(ctx, q.s, req, (*pkgindex.Usage).Bytes, func() (pkgindex.Page[pkgindex.Usage], error) {
+			return q.s.o.Store.SearchUsages(ctx, req.q, req.scope, f, key, n, selectsUpdateTargets(ctx))
+		})
 		if err != nil {
-			return nil, q.s.timeLimitOrInternal(ctx, err)
+			return nil, err
 		}
 	}
 	out := &model.UsageConnection{Nodes: make([]*model.Usage, 0, len(page.Items)), PageInfo: &model.PageInfo{HasNextPage: page.HasNext}}

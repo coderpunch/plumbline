@@ -12,6 +12,15 @@ import (
 // (Spec 7.7 "Pagination", GQL:L31-L32).
 const MaxFirst = 10000
 
+// MaxPageBytes is the largest size of a page of usages in the count of
+// Usage.Bytes, 8 MiB (Spec 7.7 "Pagination", ADR-039): a page ends before
+// the usage that goes above it, also with less than first items. A page
+// always has the first usage, so a search always goes on. A usage of a
+// normal report has about 1 to 2.5 KiB, thus only very large values or many
+// update targets end a page early. The API and the UI hold a page in
+// memory.
+const MaxPageBytes = 8 << 20
+
 // errFirst is the error of a search with first below 1. The GraphQL engine
 // answers such a value with BAD_USER_INPUT before it calls the Store (Spec
 // 7.7 "Pagination").
@@ -268,6 +277,7 @@ func (*PG) SearchUsages(ctx context.Context, q Querier, s Scope, f UsageFilter, 
 	}
 	defer rows.Close()
 	var page Page[Usage]
+	size := 0
 	for rows.Next() {
 		if len(page.Items) == first {
 			page.HasNext = true
@@ -291,6 +301,10 @@ func (*PG) SearchUsages(ctx context.Context, q Querier, s Scope, f UsageFilter, 
 			if u.UpdateTargets, err = t.targets(); err != nil {
 				return Page[Usage]{}, err
 			}
+		}
+		if size += u.Bytes(); size > MaxPageBytes && len(page.Items) > 0 {
+			page.HasNext = true
+			break
 		}
 		page.Items = append(page.Items, u)
 	}

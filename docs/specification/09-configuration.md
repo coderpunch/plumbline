@@ -428,7 +428,7 @@ The admission policy caps each Pod at the `l` values. A larger class needs a cha
 | `api.keys.defaultLifetime` | `duration` | `2160h` (initial) | — | Section 8.3 |
 | `api.keys.maxLifetime` | `duration` | `8760h` (initial) | — | Section 8.3 |
 | `api.graphql.maxDepth` | `int` | `10` (initial) | — | GraphQL depth limit ([Section 7.7](07-api-reporting-events.md)) |
-| `api.graphql.maxCost` | `int` | `10000` (initial) | — | GraphQL cost limit in `gqlgen` complexity units (Section 7.7). The owner can raise it for larger pages (ADR-039). |
+| `api.graphql.maxCost` | `int` | `10000` (initial) | — | GraphQL cost limit in `gqlgen` complexity units (Section 7.7). The owner can raise it for larger pages (ADR-039). A value above 10000 also raises the memory budget of each GraphQL request: raise the memory limit of the container with it ([Section 10.2.3](10-operations.md)). |
 
 ### `rbac`
 

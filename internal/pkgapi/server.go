@@ -23,6 +23,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/99designs/gqlgen/graphql"
@@ -33,6 +34,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/vektah/gqlparser/v2/ast"
 	"github.com/vektah/gqlparser/v2/gqlerror"
+	"github.com/vektah/gqlparser/v2/lexer"
 	"github.com/vektah/gqlparser/v2/parser"
 	"github.com/vektah/gqlparser/v2/validator"
 	"github.com/vektah/gqlparser/v2/validator/rules"
@@ -97,11 +99,12 @@ const ParserTokenLimit = 10000
 // the token limit with 10000 sibling fields costs seconds of CPU and
 // gigabytes of memory before the cost limit runs.
 // The standard introspection query has 69 selections and a query of all
-// Usage fields with updateTargets 36; 500 bounds the pairs to about
-// 125000 (about 0.1 s of CPU and 70 MiB of short-lived allocations for the
-// worst document within the limit). Like the depth limit, the refusal is
-// 400 in both modes.
-const MaxSelections = 500
+// Usage fields with updateTargets 36. With 300, the largest message of a
+// conflict needs about 20 MiB while the rule makes it, and the worst
+// document that was measured (100 operations that spread one fragment with
+// 200 conflicting fields) takes 0.7 s of CPU. Like the depth limit, the
+// refusal is 400 in both modes.
+const MaxSelections = 300
 
 // MaxResponseErrors is the largest number of errors of a response: a
 // document within MaxSelections can still have tens of thousands of
@@ -109,6 +112,17 @@ const MaxSelections = 500
 // root fields. The first MaxResponseErrors errors are kept (Spec 7.7
 // "Parser limit", ADR-039).
 const MaxResponseErrors = 100
+
+// MaxMessageBytes is the size at which the message of a validation error is
+// cut (Spec 7.7 "Parser limit", ADR-039).
+const MaxMessageBytes = 1000
+
+// MaxNameLength is the largest length in bytes of a name in a query
+// document, for example an alias. A document with a longer name gets 400
+// with GRAPHQL_VALIDATION_FAILED before the validation, in both modes (Spec
+// 7.7 "Parser limit", ADR-039; Spec 11.5.2 TM-11): the message of one field
+// conflict repeats the alias of each pair of subfields.
+const MaxNameLength = 255
 
 // Acquire gets one database connection for a request and returns the
 // function that releases it. PoolAcquire adapts a pgxpool.Pool.
@@ -152,6 +166,8 @@ type Server struct {
 	// repository serves repository-packages.graphql (repo endpoint).
 	packages, repository engine
 	log                  *slog.Logger
+	// slots holds one element for each request in Serve (MaxOperations).
+	slots chan struct{}
 }
 
 // engine is the executor of one schema, the schema for the validation and
@@ -177,7 +193,7 @@ func New(o Options) (*Server, error) {
 	if o.TimeLimit <= 0 {
 		o.TimeLimit = DefaultTimeLimit
 	}
-	s := &Server{o: o, log: o.Log}
+	s := &Server{o: o, log: o.Log, slots: make(chan struct{}, MaxOperations)}
 	if s.log == nil {
 		s.log = slog.New(slog.DiscardHandler)
 	}
@@ -200,16 +216,17 @@ func New(o Options) (*Server, error) {
 }
 
 // newExecutor makes the gqlgen executor of one schema: introspection on
-// (Spec 7.7 "Introspection"), the time limit of each field (Spec 7.7
-// "Time limit"), the parser token limit, the recover function and the
-// error presenter. The complexity limit is the check of operationCost in
-// Serve, before the executor (Spec 7.7 "Complexity limit", ADR-039): the
-// gqlgen extension FixedComplexityLimit is not used, because its walker
-// expands each fragment spread again and does not read the context.
+// (Spec 7.7 "Introspection"), the time limit and the memory budget at each
+// field (Spec 7.7 "Time limit", "Memory budget"), the parser token limit,
+// the recover function and the error presenter. The complexity limit is the
+// check of operationCost in Serve, before the executor (Spec 7.7
+// "Complexity limit", ADR-039): the gqlgen extension FixedComplexityLimit
+// is not used, because its walker expands each fragment spread again and
+// does not read the context.
 func (s *Server) newExecutor(es graphql.ExecutableSchema) engine {
 	e := executor.New(es)
 	e.Use(extension.Introspection{})
-	e.AroundFields(s.fieldTimeLimit)
+	e.AroundFields(s.fieldLimits)
 	e.SetParserTokenLimit(ParserTokenLimit)
 	e.SetQueryCache(checkedDocument{})
 	e.SetRecoverFunc(s.recover)
@@ -237,18 +254,32 @@ func listCost(child int, first *int) int {
 	return 1 + child*n
 }
 
-// fieldTimeLimit runs before each field resolves (gqlgen calls the field
-// middleware for every field, also for the fields of introspection, whose
-// resolvers and marshalling do not read the context). After the end of the
-// time limit or of the client connection, the field gets the error of
-// timeLimitOrInternal and null, and its children do not resolve (Spec 7.7
-// "Time limit": "The engine checks the context of the request before
-// each field resolves"; Spec 11.5.2 TM-11; ADR-039).
-func (s *Server) fieldTimeLimit(ctx context.Context, next graphql.Resolver) (any, error) {
+// fieldLimits runs around each field (gqlgen calls the field middleware for
+// every field except __typename, also for the fields of introspection,
+// whose resolvers and marshalling do not read the context). After the end
+// of the time limit or of the client connection, the field gets the error
+// of timeLimitOrInternal and null, and its children do not resolve (Spec
+// 7.7 "Time limit": "The engine checks the context of the request before
+// each field resolves"; Spec 11.5.2 TM-11; ADR-039). The value of the field
+// counts against the memory budget of the operation before gqlgen makes its
+// children; above the budget no more field resolves (Spec 7.7 "Memory
+// budget").
+func (s *Server) fieldLimits(ctx context.Context, next graphql.Resolver) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, s.timeLimitOrInternal(ctx, err)
 	}
-	return next(ctx)
+	b := requestFrom(ctx).budget
+	if b.over.Load() {
+		return nil, errOverBudget
+	}
+	v, err := next(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !b.spendValue(graphql.GetFieldContext(ctx).Field.Selections, v) {
+		return nil, errOverBudget
+	}
+	return v, nil
 }
 
 // recover turns a panic of a resolver into an internal error; the value
@@ -259,16 +290,23 @@ func (s *Server) recover(_ context.Context, v any) error {
 }
 
 // presentError keeps a GraphQL error that has a code and turns every other
-// error into INTERNAL_SERVER_ERROR with a fixed message (Spec 7.2: no
-// internal text in a response). The cause goes to the log.
+// error into the one of timeLimitOrInternal (Spec 7.2: no internal text in
+// a response), for example the context error of a list that gqlgen stops
+// after the end of the time limit. It drops each error after the first
+// MaxResponseErrors of the operation, and each error of an operation above
+// its memory budget (gqlgen skips a nil error): the fields that did not
+// resolve yet, of which a list can have thousands, must not fill the memory
+// with errors that the answer does not hold.
 func (s *Server) presentError(ctx context.Context, err error) *gqlerror.Error {
+	if req := requestFrom(ctx); req != nil && (req.budget.over.Load() || req.errors.Add(1) > MaxResponseErrors) {
+		return nil
+	}
 	if ge, ok := errors.AsType[*gqlerror.Error](err); ok {
 		if _, has := ge.Extensions["code"]; has {
 			return graphql.DefaultErrorPresenter(ctx, err)
 		}
 	}
-	s.log.Error("graphql execution error", "error", err.Error())
-	ge := internalError("internal error")
+	ge := s.timeLimitOrInternal(ctx, err)
 	ge.Path = graphql.GetPath(ctx)
 	return ge
 }
@@ -291,6 +329,10 @@ type request struct {
 	scope pkgindex.Scope
 	mu    sync.Mutex
 	q     pkgindex.Querier
+	// budget is the memory budget of the operation; errors counts its
+	// errors (presentError).
+	budget *budget
+	errors atomic.Int64
 }
 
 type requestKey struct{}
@@ -386,6 +428,19 @@ type outcome struct {
 func (s *Server) Serve(w http.ResponseWriter, r *http.Request, c pkgindex.GraphQLCall) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.o.TimeLimit)
 	defer cancel()
+	// Spec 7.7 "Memory budget": at most MaxOperations requests at the same
+	// time. The place covers the parse and the validation, whose work a
+	// document within the limits can also make large, and the write of the
+	// response, because a slow client holds the answer in memory up to the
+	// write deadline (Spec 7.1). The wait counts for the time limit.
+	select {
+	case s.slots <- struct{}{}:
+		defer func() { <-s.slots }()
+	case <-ctx.Done():
+		s.count(c.Endpoint, resultError)
+		apierr.WriteInternal(w, r, s.log, fmt.Errorf("graphql %s: wait for the other requests: %w", c.Endpoint, ctx.Err()))
+		return
+	}
 	ctx = graphql.StartOperationTrace(ctx) // the gqlgen executor needs the start time
 	eng := s.packages
 	if c.Endpoint == pkgindex.EndpointRepo {
@@ -428,7 +483,9 @@ func (s *Server) Serve(w http.ResponseWriter, r *http.Request, c pkgindex.GraphQ
 	// once.
 	release = sync.OnceFunc(release)
 	defer release()
-	ctx = context.WithValue(ctx, requestKey{}, &request{scope: c.Scope, q: q})
+	b := newBudget(s.o.MaxCost, doc)
+	b.spendObjects(1, opCtx.Operation.SelectionSet) // the root object
+	ctx = context.WithValue(ctx, requestKey{}, &request{scope: c.Scope, q: q, budget: b})
 
 	handler, ctx := eng.exec.DispatchOperation(ctx, opCtx)
 	resp := handler(ctx)
@@ -437,7 +494,13 @@ func (s *Server) Serve(w http.ResponseWriter, r *http.Request, c pkgindex.GraphQ
 		resp = &graphql.Response{Errors: gqlerror.List{internalError("time limit")}}
 	}
 	result := resultOK
-	if len(resp.Errors) > 0 {
+	switch {
+	case b.over.Load():
+		// Spec 7.7 "Memory budget": no partial answer, and one error.
+		resp = &graphql.Response{Data: json.RawMessage("null"), Errors: gqlerror.List{codedError(CodeComplexityExceeded,
+			fmt.Sprintf("the operation is above its memory budget of %d bytes; use a smaller first or select fewer fields", b.limit))}}
+		result = resultRejectedCost
+	case len(resp.Errors) > 0:
 		result = resultError
 	}
 	s.count(c.Endpoint, result)
@@ -505,10 +568,11 @@ func (s *Server) check(ctx context.Context, eng engine, body []byte, jsonMode bo
 		return nil, nil, requestError(errcode.ValidationFailed,
 			fmt.Sprintf("the document has %d selections, above the limit of %d", n, MaxSelections))
 	}
-	if errs := validator.ValidateWithRules(schema, doc, rules.NewDefaultRules()); len(errs) > 0 {
-		for _, e := range errs {
-			errcode.Set(e, errcode.ValidationFailed)
-		}
+	if n := longestName(params.Query); n > MaxNameLength {
+		return nil, nil, requestError(errcode.ValidationFailed,
+			fmt.Sprintf("the document has a name of %d bytes, above the limit of %d", n, MaxNameLength))
+	}
+	if errs := validate(schema, doc); len(errs) > 0 {
 		return nil, nil, documentError(errs)
 	}
 	// Spec 7.7 "Request errors": a variable that does not coerce gets 400
@@ -533,50 +597,113 @@ func (s *Server) check(ctx context.Context, eng engine, body []byte, jsonMode bo
 	return params, doc, nil
 }
 
+// longestName is the length of the longest name token of a document that
+// parsed. It reads the tokens again, because the names are in many places
+// of the parsed document.
+func longestName(query string) int {
+	n := 0
+	for lex := lexer.New(&ast.Source{Input: query}); ; {
+		tok, err := lex.ReadToken()
+		if err != nil || tok.Kind == lexer.EOF {
+			return n
+		}
+		if tok.Kind == lexer.Name {
+			n = max(n, len(tok.Value))
+		}
+	}
+}
+
+// validate runs the default rules of gqlparser on doc and returns the first
+// MaxResponseErrors errors (Spec 7.7 "Parser limit", "Memory budget"). The
+// rule OverlappingFieldsCanBeMerged runs alone, on a document without other
+// errors: it joins the conflicts of all pairs of subfields in one message,
+// so with the unknown names that the other rules refuse, its messages would
+// have hundreds of megabytes.
+func validate(schema *ast.Schema, doc *ast.QueryDocument) gqlerror.List {
+	other := rules.NewDefaultRules()
+	other.RemoveRule(rules.OverlappingFieldsCanBeMergedRule.Name)
+	if errs := firstErrors(schema, doc, other); len(errs) > 0 {
+		return errs
+	}
+	return firstErrors(schema, doc, rules.NewRules(rules.OverlappingFieldsCanBeMergedRule))
+}
+
+// firstErrors runs rs on doc. It drops each error after the first
+// MaxResponseErrors before its message is made, and it cuts each message at
+// MaxMessageBytes: a value of the document is in the message of each
+// operation that uses its fragment.
+func firstErrors(schema *ast.Schema, doc *ast.QueryDocument, rs *rules.Rules) gqlerror.List {
+	n := 0
+	short := func(e *gqlerror.Error) {
+		if len(e.Message) > MaxMessageBytes {
+			e.Message = strings.ToValidUTF8(e.Message[:MaxMessageBytes], "") + "..."
+		}
+		errcode.Set(e, errcode.ValidationFailed)
+	}
+	for name, rule := range rs.GetInner() {
+		rs.ReplaceRule(name, func(o *validator.Events, add validator.AddErrFunc) {
+			rule(o, func(options ...validator.ErrorOption) {
+				if n++; n <= MaxResponseErrors {
+					add(append(options, short)...)
+				}
+			})
+		})
+	}
+	return validator.ValidateWithRules(schema, doc, rs)
+}
+
 func (s *Server) count(e pkgindex.Endpoint, result string) {
 	if s.o.Requests != nil {
 		s.o.Requests.WithLabelValues(string(e), result).Inc()
 	}
 }
 
-// response is GraphqlResponse without the member extensions (Spec 7.7:
-// "GraphqlResponse itself gets no extension field"). data is absent when no
-// operation ran.
-type response struct {
-	Errors gqlerror.List   `json:"errors,omitempty"`
-	Data   json.RawMessage `json:"data,omitempty"`
-}
-
 // writeResponse writes a GraphqlResponse with the negotiated media type
 // (Spec 7.7 "Response media type"; Design choice: M5 Q-30) and the first
-// MaxResponseErrors errors (Spec 7.7 "Parser limit"): the validation of a
-// document within MaxSelections, and an operation with one failing
-// resolver for each of hundreds of aliased root fields, give more.
+// MaxResponseErrors errors (Spec 7.7 "Parser limit"). It has no member
+// extensions (Spec 7.7: "GraphqlResponse itself gets no extension field");
+// data is absent (nil) when no operation ran. It writes data as gqlgen made
+// it, without a copy (Spec 7.7 "Memory budget").
 func writeResponse(w http.ResponseWriter, r *http.Request, status int, errs gqlerror.List, data json.RawMessage) {
 	errs = errs[:min(len(errs), MaxResponseErrors)]
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(response{Errors: errs, Data: data}); err != nil {
-		// The executor writes valid JSON and the errors hold strings only.
-		status = http.StatusOK
-		buf.Reset()
-		buf.WriteString(`{"errors":[{"message":"internal error","extensions":{"code":"` + CodeInternal + `"}}]}` + "\n")
+	var head bytes.Buffer
+	head.WriteByte('{')
+	if len(errs) > 0 {
+		head.WriteString(`"errors":`)
+		enc := json.NewEncoder(&head)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(errs); err != nil {
+			// The errors hold strings only.
+			head.Reset()
+			head.WriteString(`{"errors":[{"message":"internal error","extensions":{"code":"` + CodeInternal + `"}}]`)
+			status, data = http.StatusOK, nil
+		}
+		head.Truncate(len(bytes.TrimRight(head.Bytes(), "\n")))
+	}
+	if data != nil {
+		if len(errs) > 0 {
+			head.WriteByte(',')
+		}
+		head.WriteString(`"data":`)
 	}
 	w.Header().Set("Content-Type", pkgindex.ResponseContentType(r))
 	w.WriteHeader(status)
-	_, _ = w.Write(buf.Bytes())
+	for _, b := range [][]byte{head.Bytes(), data, []byte("}\n")} {
+		if _, err := w.Write(b); err != nil {
+			return // the client is gone
+		}
+	}
 }
 
 // timeLimitOrInternal is the GraphQL error of a fault during the operation
 // (Spec 7.7 "Faults" and "Time limit"): "time limit" after the end of the
 // time limit, else a fixed message; the cause goes to the log.
-func (s *Server) timeLimitOrInternal(ctx context.Context, err error) error {
+func (s *Server) timeLimitOrInternal(ctx context.Context, err error) *gqlerror.Error {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return internalError("time limit")
 	}
 	if !errors.Is(err, context.Canceled) {
-		s.log.Error("graphql resolver error", "error", strings.TrimSpace(err.Error()))
+		s.log.Error("graphql error", "error", strings.TrimSpace(err.Error()))
 	}
 	return internalError("internal error")
 }

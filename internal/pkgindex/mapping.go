@@ -21,12 +21,13 @@ const StateUnknown = "unknown"
 
 // The caps of the index write (Spec 7.7 "Index writes", ADR-039).
 const (
-	MaxDatasourceBytes = 64     // datasource
-	MaxManagerBytes    = 100    // manager
-	MaxNameBytes       = 300    // packageName and registryUrl: the cursor-safe caps of the triple
-	MaxValueBytes      = 4096   // each other value
-	MaxUsages          = 100000 // usages of one repository
-	MaxTargets         = 1000   // update targets of one usage (ordinal is a smallint)
+	MaxDatasourceBytes = 64      // datasource
+	MaxManagerBytes    = 100     // manager
+	MaxNameBytes       = 300     // packageName and registryUrl: the cursor-safe caps of the triple
+	MaxValueBytes      = 4096    // each other value
+	MaxUsages          = 100000  // usages of one repository
+	MaxTargets         = 1000    // update targets of one usage (ordinal is a smallint)
+	MaxTargetBytes     = 1 << 20 // the values of the update targets of one usage together
 )
 
 // cliResults are the cli_result values of a run without an error (Spec 7.7
@@ -291,7 +292,7 @@ func mapDep(dep Object, manager, packageFile string, branches map[string]BranchS
 		updates = nil
 	}
 	var first Object
-	targetsCapped := false
+	targetsCapped, targetBytes := false, 0
 	for ui, upv := range updates {
 		uwhere := fmt.Sprintf("%s update #%d", where, ui+1)
 		up, isObj := object(upv)
@@ -324,7 +325,7 @@ func mapDep(dep Object, manager, packageFile string, branches map[string]BranchS
 			warn(uwhere + ": branchName fails the branch check; update target skipped")
 			continue
 		}
-		if len(row.targets) == MaxTargets {
+		if len(row.targets) == MaxTargets || targetsCapped {
 			targetsCapped = true
 			continue
 		}
@@ -345,10 +346,15 @@ func mapDep(dep Object, manager, packageFile string, branches map[string]BranchS
 				t.prNumber = &n
 			}
 		}
+		if targetBytes += t.bytes(); targetBytes > MaxTargetBytes {
+			targetsCapped = true
+			continue
+		}
 		row.targets = append(row.targets, t)
 	}
 	if targetsCapped {
-		warn(fmt.Sprintf("%s: more than %d update targets; the first %d are indexed", where, MaxTargets, MaxTargets))
+		warn(fmt.Sprintf("%s: more than %d update targets or %d bytes of their values; the first %d are indexed",
+			where, MaxTargets, MaxTargetBytes, len(row.targets)))
 	}
 
 	// registryUrl: updates[0].registryUrl, else registryUrls[0].

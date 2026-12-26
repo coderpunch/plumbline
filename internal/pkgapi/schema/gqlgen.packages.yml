@@ -9,6 +9,10 @@
 schema:
   - ../../third_party/mend/packages.graphql
 exec:
+  # One goroutine for the elements of a list (Spec 7.7 "Memory budget"): the
+  # default is one for each element, and their stacks need more memory than
+  # the answer.
+  worker_limit: 1
   filename: packagesgql/exec.go
   package: packagesgql
 models:

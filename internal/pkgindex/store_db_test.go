@@ -289,6 +289,70 @@ VALUES ($1, 1, 'major', '5.0.0', NULL, NULL, 'renovate/major-lodash', NULL, 'unk
 	}
 }
 
+// Spec 7.7 "Pagination" (ADR-039): a page of usages ends before the usage
+// that goes above MaxPageBytes, with HasNext true, and it always has one
+// usage; the pages together hold each usage one time. The update targets
+// count only in a page that reads them.
+func TestSearchUsagesPageBytes(t *testing.T) {
+	e := newStoreEnv(t)
+	// 20 usages with 1000 update targets of 1000 bytes each, about 1.6 MiB
+	// for each usage: 5 fit in a page. One usage alone is above the limit.
+	if _, err := e.admin.Exec(e.ctx, `
+WITH u AS (
+  INSERT INTO plumbline.package_usage (repo_id, job_id, base_branch, package_file, manager, dep_type, package_name, datasource, registry_url)
+  SELECT r.id, gen_random_uuid(), 'main', 'package.json', 'npm', '', 'p' || i, 'npm', '__unknown__'
+    FROM generate_series(1, 20) i, plumbline.repo r WHERE r.full_name = 'acme/alpha'
+  RETURNING id, package_name)
+INSERT INTO plumbline.package_update_target (usage_id, ordinal, to_value, branch_name, branch_state, indexed_at)
+SELECT u.id, t, repeat('v', CASE u.package_name WHEN 'p12' THEN 9000 ELSE 1000 END), 'renovate/t', 'unknown', now()
+  FROM u, generate_series(0, 999) t`); err != nil {
+		t.Fatal(err)
+	}
+	store, scope := New(), Scope{Kind: ScopeOrg, OrgID: e.orgID(t, "acme")}
+	read := func(first int, withTargets bool) (pages []int) {
+		t.Helper()
+		var after *UsageKey
+		seen := map[int64]bool{}
+		for {
+			page, err := store.SearchUsages(e.ctx, e.api, scope, UsageFilter{}, after, first, withTargets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			size := 0
+			for i := range page.Items {
+				u := &page.Items[i]
+				if seen[u.ID] || (withTargets && len(u.UpdateTargets) != 1000) {
+					t.Fatalf("usage %d again or with %d targets", u.ID, len(u.UpdateTargets))
+				}
+				seen[u.ID] = true
+				size += u.Bytes()
+			}
+			if len(page.Items) == 0 || (size > MaxPageBytes && len(page.Items) > 1) {
+				t.Fatalf("a page of %d usages with %d bytes", len(page.Items), size)
+			}
+			pages = append(pages, len(page.Items))
+			if !page.HasNext {
+				break
+			}
+			last := page.Items[len(page.Items)-1]
+			after = &UsageKey{FullName: last.Repository, ID: last.ID}
+		}
+		if len(seen) != 20 {
+			t.Fatalf("%d usages, want 20", len(seen))
+		}
+		return pages
+	}
+	if got, want := read(100, true), []int{5, 5, 1, 1, 5, 3}; !slices.Equal(got, want) {
+		t.Errorf("pages %v, want %v", got, want)
+	}
+	if got, want := read(4, true), []int{4, 4, 3, 1, 4, 4}; !slices.Equal(got, want) {
+		t.Errorf("first 4: pages %v, want %v", got, want)
+	}
+	if got, want := read(100, false), []int{20}; !slices.Equal(got, want) {
+		t.Errorf("without targets: pages %v, want %v", got, want)
+	}
+}
+
 // Spec 7.7 "Index writes" ("not empty for a required field": an empty
 // value is valid for a nullable field) and the Usage and UpdateTarget
 // tables: a stored ” of dep_name and update_type reads back as "", the
