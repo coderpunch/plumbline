@@ -13,7 +13,7 @@ require (
 	github.com/netresearch/go-cron v0.19.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
-	github.com/valkey-io/valkey-go v1.0.80
+	github.com/valkey-io/valkey-go v1.0.81
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/oauth2 v0.37.0
 	golang.org/x/sync v0.25.0
